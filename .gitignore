@@ -27,3 +27,4 @@ work-dev/
 # clone that closed a bead. Ignored here rather than in .beads/.gitignore, which
 # bd generates and may rewrite. Revisit if bd ever documents it as shared.
 .beads/interactions.jsonl
+node_modules/
