@@ -410,8 +410,10 @@ async def reindex() -> int:
     async with _reindex_lock:
         try:
             return await _reindex()
-        except Exception:
+        except Exception as exc:
             log.exception("search reindex pass failed; index left as-is")
+            if kb.is_connection_error(exc):
+                kb.discard_pool()  # see kb.QUERY_TIMEOUT_SECONDS
             return 0
 
 
@@ -653,8 +655,12 @@ async def search(query_text: str, limit: int = 8) -> list[Hit]:
                 rows = await conn.fetch(
                     _FUSION_LEXICAL_SQL, query_text, over, RRF_K, limit
                 )
-    except Exception:
+    except Exception as exc:
         log.exception("search query failed")
+        if kb.is_connection_error(exc):
+            # Dead pooled connections after a suspend (kb.QUERY_TIMEOUT_SECONDS):
+            # this search is lost, but the next one gets a fresh pool.
+            kb.discard_pool()
         return []
     return [
         Hit(

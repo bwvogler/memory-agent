@@ -253,7 +253,9 @@ async function loadFiles() {
   let files;
   try {
     const ctrl = new AbortController();
-    const timeout = setTimeout(() => ctrl.abort(), 8000);
+    // Longer than kb.QUERY_TIMEOUT_SECONDS + RETRY_TIMEOUT_SECONDS, so the server's
+    // own dead-connection retry finishes before the browser gives up on it.
+    const timeout = setTimeout(() => ctrl.abort(), 30000);
     const res = await fetch('/api/kb/files', { cache: 'no-store', signal: ctrl.signal });
     clearTimeout(timeout);
     if (!res.ok) { navFileList.innerHTML = '<div class="empty">Not mounted.</div>'; return; }
