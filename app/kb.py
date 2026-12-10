@@ -98,6 +98,21 @@ SUBPROCESS_TIMEOUT_SECONDS = 120.0
 # What _run reports for a command it had to kill, by analogy with timeout(1).
 TIMED_OUT = 124
 
+# How long to wait for a killed process to exit. Bounded, because a process
+# blocked inside a FUSE request the daemon never answers is in uninterruptible
+# sleep: SIGKILL is pending but cannot land, and an unbounded wait would hang
+# _run in exactly the case its timeout exists for.
+REAP_SECONDS = 5.0
+
+# A reset over the FUSE mount rewrites every file the turn touched, and killing
+# one partway leaves the wiki half-reverted - a worse outcome than waiting. So
+# a revert gets a much longer bound than the bookkeeping calls do.
+RESET_TIMEOUT_SECONDS = 900.0
+
+# Held so a reaper scheduled from a cancelled caller is not garbage-collected
+# mid-flight - the same reason turns.spawn exists, without importing it here.
+_reapers: set[asyncio.Task] = set()
+
 
 async def _run(
     *argv: str,
@@ -117,14 +132,19 @@ async def _run(
             out, err = await proc.communicate()
     except TimeoutError:
         _kill(proc)
-        await proc.wait()
+        await _reap(proc, argv)
         log.warning("%s timed out after %.0fs and was killed", argv[0], timeout)
         return TIMED_OUT, "", f"{argv[0]} timed out after {timeout:.0f}s"
     except asyncio.CancelledError:
         # A stopped turn must not leave its git or bd behind: the orphan keeps
         # holding .git/index.lock or the Dolt lock, and the NEXT turn then
-        # hangs on the same call. Not awaited - the caller is being cancelled.
+        # hangs on the same call. The caller is being cancelled and must not
+        # wait, so the reaping - and the lock cleanup a killed git needs -
+        # happens in the background.
         _kill(proc)
+        reaper = asyncio.create_task(_reap(proc, argv))
+        _reapers.add(reaper)
+        reaper.add_done_callback(_reapers.discard)
         raise
     return (
         proc.returncode or 0,
@@ -139,6 +159,26 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
             proc.kill()
 
 
+async def _reap(proc: asyncio.subprocess.Process, argv: tuple[str, ...]) -> None:
+    """Wait (boundedly) for a killed process, then clean up after a git.
+
+    SIGKILL cannot be trapped, so a killed `git add`, `commit` or `reset`
+    leaves kb.git/index.lock behind, and every later savepoint and revert then
+    fails on "index.lock: File exists" - quietly, since savepoints log and
+    continue. The lock is ours to remove: turns run one at a time, and the git
+    that held it has been killed. Removed even if the process has not exited
+    yet: the kill is pending, so it dies the moment its stuck syscall returns,
+    before it can write anything more.
+    """
+    try:
+        async with asyncio.timeout(REAP_SECONDS):
+            await proc.wait()
+    except TimeoutError:
+        log.warning("%s did not exit %.0fs after SIGKILL", argv[0], REAP_SECONDS)
+    if argv and argv[0] == "git":
+        _clear_index_lock()
+
+
 async def create_savepoint(name: str) -> bool:
     """Commit the current KB state as a named savepoint.
 
@@ -148,9 +188,8 @@ async def create_savepoint(name: str) -> bool:
     """
     rc, _, err = await _run(*_git_args(), "add", "-A")
     if rc == TIMED_OUT:
-        # _run has killed and reaped that git, so the lock it held is stale -
-        # and left in place it fails every later savepoint, quietly, forever.
-        _clear_index_lock()
+        # _run has killed that git and cleared its lock. Committing now would
+        # record a half-staged index as the savepoint, so skip it instead.
         log.warning("savepoint %s skipped: %s", name, err)
         return False
     rc, _, err = await _run(
@@ -196,7 +235,16 @@ async def undo_to_savepoint(name: str) -> bool:
     if not target:
         log.warning("savepoint %s not found in git history", name)
         return False
-    rc2, _, err = await _run(*_git_args(), "reset", "--hard", target)
+    rc2, _, err = await _run(
+        *_git_args(), "reset", "--hard", target, timeout=RESET_TIMEOUT_SECONDS
+    )
+    if rc2 == TIMED_OUT:
+        log.error(
+            "git reset to savepoint %s was killed partway: the knowledge base may "
+            "be only partly reverted, and reverting again will finish the job",
+            name,
+        )
+        return False
     if rc2 != 0:
         log.warning("git reset failed: %s", err)
         return False

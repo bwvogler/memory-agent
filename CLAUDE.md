@@ -302,16 +302,30 @@ looked worse. The setup awaits sat above `asyncio.timeout(turn_timeout_seconds)`
 and `kb._run` had no bound, so one stalled `git add` or `bd` held a turn
 RUNNING forever — and a running turn for the same conversation is where new
 messages get injected, so the chat showed every message landing and none
-answered. Now the timeout covers setup too, `kb._run` kills its subprocess on
-timeout (120s) *and on cancel* — an orphaned git holds `index.lock`, an orphaned
-bd the Dolt lock, and the next turn hangs on the same call — and every exit
-from a conversation turn appends `turn_done`/`turn_failed`, because the client
-clears its working indicator on nothing else. A restart mid-turn leaves the
-same open-ended turn in the durable log, so startup closes every such turn
+answered. Now the timeout covers setup too, in `run_reflection` as well as
+`_run_turn` (reflection holds `Registry.begin` like any turn, and is the turn
+most likely to meet a stalled mount, since a timed-out turn files the signal
+that starts it). `kb._run` kills its subprocess on timeout (120s; a revert's
+`reset --hard` gets 900s, since killing one partway half-reverts the wiki) *and
+on cancel*, and waits only `REAP_SECONDS` for it to die: a git blocked in a
+FUSE call ignores SIGKILL until the call returns. SIGKILL cannot be trapped, so
+a killed git always leaves `index.lock`, which `_reap` removes — left in place
+it fails every later savepoint and revert, quietly. Every exit from a
+conversation turn appends `turn_done`/`turn_failed`, because the client clears
+its working indicator on nothing else, and that includes a failure between
+`begin()` and spawning `run_turn` in `post_message`, where nothing else could
+ever finish the turn. A restart mid-turn leaves the same open-ended turn in the
+durable log, so startup closes every such turn
 (`conversations.close_orphaned_turns`, read from the events rather than
-`conversation_turns`, which a turn stalled in setup never wrote). A message
-sent after the turn queued its closing `None` is refused with a 409 rather than
-shown and dropped (`Turn.inbox_closed`). See `tests/test_stuck_turns.py`.
+`conversation_turns`, which a turn stalled in setup never wrote, and without
+touching `updated_at`); an orphan earlier in a conversation's history is retired
+client-side when the next turn starts (`retireTurn` in `static/app.js`). Once the
+input stream has queued its closing `None`, a new message is refused with a 409
+rather than shown and dropped (`Turn.inbox_closed`) — and *when* to close is
+subtler than "inbox empty" (`agent._after_result`): an injected message leaves
+the inbox the moment the CLI takes it, and the CLI may answer it in the current
+run or a run of its own, so a pending prompt closes the stream only after a
+quiet `INPUT_IDLE_GRACE_SECONDS`. See `tests/test_stuck_turns.py`.
 
 That split decides how you reach each tier from a laptop. The KB mounts locally
 (`scripts/mount-kb.sh`, which now names the database and makes production

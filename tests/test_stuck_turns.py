@@ -121,19 +121,99 @@ def test_a_cancelled_subprocess_does_not_outlive_its_turn(tmp_path):
     assert asyncio.run(go())
 
 
-def test_a_savepoint_whose_add_timed_out_clears_the_stale_lock(tmp_path, monkeypatch):
-    """SIGKILLed git leaves index.lock, which fails every later savepoint."""
-    monkeypatch.setattr(kb, "GIT_DIR", str(tmp_path))
-    lock = tmp_path / "index.lock"
-    lock.write_text("")
+def test_a_savepoint_whose_add_timed_out_is_skipped_not_committed(monkeypatch):
+    """Committing after a killed `git add` would record a half-staged index."""
+    calls: list[tuple[str, ...]] = []
 
-    async def timed_out(*_argv, **_kwargs):
+    async def timed_out(*argv, **_kwargs):
+        calls.append(argv)
         return kb.TIMED_OUT, "", "git timed out after 120s"
 
     monkeypatch.setattr(kb, "_run", timed_out)
 
     assert asyncio.run(kb.create_savepoint("turn-x")) is False
+    assert [c for c in calls if "commit" in c] == []
+
+
+@pytest.fixture
+def fake_git(tmp_path, monkeypatch):
+    """A `git` on PATH that hangs, and a git dir holding the lock it 'took'."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    script = bindir / "git"
+    script.write_text("#!/bin/sh\nexec sleep 30\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    gitdir = tmp_path / "kb.git"
+    gitdir.mkdir()
+    monkeypatch.setattr(kb, "GIT_DIR", str(gitdir))
+    lock = gitdir / "index.lock"
+    lock.write_text("")
+    return lock
+
+
+def test_a_timed_out_git_leaves_no_stale_lock(fake_git):
+    """Any git, not just `add`: a killed commit or reset leaves it too."""
+
+    async def go():
+        return await kb._run("git", "commit", timeout=0.2)
+
+    rc, _, _ = asyncio.run(asyncio.wait_for(go(), timeout=10))
+
+    assert rc == kb.TIMED_OUT
+    assert not fake_git.exists()
+
+
+def test_a_git_killed_by_stop_leaves_no_stale_lock(fake_git):
+    """Stop SIGKILLs git too, and SIGKILL cannot be trapped to clean up."""
+
+    async def go():
+        task = asyncio.create_task(kb._run("git", "add", "-A"))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.gather(*kb._reapers)
+
+    asyncio.run(asyncio.wait_for(go(), timeout=10))
+
+    assert not fake_git.exists()
+
+
+def test_reaping_a_process_that_will_not_die_is_bounded(tmp_path, monkeypatch):
+    """A git stuck in a FUSE call ignores SIGKILL until the call returns."""
+    monkeypatch.setattr(kb, "REAP_SECONDS", 0.1)
+    monkeypatch.setattr(kb, "GIT_DIR", str(tmp_path))
+    lock = tmp_path / "index.lock"
+    lock.write_text("")
+
+    class _Undying:
+        returncode = None
+
+        async def wait(self):
+            await asyncio.Event().wait()
+
+    async def go():
+        await kb._reap(cast("asyncio.subprocess.Process", _Undying()), ("git",))
+
+    asyncio.run(asyncio.wait_for(go(), timeout=5))
+
     assert not lock.exists()
+
+
+def test_a_revert_gets_a_longer_bound_and_reports_a_partial_reset(monkeypatch):
+    seen: dict[str, float] = {}
+
+    async def fake_run(*argv, **kwargs):
+        if "log" in argv:
+            return 0, "abc123 savepoint:turn-x\n", ""
+        seen["reset"] = kwargs.get("timeout", kb.SUBPROCESS_TIMEOUT_SECONDS)
+        return kb.TIMED_OUT, "", "git timed out"
+
+    monkeypatch.setattr(kb, "_run", fake_run)
+
+    assert asyncio.run(kb.undo_to_savepoint("turn-x")) is False
+    assert seen["reset"] == kb.RESET_TIMEOUT_SECONDS > kb.SUBPROCESS_TIMEOUT_SECONDS
 
 
 # --- the turn ----------------------------------------------------------------
@@ -155,6 +235,8 @@ def test_a_turn_hung_in_setup_still_times_out_and_says_so(
     assert turn.state is TurnState.ERROR
     assert reg.running() is None  # the next message starts a turn
     assert "turn_failed" in _kinds("conv-hang", turn.id)
+    # Its signal bead quotes what was asked, even though setup never finished.
+    assert turn.prompt == "hi"
 
 
 def test_stopping_a_turn_in_setup_tells_the_conversation(monkeypatch, quiet_tail):
@@ -225,8 +307,9 @@ class _OrphanStore:
     async def max_conversation_seq(self, _conversation_id):
         return 7
 
-    async def append_conversation_events(self, conversation_id, events):
+    async def append_conversation_events(self, conversation_id, events, *, touch=True):
         self.appended.append((conversation_id, events))
+        self.touched = touch
 
     async def finish_conversation_turn(self, turn_id, state):
         self.ended.append((turn_id, state))
@@ -241,6 +324,7 @@ def test_a_turn_orphaned_by_a_restart_is_closed_at_startup():
 
     assert closed == ["t-dead"]
     assert store.ended == [("t-dead", "error")]
+    assert store.touched is False  # bookkeeping must not reorder the sidebar
     [(conversation_id, events)] = store.appended
     assert conversation_id == "conv-r"
     [event] = events
@@ -252,3 +336,194 @@ def test_a_turn_orphaned_by_a_restart_is_closed_at_startup():
 
 def test_no_store_means_nothing_to_close():
     assert asyncio.run(ConversationRegistry().close_orphaned_turns()) == []
+
+
+# --- the backlog export ------------------------------------------------------
+
+
+def test_a_slow_backlog_export_does_not_fail_a_finished_reply(
+    monkeypatch, quiet_tail, short_timeout
+):
+    reg = Registry()
+    turn = reg.begin(user_email="a@e.com")
+
+    async def ok(*_args, **_kwargs):
+        return True
+
+    async def empty(*_args, **_kwargs):
+        return ""
+
+    async def no_messages(**_kwargs):
+        return
+        yield
+
+    async def slow_export(_slug):
+        await asyncio.sleep(0.5)  # past the 0.3s turn timeout
+
+    monkeypatch.setattr(agent.kb, "create_savepoint", ok)
+    monkeypatch.setattr(agent.kb, "ensure_beads", ok)
+    monkeypatch.setattr(agent.kb, "bd_prime", empty)
+    monkeypatch.setattr(agent.kb, "export_backlog", slow_export)
+    monkeypatch.setattr(agent, "_options", lambda *_a, **_k: None)
+    monkeypatch.setattr(agent, "query", no_messages)
+
+    async def go():
+        await agent.run_turn(turn, prompt="hi", user_slug="a")
+
+    asyncio.run(asyncio.wait_for(go(), timeout=5))
+
+    assert turn.state is TurnState.DONE
+
+
+# --- when the input stream closes --------------------------------------------
+
+
+def _conversation_turn():
+    return Registry().begin(user_email="a@e.com", conversation_id="conv-input")
+
+
+def test_the_input_closes_once_every_prompt_has_its_result():
+    async def go():
+        turn = _conversation_turn()
+        turn.prompts_sent, turn.results_seen = 1, 1
+        agent._after_result(turn)
+        return turn
+
+    turn = asyncio.run(go())
+    assert turn.inbox_closed
+
+
+def test_a_prompt_still_owed_a_run_keeps_the_input_open(monkeypatch):
+    """B injected mid-reply; the CLI took it, so the inbox is already empty.
+
+    Closing here refused every message for the whole of B's run.
+    """
+    monkeypatch.setattr(agent, "INPUT_IDLE_GRACE_SECONDS", 0.1)
+
+    async def go():
+        turn = _conversation_turn()
+        turn.prompts_sent, turn.results_seen = 2, 1
+        agent._after_result(turn)
+        assert not turn.inbox_closed
+        for _ in range(5):  # B's run streams
+            await asyncio.sleep(0.05)
+            turn.sdk_messages += 1
+        await asyncio.sleep(0.15)
+        return turn
+
+    assert not asyncio.run(go()).inbox_closed
+
+
+def test_a_folded_prompt_does_not_hang_the_input_open(monkeypatch):
+    """The CLI may answer two prompts in one run: one result, then silence."""
+    monkeypatch.setattr(agent, "INPUT_IDLE_GRACE_SECONDS", 0.1)
+
+    async def go():
+        turn = _conversation_turn()
+        turn.prompts_sent, turn.results_seen = 2, 1
+        agent._after_result(turn)
+        await asyncio.sleep(0.2)
+        return turn
+
+    assert asyncio.run(go()).inbox_closed
+
+
+# --- reflection --------------------------------------------------------------
+
+
+def test_a_reflection_hung_in_setup_times_out(monkeypatch, quiet_tail, short_timeout):
+    reg = Registry()
+    turn = reg.begin(user_email="reflection@a", interactive=False)
+    monkeypatch.setattr(agent.kb, "create_savepoint", _hang)
+
+    async def go():
+        await agent.run_reflection(turn, "a", trigger="test")
+
+    asyncio.run(asyncio.wait_for(go(), timeout=5))
+
+    assert turn.state is TurnState.ERROR
+    assert reg.running() is None
+
+
+def test_a_reflection_whose_setup_raises_still_finishes(monkeypatch, quiet_tail):
+    reg = Registry()
+    turn = reg.begin(user_email="reflection@a", interactive=False)
+
+    async def boom(*_args, **_kwargs):
+        msg = "no git"
+        raise FileNotFoundError(msg)
+
+    monkeypatch.setattr(agent.kb, "create_savepoint", boom)
+
+    asyncio.run(asyncio.wait_for(agent.run_reflection(turn, "a", "test"), timeout=5))
+
+    assert turn.state is TurnState.ERROR
+    assert reg.running() is None
+
+
+# --- between begin() and spawn -----------------------------------------------
+
+
+class _Body:
+    def __init__(self, body):
+        self.body = body
+
+    async def json(self):
+        return self.body
+
+
+def test_a_store_blip_before_spawn_still_starts_the_turn(monkeypatch):
+    fresh = Registry()
+    monkeypatch.setattr(main, "registry", fresh)
+
+    class _Down:
+        async def get_conversation(self, _id):
+            msg = "connection lost"
+            raise ConnectionError(msg)
+
+    monkeypatch.setattr(main, "store", _Down())
+    started: list[str] = []
+
+    async def fake_run_turn(turn, **_kwargs):
+        started.append(turn.id)
+
+    monkeypatch.setattr(main.agent, "run_turn", fake_run_turn)
+    identity = auth.Identity(email="a@e.com", subject="s")
+
+    async def go():
+        response = await main.post_message(
+            "conv-blip", cast("Request", _Body({"message": "hi"})), identity
+        )
+        await asyncio.sleep(0)
+        return response
+
+    response = asyncio.run(go())
+
+    assert response.status_code == 202
+    assert len(started) == 1
+
+
+def test_a_failure_before_spawn_ends_the_turn_and_says_so(monkeypatch):
+    fresh = Registry()
+    monkeypatch.setattr(main, "registry", fresh)
+    monkeypatch.setattr(main, "store", None)
+
+    def broken_spawn(coro, **_kwargs):
+        coro.close()
+        msg = "no event loop capacity"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(main, "spawn", broken_spawn)
+    identity = auth.Identity(email="a@e.com", subject="s")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(
+            main.post_message(
+                "conv-nospawn", cast("Request", _Body({"message": "hi"})), identity
+            )
+        )
+
+    assert fresh.running() is None
+    conv = conversations.get("conv-nospawn")
+    assert conv is not None
+    assert [e.kind for e in conv.events][-1] == "turn_failed"

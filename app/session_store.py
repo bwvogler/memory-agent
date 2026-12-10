@@ -408,7 +408,7 @@ class PostgresSessionStore:
         return int(value) if value is not None else 0
 
     async def append_conversation_events(
-        self, conversation_id: str, events: list[dict]
+        self, conversation_id: str, events: list[dict], *, touch: bool = True
     ) -> None:
         """Batch-insert a flush of events. Idempotent on (conversation_id, seq),
         because a flush that fails partway is retried whole by the caller."""
@@ -434,10 +434,14 @@ class PostgresSessionStore:
                     for e in events
                 ],
             )
-            await conn.execute(
-                "UPDATE conversations SET updated_at = now() WHERE id = $1",
-                conversation_id,
-            )
+            # `touch=False` is the startup sweep closing a turn that died with
+            # the last process: bookkeeping, not activity, so it must not lift
+            # a months-old conversation to the top of everyone's sidebar.
+            if touch:
+                await conn.execute(
+                    "UPDATE conversations SET updated_at = now() WHERE id = $1",
+                    conversation_id,
+                )
 
     async def read_conversation_events(
         self, conversation_id: str, after_seq: int = 0

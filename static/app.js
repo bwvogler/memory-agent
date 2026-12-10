@@ -1375,6 +1375,16 @@ function displayNameFor(email) {
   return local.charAt(0).toUpperCase() + local.slice(1);
 }
 
+// Close out a turn whose terminal event never arrived. Not finishTurn: there
+// is no outcome to report and nothing reliable to revert to, so this only
+// stops the clock and says the turn ended.
+function retireTurn(ui) {
+  ui.finished = true;
+  clearInterval(ui.tick);
+  if (ui.working) ui.working.remove();
+  if (ui.msg) ui.msg.wrap.appendChild(el('div', 'body err', 'this turn was interrupted'));
+}
+
 function finishTurn(d, failed) {
   // Idempotent, and stale-guarded: a duplicate `turn_done`/`turn_failed`
   // (a replay overlapping the live tail) or one for a turn that is no longer
@@ -1574,6 +1584,12 @@ function wireStreamHandlers(stream) {
     if (d.images) body.appendChild(el('div', 'msg-images-note', '📎 image attached'));
     lastYouBubble = { wrap, body, filesBox: null };
 
+    // Turns run one at a time, so a new turn means the previous one is over
+    // even if its terminal event never came - a turn orphaned by a restart
+    // earlier in this conversation's history, whose `turn_failed` the server
+    // appends at the END of the log, after this. Without retiring it here its
+    // bubble keeps the working indicator forever.
+    if (isNewTurn && turnUI && !turnUI.finished) retireTurn(turnUI);
     ensureTurnUI(d.turn_id);
     if (isNewTurn) startAgentBubble();
     else turnUI.newParaNext = true; // an injected message is a paragraph break too

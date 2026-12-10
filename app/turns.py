@@ -124,6 +124,11 @@ class Turn:
     # backlog exports), and a message injected in that window would be shown
     # in the conversation and never answered - app/main.py refuses it instead.
     inbox_closed: bool = False
+    # Counted so agent._after_result can tell "the last result answered every
+    # prompt" from "a prompt the CLI already took is still owed a run".
+    prompts_sent: int = 0
+    results_seen: int = 0
+    sdk_messages: int = 0
 
     # Whether a human is watching this turn and can answer it. True for a turn
     # started from the browser, False for one started by a machine caller over

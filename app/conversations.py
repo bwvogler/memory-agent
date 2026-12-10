@@ -122,7 +122,9 @@ class Conversation:
         """
         return self.events[0].seq - 1 if self.events else self.next_seq
 
-    async def flush(self, store: PostgresSessionStore | None) -> None:
+    async def flush(
+        self, store: PostgresSessionStore | None, *, touch: bool = True
+    ) -> None:
         """Drain pending events to Postgres.
 
         Await this directly when a caller needs durability guaranteed before
@@ -147,6 +149,7 @@ class Conversation:
                         }
                         for e in batch
                     ],
+                    touch=touch,
                 )
             except Exception:
                 log.exception(
@@ -259,6 +262,13 @@ class ConversationRegistry:
         such a turn as still working, on every load, forever - the client
         clears its indicator only on a terminal event (static/app.js
         finishTurn), and nothing would ever send one.
+
+        The event lands at the end of the log, so it reaches the client after
+        any later turns; finishTurn ignores a terminal event for a turn that
+        is no longer current. That case - an orphan earlier in a
+        conversation's history - is closed client-side instead: static/app.js
+        retires an unfinished bubble when the next turn starts, since turns run
+        one at a time and a newer turn means the older one is over.
         """
         if self._store is None:
             return []
@@ -282,7 +292,7 @@ class ConversationRegistry:
                 turn_id=turn_id,
             )
             await self.record_turn_end(turn_id, "error")
-            await conv.flush(self._store)
+            await conv.flush(self._store, touch=False)
             closed.append(turn_id)
         return closed
 
