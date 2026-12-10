@@ -135,19 +135,35 @@ who has ever used that provider, not the people you meant. See
 
 **3. A hostname, and a certificate for it.** Access applications only exist on a
 hostname in a zone on your Cloudflare account, so you need a domain there before
-anything below works. The order matters, because Fly validates ownership over
-DNS and cannot do that through Cloudflare's proxy:
+anything below works. Fly validates ownership over DNS, and a proxied record
+resolves to Cloudflare's IPs rather than Fly's, so it needs a second record that
+lets it validate through the proxy:
 
 ```bash
-# a. In Cloudflare DNS: CNAME app -> <your-app>.fly.dev, proxy DISABLED (grey cloud)
 fly certs add app.yourdomain.com
+fly certs setup app.yourdomain.com      # prints the _acme-challenge CNAME target
+# a. In Cloudflare DNS:
+#      CNAME app                 -> <your-app>.fly.dev                        (proxied, orange)
+#      CNAME _acme-challenge.app -> app.yourdomain.com.<id>.flydns.net        (DNS only, grey)
+#    The target is the whole flydns.net hostname `certs setup` prints.
 fly certs check app.yourdomain.com      # wait for Issued
-# b. Now enable the proxy (orange cloud), and set SSL/TLS to Full (strict)
+# b. Set SSL/TLS to Full (strict)
 ```
 
-Proxy the record before the certificate exists and you get Cloudflare 526s;
-leave it grey afterwards and every request bypasses Access, because Access runs
-at the edge and an unproxied record never reaches it.
+**The `_acme-challenge` record is not optional, and skipping it fails three
+months later, not now.** Without it you can still get a first certificate by
+leaving `app` grey until it issues — this README used to say exactly that — but
+Let's Encrypt certificates last 90 days and every renewal needs the same check.
+Once `app` is orange, Fly's renewal sits at `Issuing...` forever, `fly certs
+show` reports "DNS records do not match the expected values", and when the old
+certificate expires Fly stops completing the handshake: Cloudflare serves a
+**525**, while `<your-app>.fly.dev/healthz` still answers 200, so the app looks
+healthy from every angle except the one users take. That is how this deployment
+went down in December 2026. With the record in place the "do not match" warning
+still prints while `app` is proxied; it is expected and harmless.
+
+Leave `app` grey and every request bypasses Access, because Access runs at the
+edge and an unproxied record never reaches it.
 
 **4. Cloudflare Access.** First an identity provider, then the application —
 in that order, because the application form does not survive navigating away
