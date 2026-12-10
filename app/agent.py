@@ -938,6 +938,36 @@ async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
     # outside a timeout and a terminal state wedges the instance. And it is
     # the turn most likely to meet a stalled mount, since a turn that just
     # timed out on one files the signal that starts it.
+    recorded = False
+
+    async def record_evolution(failure: str = "") -> None:
+        """Log every accepted self-edit, once, however the turn ends.
+
+        The write guard appends to turn.evolved mid-loop, so a timeout or a
+        crash after it used to skip the log entirely - an accepted edit with
+        no line in evolution.md, the unnoticed edit ADR 0008 designs against.
+        On a failed turn the edit was accepted but may not have landed, and
+        the entry says so rather than guess.
+        """
+        nonlocal recorded
+        if recorded or not turn.evolved:
+            return
+        recorded = True
+        why = trigger
+        if failure:
+            why += (
+                f" - the turn then ended in error ({failure}); the edit was "
+                "accepted, but may not have been written"
+            )
+        try:
+            await evolve.log_changes(turn.evolved, savepoint, why)
+        except Exception:
+            log.exception("could not log reflection %s's self-edits", turn.id)
+        try:
+            await evolve.request_consolidation(user_slug, evolve.merge(turn.evolved))
+        except Exception:
+            log.exception("could not request consolidation for %s", turn.id)
+
     try:
         async with asyncio.timeout(config.turn_timeout_seconds):
             if await kb.create_savepoint(savepoint):
@@ -962,8 +992,7 @@ async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
                 for kind, data in _render(message):
                     turn.append(kind, data)
                 signals.observe_message(turn, message)
-            await evolve.log_changes(turn.evolved, savepoint, trigger)
-            await evolve.request_consolidation(user_slug, evolve.merge(turn.evolved))
+            await record_evolution()
         await kb.export_backlog(user_slug)
         # Detached, not awaited - a network round trip to a third party has
         # no place between "the turn finished" and the client seeing `done`.
@@ -989,6 +1018,7 @@ async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
         # RUNNING; begin() would refuse every later turn behind it.
         if not turn.finished:
             turn.finish(TurnState.ERROR, error="reflection ended unexpectedly")
+        await record_evolution(turn.error or "stopped")
         await signals.record_turn(turn, user_slug)
 
 
@@ -1063,7 +1093,9 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
 
 
 # How long a run may sit silent after a result before its input stream is
-# closed anyway. See _after_result for why there is a wait at all.
+# closed anyway. See _after_result for why there is a wait at all, and for why
+# closing too early - in a second run that is merely quiet - costs a refused
+# message and not the control channel.
 INPUT_IDLE_GRACE_SECONDS = 10.0
 
 
@@ -1094,7 +1126,19 @@ def _after_result(turn: Turn) -> None:
     can tell which. Closing at once would refuse every message for the whole
     of that second run; waiting for the counts to match would hang forever in
     the first case. So: close once the run has gone quiet, which a run still
-    working never does - it streams.
+    working usually does not - it streams.
+
+    "Usually" is the trade-off INPUT_IDLE_GRACE_SECONDS sets. A second run can
+    go quiet and still be working: retries before `message_start`, a long
+    Bash, an `ask_user` or permission prompt waiting on a person. Closing then
+    does NOT close stdin, which is what would break hooks, SDK MCP tools and
+    `can_use_tool`: from claude-agent-sdk 0.2.160 (the floor in
+    requirements.txt) the SDK holds stdin open after our iterable ends until
+    the CLI reports `idle` (#1190). What it costs is that a message sent in
+    the rest of that run gets main.py's 409, and the UI restores the composer.
+    A longer grace would trade that for the folded case holding the instance -
+    every other conversation's 409, and the working indicator - for that long
+    after its answer is complete. Ten seconds favours the instance.
     """
     if turn.inbox is None or turn.inbox_closed or not turn.inbox.empty():
         return
@@ -1370,6 +1414,11 @@ async def _run_turn(
                 if isinstance(message, ResultMessage):
                     turn.results_seen += 1
                     _after_result(turn)
+            # The CLI is gone, whether or not _after_result closed the input:
+            # no final result, or an idle-grace callback still pending, both
+            # leave it open. A message injected from here - during the export
+            # below - would be shown and never answered, so refuse it instead.
+            _close_input(turn)
         # Outside the turn timeout: the reply is already complete, so a
         # deadline expiring here would mark a finished answer as failed.
         # _run's own bound keeps it from hanging.

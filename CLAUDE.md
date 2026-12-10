@@ -310,7 +310,18 @@ that starts it). `kb._run` kills its subprocess on timeout (120s; a revert's
 on cancel*, and waits only `REAP_SECONDS` for it to die: a git blocked in a
 FUSE call ignores SIGKILL until the call returns. SIGKILL cannot be trapped, so
 a killed git always leaves `index.lock`, which `_reap` removes — left in place
-it fails every later savepoint and revert, quietly. Every exit from a
+it fails every later savepoint and revert, quietly. It removes it only after
+killing a git that takes it (`add`, `commit`, `reset`), and only if the lock is
+no older than that process, because "turns run one at a time" is not "gits run
+one at a time": `revert_turn` does not go through `Registry.begin`, so a
+revert's git can run beside a turn's. For the same reason a revert's
+`diff --stat` runs against a private copy of the index (`GIT_INDEX_FILE`) —
+`git diff` refreshes stat info under `index.lock`, measured on git 2.43, and
+`--no-optional-locks` does not stop it. The reap runs as a held, shielded task
+on the timeout path as well as on cancel, so a Stop landing mid-reap cannot
+skip the cleanup. A killed command reports `kb.TIMED_OUT`, which is `-1000`:
+not `124`, which a child can exit with, and not `-1`, which is SIGHUP.
+Every exit from a
 conversation turn appends `turn_done`/`turn_failed`, because the client clears
 its working indicator on nothing else, and that includes a failure between
 `begin()` and spawning `run_turn` in `post_message`, where nothing else could
@@ -325,7 +336,17 @@ rather than shown and dropped (`Turn.inbox_closed`) — and *when* to close is
 subtler than "inbox empty" (`agent._after_result`): an injected message leaves
 the inbox the moment the CLI takes it, and the CLI may answer it in the current
 run or a run of its own, so a pending prompt closes the stream only after a
-quiet `INPUT_IDLE_GRACE_SECONDS`. See `tests/test_stuck_turns.py`.
+quiet `INPUT_IDLE_GRACE_SECONDS`. Closing it during a second run that is only
+quiet (a retry, a long Bash, an `ask_user` waiting on a person) costs a 409 for
+that run, not the control channel: from claude-agent-sdk 0.2.160, now the floor
+in `requirements.txt`, the SDK keeps stdin open after the iterable ends until
+the CLI reports `idle`. The grace stays at 10s because a longer one holds the
+whole instance that long after a folded answer completes. The stream is also
+closed unconditionally once the SDK loop ends, since a run that ended without a
+final result left it open through the backlog export. A reflection logs its
+accepted self-edits to `memory/evolution.md` from `finally`, so a timeout
+after the guard accepted one still leaves a line, marked as possibly unwritten.
+See `tests/test_stuck_turns.py`.
 
 That split decides how you reach each tier from a laptop. The KB mounts locally
 (`scripts/mount-kb.sh`, which now names the database and makes production

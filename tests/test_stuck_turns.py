@@ -22,10 +22,13 @@ its input stream and finishing was shown and never answered.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import os
 import pathlib
+import subprocess
+import time
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -138,18 +141,22 @@ def test_a_savepoint_whose_add_timed_out_is_skipped_not_committed(monkeypatch):
 @pytest.fixture
 def fake_git(tmp_path, monkeypatch):
     """A `git` on PATH that hangs, and a git dir holding the lock it 'took'."""
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    script = bindir / "git"
-    script.write_text("#!/bin/sh\nexec sleep 30\n")
-    script.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
     gitdir = tmp_path / "kb.git"
     gitdir.mkdir()
-    monkeypatch.setattr(kb, "GIT_DIR", str(gitdir))
     lock = gitdir / "index.lock"
-    lock.write_text("")
+    _fake_git(tmp_path, monkeypatch, f": > {lock}\nexec sleep 30")
+    monkeypatch.setattr(kb, "GIT_DIR", str(gitdir))
     return lock
+
+
+def _fake_git(tmp_path, monkeypatch, body: str) -> None:
+    """Put a `git` on PATH that runs `body` - after its own start, like a real one."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    script = bindir / "git"
+    script.write_text(f"#!/bin/sh\n{body}\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
 
 
 def test_a_timed_out_git_leaves_no_stale_lock(fake_git):
@@ -194,7 +201,11 @@ def test_reaping_a_process_that_will_not_die_is_bounded(tmp_path, monkeypatch):
             await asyncio.Event().wait()
 
     async def go():
-        await kb._reap(cast("asyncio.subprocess.Process", _Undying()), ("git",))
+        await kb._reap(
+            cast("asyncio.subprocess.Process", _Undying()),
+            ("git", "add", "-A"),
+            started=time.time() - 60,
+        )
 
     asyncio.run(asyncio.wait_for(go(), timeout=5))
 
@@ -527,3 +538,279 @@ def test_a_failure_before_spawn_ends_the_turn_and_says_so(monkeypatch):
     conv = conversations.get("conv-nospawn")
     assert conv is not None
     assert [e.kind for e in conv.events][-1] == "turn_failed"
+
+
+# --- review follow-ups to #38 ------------------------------------------------
+#
+# Each test below failed before the fix it is named for. A revert does not go
+# through Registry.begin, so its git can run beside a turn's - which is what
+# makes "the lock is ours to remove" a claim that needs checking.
+
+
+def test_a_killed_read_only_git_leaves_a_live_writers_lock_alone(tmp_path, monkeypatch):
+    """A revert's `diff --stat` timing out must not delete a turn's live lock."""
+    gitdir = tmp_path / "kb.git"
+    gitdir.mkdir()
+    monkeypatch.setattr(kb, "GIT_DIR", str(gitdir))
+    lock = gitdir / "index.lock"
+    # The diff starts, and THEN a concurrent `git add` takes the lock - so the
+    # lock's age cannot tell the two apart; only the subcommand can.
+    _fake_git(tmp_path, monkeypatch, f"sleep 0.1; : > {lock}; exec sleep 30")
+
+    async def go():
+        return await kb._run("git", "diff", "--stat", "abc123", timeout=0.4)
+
+    rc, _, _ = asyncio.run(asyncio.wait_for(go(), timeout=10))
+
+    assert rc == kb.TIMED_OUT
+    assert lock.exists()
+
+
+def test_a_killed_writer_leaves_an_older_lock_alone(tmp_path, monkeypatch):
+    """A turn's `git add` timing out must not delete a live `reset --hard`'s lock.
+
+    The reset took the lock before the add even started, so it cannot be the
+    add's: git takes index.lock at once and fails if it is already held.
+    """
+    gitdir = tmp_path / "kb.git"
+    gitdir.mkdir()
+    monkeypatch.setattr(kb, "GIT_DIR", str(gitdir))
+    lock = gitdir / "index.lock"
+    lock.write_text("")
+    old = time.time() - 60
+    os.utime(lock, (old, old))
+    _fake_git(tmp_path, monkeypatch, "exec sleep 30")
+
+    async def go():
+        return await kb._run("git", "add", "-A", timeout=0.2)
+
+    rc, _, _ = asyncio.run(asyncio.wait_for(go(), timeout=10))
+
+    assert rc == kb.TIMED_OUT
+    assert lock.exists()
+
+
+def test_a_reverts_diff_never_touches_the_shared_index(tmp_path, monkeypatch):
+    """`git diff` refreshes stat info under index.lock, even read-only-looking.
+
+    Measured on git 2.43: with stat-dirty files `diff --stat <sha>` creates
+    index.lock and renames it over the index, and `--no-optional-locks` does
+    not stop it. A revert runs its diff beside a turn's `git add`, so the two
+    would contend for one lock - and a killed diff's lock is one that clearing
+    only after writers would never clear.
+    """
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    for i in range(20):
+        (ws / f"f{i}.md").write_text(f"{i}\n")
+    gitdir = tmp_path / "kb.git"
+    monkeypatch.setattr(kb, "GIT_DIR", str(gitdir))
+    monkeypatch.setattr(kb, "workspace_root", lambda: ws)
+    for key in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{key}_NAME", "t")
+        monkeypatch.setenv(f"GIT_{key}_EMAIL", "t@example.com")
+    subprocess.run([*kb._git_args(), "init", "-q"], check=True)
+    assert asyncio.run(kb.create_savepoint("a"))
+    (ws / "f0.md").write_text("changed\n")
+    future = time.time() + 120
+    for f in ws.iterdir():
+        os.utime(f, (future, future))  # stat-dirty, mostly content-clean
+    index = gitdir / "index"
+    before = index.stat()
+
+    stat = asyncio.run(kb.diff_since_savepoint("a"))
+
+    after = index.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert "f0.md" in stat  # still the real diff
+    assert "f1.md" not in stat
+    assert sorted(p.name for p in gitdir.iterdir() if "diff-index" in p.name) == []
+
+
+@pytest.mark.skipif(not pathlib.Path("/proc").is_dir(), reason="reads /proc")
+def test_a_cancel_during_a_timeout_reap_still_clears_the_lock(tmp_path, monkeypatch):
+    """The timeout path awaited _reap inline, so a Stop landing then skipped it."""
+    gitdir = tmp_path / "kb.git"
+    gitdir.mkdir()
+    monkeypatch.setattr(kb, "GIT_DIR", str(gitdir))
+    lock = gitdir / "index.lock"
+    pidfile = tmp_path / "pid"
+    _fake_git(tmp_path, monkeypatch, f"echo $$ > {pidfile}; : > {lock}; exec sleep 30")
+    # A git stuck in FUSE: the kill is pending but the process does not exit,
+    # so _reap sits in its bounded wait - the window a cancel can land in.
+    monkeypatch.setattr(kb, "_kill", lambda _proc: None)
+    monkeypatch.setattr(kb, "REAP_SECONDS", 0.6)
+
+    async def go():
+        task = asyncio.create_task(kb._run("git", "add", "-A", timeout=0.2))
+        await asyncio.sleep(0.4)  # timed out; now inside the reap wait
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.gather(*kb._reapers)
+
+    try:
+        asyncio.run(asyncio.wait_for(go(), timeout=10))
+    finally:
+        if pidfile.exists():
+            with contextlib.suppress(ProcessLookupError, ValueError):
+                os.kill(int(pidfile.read_text()), 9)
+
+    assert not lock.exists()
+
+
+def test_a_child_exiting_124_is_not_reported_as_timed_out():
+    rc, _, _ = asyncio.run(kb._run("sh", "-c", "exit 124"))
+
+    assert rc == 124
+    assert rc != kb.TIMED_OUT
+
+
+def test_a_child_killed_by_sighup_is_not_reported_as_timed_out():
+    """Why the sentinel is not -1: asyncio reports a signal death as -signum."""
+    rc, _, _ = asyncio.run(kb._run("sh", "-c", "kill -HUP $$"))
+
+    assert rc == -1
+    assert rc != kb.TIMED_OUT
+
+
+def _stub_reflection(monkeypatch, query_impl):
+    async def ok(*_args, **_kwargs):
+        return True
+
+    async def nothing(*_args, **_kwargs):
+        return ""
+
+    async def zero(*_args, **_kwargs):
+        return 0
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(agent.kb, "create_savepoint", ok)
+    monkeypatch.setattr(agent.kb, "ensure_beads", ok)
+    monkeypatch.setattr(agent.kb, "bd_prime", nothing)
+    monkeypatch.setattr(agent.kb, "export_backlog", noop)
+    monkeypatch.setattr(agent.signals, "no_skill_failures", zero)
+    monkeypatch.setattr(agent.signals, "evidence_summary", nothing)
+    monkeypatch.setattr(agent.evolve, "request_consolidation", noop)
+    monkeypatch.setattr(agent.evolve, "merge", list)
+    monkeypatch.setattr(agent, "_reflection_options", lambda *_a, **_k: None)
+    monkeypatch.setattr(agent, "query", query_impl)
+    logged: list[tuple[list, str, str]] = []
+
+    async def log_changes(changes, savepoint, trigger):
+        logged.append((list(changes), savepoint, trigger))
+
+    monkeypatch.setattr(agent.evolve, "log_changes", log_changes)
+    return logged
+
+
+def _accepting_query(turn_ref: list, then):
+    async def fake_query(**_kwargs):
+        # The write guard accepting an edit is what appends to turn.evolved,
+        # and it runs mid-loop - before anything after the loop.
+        turn_ref[0].evolved.append("edit to ingest")
+        await then()
+        return
+        yield
+
+    return fake_query
+
+
+@pytest.mark.parametrize("how", ["timeout", "raises"])
+def test_an_accepted_self_edit_is_logged_even_if_reflection_then_fails(
+    monkeypatch, quiet_tail, short_timeout, how
+):
+    """An edit with no line in evolution.md is the unnoticed edit ADR 0008 fears."""
+    reg = Registry()
+    turn = reg.begin(user_email="reflection@a", interactive=False)
+
+    async def boom():
+        msg = "CLI exited"
+        raise RuntimeError(msg)
+
+    logged = _stub_reflection(
+        monkeypatch, _accepting_query([turn], _hang if how == "timeout" else boom)
+    )
+
+    asyncio.run(asyncio.wait_for(agent.run_reflection(turn, "a", "sig"), timeout=5))
+
+    assert turn.state is TurnState.ERROR
+    [(changes, savepoint, trigger)] = logged
+    assert changes == ["edit to ingest"]
+    assert savepoint == f"reflect-{turn.id}"
+    assert trigger.startswith("sig")
+    assert "ended in error" in trigger  # a reader must know it may be partial
+
+
+def test_a_successful_reflection_logs_its_edits_once(monkeypatch, quiet_tail):
+    reg = Registry()
+    turn = reg.begin(user_email="reflection@a", interactive=False)
+
+    async def fine():
+        return None
+
+    logged = _stub_reflection(monkeypatch, _accepting_query([turn], fine))
+
+    asyncio.run(asyncio.wait_for(agent.run_reflection(turn, "a", "sig"), timeout=5))
+
+    assert turn.state is TurnState.DONE
+    assert [trigger for _, _, trigger in logged] == ["sig"]
+
+
+def test_the_inbox_closes_when_the_run_ends_without_closing_it(monkeypatch, quiet_tail):
+    """No final result, or a grace callback still pending: the CLI is gone.
+
+    Anything injected during the backlog export was shown and never answered.
+    """
+    reg = Registry()
+    turn = reg.begin(user_email="a@e.com", conversation_id="conv-ended")
+    seen: dict[str, bool] = {}
+
+    async def ok(*_args, **_kwargs):
+        return True
+
+    async def empty(*_args, **_kwargs):
+        return ""
+
+    async def no_messages(**_kwargs):
+        return
+        yield
+
+    async def export(_slug):
+        seen["closed"] = turn.inbox_closed
+
+    monkeypatch.setattr(agent.kb, "create_savepoint", ok)
+    monkeypatch.setattr(agent.kb, "ensure_beads", ok)
+    monkeypatch.setattr(agent.kb, "bd_prime", empty)
+    monkeypatch.setattr(agent.kb, "export_backlog", export)
+    monkeypatch.setattr(agent, "_options", lambda *_a, **_k: None)
+    monkeypatch.setattr(agent, "query", no_messages)
+
+    async def go():
+        await conversations.get_or_load("conv-ended")
+        await agent.run_turn(turn, prompt="hi", user_slug="a")
+
+    asyncio.run(asyncio.wait_for(go(), timeout=5))
+
+    assert seen == {"closed": True}
+
+
+def test_the_sdk_floor_keeps_stdin_open_after_our_input_ends():
+    """Closing our input early must cost only a refused message, not the channel.
+
+    From claude-agent-sdk 0.2.160 the SDK holds stdin open after the prompt
+    iterable ends until the CLI reports `idle` (#1190), so the idle grace in
+    agent._after_result closing our stream mid-run cannot cut off hooks, SDK
+    MCP tools or can_use_tool. Below that floor it could - and `>=0.2.0` let
+    a resolver pick one.
+    """
+    reqs = (pathlib.Path(__file__).parent.parent / "requirements.txt").read_text()
+    floor = next(
+        line.split(">=", 1)[1].split(",", 1)[0]
+        for line in reqs.splitlines()
+        if line.startswith("claude-agent-sdk>=")
+    )
+
+    assert tuple(int(x) for x in floor.split(".")) >= (0, 2, 160)
