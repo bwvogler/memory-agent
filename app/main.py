@@ -135,6 +135,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         store = await _start_session_store()
     signals.attach_store(store)
     conversations.attach_store(store)
+    # Before the first request, while no turn can be running.
+    if closed := await conversations.close_orphaned_turns():
+        log.warning("closed %d turn(s) orphaned by a restart: %s", len(closed), closed)
     conversations.start_flusher()
 
     # The MCP surface is a MOUNTED sub-app, and a mount's own lifespan never
@@ -479,6 +482,11 @@ async def post_message(
             )
         if running.inbox is None:  # pragma: no cover - every conversation turn has one
             raise HTTPException(409, str(TurnInProgressError(running)))
+        if running.inbox_closed:
+            raise HTTPException(
+                409,
+                "the agent is just finishing its reply - send that again in a moment",
+            )
         # turn_id/actor are duplicated into the JSON payload as well as the
         # column: the SSE frame only forwards (seq, kind, data), and the
         # client needs both to detect a turn boundary and attribute the
@@ -527,39 +535,61 @@ async def post_message(
         turn.finish(TurnState.ERROR, error=f"could not save attachments: {exc}")
         raise HTTPException(500, "could not save attachments") from exc
 
-    conv.append(
-        "user_message",
-        interact.json_event(
-            text=prompt, images=bool(images), turn_id=turn.id, actor=identity.email
-        ),
-        turn_id=turn.id,
-        actor=identity.email,
-    )
-    for path in staged:
-        turn.append(
-            "attachment",
+    # From begin() until run_turn is spawned, nothing else can finish this
+    # turn: it is RUNNING with no task, so Stop answers 409, every message for
+    # this conversation is injected into an inbox nobody reads, and every
+    # other conversation is refused - until a restart. So any failure in
+    # between ends the turn here and tells the conversation so.
+    try:
+        conv.append(
+            "user_message",
             interact.json_event(
-                name=path.name, url=f"/api/uploads/{turn.id}/{quote(path.name)}"
+                text=prompt, images=bool(images), turn_id=turn.id, actor=identity.email
             ),
+            turn_id=turn.id,
+            actor=identity.email,
         )
+        for path in staged:
+            turn.append(
+                "attachment",
+                interact.json_event(
+                    name=path.name, url=f"/api/uploads/{turn.id}/{quote(path.name)}"
+                ),
+            )
 
-    resume = None
-    if store:
-        conv_row = await store.get_conversation(conversation_id)
-        resume = (conv_row or {}).get("session_id")
+        resume = None
+        if store:
+            try:
+                conv_row = await store.get_conversation(conversation_id)
+                resume = (conv_row or {}).get("session_id")
+            except Exception:
+                # Losing `resume` costs this turn the SDK's own memory of the
+                # conversation; refusing would cost the reply. The event log -
+                # what the household sees - is unaffected either way.
+                log.exception(
+                    "could not look up the session to resume for %s", conversation_id
+                )
 
-    turn.task = spawn(
-        agent.run_turn(
-            turn,
-            prompt=prompt,
-            user_slug=identity.slug,
-            resume=resume,
-            images=images or None,
-            files=staged or None,
-            viewer_context=viewer_context,
-        ),
-        name=f"turn-{turn.id}",
-    )
+        turn.task = spawn(
+            agent.run_turn(
+                turn,
+                prompt=prompt,
+                user_slug=identity.slug,
+                resume=resume,
+                images=images or None,
+                files=staged or None,
+                viewer_context=viewer_context,
+            ),
+            name=f"turn-{turn.id}",
+        )
+    except BaseException:
+        if not turn.finished:
+            turn.finish(TurnState.ERROR, error="the turn could not be started")
+            turn.append(
+                "turn_failed",
+                interact.json_event(turn_id=turn.id, error=turn.error or ""),
+            )
+        raise
     return JSONResponse({"turn_id": turn.id, "injected": False}, status_code=202)
 
 

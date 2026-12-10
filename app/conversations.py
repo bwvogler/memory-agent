@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 from collections import deque
 from dataclasses import dataclass, field
@@ -121,7 +122,9 @@ class Conversation:
         """
         return self.events[0].seq - 1 if self.events else self.next_seq
 
-    async def flush(self, store: PostgresSessionStore | None) -> None:
+    async def flush(
+        self, store: PostgresSessionStore | None, *, touch: bool = True
+    ) -> None:
         """Drain pending events to Postgres.
 
         Await this directly when a caller needs durability guaranteed before
@@ -146,6 +149,7 @@ class Conversation:
                         }
                         for e in batch
                     ],
+                    touch=touch,
                 )
             except Exception:
                 log.exception(
@@ -247,6 +251,50 @@ class ConversationRegistry:
             await self._store.finish_conversation_turn(turn_id, state)
         except Exception:
             log.exception("could not record the end of turn %s", turn_id)
+
+    async def close_orphaned_turns(self) -> list[str]:
+        """Append `turn_failed` to every turn the log shows as never ending.
+
+        Call at startup only, before any turn can begin: the registry is
+        in-process, so at that moment nothing is running, and any turn the
+        durable log leaves open died with the previous process (a deploy, a
+        crash, a machine restart mid-turn). Without this every client replays
+        such a turn as still working, on every load, forever - the client
+        clears its indicator only on a terminal event (static/app.js
+        finishTurn), and nothing would ever send one.
+
+        The event lands at the end of the log, so it reaches the client after
+        any later turns; finishTurn ignores a terminal event for a turn that
+        is no longer current. That case - an orphan earlier in a
+        conversation's history - is closed client-side instead: static/app.js
+        retires an unfinished bubble when the next turn starts, since turns run
+        one at a time and a newer turn means the older one is over.
+        """
+        if self._store is None:
+            return []
+        try:
+            orphans = await self._store.unfinished_conversation_turns()
+        except Exception:
+            log.exception("could not look for turns orphaned by a restart")
+            return []
+        closed = []
+        for conversation_id, turn_id in orphans:
+            conv = await self.get_or_load(conversation_id)
+            conv.append(
+                "turn_failed",
+                json.dumps(
+                    {
+                        "turn_id": turn_id,
+                        "error": "this turn was interrupted when the server "
+                        "restarted - send your message again",
+                    }
+                ),
+                turn_id=turn_id,
+            )
+            await self.record_turn_end(turn_id, "error")
+            await conv.flush(self._store, touch=False)
+            closed.append(turn_id)
+        return closed
 
     async def needs_title(self, conversation_id: str) -> bool:
         """Whether this conversation has no title yet - the gate agent.py

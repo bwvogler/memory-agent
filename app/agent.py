@@ -931,30 +931,39 @@ async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
     which is the single reason self-modification is defensible here at all.
     """
     savepoint = f"reflect-{turn.id}"
-    if await kb.create_savepoint(savepoint):
-        turn.savepoint = savepoint
     turn.reflection = True
     turn.prompt = f"[reflection: {trigger}]"
-    turn.append("status", "started")
-
-    bd_context = ""
-    if await kb.ensure_beads(user_slug):
-        bd_context = await kb.bd_prime(user_slug)
-
-    # Counted before the turn starts, from the same ledger the prompt is built
-    # from, so the guard and the evidence the agent was shown cannot disagree.
-    no_skill_failures = await signals.no_skill_failures()
-
+    # The same shape as _run_turn, for the same reason: reflection holds
+    # Registry.begin like any turn, so a setup step that hangs or raises
+    # outside a timeout and a terminal state wedges the instance. And it is
+    # the turn most likely to meet a stalled mount, since a turn that just
+    # timed out on one files the signal that starts it.
     try:
-        async for message in query(
-            prompt=evolve.reflection_prompt(await signals.evidence_summary()),
-            options=_reflection_options(user_slug, turn, bd_context, no_skill_failures),
-        ):
-            for kind, data in _render(message):
-                turn.append(kind, data)
-            signals.observe_message(turn, message)
-        await evolve.log_changes(turn.evolved, savepoint, trigger)
-        await evolve.request_consolidation(user_slug, evolve.merge(turn.evolved))
+        async with asyncio.timeout(config.turn_timeout_seconds):
+            if await kb.create_savepoint(savepoint):
+                turn.savepoint = savepoint
+            turn.append("status", "started")
+
+            bd_context = ""
+            if await kb.ensure_beads(user_slug):
+                bd_context = await kb.bd_prime(user_slug)
+
+            # Counted before the turn starts, from the same ledger the prompt
+            # is built from, so the guard and the evidence the agent was shown
+            # cannot disagree.
+            no_skill_failures = await signals.no_skill_failures()
+
+            async for message in query(
+                prompt=evolve.reflection_prompt(await signals.evidence_summary()),
+                options=_reflection_options(
+                    user_slug, turn, bd_context, no_skill_failures
+                ),
+            ):
+                for kind, data in _render(message):
+                    turn.append(kind, data)
+                signals.observe_message(turn, message)
+            await evolve.log_changes(turn.evolved, savepoint, trigger)
+            await evolve.request_consolidation(user_slug, evolve.merge(turn.evolved))
         await kb.export_backlog(user_slug)
         # Detached, not awaited - a network round trip to a third party has
         # no place between "the turn finished" and the client seeing `done`.
@@ -962,11 +971,24 @@ async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
         spawn(search.reindex(), name="reindex")
         turn.finish(TurnState.DONE)
         log.info("reflection %s finished with %d change(s)", turn.id, len(turn.evolved))
+    except TimeoutError:
+        log.warning(
+            "reflection %s exceeded %.0fs and was abandoned",
+            turn.id,
+            config.turn_timeout_seconds,
+        )
+        turn.terminal_reason = "timeout"
+        turn.append("error", f"turn exceeded {config.turn_timeout_seconds:.0f}s")
+        turn.finish(TurnState.ERROR, error="turn timed out")
     except Exception as exc:
         log.exception("reflection turn %s failed", turn.id)
         turn.append("error", str(exc))
         turn.finish(TurnState.ERROR, error=str(exc))
     finally:
+        # Cancellation (shutdown) and anything unforeseen land here still
+        # RUNNING; begin() would refuse every later turn behind it.
+        if not turn.finished:
+            turn.finish(TurnState.ERROR, error="reflection ended unexpectedly")
         await signals.record_turn(turn, user_slug)
 
 
@@ -1023,6 +1045,7 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
     means - see docs/decisions/0017. A whole-turn timeout wraps the caller,
     so a household member who never replies cannot wedge this open forever.
     """
+    turn.prompts_sent += 1
     yield _content_message(text, images, turn.actor_email)
     if turn.inbox is None:
         return
@@ -1035,7 +1058,62 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
             note = _viewer_context_note(next_context, next_actor)
             if note:
                 next_text = f"{note}\n\n{next_text}" if next_text else note
+        turn.prompts_sent += 1
         yield _content_message(next_text, next_images, next_actor)
+
+
+# How long a run may sit silent after a result before its input stream is
+# closed anyway. See _after_result for why there is a wait at all.
+INPUT_IDLE_GRACE_SECONDS = 10.0
+
+
+def _close_input(turn: Turn) -> None:
+    """Close the turn's input stream so the SDK can end the run.
+
+    From here anything injected would sit behind the None and be dropped
+    unanswered, so `inbox_closed` makes app/main.py refuse it instead.
+    """
+    if turn.inbox is None or turn.inbox_closed:
+        return
+    turn.inbox.put_nowait(None)
+    turn.inbox_closed = True
+
+
+def _after_result(turn: Turn) -> None:
+    """Decide, on a ResultMessage, whether the conversation is done talking.
+
+    Something still queued: leave the stream open - that is turn-taking by
+    injection, see _input_stream. Nothing queued and every prompt written has
+    had a result: close now.
+
+    The third case is why this is not a one-liner. An injected message leaves
+    the inbox the moment it arrives - _input_stream hands it to the CLI at
+    once - so "inbox empty" does not mean "nothing pending". The CLI may fold
+    it into the run already underway (one result for two prompts) or answer
+    it in a run of its own (a second result still to come), and nothing here
+    can tell which. Closing at once would refuse every message for the whole
+    of that second run; waiting for the counts to match would hang forever in
+    the first case. So: close once the run has gone quiet, which a run still
+    working never does - it streams.
+    """
+    if turn.inbox is None or turn.inbox_closed or not turn.inbox.empty():
+        return
+    if turn.results_seen >= turn.prompts_sent:
+        _close_input(turn)
+        return
+    seen, sent = turn.sdk_messages, turn.prompts_sent
+
+    def close_if_idle() -> None:
+        if (
+            not turn.finished
+            and turn.inbox is not None
+            and turn.inbox.empty()
+            and turn.sdk_messages == seen
+            and turn.prompts_sent == sent
+        ):
+            _close_input(turn)
+
+    asyncio.get_running_loop().call_later(INPUT_IDLE_GRACE_SECONDS, close_if_idle)
 
 
 def _viewer_context_note(context: dict[str, str], actor_email: str | None) -> str:
@@ -1187,6 +1265,7 @@ async def run_turn(
         if not turn.finished:
             turn.append("error", str(exc))
             turn.finish(TurnState.ERROR, error=str(exc))
+            _announce_failure(turn)
     finally:
         # begin() refuses while this turn is unfinished, so a turn that somehow
         # reached here still RUNNING must be closed out. Belt and braces: the
@@ -1195,6 +1274,23 @@ async def run_turn(
         if not turn.finished:
             log.error("turn %s ended without a terminal state", turn.id)
             turn.finish(TurnState.ERROR, error="turn ended unexpectedly")
+            _announce_failure(turn)
+
+
+def _announce_failure(turn: Turn) -> None:
+    """Tell a conversation's watchers this turn is over, from a path that
+    skipped `_run_turn`'s own `finally`.
+
+    The client clears the working indicator ONLY on `turn_done`/`turn_failed`
+    (static/app.js finishTurn), so a turn finished without one reads as
+    running forever to everyone who opens the conversation. finishTurn is
+    idempotent, so a duplicate is harmless; a missing one is not.
+    """
+    if turn.conversation_id:
+        turn.append(
+            "turn_failed",
+            interact.json_event(turn_id=turn.id, error=turn.error or ""),
+        )
 
 
 async def _run_turn(
@@ -1206,44 +1302,55 @@ async def _run_turn(
     files: list[Path] | None,
     viewer_context: dict[str, str] | None = None,
 ) -> None:
-    savepoint = f"turn-{turn.id}"
-    if await kb.create_savepoint(savepoint):
-        turn.savepoint = savepoint
-        if turn.conversation_id:
-            await conversations.record_turn_savepoint(turn.id, savepoint)
-
-    if turn.conversation_id and turn.actor_email:
-        await conversations.record_turn_start(
-            turn.id, turn.conversation_id, turn.actor_email
-        )
-
-    if files:
-        # Prepended to the prompt itself rather than to the system prompt, so
-        # the attachment is part of what a revert bead quotes. Reconstructing
-        # "which file was this turn given?" from the volume afterwards is
-        # exactly the archaeology the signal layer exists to avoid.
-        note = _attachment_note(files, turn.actor_email)
-        prompt = f"{note}\n\n{prompt}" if prompt else note
-
-    if viewer_context:
-        note = _viewer_context_note(viewer_context, turn.actor_email)
-        if note:
-            prompt = f"{note}\n\n{prompt}" if prompt else note
-
-    # Kept for the signal layer: a revert files a bead quoting the prompt, and
-    # by then run_turn is long gone.
-    turn.prompt = prompt
-    turn.append("status", "started")
-
-    bd_context = ""
-    if await kb.ensure_beads(user_slug):
-        bd_context = await kb.bd_prime(user_slug)
-
     try:
         # A whole-turn backstop, independent of max_turns (which counts model
         # turns, not wall-clock time). Without it a stuck turn is never
         # evicted and blocks the whole household behind it - see img-r7o.
+        #
+        # It covers the setup too, not just the agent loop. The savepoint and
+        # the bd calls used to sit above it, so one hung `git add` or `bd`
+        # held a turn RUNNING forever: every later message in its conversation
+        # was injected into an inbox nobody read, every other conversation got
+        # a 409, and Stop ended it without the `turn_failed` the client needs.
+        # The raw prompt now, the annotated one below: a turn that stalls in
+        # setup still files its signal bead quoting what was asked.
+        turn.prompt = prompt
         async with asyncio.timeout(config.turn_timeout_seconds):
+            # Recorded first, so a turn that stalls in the setup below still has a
+            # row saying it started.
+            if turn.conversation_id and turn.actor_email:
+                await conversations.record_turn_start(
+                    turn.id, turn.conversation_id, turn.actor_email
+                )
+
+            savepoint = f"turn-{turn.id}"
+            if await kb.create_savepoint(savepoint):
+                turn.savepoint = savepoint
+                if turn.conversation_id:
+                    await conversations.record_turn_savepoint(turn.id, savepoint)
+
+            if files:
+                # Prepended to the prompt itself rather than to the system prompt, so
+                # the attachment is part of what a revert bead quotes. Reconstructing
+                # "which file was this turn given?" from the volume afterwards is
+                # exactly the archaeology the signal layer exists to avoid.
+                note = _attachment_note(files, turn.actor_email)
+                prompt = f"{note}\n\n{prompt}" if prompt else note
+
+            if viewer_context:
+                note = _viewer_context_note(viewer_context, turn.actor_email)
+                if note:
+                    prompt = f"{note}\n\n{prompt}" if prompt else note
+
+            # Kept for the signal layer: a revert files a bead quoting the prompt, and
+            # by then run_turn is long gone.
+            turn.prompt = prompt
+            turn.append("status", "started")
+
+            bd_context = ""
+            if await kb.ensure_beads(user_slug):
+                bd_context = await kb.bd_prime(user_slug)
+
             async for message in query(
                 prompt=_input_stream(turn, prompt, images),
                 options=_options(user_slug, resume, bd_context, turn),
@@ -1259,15 +1366,13 @@ async def _run_turn(
                         await conversations.record_session(
                             turn.conversation_id, session_id
                         )
-                # Nothing queued: close the input stream so the SDK ends the
-                # run cleanly. Something queued: leave it open - that is
-                # turn-taking by injection, see _input_stream.
-                if (
-                    isinstance(message, ResultMessage)
-                    and turn.inbox is not None
-                    and turn.inbox.empty()
-                ):
-                    turn.inbox.put_nowait(None)
+                turn.sdk_messages += 1
+                if isinstance(message, ResultMessage):
+                    turn.results_seen += 1
+                    _after_result(turn)
+        # Outside the turn timeout: the reply is already complete, so a
+        # deadline expiring here would mark a finished answer as failed.
+        # _run's own bound keeps it from hanging.
         await kb.export_backlog(user_slug)
         spawn(search.reindex(), name="reindex")
         turn.finish(TurnState.DONE)

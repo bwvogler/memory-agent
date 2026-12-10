@@ -408,7 +408,7 @@ class PostgresSessionStore:
         return int(value) if value is not None else 0
 
     async def append_conversation_events(
-        self, conversation_id: str, events: list[dict]
+        self, conversation_id: str, events: list[dict], *, touch: bool = True
     ) -> None:
         """Batch-insert a flush of events. Idempotent on (conversation_id, seq),
         because a flush that fails partway is retried whole by the caller."""
@@ -434,10 +434,14 @@ class PostgresSessionStore:
                     for e in events
                 ],
             )
-            await conn.execute(
-                "UPDATE conversations SET updated_at = now() WHERE id = $1",
-                conversation_id,
-            )
+            # `touch=False` is the startup sweep closing a turn that died with
+            # the last process: bookkeeping, not activity, so it must not lift
+            # a months-old conversation to the top of everyone's sidebar.
+            if touch:
+                await conn.execute(
+                    "UPDATE conversations SET updated_at = now() WHERE id = $1",
+                    conversation_id,
+                )
 
     async def read_conversation_events(
         self, conversation_id: str, after_seq: int = 0
@@ -474,6 +478,30 @@ class PostgresSessionStore:
                 turn_id,
                 savepoint,
             )
+
+    async def unfinished_conversation_turns(self) -> list[tuple[str, str]]:
+        """(conversation_id, turn_id) for every turn whose event log has a
+        start and no `turn_done`/`turn_failed`.
+
+        Read from the events, not from `conversation_turns.state`: the events
+        are what a client replays, so they are what has to be closed, and a
+        turn that stalled before recording its row has no row to consult.
+        """
+        async with self._ready().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT DISTINCT s.conversation_id, s.turn_id
+                FROM conversation_events s
+                WHERE s.kind = 'user_message' AND s.turn_id IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM conversation_events e
+                      WHERE e.conversation_id = s.conversation_id
+                        AND e.turn_id = s.turn_id
+                        AND e.kind IN ('turn_done', 'turn_failed')
+                  )
+                """
+            )
+        return [(r["conversation_id"], r["turn_id"]) for r in rows]
 
     async def finish_conversation_turn(self, turn_id: str, state: str) -> None:
         async with self._ready().acquire() as conn:
