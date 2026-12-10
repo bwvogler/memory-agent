@@ -119,6 +119,11 @@ class Turn:
     # conversation - injected rather than starting a second turn. None for a
     # turn that does not support injection (conversation_id is None).
     inbox: asyncio.Queue | None = field(default=None, repr=False)
+    # Set once _run_turn has queued the None that closes the input stream.
+    # The turn is still RUNNING for a few seconds after (the CLI exits, the
+    # backlog exports), and a message injected in that window would be shown
+    # in the conversation and never answered - app/main.py refuses it instead.
+    inbox_closed: bool = False
 
     # Whether a human is watching this turn and can answer it. True for a turn
     # started from the browser, False for one started by a machine caller over

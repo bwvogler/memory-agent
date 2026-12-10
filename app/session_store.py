@@ -475,6 +475,30 @@ class PostgresSessionStore:
                 savepoint,
             )
 
+    async def unfinished_conversation_turns(self) -> list[tuple[str, str]]:
+        """(conversation_id, turn_id) for every turn whose event log has a
+        start and no `turn_done`/`turn_failed`.
+
+        Read from the events, not from `conversation_turns.state`: the events
+        are what a client replays, so they are what has to be closed, and a
+        turn that stalled before recording its row has no row to consult.
+        """
+        async with self._ready().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT DISTINCT s.conversation_id, s.turn_id
+                FROM conversation_events s
+                WHERE s.kind = 'user_message' AND s.turn_id IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM conversation_events e
+                      WHERE e.conversation_id = s.conversation_id
+                        AND e.turn_id = s.turn_id
+                        AND e.kind IN ('turn_done', 'turn_failed')
+                  )
+                """
+            )
+        return [(r["conversation_id"], r["turn_id"]) for r in rows]
+
     async def finish_conversation_turn(self, turn_id: str, state: str) -> None:
         async with self._ready().acquire() as conn:
             await conn.execute(

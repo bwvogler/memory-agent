@@ -1187,6 +1187,7 @@ async def run_turn(
         if not turn.finished:
             turn.append("error", str(exc))
             turn.finish(TurnState.ERROR, error=str(exc))
+            _announce_failure(turn)
     finally:
         # begin() refuses while this turn is unfinished, so a turn that somehow
         # reached here still RUNNING must be closed out. Belt and braces: the
@@ -1195,6 +1196,23 @@ async def run_turn(
         if not turn.finished:
             log.error("turn %s ended without a terminal state", turn.id)
             turn.finish(TurnState.ERROR, error="turn ended unexpectedly")
+            _announce_failure(turn)
+
+
+def _announce_failure(turn: Turn) -> None:
+    """Tell a conversation's watchers this turn is over, from a path that
+    skipped `_run_turn`'s own `finally`.
+
+    The client clears the working indicator ONLY on `turn_done`/`turn_failed`
+    (static/app.js finishTurn), so a turn finished without one reads as
+    running forever to everyone who opens the conversation. finishTurn is
+    idempotent, so a duplicate is harmless; a missing one is not.
+    """
+    if turn.conversation_id:
+        turn.append(
+            "turn_failed",
+            interact.json_event(turn_id=turn.id, error=turn.error or ""),
+        )
 
 
 async def _run_turn(
@@ -1206,44 +1224,52 @@ async def _run_turn(
     files: list[Path] | None,
     viewer_context: dict[str, str] | None = None,
 ) -> None:
-    savepoint = f"turn-{turn.id}"
-    if await kb.create_savepoint(savepoint):
-        turn.savepoint = savepoint
-        if turn.conversation_id:
-            await conversations.record_turn_savepoint(turn.id, savepoint)
-
-    if turn.conversation_id and turn.actor_email:
-        await conversations.record_turn_start(
-            turn.id, turn.conversation_id, turn.actor_email
-        )
-
-    if files:
-        # Prepended to the prompt itself rather than to the system prompt, so
-        # the attachment is part of what a revert bead quotes. Reconstructing
-        # "which file was this turn given?" from the volume afterwards is
-        # exactly the archaeology the signal layer exists to avoid.
-        note = _attachment_note(files, turn.actor_email)
-        prompt = f"{note}\n\n{prompt}" if prompt else note
-
-    if viewer_context:
-        note = _viewer_context_note(viewer_context, turn.actor_email)
-        if note:
-            prompt = f"{note}\n\n{prompt}" if prompt else note
-
-    # Kept for the signal layer: a revert files a bead quoting the prompt, and
-    # by then run_turn is long gone.
-    turn.prompt = prompt
-    turn.append("status", "started")
-
-    bd_context = ""
-    if await kb.ensure_beads(user_slug):
-        bd_context = await kb.bd_prime(user_slug)
-
     try:
         # A whole-turn backstop, independent of max_turns (which counts model
         # turns, not wall-clock time). Without it a stuck turn is never
         # evicted and blocks the whole household behind it - see img-r7o.
+        #
+        # It covers the setup too, not just the agent loop. The savepoint and
+        # the bd calls used to sit above it, so one hung `git add` or `bd`
+        # held a turn RUNNING forever: every later message in its conversation
+        # was injected into an inbox nobody read, every other conversation got
+        # a 409, and Stop ended it without the `turn_failed` the client needs.
         async with asyncio.timeout(config.turn_timeout_seconds):
+            # Recorded first, so a turn that stalls in the setup below still has a
+            # row saying it started.
+            if turn.conversation_id and turn.actor_email:
+                await conversations.record_turn_start(
+                    turn.id, turn.conversation_id, turn.actor_email
+                )
+
+            savepoint = f"turn-{turn.id}"
+            if await kb.create_savepoint(savepoint):
+                turn.savepoint = savepoint
+                if turn.conversation_id:
+                    await conversations.record_turn_savepoint(turn.id, savepoint)
+
+            if files:
+                # Prepended to the prompt itself rather than to the system prompt, so
+                # the attachment is part of what a revert bead quotes. Reconstructing
+                # "which file was this turn given?" from the volume afterwards is
+                # exactly the archaeology the signal layer exists to avoid.
+                note = _attachment_note(files, turn.actor_email)
+                prompt = f"{note}\n\n{prompt}" if prompt else note
+
+            if viewer_context:
+                note = _viewer_context_note(viewer_context, turn.actor_email)
+                if note:
+                    prompt = f"{note}\n\n{prompt}" if prompt else note
+
+            # Kept for the signal layer: a revert files a bead quoting the prompt, and
+            # by then run_turn is long gone.
+            turn.prompt = prompt
+            turn.append("status", "started")
+
+            bd_context = ""
+            if await kb.ensure_beads(user_slug):
+                bd_context = await kb.bd_prime(user_slug)
+
             async for message in query(
                 prompt=_input_stream(turn, prompt, images),
                 options=_options(user_slug, resume, bd_context, turn),
@@ -1268,7 +1294,11 @@ async def _run_turn(
                     and turn.inbox.empty()
                 ):
                     turn.inbox.put_nowait(None)
-        await kb.export_backlog(user_slug)
+                    # From here the input stream is closing: anything
+                    # injected now would sit behind the None and be dropped
+                    # unanswered, so app/main.py refuses it instead.
+                    turn.inbox_closed = True
+            await kb.export_backlog(user_slug)
         spawn(search.reindex(), name="reindex")
         turn.finish(TurnState.DONE)
     except asyncio.CancelledError:

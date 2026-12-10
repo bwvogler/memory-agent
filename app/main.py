@@ -135,6 +135,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         store = await _start_session_store()
     signals.attach_store(store)
     conversations.attach_store(store)
+    # Before the first request, while no turn can be running.
+    if closed := await conversations.close_orphaned_turns():
+        log.warning("closed %d turn(s) orphaned by a restart: %s", len(closed), closed)
     conversations.start_flusher()
 
     # The MCP surface is a MOUNTED sub-app, and a mount's own lifespan never
@@ -479,6 +482,11 @@ async def post_message(
             )
         if running.inbox is None:  # pragma: no cover - every conversation turn has one
             raise HTTPException(409, str(TurnInProgressError(running)))
+        if running.inbox_closed:
+            raise HTTPException(
+                409,
+                "the agent is just finishing its reply - send that again in a moment",
+            )
         # turn_id/actor are duplicated into the JSON payload as well as the
         # column: the SSE frame only forwards (seq, kind, data), and the
         # client needs both to detect a turn boundary and attribute the

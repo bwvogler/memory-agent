@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 from collections import deque
 from dataclasses import dataclass, field
@@ -247,6 +248,43 @@ class ConversationRegistry:
             await self._store.finish_conversation_turn(turn_id, state)
         except Exception:
             log.exception("could not record the end of turn %s", turn_id)
+
+    async def close_orphaned_turns(self) -> list[str]:
+        """Append `turn_failed` to every turn the log shows as never ending.
+
+        Call at startup only, before any turn can begin: the registry is
+        in-process, so at that moment nothing is running, and any turn the
+        durable log leaves open died with the previous process (a deploy, a
+        crash, a machine restart mid-turn). Without this every client replays
+        such a turn as still working, on every load, forever - the client
+        clears its indicator only on a terminal event (static/app.js
+        finishTurn), and nothing would ever send one.
+        """
+        if self._store is None:
+            return []
+        try:
+            orphans = await self._store.unfinished_conversation_turns()
+        except Exception:
+            log.exception("could not look for turns orphaned by a restart")
+            return []
+        closed = []
+        for conversation_id, turn_id in orphans:
+            conv = await self.get_or_load(conversation_id)
+            conv.append(
+                "turn_failed",
+                json.dumps(
+                    {
+                        "turn_id": turn_id,
+                        "error": "this turn was interrupted when the server "
+                        "restarted - send your message again",
+                    }
+                ),
+                turn_id=turn_id,
+            )
+            await self.record_turn_end(turn_id, "error")
+            await conv.flush(self._store)
+            closed.append(turn_id)
+        return closed
 
     async def needs_title(self, conversation_id: str) -> bool:
         """Whether this conversation has no title yet - the gate agent.py
