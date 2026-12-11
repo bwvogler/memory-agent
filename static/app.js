@@ -57,6 +57,56 @@ function el(tag, cls, text) {
   return n;
 }
 
+// --- icons ---------------------------------------------------------------
+//
+// Material Symbols (Rounded, weight 400; Apache 2.0), as path data rather than
+// the icon font: the font is megabytes and this page uses fifteen glyphs.
+// Built with createElementNS, never innerHTML, and always aria-hidden - the
+// button around an icon carries the label. Static markup in index.html asks
+// for one with `data-icon`, hydrated once below, so a path lives in one place.
+const ICONS = {
+  add: 'M450-450H230q-12.75 0-21.37-8.68-8.63-8.67-8.63-21.5 0-12.82 8.63-21.32 8.62-8.5 21.37-8.5h220v-220q0-12.75 8.68-21.38 8.67-8.62 21.5-8.62 12.82 0 21.32 8.62 8.5 8.63 8.5 21.38v220h220q12.75 0 21.38 8.68 8.62 8.67 8.62 21.5 0 12.82-8.62 21.32-8.63 8.5-21.38 8.5H510v220q0 12.75-8.68 21.37-8.67 8.63-21.5 8.63-12.82 0-21.32-8.63-8.5-8.62-8.5-21.37v-220Z',
+  arrow_upward: 'M450-686 223-459q-9 9-21 9t-21-9q-9-9-9-21t9-21l278-278q5-5 10-7t11-2q6 0 11 2t10 7l278 278q9 9 9 21t-9 21q-9 9-21 9t-21-9L510-686v496q0 13-8.5 21.5T480-160q-13 0-21.5-8.5T450-190v-496Z',
+  article: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h600q24 0 42 18t18 42v600q0 24-18 42t-42 18H180Zm0-60h600v-600H180v600Zm0-600v600-600Zm127 501h215q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H307q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-171h346q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H307q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-171h346q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H307q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Z',
+  attach_file: 'M728-326q0 103-72.18 174.5-72.17 71.5-175 71.5Q378-80 305.5-151.5T233-326v-380q0-72.5 51.5-123.25T408-880q72 0 123.5 50.75T583-706v360q0 42-30 72t-72.5 30q-42.5 0-72.5-29.67-30-29.68-30-72.33v-340q0-12.75 8.68-21.38 8.67-8.62 21.5-8.62 12.82 0 21.32 8.62 8.5 8.63 8.5 21.38v340q0 17 12.5 29.5t30.64 12.5q18.14 0 30-12.5T523-346v-360q0-48-33.5-81t-81.71-33q-48.21 0-81.5 33.06T293-706v380q0 78 54.97 132T481-140q77.92 0 132.46-54Q668-248 668-326v-360q0-12.75 8.68-21.38 8.67-8.62 21.5-8.62 12.82 0 21.32 8.62 8.5 8.63 8.5 21.38v360Z',
+  auto_stories: 'M467-172.5q-6-1.5-11-5.5-44-29-93.57-45.5Q312.87-240 260-240q-42 0-82.5 11T100-198q-21 11-40.5-1T40-234v-482q0-11 5.5-21T62-752q46-24 96-36t102-12q58 0 113.5 15T480-740v506q51-33 107-49.5T700-300q36 0 78.5 7t81.5 29v-505q9.89 3.75 19.44 7.87Q889-757 898-752q10 6 16 15.68 6 9.67 6 20.32v482q0 23-19.5 35t-40.5 1q-37-20-77.5-31T700-240q-52.87 0-102.43 16.5Q548-207 504-178q-5 4-11 5.5t-13 1.5q-7 0-13-1.5ZM565-349q-8 6-16.5 2.5T540-360v-314q0-2.86 1-5.36 1-2.5 3-4.64l230-230q7-7 16.5-3.46T800-904v344q0 3-1.43 5.8T795-549L565-349Zm-145 85v-439q-34-19-79-28t-81-9q-47 0-87.5 10T100-704.47V-264q35-17 75.5-26.5t85-9.5q44.5 0 84.5 9.5t75 26.5Zm0 0v-439 439Z',
+  bookmark: 'm480-240-196 84q-30 13-57-4.76-27-17.75-27-50.24v-574q0-24 18-42t42-18h440q24 0 42 18t18 42v574q0 32.49-27 50.24Q706-143 676-156l-196-84Zm0-64 220 93v-574H260v574l220-93Zm0-481H260h440-220Z',
+  chat: 'M240-240 131-131q-14 14-32.5 6.34Q80-132.31 80-152v-668q0-24 18-42t42-18h680q24 0 42 18t18 42v520q0 24-18 42t-42 18H240Zm-26-60h606v-520H140v600l74-80Zm-74 0v-520 520Zm130-99h253q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H270q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-130h420q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H270q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-130h420q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H270q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Z',
+  close: 'M480-438 270-228q-9 9-21 9t-21-9q-9-9-9-21t9-21l210-210-210-210q-9-9-9-21t9-21q9-9 21-9t21 9l210 210 210-210q9-9 21-9t21 9q9 9 9 21t-9 21L522-480l210 210q9 9 9 21t-9 21q-9 9-21 9t-21-9L480-438Z',
+  description: 'M349-250h262q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H349q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-170h262q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H349q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5ZM220-80q-24 0-42-18t-18-42v-680q0-24 18-42t42-18h336q12.44 0 23.72 5T599-862l183 183q8 8 13 19.28 5 11.28 5 23.72v496q0 24-18 42t-42 18H220Zm331-584v-156H220v680h520v-494H581q-12.75 0-21.37-8.63Q551-651.25 551-664ZM220-820v186-186 680-680Z',
+  edit_square: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h333q15 0 22.5 9.32t7.5 20.5q0 11.18-7.68 20.68-7.69 9.5-22.32 9.5H180v600h600v-336q0-15 9.32-22.5t20.5-7.5q11.18 0 20.68 7.5T840-516v336q0 24-18 42t-42 18H180Zm300-360Zm-120 90v-115q0-12.44 5-23.72T378-548l364-364q9-9 20-13t22-4q11 0 22.32 4.5Q817.63-920 827-911l83 84q8.61 8.96 13.3 19.78 4.7 10.83 4.7 22.02 0 11.2-4.5 22.7T910-742L548-378q-8 8-19.28 13-11.28 5-23.72 5H390q-12.75 0-21.37-8.63Q360-377.25 360-390Zm508-395-84-84 84 84ZM420-420h85l253-253-43-42-43-42-252 251v86Zm295-295-43-42 43 42 43 42-43-42Z',
+  folder: 'M140-160q-24 0-42-18.5T80-220v-520q0-23 18-41.5t42-18.5h256q12.44 0 23.72 5t19.37 13.09L481-740h339q23 0 41.5 18.5T880-680v460q0 23-18.5 41.5T820-160H140Zm0-60h680v-460H456l-60-60H140v520Zm0 0v-520 520Z',
+  image: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h600q24 0 42 18t18 42v600q0 24-18 42t-42 18H180Zm0-60h600v-600H180v600Zm0 0v-600 600Zm86-97h429q8.5 0 12.75-8t-.75-16L590-457q-5-6-12-6t-12 6L446-302l-81-111q-5-6-12-6t-12 6l-86 112q-6 8-1.75 16t12.75 8Z',
+  refresh: 'M480-160q-133 0-226.5-93.5T160-480q0-133 93.5-226.5T480-800q85 0 149 34.5T740-671v-99q0-13 8.5-21.5T770-800q13 0 21.5 8.5T800-770v194q0 13-8.5 21.5T770-546H576q-13 0-21.5-8.5T546-576q0-13 8.5-21.5T576-606h138q-38-60-97-97t-137-37q-109 0-184.5 75.5T220-480q0 109 75.5 184.5T480-220q75 0 140-39.5T717-366q5-11 16.5-16.5t22.5-.5q12 5 16 16.5t-1 23.5q-39 84-117.5 133.5T480-160Z',
+  search: 'M378-329q-108.16 0-183.08-75Q120-479 120-585t75-181q75-75 181.5-75t181 75Q632-691 632-584.85 632-542 618-502q-14 40-42 75l242 240q9 8.56 9 21.78T818-143q-9 9-22.22 9-13.22 0-21.78-9L533-384q-30 26-69.96 40.5Q423.08-329 378-329Zm-1-60q81.25 0 138.13-57.5Q572-504 572-585t-56.87-138.5Q458.25-781 377-781q-82.08 0-139.54 57.5Q180-666 180-585t57.46 138.5Q294.92-389 377-389Z',
+  stop: 'M240-300v-360q0-24.75 17.63-42.38Q275.25-720 300-720h360q24.75 0 42.38 17.62Q720-684.75 720-660v360q0 24.75-17.62 42.37Q684.75-240 660-240H300q-24.75 0-42.37-17.63Q240-275.25 240-300Zm60 0h360v-360H300v360Zm180-180Z',
+};
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function icon(name) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 -960 960 960');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  svg.classList.add('icon');
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', ICONS[name] || '');
+  svg.appendChild(path);
+  return svg;
+}
+
+document.querySelectorAll('[data-icon]').forEach((slot) => slot.appendChild(icon(slot.dataset.icon)));
+
+// An icon-only remove button, for chips and thumbnails.
+function closeButton(label) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.title = label;
+  btn.setAttribute('aria-label', label);
+  btn.appendChild(icon('close'));
+  return btn;
+}
+
 function humanSize(bytes) {
   if (bytes < 1024) return bytes + ' B';
   if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + ' KB';
@@ -209,7 +259,8 @@ updateActiveTab();
 function markArticleDot() {
   if (!MOBILE_QUERY.matches || activePaneName() === 'main') return;
   const btn = document.querySelector('.pane-tabs button[data-pane="main"]');
-  if (btn && !btn.querySelector('.pane-dot')) btn.appendChild(el('span', 'pane-dot'));
+  // On the icon, not the button: a Material badge hangs off the icon's corner.
+  if (btn && !btn.querySelector('.pane-dot')) btn.querySelector('.pane-icon').appendChild(el('span', 'pane-dot'));
 }
 function clearArticleDot() {
   document.querySelector('.pane-tabs .pane-dot')?.remove();
@@ -360,6 +411,7 @@ async function loadFiles() {
         label.className = 'label';
         label.textContent = entry.name;
         header.appendChild(toggle);
+        header.appendChild(icon('folder'));
         header.appendChild(label);
         // Always set, including for a directory with no guide of its own. It
         // used to be set only when there was a file to open, which left exactly
@@ -402,6 +454,9 @@ async function loadFiles() {
         const label = document.createElement('span');
         label.className = 'label';
         label.textContent = name;
+        // Sits in the column a sibling directory's chevron occupies, so the
+        // rule above still holds: a file is never indented past its siblings.
+        a.appendChild(icon('description'));
         a.appendChild(label);
         a.href = '#';
         a.dataset.path = f;
@@ -666,11 +721,9 @@ function renderViewerContextChip() {
   if (path && path !== viewerContextDismissedPath) {
     fileChipEl = el('div', 'file-chip');
     fileChipEl.title = 'Sent with your next message so the agent knows what you’re looking at';
-    fileChipEl.appendChild(el('span', 'name', '📄 ' + path));
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.textContent = '×';
-    btn.title = 'Don’t attach this file';
+    fileChipEl.appendChild(icon('description'));
+    fileChipEl.appendChild(el('span', 'name', path));
+    const btn = closeButton('Don’t attach this file');
     btn.onclick = () => {
       viewerContextDismissedPath = path;
       renderViewerContextChip();
@@ -715,11 +768,9 @@ function renderSelectionChip() {
       : pendingSelection;
     selectionChipEl = el('div', 'file-chip');
     selectionChipEl.title = 'Sent with your next message as a quoted excerpt';
-    selectionChipEl.appendChild(el('span', 'name', '🔖 “' + preview + '”'));
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.textContent = '×';
-    btn.title = 'Don’t attach this highlight';
+    selectionChipEl.appendChild(icon('bookmark'));
+    selectionChipEl.appendChild(el('span', 'name', '“' + preview + '”'));
+    const btn = closeButton('Don’t attach this highlight');
     btn.onclick = clearPendingSelection;
     selectionChipEl.appendChild(btn);
     viewerContextBox.appendChild(selectionChipEl);
@@ -1083,12 +1134,10 @@ function addFilePreview(name, size, base64) {
   pendingFiles.push(entry);
 
   const chip = el('div', 'file-chip');
+  chip.appendChild(icon('attach_file'));
   chip.appendChild(el('span', 'name', name));
   chip.appendChild(el('span', 'size', humanSize(size)));
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.textContent = '×';
-  btn.title = 'Remove attachment';
+  const btn = closeButton('Remove attachment');
   btn.onclick = () => {
     const i = pendingFiles.indexOf(entry);
     if (i !== -1) pendingFiles.splice(i, 1);
@@ -1107,10 +1156,7 @@ function addImagePreview(dataUrl, mediaType, base64) {
   thumb.className = 'img-thumb';
   const img = document.createElement('img');
   img.src = dataUrl;
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.textContent = '×';
-  btn.title = 'Remove image';
+  const btn = closeButton('Remove image');
   btn.onclick = () => {
     const i = pendingImages.indexOf(entry);
     if (i !== -1) pendingImages.splice(i, 1);
@@ -1477,10 +1523,15 @@ function wireStreamHandlers(stream) {
   function thinkingInto() {
     if (!turnUI) return null;
     if (!turnUI.thought) {
-      turnUI.thought = el('details', 'thought');
-      turnUI.thought.appendChild(el('summary', '', 'thinking'));
-      turnUI.thought.appendChild(el('div', 'text', ''));
-      insert(turnUI.thought, null, 'thinking');
+      // Assigned AFTER insert(), not before: when this is the first step of a
+      // new activity run, insert() opens the run, and opening a run resets
+      // turnUI.thought - which used to null the box just created and throw on
+      // the next line, losing the thought's text.
+      const thought = el('details', 'thought');
+      thought.appendChild(el('summary', '', 'thinking'));
+      thought.appendChild(el('div', 'text', ''));
+      insert(thought, null, 'thinking');
+      turnUI.thought = thought;
     }
     return turnUI.thought.querySelector('.text');
   }
@@ -1553,7 +1604,12 @@ function wireStreamHandlers(stream) {
 
   stream.addEventListener('todo', (e) => {
     const d = parse(e); if (!d || !turnUI || !Array.isArray(d.todos)) return;
-    if (!turnUI.todos) { turnUI.todos = el('div', 'todos'); insert(turnUI.todos, null, 'plan'); }
+    if (!turnUI.todos) {
+      // After insert(), for the same reason as thinkingInto() above.
+      const todos = el('div', 'todos');
+      insert(todos, null, 'plan');
+      turnUI.todos = todos;
+    }
     turnUI.todos.innerHTML = '';
     for (const t of d.todos) {
       const mark = t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '▸' : '·';
@@ -1581,7 +1637,12 @@ function wireStreamHandlers(stream) {
     // Images are never persisted server-side (only sent as base64 content
     // blocks), so unlike a file attachment there is nothing to re-render
     // after a reload — see docs/decisions/0017.
-    if (d.images) body.appendChild(el('div', 'msg-images-note', '📎 image attached'));
+    if (d.images) {
+      const note = el('div', 'msg-images-note');
+      note.appendChild(icon('image'));
+      note.appendChild(document.createTextNode('image attached'));
+      body.appendChild(note);
+    }
     lastYouBubble = { wrap, body, filesBox: null };
 
     // Turns run one at a time, so a new turn means the previous one is over
@@ -1602,6 +1663,7 @@ function wireStreamHandlers(stream) {
       lastYouBubble.body.appendChild(lastYouBubble.filesBox);
     }
     const chip = el('div', 'file-chip clickable');
+    chip.appendChild(icon('attach_file'));
     chip.appendChild(el('span', 'name', d.name));
     chip.onclick = () => openUpload({ url: d.url, name: d.name });
     lastYouBubble.filesBox.appendChild(chip);
@@ -1772,7 +1834,13 @@ async function boot() {
   try {
     const me = await (await fetch('/api/me')).json();
     myEmail = me.email;
-    document.getElementById('who').textContent = me.email;
+    // An initial in a tonal circle, with the address beside it where there is
+    // room (app.css drops the text on a phone and keeps the circle).
+    const who = document.getElementById('who');
+    who.textContent = '';
+    who.title = me.email;
+    who.appendChild(el('span', 'avatar', (me.email || '?').charAt(0).toUpperCase()));
+    who.appendChild(el('span', 'who-email', me.email));
   } catch { document.getElementById('who').textContent = 'not signed in'; }
   try {
     const h = await (await fetch('/healthz')).json();
@@ -1853,6 +1921,12 @@ send.title = ENTER_SENDS.matches ? 'Enter to send · Shift+Enter for a new line'
 if (window.visualViewport) {
   const fitToKeyboard = () => {
     document.documentElement.style.setProperty('--app-h', window.visualViewport.height + 'px');
+    // The bottom navigation bar must not wedge itself between the composer
+    // and an open keyboard. Read from the viewport rather than from focus: a
+    // tap on Send blurs the textarea on Android, and a bar that reappeared on
+    // that blur would move Send out from under the finger mid-tap.
+    document.documentElement.classList.toggle(
+      'keyboard-open', window.innerHeight - window.visualViewport.height > 120);
     // iOS scrolls the outer (layout) viewport to reveal the focused field,
     // but the app is already sized to the visual viewport - that scroll is
     // pure damage on top of a fixed-height flex column.

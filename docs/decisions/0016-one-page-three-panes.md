@@ -299,3 +299,110 @@ a failing one, more prose — and asserted the resulting DOM order directly:
 second sequence confirmed a `permission` event lands as a top-level sibling
 and that the tool call following it opens a new, separate run rather than
 reappending to the one the permission request interrupted.
+
+## Amendment: the page is Material 3 now, as tokens rather than as a library
+
+The UI worked and looked like a prototype: one flat off-white, a hairline
+border around everything, a system font, and emoji standing in for icons
+(`📎`, `↻`, `+ New`). The ask was Material Design 3, using the
+`hamen/material-3-skill` skill, vendored unmodified at
+`.claude/skills/material-3/`.
+
+**Material 3 here is a token block and nothing else.** The skill is
+Compose-first and says so; for the web it offers `@material/web` custom
+elements or "MD3 token values as CSS custom properties (no `<md-*>`
+elements)". The second is the one that fits, and the reasons are this
+repository's rather than taste:
+
+1. **There is no build step**, and `@material/web` is distributed as bare
+   module imports that need a bundler. Adding one to ship a restyle is the
+   decisive cost.
+2. The library is in maintenance mode and M3 Expressive is not implemented on
+   the web at all, so the dependency would buy less than its name suggests.
+3. Every renderer on this page builds DOM with `textContent` for the reasons
+   in the Decision above. Custom elements with their own shadow DOM and
+   slotted content are a second rendering model to hold to that standard.
+
+So `static/app.css` opens with `--md-sys-color-*`, `--md-sys-typescale-*`,
+`--md-sys-shape-corner-*` and motion tokens, and everything below it is plain
+selectors on the HTML that was already there. The old nine ad-hoc variables
+(`--bg`, `--panel`, `--line`, ...) are gone.
+
+**The scheme is generated, not chosen.** Light and dark are `SchemeTonalSpot`
+from one sage seed (`#5E8C61`), produced once with
+`@material/material-color-utilities` and pasted in; the generator is not
+shipped. To change the colour, regenerate both blocks from a new seed —
+hand-tuning one role is how an `on-` pair drifts out of contrast in the scheme
+nobody was looking at.
+
+Depth is tonal, with no shadow anywhere: the body is `surface-container`, the
+article and chat panes are rounded `surface` cards on it, and the tree sits on
+the floor directly. The gutters between them survived as the gap between two
+cards, with the always-visible handle the first amendment argued for redrawn
+as a pill carrying the same directional chevron.
+
+**Two assets are self-hosted, and neither could have been a CDN link.**
+Roboto Flex is one 35 KB file (Latin subset, weight axis only) in
+`static/vendor/`, listed in `sw.js`'s `SHELL_ASSETS`. The app is private
+behind Cloudflare Access and installable offline; a Google Fonts request would
+be a third-party call on every load and a hole in the shell cache. Icons are
+fifteen Material Symbols as path data in `app.js`'s `ICONS`, built by
+`icon()` with `createElementNS` — the Symbols font is megabytes, and an inline
+`<svg>` assembled as a string would have been the first `innerHTML` of
+non-markdown content in the file.
+
+**On a phone the tab strip moved from the header to a navigation bar at the
+bottom**, which is where M3 puts three destinations and where a thumb is. It
+is the same `.pane-tabs` element with the same `data-pane` buttons, so the
+carousel logic from the first amendment is untouched; the unseen-change dot
+became a badge on the Article icon. The bar hides while a keyboard is open —
+from `visualViewport`, as a `keyboard-open` class, and deliberately not from
+`:focus`: a tap on Send blurs the textarea on Android, and a bar that
+reappeared on that blur would move Send out from under the finger mid-tap.
+
+Chat messages are bubbles now — yours right-aligned on `primary-container`,
+another household member's on `secondary-container` under their name, the
+agent's on `surface-container-high` — which replaces the dashed border that
+used to be the only thing telling a person from the agent.
+
+### What it found
+
+**A thought or a plan that opened an activity run threw, and lost its text.**
+`thinkingInto()` assigned `turnUI.thought` and then called `insert()`; when
+that was the first step of a new run, `insert()` opened the run, and opening a
+run resets `turnUI.thought` to `null` — so the next line dereferenced it. The
+`todo` handler had the identical shape. Both now assign after `insert()`. This
+predates the redesign and was found only because the check below replays a
+`thinking` event directly after prose.
+
+**`#content` is itself a `.prose`**, so `.prose ul` and `.prose table`
+out-rank the single-class `.kbview-*` rules despite the comment in `app.css`
+saying the directory index is "a sibling of .prose, never a child of it". The
+sub-directory list had been indented by a rule it never wanted since ADR 0018.
+The index's own rules are now scoped under `.kbview` to win.
+
+**A `hidden` attribute loses to an author `display`.** The Stop button is
+toggled with `hidden` and became `display: inline-flex` in this pass, which
+would have shown it permanently. `[hidden] { display: none !important }` is
+now global.
+
+### Note on verification
+
+Measured in a browser, but **not against the running app**: the image does
+not build in the sandbox this was written in (the Dockerfile's Node download
+fails TLS behind its proxy), so the `browser-test` stack never came up.
+Instead Playwright served the real, unmodified `static/` files and stubbed
+every `/api/*` route, including a scripted conversation event stream. What
+that covers: desktop Chromium and a Pixel 6 Pro profile, each in light and
+dark; no console errors; no request leaving the origin; the font actually
+loading (`document.fonts.check`); a gutter click collapsing the chat pane;
+search results; 48px touch targets and a 16px composer on the phone profile;
+and the navigation bar hiding under `keyboard-open`.
+
+What it does not cover: WebKit (not installed there, so no iPhone profile),
+a real on-screen keyboard, and anything about the server. No Python changed.
+
+Contrast was computed rather than eyeballed, for every `on-`/container pair
+the stylesheet uses, in both schemes: every text pair clears 4.5:1 and the
+lowest value overall is `outline` on `surface` at 4.28:1, against the 3:1 a
+non-text boundary needs.

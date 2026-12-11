@@ -849,6 +849,25 @@ strand a turn nobody notices needs an answer), and a failed step forces its
 whole run open rather than requiring anyone to expand it to find out why the
 turn stalled.
 
+**The page is Material Design 3, as a token block in `app.css` and not as a
+library.** `static/app.css` opens with `--md-sys-color-*`, typescale, shape and
+motion tokens and everything below is plain selectors; there are no `<md-*>`
+elements, because `@material/web` needs a bundler and this page has no build
+step. The rule to keep: a colour is a role, paired only with its own `on-`
+role, never a raw hex. Both schemes are generated from one sage seed
+(`#5E8C61`, `SchemeTonalSpot`) - regenerate both blocks together rather than
+hand-tuning one role. Roboto Flex is self-hosted in `static/vendor/` and in
+`sw.js`'s shell cache (the app is private and offline-installable, so no
+Google Fonts); icons are Material Symbols path data in `app.js`'s `ICONS`,
+built by `icon()` with `createElementNS`, and static markup asks for one with
+`data-icon`. On a phone the pane tabs are now a navigation bar at the bottom
+(same `.pane-tabs` element, same `data-pane` buttons), hidden while a keyboard
+is open via a `keyboard-open` class set from `visualViewport` rather than
+`:focus`. `.claude/skills/material-3/` is the vendored reference skill, for
+Claude Code only - it never reaches the deployed agent. See the Material 3
+amendment in `docs/decisions/0016`, including the three defects the redesign
+turned up.
+
 **The conversation is the unit, not the turn.** `app/conversations.py`'s
 `Conversation` is a durable, household-shared, seq-numbered event log —
 `conversation_events`/`conversation_turns`/`conversations` in
