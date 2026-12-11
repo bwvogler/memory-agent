@@ -980,7 +980,8 @@ unrelated PR red, which is how a team learns to ignore CI. The commit hook is no
 a third place, because it reads the pins out of `requirements-dev.txt`.
 
 CI runs four jobs on every push: ruff, ty, the fast pytest tier, and
-`pytest --container`. The commit hook deliberately runs only the static checks —
+`pytest --container`. A push to `main` adds a fifth, `fly deploy`, which needs
+all four (see **Deploying**). The commit hook deliberately runs only the static checks —
 a commit hook that stands up Docker and Postgres gets bypassed with
 `--no-verify` until it may as well not be installed. `dev-checks` has the
 `scripts/install-hooks.sh` and blame-ignore setup commands.
@@ -1041,9 +1042,28 @@ identity here exactly as before.
 
 ## Deploying
 
+**Merging to `main` deploys.** The `deploy` job in `.github/workflows/ci.yml`
+runs `flyctl deploy --remote-only` once lint, types and both test tiers pass,
+with no approval step - the merge is the decision. It skips merges that cannot
+change the image (the path list is in the job), waits for `/healthz` to stop
+reporting `busy` so a running turn is not cut off (30 minutes at most, since a
+turn past its own 15-minute timeout is wedged and a restart is the cure), and
+fails unless `/healthz` then reports `kb_mounted` and `transcripts: ready`.
+
+Two things are not obvious from the file. Main's CI runs queue rather than
+cancel each other, because cancelling one mid-deploy leaves the single machine
+on whichever image the cancel caught; and the token lives on the `production`
+environment rather than the repo, so no other job can read it. It is a
+deploy token scoped to this one app:
+
 ```sh
-fly deploy
+fly tokens create deploy -a memory-agent-proud-island-3747
 ```
+
+stored as `FLY_API_TOKEN` on that environment. Without it every merge to
+`main` fails the job loudly rather than skipping it. `fly deploy` by hand still
+works for an emergency, but do not run it while a pipeline deploy is in
+flight - two deploys restart the one machine twice.
 
 Bootstrap seeding (`AGENT_GUIDE.md`, `memory/skills/`) runs automatically at
 startup when the KB mount is live. It is idempotent — existing files are never

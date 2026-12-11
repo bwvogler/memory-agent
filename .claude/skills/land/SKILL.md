@@ -5,11 +5,12 @@ description: >
   more than one unrelated thing is sitting uncommitted, then for each batch —
   commit it in this repo's voice (via the commit skill), push a feature
   branch, open a PR, wait for CI, and merge with a plain merge commit,
-  matching every PR in this repo's history. Once every batch is merged, `fly
-  deploy` if anything landed actually changed the deployed image. Invoke
-  explicitly with /land, at the end of a planned chunk of work, only when the
-  user has asked for the whole commit-PR-merge(-deploy) sequence.
-argument-hint: "[branch-name] [--deploy|--no-deploy]"
+  matching every PR in this repo's history. Merging deploys: CI runs `fly deploy`
+  for any merge to main that changes the image, so this skill reports that
+  job's result rather than deploying. Invoke explicitly with /land, at the
+  end of a planned chunk of work, only when the user has asked for the whole
+  commit-PR-merge sequence.
+argument-hint: "[branch-name]"
 disable-model-invocation: true
 ---
 
@@ -29,13 +30,12 @@ happened to be worked in two separate sessions. Nothing stopped a single
 one PR if they'd been uncommitted at the same time — this skill now makes
 that split deliberate instead of accidental.
 
-And it deploys: "landed" (merged to `main`) and "live" used to be two
-separate manual steps, with the gap between them a place a merged fix could
-sit unnoticed for days. `/land` now closes that gap itself, once, after
-every batch in the invocation has merged — never per batch, since `fly
-deploy` is a real (if short — see `prod-ops` rule 5) production outage, and
-deploying three times for three small unrelated fixes would be three
-outages for one release's worth of change.
+It no longer deploys: CI does. "Landed" (merged to `main`) and "live" used
+to be two separate manual steps, with the gap between them a place a merged
+fix could sit unnoticed for days. This skill closed that gap for a while by
+asking to `fly deploy` after the last batch merged; the `deploy` job in
+`.github/workflows/ci.yml` now closes it for every merge, whoever makes it.
+Merging *is* shipping, so a batch that lands is live minutes later.
 
 ## Non-Negotiable Rules
 
@@ -87,15 +87,14 @@ outages for one release's worth of change.
    second batch branching before the first is merged risks basing it on
    unmerged work, and if the first batch's PR is later revised, the second
    batch's diff would silently carry those changes too.
-10. **A deploy still gets a real, live confirmation each time — invoking
-    `/land` covers commit/PR/merge (rule 1) but not this.** `fly deploy` is a
-    production outage on a real household's running app (`prod-ops` rule 5),
-    and unlike a merge it cannot be undone by reverting a commit once it's
-    out. After the last batch merges, ask (do not assume) unless `--deploy`
-    was passed explicitly as an argument this invocation; `--no-deploy` (or
-    being told to skip it) skips asking entirely and just stops after
-    landing. Only ask at all when something image-relevant actually landed —
-    see "Deploying" below.
+10. **Merging is deploying - treat the merge as the production decision.**
+    A push to `main` that touches the image runs `fly deploy` from CI once
+    every check passes, with no further question (see "Deploying" below).
+    Invoking `/land` was always authorization to merge (rule 1); it is now
+    authorization to ship that merge too, so do not merge a batch you would
+    not deploy. Never run `fly deploy` by hand from here as well - the
+    pipeline is already doing it, and two deploys racing restart the one
+    machine twice.
 
 ## Splitting Into Batches
 
@@ -154,26 +153,25 @@ doing anything else:
 
 ## Deploying
 
-Runs once, after every batch above has merged — not per batch (rule 10).
+CI does this, for every push to `main` - see the `deploy` job in
+`.github/workflows/ci.yml`. This skill's part is to watch it, not to run it.
 
-1. Check whether anything just landed actually touches the deployed image:
-   `app/`, `static/`, `skills/`, `bootstrap/`, `entrypoint.sh`, `scripts/`,
+1. The job skips itself when nothing image-relevant changed: `app/`,
+   `static/`, `skills/`, `bootstrap/`, `entrypoint.sh`, `scripts/`,
    `docs/shipped-beads.jsonl`, `requirements.txt`, `Dockerfile` or
-   `fly.toml` — the exact set the Dockerfile `COPY`s or that `fly deploy`
+   `fly.toml` - the exact set the Dockerfile `COPY`s or that `fly deploy`
    reads. A batch confined to `.claude/`, `tests/`, `docs/decisions/` or
-   `.github/` produces a byte-identical image; deploying it is a real outage
-   for zero effect, so skip straight to reporting without asking.
-2. If something image-relevant landed: say so and ask whether to deploy now
-   (rule 10) — unless this invocation was explicitly told `--deploy` (then
-   just do it) or `--no-deploy`/"skip the deploy" (then skip straight to
-   reporting, no question needed).
-3. On a yes: `fly deploy`. It already blocks on Fly's own health checks
-   before returning, but confirm it independently rather than trusting the
-   exit code alone (rule 11): `curl -fsS https://memory-agent-proud-island-3747.fly.dev/healthz`
-   and check `kb_mounted` and `transcripts` in the response, the same two
-   fields `dev-checks`/`browser-test` gate on.
-4. Report what was deployed (or that it was skipped, and why) alongside the
-   landing summary from step 9 above.
+   `.github/` produces a byte-identical image, so it gets no outage.
+2. Otherwise it waits for `/healthz` to stop reporting `busy` (up to 30
+   minutes, then deploys anyway, since a turn past its own 15-minute timeout
+   is wedged), runs `flyctl deploy --remote-only`, and then requires
+   `kb_mounted` and `transcripts: ready` from `/healthz` before it passes.
+3. After the last batch merges, find the `main` CI run for the merge commit
+   (`gh api "repos/{owner}/{repo}/actions/runs?branch=main&head_sha=<sha>"`)
+   and report the `fly deploy` job's conclusion alongside the landing
+   summary from step 9 above - deployed, skipped (and why), or failed. A
+   failed deploy is a production problem to raise, not a check to re-run
+   blindly.
 
 ## Notes
 

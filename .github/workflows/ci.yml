@@ -5,10 +5,13 @@ on:
     branches: ["**"]
   pull_request:
 
-# A second push to the same branch makes the first one's answer irrelevant.
+# A second push to the same branch makes the first one's answer irrelevant -
+# except on main, where a run may be partway through `fly deploy`. Cancelling
+# that would leave the machine on whichever image the cancel happened to catch,
+# so main's runs queue instead and each one deploys in turn.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   # Kept in step with requirements-dev.txt. ty is pre-1.0 and its diagnostics
@@ -80,3 +83,119 @@ jobs:
       - name: Dump app logs on failure
         if: failure()
         run: docker compose -p memory-agent-test -f docker-compose.yml -f tests/compose.test.yml logs --tail=200
+
+  deploy:
+    name: fly deploy
+    # Merging to main is shipping. Everything above has to pass first, and the
+    # job runs only for a push to main - never for a PR, never for a branch.
+    needs: [lint, types, test, container]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # FLY_API_TOKEN lives on this environment, not on the repo, so no other job
+    # in this file can read it. The environment has no required reviewers on
+    # purpose: see the "Deploying" section of CLAUDE.md.
+    environment: production
+    permissions:
+      contents: read
+    # One machine, updated in place (docs/decisions/0009). Two deploys racing
+    # would each restart it, and the loser's image is the one left running.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    timeout-minutes: 60
+    env:
+      APP_URL: https://memory-agent-proud-island-3747.fly.dev
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # A deploy is a real outage for the household, so a merge that cannot
+      # change the image does not get one. The list is the set the Dockerfile
+      # COPYs or `fly deploy` reads - the same list the `land` skill uses.
+      - name: Decide whether the image changed
+        id: changes
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -z "$BEFORE" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "No usable previous commit ($BEFORE); deploying to be safe."
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
+          echo "$changed"
+          if echo "$changed" | grep -qE '^(app/|static/|skills/|bootstrap/|scripts/|entrypoint\.sh$|Dockerfile$|fly\.toml$|requirements\.txt$|docs/shipped-beads\.jsonl$)'; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Nothing image-relevant changed; skipping the deploy."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check the deploy token is configured
+        if: steps.changes.outputs.deploy == 'true'
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          if [ -z "$FLY_API_TOKEN" ]; then
+            echo "::error::FLY_API_TOKEN is not set on the 'production' environment. Create it with: fly tokens create deploy -a memory-agent-proud-island-3747"
+            exit 1
+          fi
+
+      # Pinned, like ruff and ty above: flyctl ships often and an edge release
+      # changing deploy behaviour should not arrive unannounced in a merge.
+      - uses: superfly/flyctl-actions/setup-flyctl@1.5
+        if: steps.changes.outputs.deploy == 'true'
+        with:
+          version: 0.5.31
+
+      # A deploy mid-turn kills that turn. Since the stuck-turn fix it at least
+      # ends visibly instead of hanging, but cutting someone off is still worse
+      # than waiting a few minutes. A turn hard-times out at 15 minutes, so
+      # still busy after 30 means a wedged turn - which is exactly what a
+      # restart fixes, so deploy anyway rather than never.
+      #
+      # The first request may wake a suspended machine; that is harmless. An
+      # unreachable app is not a reason to wait - it is a reason to deploy.
+      - name: Wait for the agent to be idle
+        if: steps.changes.outputs.deploy == 'true'
+        run: |
+          deadline=$(( $(date +%s) + 1800 ))
+          while :; do
+            body=$(curl -fsS --max-time 30 "$APP_URL/healthz" || true)
+            busy=$(printf '%s' "$body" | jq -r '.busy // empty' 2>/dev/null || true)
+            if [ "$busy" != "true" ]; then
+              echo "Not busy (busy=${busy:-unknown}); deploying."
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::warning::Still busy after 30 minutes; deploying anyway - a turn that outlives its own timeout is wedged."
+              break
+            fi
+            echo "A turn is running; checking again in 20s."
+            sleep 20
+          done
+
+      - name: Deploy
+        if: steps.changes.outputs.deploy == 'true'
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: flyctl deploy --remote-only
+
+      # `fly deploy` already waits on Fly's own health check, which only asks
+      # whether /healthz answers. The two fields that say the app is actually
+      # usable are checked here, the same two `land` checked by hand.
+      - name: Verify the deployed app
+        if: steps.changes.outputs.deploy == 'true'
+        run: |
+          for i in $(seq 1 20); do
+            body=$(curl -fsS --max-time 30 "$APP_URL/healthz" || true)
+            if printf '%s' "$body" | jq -e '.kb_mounted == true and .transcripts == "ready"' >/dev/null 2>&1; then
+              echo "$body" | jq '{kb_mounted, transcripts, busy, search: .search.state}'
+              exit 0
+            fi
+            echo "Not ready yet (attempt $i): $body"
+            sleep 15
+          done
+          echo "::error::Deployed, but /healthz never reported kb_mounted=true and transcripts=ready."
+          exit 1
