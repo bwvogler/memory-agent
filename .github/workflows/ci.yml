@@ -123,8 +123,11 @@ jobs:
           skip() { echo "::notice::$1"; echo "deploy=false" >> "$GITHUB_OUTPUT"; exit 0; }
           ship() { echo "$1"; echo "deploy=true" >> "$GITHUB_OUTPUT"; exit 0; }
 
-          # A re-run of an older main run must not roll production back, and a
-          # run that main has moved past is covered by the newer run's diff.
+          # A run that main has moved past is covered by the newer run's diff,
+          # since that diffs against the last deploy too. (If the newer run never
+          # happens - `[skip ci]`, cancelled by hand - the next push to main
+          # picks this commit up the same way.) The `deploy` job repeats this
+          # check, because a partial re-run reuses this job's old output.
           git fetch -q origin main
           head=$(git rev-parse origin/main)
           [ "$head" = "$GITHUB_SHA" ] || skip "main has moved on to $head; that run deploys this commit too."
@@ -176,6 +179,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # "Re-run failed jobs" on an old main run reuses deploy-plan's original
+      # output and this run's original GITHUB_SHA, so without this the re-run
+      # would roll production back to that commit. Fails rather than passing,
+      # because a passing job records a successful deployment of a commit that
+      # was never deployed - the base deploy-plan diffs against. Repeated just
+      # before `flyctl deploy`, since main can move during the idle wait.
+      - name: Check this is still main's head
+        run: |
+          head=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::error::main is at $head, not $GITHUB_SHA. Deploying this commit would roll production back; the run for main's head deploys it instead."
+            exit 1
+          fi
+
       - name: Check the deploy token is configured
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
@@ -217,6 +234,14 @@ jobs:
             echo "A turn is running; checking again in 20s."
             sleep 20
           done
+
+      - name: Check main has not moved during the wait
+        run: |
+          head=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::error::main is at $head, not $GITHUB_SHA. Deploying this commit would roll production back; the run for main's head deploys it instead."
+            exit 1
+          fi
 
       - name: Deploy
         env:

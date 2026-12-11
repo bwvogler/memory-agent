@@ -1059,8 +1059,10 @@ would otherwise be merged, skipped by the next docs-only merge with a green
 job, and never deployed. That is also why `fly deploy` is a separate job that
 runs only when there is something to ship: a run that skipped but still
 recorded a successful deployment would move the base past undeployed code. A
-run whose commit main has already moved past skips too, which makes
-re-running an old main run harmless rather than a rollback.
+run whose commit main has already moved past skips too, and `fly deploy`
+re-checks that its commit is still main's head - failing, not passing, if not
+- because "Re-run failed jobs" reuses the plan's old answer. Re-running an old
+main run is therefore harmless rather than a rollback.
 
 The token lives on the `production` environment rather than the repo, so no
 other job can read it. It is a deploy token scoped to this one app:
