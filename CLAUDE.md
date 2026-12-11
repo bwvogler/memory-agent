@@ -1027,6 +1027,36 @@ than letting ty pass by resolving nothing, and never `--fix`es — an auto-fixin
 hook commits something other than what was staged. It reads the working tree
 rather than the index and says so when they differ.
 
+## Reviewing pull requests
+
+The `pr-review` skill reviews a PR with subagents that are told nothing the
+author concluded: one `pr-review-finder` per dimension (correctness, async
+lifecycle, silent failure, conventions; `references/dimensions.md`), then one
+`pr-review-verifier` per finding whose default is that the finding is wrong.
+That split is the point. The session that wrote a change already believes it
+works, and a reviewer handed that belief tends to return it confirmed.
+
+Everything posts through `scripts/post_review.py`, as one `COMMENT` review.
+Confirmed findings go inline, and everything else goes in the summary,
+**including what the verifier refuted**, folded away. Every comment carries a
+hidden `pr-review:v1` JSON marker and asks for a 👍/👎 or a reply. That
+record is what makes the reviewer improvable: `scripts/harvest.py` reads it
+back, and a `retro` run turns graded findings into
+`references/lessons.md`, which every finder reads. A refuted finding a later
+commit fixed anyway is the most valuable thing a retro finds, and it would be
+invisible if refuted findings were simply dropped.
+
+Two triggers, one owner. A `PostToolUse` hook (`scripts/pr_opened_hook.py`)
+tells the session that just opened a PR to review it.
+`.github/workflows/pr-review.yml` reviews PRs opened anywhere. `config.json`'s
+`ci_enabled` picks which one acts, so a PR is not reviewed twice, and the
+script refuses a second review of the same head anyway. It ships `false`: the
+workflow needs an `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` secret,
+which a session here cannot check, since the proxy refuses the Actions API.
+In CI the action restores `.claude/` from the base branch, so a PR cannot
+rewrite the reviewer that reviews it; a change to the skill is reviewed by
+the version before it.
+
 ## Environment variables
 
 See `app/config.py` for the full list. Required: `ANTHROPIC_API_KEY`,

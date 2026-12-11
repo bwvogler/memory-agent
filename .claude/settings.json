@@ -4,7 +4,8 @@
     "the deployed app: app/agent.py sets setting_sources=[], which is exactly what",
     "makes file-based settings dead there (bead img-9g8 rejected changing that).",
     "scripts/kb_guard_hook.py explains what each one enforces and why; see",
-    "docs/decisions/0019 and the kb-direct skill."
+    "docs/decisions/0019 and the kb-direct skill.",
+    "The PostToolUse entries announce a PR this session just opened, so the pr-review skill runs on it; .claude/skills/pr-review/scripts/pr_opened_hook.py says how it decides."
   ],
   "hooks": {
     "PreToolUse": [
@@ -35,6 +36,29 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PROJECT_DIR}/scripts/kb_guard_hook.py\" stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(gh *)",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR}/.claude/skills/pr-review/scripts/pr_opened_hook.py\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__.*create_pull_request",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PROJECT_DIR}/.claude/skills/pr-review/scripts/pr_opened_hook.py\"",
             "timeout": 10
           }
         ]

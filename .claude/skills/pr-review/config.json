@@ -1,0 +1,4 @@
+{
+  "$comment": "Who reviews a newly opened PR. false: the Claude Code session that opened it (the PostToolUse hook tells it to). true: .github/workflows/pr-review.yml, which also needs an ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN repository secret. Exactly one owner, so a PR is not reviewed twice. Read by scripts/pr_opened_hook.py and by the workflow.",
+  "ci_enabled": false
+}
