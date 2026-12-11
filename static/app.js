@@ -298,6 +298,15 @@ let dirNodes = new Map(); // dirPath -> {children, toggle}, populated by loadFil
 // listing, why the ↻ button navigated you away from what you were reading,
 // and why a directory deep link fell through to whatever files[0] happened to
 // be. Choosing the pane is openKbPath()'s job now.
+// Why a wiki request failed, in the pane that failed. "Failed to load." alone
+// cannot tell a server error from a timeout from an exception in the render
+// path, and on a phone there is no console to ask - so the reason is said
+// where the reader already is. textContent only: the text is an HTTP status
+// or an exception message, neither of which is markup.
+function failureDetail(reason) {
+  return el('div', 'empty fail-detail', String(reason).slice(0, 200));
+}
+
 async function loadFiles() {
   navFileList.innerHTML = '<div class="empty">Loading…</div>';
   let files;
@@ -306,10 +315,16 @@ async function loadFiles() {
     const timeout = setTimeout(() => ctrl.abort(), 8000);
     const res = await fetch('/api/kb/files', { cache: 'no-store', signal: ctrl.signal });
     clearTimeout(timeout);
-    if (!res.ok) { navFileList.innerHTML = '<div class="empty">Not mounted.</div>'; return; }
+    if (!res.ok) {
+      navFileList.innerHTML = '<div class="empty">Not mounted.</div>';
+      navFileList.appendChild(failureDetail('file list: HTTP ' + res.status));
+      return;
+    }
     ({ files } = await res.json());
   } catch (e) {
     navFileList.innerHTML = '<div class="empty">Failed to load — <a href="#" onclick="loadFiles();return false">retry</a></div>';
+    navFileList.appendChild(failureDetail(
+      e && e.name === 'AbortError' ? 'file list: no answer after 8s' : 'file list: ' + (e && e.message || e)));
     return;
   }
   knownKbFiles = new Set(files);
@@ -878,7 +893,7 @@ async function openKbFile(path, opts) {
   content.innerHTML = '<div class="prose"><div class="empty">Loading…</div></div>';
   try {
     const res = await fetch('/api/kb/file?path=' + encodeURIComponent(path), { cache: 'no-store' });
-    if (!res.ok) throw new Error(res.status);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const { content: body, fields } = await res.json();
     if (seq !== paneSeq) return;
     const prose = el('div', 'prose');
@@ -905,6 +920,7 @@ async function openKbFile(path, opts) {
   } catch (e) {
     if (seq !== paneSeq) return;
     content.innerHTML = '<div class="prose"><div class="empty">Failed to load.</div></div>';
+    content.firstChild.appendChild(failureDetail('page: ' + (e && e.message || e)));
   }
 }
 
@@ -921,8 +937,7 @@ async function openKbDir(path, opts) {
   let data;
   try {
     const res = await fetch('/api/kb/dir?path=' + encodeURIComponent(dir), { cache: 'no-store' });
-    if (res.status === 404) throw new Error('404');
-    if (!res.ok) throw new Error(res.status);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     data = await res.json();
   } catch (err) {
     if (seq !== paneSeq) return;
@@ -932,6 +947,7 @@ async function openKbDir(path, opts) {
     const guide = dir ? dir + '/GUIDE.md' : 'AGENT_GUIDE.md';
     if (knownKbFiles.has(guide)) return openKbFile(guide, { push: false });
     content.innerHTML = '<div class="prose"><div class="empty">Failed to load.</div></div>';
+    content.firstChild.appendChild(failureDetail('directory: ' + (err && err.message || err)));
     return;
   }
   if (seq !== paneSeq) return;
