@@ -424,10 +424,9 @@ nav .empty { padding: 24px 16px; }
 
 /* --- centre: a directory's generated index (docs/decisions/0018) ------- */
 /*
-   A sibling of .prose, never a child of it. The reset at the top of this file
-   strips every margin and padding inside .prose, so anything nested there
-   starts by undoing a rule it never wanted. Wider than .prose too: 720px is
-   right for a column of text and wrong for a table of six fields.
+   Wider than .prose: 720px is right for a column of text and wrong for a
+   table of six fields. It renders inside `#content`, which is itself a
+   .prose - see the overrides further down for what that costs.
 */
 .kbview { max-width: 960px; margin: 24px auto 0; }
 .kbview:first-child { margin-top: 0; }
@@ -468,9 +467,13 @@ nav .empty { padding: 24px 16px; }
 }
 .kbview-dir:hover { background: var(--state-hover); }
 
-/* `#content` is itself a `.prose`, so `.prose ul` and `.prose table` out-rank
-   the single-class rules here. These win it back: no list indent on the two
-   index lists, no trailing gap inside the table's card. */
+/* `#content` is itself a `.prose`, so `.prose ul`, `table`, `li`, `a` and `p`
+   out-rank the single-class rules here. These win each one back: no list
+   indent, no trailing gap inside the table's card, the card spacing and chip
+   colour the rules above and below actually declare. */
+.kbview .kbview-item { margin-bottom: 8px; }
+.kbview .kbview-dir { color: var(--md-sys-color-on-surface); }
+.kbview .kbview-excerpt { margin: 6px 0 0; }
 .kbview .kbview-dirs, .kbview .kbview-list { padding: 0; }
 .kbview .kbview-table { margin: 0; }
 .kbview .kbview-table th, .kbview .kbview-table td { padding: 10px 16px; }

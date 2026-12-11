@@ -346,7 +346,7 @@ Roboto Flex is one 35 KB file (Latin subset, weight axis only) in
 `static/vendor/`, listed in `sw.js`'s `SHELL_ASSETS`. The app is private
 behind Cloudflare Access and installable offline; a Google Fonts request would
 be a third-party call on every load and a hole in the shell cache. Icons are
-fifteen Material Symbols as path data in `app.js`'s `ICONS`, built by
+fourteen Material Symbols as path data in `app.js`'s `ICONS`, built by
 `icon()` with `createElementNS` — the Symbols font is megabytes, and an inline
 `<svg>` assembled as a string would have been the first `innerHTML` of
 non-markdown content in the file.
