@@ -963,3 +963,6 @@ form.dragover .input-row { outline: 2px dashed var(--md-sys-color-primary); outl
      slowed to a fade rather than removed. */
   .thinking span { animation-duration: 2.8s; }
 }
+
+/* The reason a wiki request failed, under the message that says it did. */
+.fail-detail { font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-error); overflow-wrap: anywhere; }
