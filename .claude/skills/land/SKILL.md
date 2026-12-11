@@ -156,19 +156,22 @@ doing anything else:
 CI does this, for every push to `main` - see the `deploy` job in
 `.github/workflows/ci.yml`. This skill's part is to watch it, not to run it.
 
-1. The job skips itself when nothing image-relevant changed: `app/`,
+1. `plan deploy` skips when nothing image-relevant changed since the last
+   commit actually deployed (not since the previous merge): `app/`,
    `static/`, `skills/`, `bootstrap/`, `entrypoint.sh`, `scripts/`,
    `docs/shipped-beads.jsonl`, `requirements.txt`, `Dockerfile` or
    `fly.toml` - the exact set the Dockerfile `COPY`s or that `fly deploy`
    reads. A batch confined to `.claude/`, `tests/`, `docs/decisions/` or
-   `.github/` produces a byte-identical image, so it gets no outage.
+   `.github/` produces a byte-identical image, so it gets no outage. It also
+   skips when main has already moved past the run's commit, since the newer
+   run ships it.
 2. Otherwise it waits for `/healthz` to stop reporting `busy` (up to 30
    minutes, then deploys anyway, since a turn past its own 15-minute timeout
    is wedged), runs `flyctl deploy --remote-only`, and then requires
    `kb_mounted` and `transcripts: ready` from `/healthz` before it passes.
 3. After the last batch merges, find the `main` CI run for the merge commit
    (`gh api "repos/{owner}/{repo}/actions/runs?branch=main&head_sha=<sha>"`)
-   and report the `fly deploy` job's conclusion alongside the landing
+   and report the `plan deploy` and `fly deploy` jobs' conclusions alongside the landing
    summary from step 9 above - deployed, skipped (and why), or failed. A
    failed deploy is a production problem to raise, not a check to re-run
    blindly.
