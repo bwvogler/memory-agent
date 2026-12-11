@@ -4,9 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>memory-agent</title>
+<link rel="preload" href="/static/vendor/roboto-flex-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/app.css">
 <link rel="manifest" href="/static/manifest.json">
-<meta name="theme-color" content="#161614">
+<!-- The two `surface-container` tones from app.css: the colour the app bar
+     sits on, so the browser chrome and the page read as one surface. -->
+<meta name="theme-color" content="#ebefe7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1c211c" media="(prefers-color-scheme: dark)">
 <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -14,13 +18,11 @@
 </head>
 <body>
 <header>
-  <span class="dot" id="health" title="knowledge base mount"></span>
+  <span class="brand">
+    <span class="icon-slot" data-icon="auto_stories"></span>
+    <span class="dot" id="health" title="knowledge base mount"></span>
+  </span>
   <h1>memory-agent</h1>
-  <div class="pane-tabs">
-    <button data-pane="nav" type="button">Files</button>
-    <button data-pane="main" type="button">Article</button>
-    <button data-pane="chat" type="button">Chat</button>
-  </div>
   <span class="who" id="who">…</span>
 </header>
 
@@ -28,10 +30,11 @@
   <nav id="nav">
     <div class="nav-header">
       <span class="nav-title" data-path="AGENT_GUIDE.md" onclick="openAgentGuide()">Files</span>
-      <button class="refresh" onclick="loadFiles()" title="Refresh">↻</button>
+      <button class="refresh icon-btn" onclick="loadFiles()" title="Refresh" aria-label="Refresh the file tree" type="button"><span class="icon-slot" data-icon="refresh"></span></button>
     </div>
     <div class="nav-search">
-      <input type="search" id="kb-search-input" placeholder="Search the wiki…" autocomplete="off">
+      <span class="icon-slot" data-icon="search"></span>
+      <input type="search" id="kb-search-input" placeholder="Search the wiki…" aria-label="Search the wiki" autocomplete="off">
     </div>
     <div id="kb-search-results" hidden></div>
     <div id="file-list"><div class="empty">Loading…</div></div>
@@ -43,8 +46,10 @@
 
   <aside id="chat">
     <div class="chat-header">
-      <select id="conversation-picker" title="Conversations"></select>
-      <button class="new-chat" id="new-chat" type="button" title="New chat">+ New</button>
+      <div class="picker">
+        <select id="conversation-picker" title="Conversations" aria-label="Conversations"></select>
+      </div>
+      <button class="new-chat icon-btn" id="new-chat" type="button" title="New chat" aria-label="New chat"><span class="icon-slot" data-icon="edit_square"></span></button>
     </div>
     <div class="chat-log" id="log"></div>
     <div class="composer">
@@ -52,16 +57,25 @@
         <div class="viewer-context" id="viewer-context" hidden></div>
         <div class="img-previews" id="previews"></div>
         <div class="input-row">
-          <textarea id="input" rows="2" placeholder="Ask, or tell it something worth remembering…"></textarea>
+          <button class="attach icon-btn" id="attach" type="button" title="Attach files" aria-label="Attach files"><span class="icon-slot" data-icon="attach_file"></span></button>
+          <textarea id="input" rows="1" placeholder="Ask, or tell it something…" aria-label="Message"></textarea>
           <input type="file" id="filepicker" multiple hidden>
-          <button class="attach" id="attach" type="button" title="Attach files">📎</button>
-          <button class="stop" id="stop" type="button" title="Stop this turn" hidden>Stop</button>
-          <button class="send" id="send" type="submit">Send</button>
+          <button class="stop" id="stop" type="button" title="Stop this turn" aria-label="Stop this turn" hidden><span class="icon-slot" data-icon="stop"></span></button>
+          <button class="send" id="send" type="submit" aria-label="Send"><span class="icon-slot" data-icon="arrow_upward"></span></button>
         </div>
       </form>
       <div class="hint" id="hint"></div>
     </div>
   </aside>
+</div>
+
+<!-- A Material navigation bar, shown only under app.css's 820px breakpoint.
+     A div, not a second <nav>: app.css styles the file tree by the bare `nav`
+     element selector. -->
+<div class="pane-tabs" role="navigation" aria-label="Panes">
+  <button data-pane="nav" type="button"><span class="pane-icon"><span class="icon-slot" data-icon="folder"></span></span><span class="pane-label">Files</span></button>
+  <button data-pane="main" type="button"><span class="pane-icon"><span class="icon-slot" data-icon="article"></span></span><span class="pane-label">Article</span></button>
+  <button data-pane="chat" type="button"><span class="pane-icon"><span class="icon-slot" data-icon="chat"></span></span><span class="pane-label">Chat</span></button>
 </div>
 
 <script src="/static/vendor/marked.min.js"></script>
