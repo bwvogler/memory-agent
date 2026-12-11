@@ -5,10 +5,16 @@ on:
     branches: ["**"]
   pull_request:
 
-# A second push to the same branch makes the first one's answer irrelevant.
+# A second push to the same branch makes the first one's answer irrelevant -
+# except on main, where a run may be partway through `fly deploy`, and
+# cancelling it would leave the one machine on whichever image the cancel
+# caught. So main's runs are never cancelled once started. They do not all
+# run, though: GitHub keeps one pending run per group and a newer one replaces
+# it. That is safe only because the deploy job diffs against what is actually
+# deployed, not against the previous push - see its "plan" step.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   # Kept in step with requirements-dev.txt. ty is pre-1.0 and its diagnostics
@@ -80,3 +86,183 @@ jobs:
       - name: Dump app logs on failure
         if: failure()
         run: docker compose -p memory-agent-test -f docker-compose.yml -f tests/compose.test.yml logs --tail=200
+
+  deploy-plan:
+    name: plan deploy
+    needs: [lint, types, test, container]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # No environment here, so no secret: this job only reads git and the
+    # production environment's deployment history.
+    permissions:
+      contents: read
+      deployments: read
+    outputs:
+      deploy: ${{ steps.plan.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # A deploy is a real outage for the household, so a merge that cannot
+      # change the image does not get one. The list is the set the Dockerfile
+      # COPYs or `fly deploy` reads - the same list the `land` skill uses.
+      #
+      # The base of the diff is the last commit that was actually deployed:
+      # the newest successful deployment to the `production` environment,
+      # which GitHub records only when the `deploy` job below runs and passes.
+      # Diffing against the previous push instead is wrong twice over - a
+      # pending run replaced by a newer one (see `concurrency` above) or a run
+      # that failed would leave its app change merged and never deployed, and
+      # the next docs-only merge would skip it with a green job.
+      - name: Decide whether there is anything to deploy
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          skip() { echo "::notice::$1"; echo "deploy=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          ship() { echo "$1"; echo "deploy=true" >> "$GITHUB_OUTPUT"; exit 0; }
+
+          # A run that main has moved past is covered by the newer run's diff,
+          # since that diffs against the last deploy too. (If the newer run never
+          # happens - `[skip ci]`, cancelled by hand - the next push to main
+          # picks this commit up the same way.) The `deploy` job repeats this
+          # check, because a partial re-run reuses this job's old output.
+          git fetch -q origin main
+          head=$(git rev-parse origin/main)
+          [ "$head" = "$GITHUB_SHA" ] || skip "main has moved on to $head; that run deploys this commit too."
+
+          base=""
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=production&per_page=30" --jq '.[].id'); do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""')
+            if [ "$state" = "success" ]; then
+              base=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id" --jq .sha)
+              break
+            fi
+          done
+          [ -n "$base" ] || ship "No successful production deployment on record; deploying."
+          git cat-file -e "$base^{commit}" 2>/dev/null || ship "Last deployed commit $base is not in history; deploying."
+          [ "$base" != "$GITHUB_SHA" ] || skip "$GITHUB_SHA is already deployed."
+
+          changed=$(git diff --name-only "$base" "$GITHUB_SHA")
+          echo "Changed since last deploy ($base):"
+          echo "$changed"
+          if grep -qE '^(app/|static/|skills/|bootstrap/|scripts/|entrypoint\.sh$|Dockerfile$|fly\.toml$|requirements\.txt$|docs/shipped-beads\.jsonl$)' <<<"$changed"; then
+            ship "Image-relevant changes since the last deploy; deploying."
+          fi
+          skip "Nothing image-relevant changed since the last deploy; skipping."
+
+  deploy:
+    name: fly deploy
+    # Merging to main is shipping. No approval step: the merge is the decision.
+    needs: [deploy-plan]
+    if: needs.deploy-plan.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    # FLY_API_TOKEN lives on this environment, not on the repo, so no other job
+    # in this file can read it. The environment has no required reviewers on
+    # purpose: see the "Deploying" section of CLAUDE.md. Its deployment
+    # history is also what deploy-plan diffs against, which is why this job
+    # only runs when there is something to deploy - a skipped deploy recorded
+    # as a successful deployment would move the base past undeployed code.
+    environment: production
+    permissions:
+      contents: read
+    # One machine, updated in place (docs/decisions/0009). Redundant with the
+    # workflow-level group today; kept so changing that one cannot race two
+    # deploys.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    timeout-minutes: 60
+    env:
+      APP_URL: https://memory-agent-proud-island-3747.fly.dev
+    steps:
+      - uses: actions/checkout@v4
+
+      # "Re-run failed jobs" on an old main run reuses deploy-plan's original
+      # output and this run's original GITHUB_SHA, so without this the re-run
+      # would roll production back to that commit. Fails rather than passing,
+      # because a passing job records a successful deployment of a commit that
+      # was never deployed - the base deploy-plan diffs against. Repeated just
+      # before `flyctl deploy`, since main can move during the idle wait.
+      - name: Check this is still main's head
+        run: |
+          head=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::error::main is at $head, not $GITHUB_SHA. Deploying this commit would roll production back; the run for main's head deploys it instead."
+            exit 1
+          fi
+
+      - name: Check the deploy token is configured
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          if [ -z "$FLY_API_TOKEN" ]; then
+            echo "::error::FLY_API_TOKEN is not set on the 'production' environment. Create it with: fly tokens create deploy -a memory-agent-proud-island-3747"
+            exit 1
+          fi
+
+      # Pinned, like ruff and ty above: flyctl ships often and an edge release
+      # changing deploy behaviour should not arrive unannounced in a merge.
+      - uses: superfly/flyctl-actions/setup-flyctl@1.5
+        with:
+          version: 0.5.31
+
+      # A deploy mid-turn kills that turn. Since the stuck-turn fix it at least
+      # ends visibly instead of hanging, but cutting someone off is still worse
+      # than waiting a few minutes. A turn hard-times out at 15 minutes, so
+      # still busy after 30 means a wedged turn - which is exactly what a
+      # restart fixes, so deploy anyway rather than never.
+      #
+      # The first request may wake a suspended machine; that is harmless. An
+      # unreachable or unmounted app is not a reason to wait - it is a reason
+      # to deploy.
+      - name: Wait for the agent to be idle
+        run: |
+          deadline=$(( $(date +%s) + 1800 ))
+          while :; do
+            body=$(curl -sS --max-time 30 "$APP_URL/healthz" || true)
+            busy=$(jq -r '.busy | tostring' <<<"$body" 2>/dev/null || true)
+            if [ "$busy" != "true" ]; then
+              echo "Not busy (busy=${busy:-unknown}); deploying."
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::warning::Still busy after 30 minutes; deploying anyway - a turn that outlives its own timeout is wedged."
+              break
+            fi
+            echo "A turn is running; checking again in 20s."
+            sleep 20
+          done
+
+      - name: Check main has not moved during the wait
+        run: |
+          head=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::error::main is at $head, not $GITHUB_SHA. Deploying this commit would roll production back; the run for main's head deploys it instead."
+            exit 1
+          fi
+
+      - name: Deploy
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: flyctl deploy --remote-only
+
+      # `fly deploy` already waits on Fly's own health check, which only asks
+      # whether /healthz answers. The two fields that say the app is actually
+      # usable are checked here, the same two `land` checked by hand. No `-f`
+      # on curl: /healthz answers 503 with a JSON body when the KB is not
+      # mounted, and that body is what to log.
+      - name: Verify the deployed app
+        run: |
+          for i in $(seq 1 20); do
+            body=$(curl -sS --max-time 30 "$APP_URL/healthz" || true)
+            if jq -e '.kb_mounted == true and .transcripts == "ready"' <<<"$body" >/dev/null 2>&1; then
+              jq '{kb_mounted, transcripts, busy, search: .search.state}' <<<"$body"
+              exit 0
+            fi
+            echo "Not ready yet (attempt $i): $body"
+            sleep 15
+          done
+          echo "::error::Deployed, but /healthz never reported kb_mounted=true and transcripts=ready."
+          exit 1
