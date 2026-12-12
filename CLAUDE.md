@@ -93,6 +93,13 @@ derived from a group key; one `fmt()` bounds every value at 200 chars and strips
 bidi overrides; and **no field ever becomes an href** — the only link an index
 emits is built from the entry's own path.
 
+The fixed set is `table`, `list` and `cards` (a grid, for pages you pick
+between). In all three a list value is drawn as one tag per item, an
+`empty_labels` value as a muted absence, and a whole row or card opens its
+entry - still only ever by the entry's own path. The page header is the same
+labelled rows a card uses, in one muted card. See the amendment in
+`docs/decisions/0018`.
+
 **There is no `filter`, and adding one would be a mistake.** A view may reorder
 and group; it may never drop an entry. An index that hides files that exist
 makes a liar of the artifact whose whole value is "the wiki says what is there",

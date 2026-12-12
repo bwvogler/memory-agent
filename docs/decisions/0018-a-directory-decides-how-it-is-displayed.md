@@ -237,3 +237,58 @@ polluted, values were bounded at 200 characters, and the traversal path rendered
 as text with no link at all. The collapse-toggle regression from `1fe5cff` was
 re-asserted on the new directory-click path, and the boot-order change was
 checked by reading the pane before and after the tree finished loading.
+
+## Amendment: a third layout, and fields that are drawn rather than printed
+
+`cards` joins `table` and `list` in `kbview.LAYOUTS`. It is the same spec read
+a third way - title, optional excerpt, and `fields` as labelled rows, in a
+responsive grid - so it adds no key and no new way for a spec to be wrong. It
+exists because a table answers "compare them all" and a list answers "read
+about each", and neither answers "pick one", which is what a household does
+with recipes and with a deck of cards.
+
+The set growing does not move the boundary this ADR drew. A layout is still a
+name from a fixed set that selects fixed JS, and `cards` was added by a
+reviewed, deployed change to the image, not by anything a spec can say. A copy
+of `view.js` cached from before this change paints a `cards` directory as a
+list, which is also what the server does with a layout it has never heard of.
+
+Three things changed in how every layout draws a field, all in `static/view.js`:
+
+- **A list value is one tag per item**, not a comma-joined run
+  (`kbDisplayItems`). Cleaning, the 200-character bound and `value_labels`
+  apply per item exactly as before, and a list is cut at twelve tags so one
+  page's frontmatter cannot fill the index.
+- **An `empty_labels` value is drawn as an absence** - muted and italic - so
+  "not timed yet" stops looking like a time somebody entered.
+- **A row, list item or card opens its entry wherever it is pressed.** The
+  target is still `entry.path` through `kbSafePath` and nothing else; the title
+  link remains the only focus stop, and a press that is selecting text or
+  lands on the link is left alone. No field became a link.
+
+The page header keeps the rule it was written under: a label and its value,
+together, always muted, in one fixed card - never a heading, never anything a
+value could style. It moved from a row of chips to the same labelled rows a
+card uses, so a field reads the same in the index and on the page.
+
+`counts` now shows the number as a badge beside the heading instead of `(n)`
+inside it. No class is derived from a group key, a field name or a value; the
+list in the hostile-input check below is the complete set.
+
+Checklists gained a progress bar and a struck-through done state in
+`wireChecklistCheckboxes`. Both are counted from the boxes on screen, which
+are the boxes `kb.toggle_checkbox` counts; nothing is stored, and the write
+path is unchanged.
+
+### Note on verification
+
+`test_every_known_layout_is_accepted_without_a_warning` covers the set in the
+fast tier. The renderer was checked in Chromium against stubbed API responses,
+not the real stack: `renderDirView` in `cards` and `renderPageHeader` were
+called directly with `<script>` in a title, `<img onerror>` in a group key, a
+value label and an excerpt, `__proto__` and `constructor` as field names, a
+50 000-character value, a 500-item list, a nested object, a bidi override and
+a `../../etc/passwd` path. No element was created, nothing was polluted, every
+value was bounded at 200 characters, the traversal entry got no link and no
+press target, and pressing the other card opened exactly its own path. The
+fourteen classes present were all `kbview-*` literals. WebKit was not tested.

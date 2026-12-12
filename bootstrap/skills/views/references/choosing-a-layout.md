@@ -7,14 +7,14 @@ reach for.
 
 ## Contents
 
-- The two layouts, and how to tell which one a directory wants
+- The three layouts, and how to tell which one a directory wants
 - Worked example: uniform short values
 - Worked example: long titles and prose
 - Worked example: a collection where absence is the point
 - When grouping earns its place
 - When to propose no view at all
 
-## The two layouts, and how to tell which one a directory wants
+## The three layouts, and how to tell which one a directory wants
 
 Ask one question of the pages: **does every page have a short value for every
 field?** If yes, `table`. If some values are sentences, or some pages will
@@ -23,6 +23,14 @@ broken in a way a list does not.
 
 The pane is not wide. Three columns read well, four is the practical limit, and
 a fifth pushes the table into horizontal scrolling.
+
+`cards` is the third, and it answers a different question: **does the reader
+come here to pick one, or to compare them all?** A grid of cards suits a few
+dozen things you choose between — tonight's recipe, a card from a deck — each
+shown with its title, an optional excerpt and its fields as labelled rows. It
+is the wrong choice past about sixty pages, or when the point is to read one
+column down the whole set, which only a `table` lets the eye do. A list-valued
+field (`holder: [brian, laura]`) is drawn as one tag per value in every layout.
 
 ## Worked example: uniform short values
 

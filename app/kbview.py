@@ -41,7 +41,7 @@ log = logging.getLogger(__name__)
 # nothing over a key they cannot see.
 SCHEMA_VERSION = 1
 
-LAYOUTS = frozenset({"table", "list"})
+LAYOUTS = frozenset({"table", "list", "cards"})
 DEFAULT_LAYOUT = "list"
 DEFAULT_EMPTY = "Nothing here yet."
 
