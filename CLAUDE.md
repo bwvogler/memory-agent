@@ -32,6 +32,10 @@ the TigerFS workspace.
 - `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect); editable in the KB
 - `static/` — web UI (chat at `/`, wiki view at `/kb`); `view.js` is the
   directory-index renderer, kept pure so a browser check can call it directly
+- `deploy/target` — one word, `fly` or `pi`: which of the two supported hosts
+  is production. `deploy/pi/` is the Raspberry Pi's compose stack, its
+  self-deploy and backup scripts, and their systemd timers
+  (`docs/decisions/0022`)
 
 ## Key design decisions
 
@@ -339,7 +343,55 @@ That split decides how you reach each tier from a laptop. The KB mounts locally
 opt-in). The volume needs `scripts/fly.sh` — read-only by default, and the only
 place that knows how to wake a suspended machine and get a quoted command past
 `flyctl ssh -C`, which runs no shell and strips quotes. `scripts/beads-pull.sh`
-goes through it rather than repeating either trick.
+goes through it rather than repeating either trick — by way of
+`scripts/prod.sh`, since there are now two hosts (next paragraph).
+
+**Two supported hosts, exactly one live, and one committed word says which.**
+Fly (ADR 0002) and a Raspberry Pi at home run the same image, and
+`deploy/target` holds `fly` or `pi`. Three readers, which is the point of
+making it a file: CI's `plan deploy` skips unless it says `fly`; the Pi's
+`deploy/pi/deploy.sh` does nothing unless `origin/main` says `pi`; and
+`scripts/prod.sh` hands its arguments to `scripts/fly.sh` or `scripts/pi.sh`.
+So there is no state in which both pipelines think they own production, and
+recipes say `prod.sh` rather than naming a host. The two host scripts share
+`scripts/lib/ledger-guard.sh` — one verb list, because two copies of a list
+that *is* the guard would agree only until someone added a verb to one.
+
+Three choices on the Pi each follow from a single fact. **Postgres runs beside
+the app** (`localdb` profile, hosted still possible) because of ADR 0002's
+region rule: a house is in no region, and every TigerFS `stat` would cross a
+residential link. **The Pi pulls its deploys on a timer** because this
+repository is public, and a self-hosted Actions runner on a public repo lets a
+fork's pull request run on it — inside a home network. `deploy.sh` requires CI
+green for the exact commit, and reads that from **main's own push run of
+`ci.yml`**, not from check runs by name: one commit can carry several runs of
+every check (a push's and a pull request's, measured on this very branch), and
+the first version took whichever came first. `--force` skips the relevance and
+already-failed checks and still requires CI. `tests/test_pi_deploy.py` ties the
+workflow path to the file and pins that the arm64 tier is a job *in* it, since
+"the run was green" has to mean the Pi's architecture passed. A rollback
+(`--sha`) writes a `hold` naming main's head, so the next timer run does not
+put back the commit just rolled away from. **A
+Cloudflare Tunnel runs as its own pinned container**, which Fly could not do
+(it suspended with the machine); the app's port is loopback-only, and the app
+container still never sees `TUNNEL_TOKEN`, so `entrypoint.sh`'s warning stays
+true on both hosts.
+
+Two things in that code look arbitrary and are not. The amd64 container job
+keeps the bare name `pytest --container` and arm64 is a *second* job, because
+main's branch protection requires that exact name and a renamed job leaves
+every PR waiting on a check that never reports. And `deploy.sh` is wrapped in
+`main() { ... }; main "$@"; exit`, because it checks out a new commit of
+itself mid-run and bash reads a script as it executes it.
+
+What the Pi gives up is the hosted database's backups: the wiki, the ledger
+and the savepoints are on one SSD. `deploy/pi/backup.sh` runs nightly and
+writes to *that same SSD* until `BACKUP_DIR` is pointed elsewhere, which it
+says loudly. The hosts share no data, so "one live" is kept by the cutover
+procedure (`docs/pi-cutover.md`, database and volume together, since
+`kb.git`'s savepoints describe one state of the wiki) rather than by code. None
+of this has run on real hardware yet — ADR 0022's verification note is exact
+about what was measured.
 
 **Ideas about the image live in a second ledger, in git.** The agent is the
 only user who sees this product from the inside, and most of what it files is
@@ -1005,9 +1057,10 @@ add rules to `ALL` in a patch release and ty is pre-1.0; either drifting turns a
 unrelated PR red, which is how a team learns to ignore CI. The commit hook is not
 a third place, because it reads the pins out of `requirements-dev.txt`.
 
-CI runs four jobs on every push: ruff, ty, the fast pytest tier, and
-`pytest --container`. A push to `main` adds `plan deploy` and `fly deploy`,
-which need all four (see **Deploying**). The commit hook deliberately runs only the static checks —
+CI runs five jobs on every push: ruff, ty, the fast pytest tier, and
+`pytest --container` twice - on amd64 under that bare name, and on arm64 as
+`pytest --container (arm64)`, the Raspberry Pi's architecture. A push to `main`
+adds `plan deploy` and `fly deploy`, which need all five (see **Deploying**). The commit hook deliberately runs only the static checks —
 a commit hook that stands up Docker and Postgres gets bypassed with
 `--no-verify` until it may as well not be installed. `dev-checks` has the
 `scripts/install-hooks.sh` and blame-ignore setup commands.
@@ -1068,7 +1121,19 @@ identity here exactly as before.
 
 ## Deploying
 
-**Merging to `main` deploys.** Two jobs at the end of `.github/workflows/ci.yml`
+**Merging to `main` deploys - to whichever host `deploy/target` names.** What
+follows is Fly, the shipped value. When it says `pi`, `plan deploy` skips and
+records nothing, and the Pi deploys itself: `deploy/pi/deploy.sh` on a
+five-minute timer, with the same rules as below (CI green for that commit, an
+image-relevant diff from the commit really running, wait for an idle agent,
+then require `kb_mounted` and `transcripts: ready`). Its differences are that a
+failure is a failed systemd unit rather than a red check, that a commit
+which failed there is not retried without `--force` (which still requires
+CI), and that `--sha` rolls back and holds main's head off until something
+newer is merged. The path list both use is
+`scripts/image-relevant.sh`.
+
+Two jobs at the end of `.github/workflows/ci.yml`
 do it once lint, types and both test tiers pass, with no approval step - the
 merge is the decision. `plan deploy` decides whether there is anything to ship;
 `fly deploy` waits for `/healthz` to stop reporting `busy` so a running turn is

@@ -313,7 +313,7 @@ FILE_IT = (
     "About the WIKI's content - a page to write, a missing GUIDE.md, a "
     "restructure - goes to prod's volume ledger, where the household agent "
     "that could act on it will actually see it:\n\n"
-    '    scripts/fly.sh --write bd create "Short, specific title" \\\n'
+    '    scripts/prod.sh --write bd create "Short, specific title" \\\n'
     '      --description="What needs doing, where, and why - written for '
     'someone with no memory of this session." \\\n'
     "      --type=task --priority=2\n\n"

@@ -1,0 +1,13 @@
+# Installed by deploy/pi/install.sh, which fills in @REPO_DIR@ and @USER@.
+[Unit]
+Description=memory-agent: back up Postgres and the work volume
+After=docker.service
+
+[Service]
+Type=oneshot
+User=@USER@
+# Settings live in this file, not here: install.sh rewrites this unit every
+# time it runs and creates that file only once. BACKUP_DIR goes there.
+EnvironmentFile=-/etc/default/memory-agent
+ExecStart=@REPO_DIR@/deploy/pi/backup.sh
+TimeoutStartSec=60min
