@@ -120,6 +120,8 @@ def test_asking_a_question_never_itself_raises_a_prompt(isolated):
     opts = agent._options("alice", None, "", _turn())
 
     assert "mcp__ask__ask_user" in opts.allowed_tools
+    # Consent is the Share button plus the browser's own prompt.
+    assert "mcp__ask__locate_user" in opts.allowed_tools
     assert "TodoWrite" in opts.allowed_tools
     assert "Task" in opts.allowed_tools
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+from datetime import UTC, datetime
 
 import pytest
 from claude_agent_sdk.types import (
@@ -334,6 +335,138 @@ def test_a_machine_caller_is_told_nobody_is_there():
 
     assert "no human" in answer.lower()
     assert turn.events == [], "nothing to show a browser that is not there"
+
+
+# --- locating --------------------------------------------------------------
+
+
+def test_a_shared_location_reaches_the_agent_and_stays_off_the_log():
+    """The event log is durable and household-shared; it says only *that*."""
+
+    async def scenario() -> tuple[str, Turn]:
+        turn = _turn()
+        locating = asyncio.create_task(interact._locate(turn, {"reason": "weather"}))
+        turn.resolve(
+            await _asked(turn),
+            {"latitude": 47.3769, "longitude": 8.5417, "accuracy": 12.0},
+        )
+        return await locating, turn
+
+    answer, turn = asyncio.run(scenario())
+
+    assert "47.37690" in answer
+    assert "8.54170" in answer
+    assert [e.kind for e in turn.events] == ["locate", "located"]
+    assert json.loads(turn.events[0].data)["reason"] == "weather"
+    assert json.loads(turn.events[1].data)["shared"] is True
+    assert "47.3" not in turn.events[1].data
+
+
+def test_declining_to_share_is_an_answer_not_a_retry():
+    async def scenario() -> tuple[str, Turn]:
+        turn = _turn()
+        locating = asyncio.create_task(interact._locate(turn, {"reason": "x"}))
+        turn.resolve(await _asked(turn), {"declined": True})
+        return await locating, turn
+
+    answer, turn = asyncio.run(scenario())
+
+    assert "not to share" in answer
+    assert "do not call this again" in answer
+    assert json.loads(turn.events[1].data)["shared"] is False
+
+
+def test_a_location_nobody_sends_lets_the_turn_carry_on(monkeypatch):
+    _impatient(monkeypatch, locate_timeout_seconds=0.01)
+
+    async def scenario() -> tuple[str, Turn]:
+        turn = _turn()
+        return await interact._locate(turn, {"reason": "x"}), turn
+
+    answer, turn = asyncio.run(scenario())
+
+    assert "Proceed without it" in answer
+    assert json.loads(turn.events[1].data)["timeout"] is True
+    assert turn.pending == {}
+
+
+def test_a_machine_caller_has_no_device_to_ask():
+    async def scenario() -> tuple[str, Turn]:
+        turn = _turn(interactive=False)
+        return await interact._locate(turn, {"reason": "x"}), turn
+
+    answer, turn = asyncio.run(scenario())
+
+    assert "no device" in answer
+    assert turn.events == []
+
+
+def test_someone_elses_position_is_named_as_theirs():
+    """Either person can press Share on a card either person can see."""
+    fix = {"latitude": 1.0, "longitude": 2.0, "actor": "laura@example.com"}
+
+    theirs = interact._format_location(fix, "brian@example.com")
+    own = interact._format_location(fix, "laura@example.com")
+
+    assert "laura@example.com's position" in theirs
+    assert "laura@example.com" not in own
+
+
+def test_a_coarse_fix_says_it_is_coarse():
+    text = interact._format_location(
+        {"latitude": 1.0, "longitude": 2.0, "accuracy": 25_000.0}
+    )
+    assert "coarse" in text
+
+
+def test_the_device_time_zone_gives_the_agent_local_time():
+    text = interact._format_location(
+        {"latitude": 1.0, "longitude": 2.0, "timezone": "Europe/Zurich"},
+        now=datetime(2026, 1, 5, 12, 0, tzinfo=UTC),
+    )
+    assert "Europe/Zurich (now Monday 13:00)" in text
+
+
+def test_an_unknown_time_zone_is_quoted_rather_than_fatal():
+    text = interact._format_location(
+        {"latitude": 1.0, "longitude": 2.0, "timezone": "Not/AZone"}
+    )
+    assert "Not/AZone" in text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"latitude": 91, "longitude": 0},
+        {"latitude": 0, "longitude": 181},
+        {"latitude": float("nan"), "longitude": 0},
+        {"latitude": "47.3", "longitude": 8.5},
+        {"latitude": True, "longitude": 8.5},
+        {"longitude": 8.5},
+        {"latitude": 1, "longitude": 2, "accuracy": -1},
+    ],
+)
+def test_a_position_that_is_not_on_the_globe_is_refused(body):
+    """It arrives from a client and would be handed to the model as fact."""
+    with pytest.raises(ValueError, match=r"latitude|longitude|accuracy"):
+        interact.parse_location(body)
+
+
+def test_a_refusal_carries_no_coordinates_even_if_some_were_sent():
+    assert interact.parse_location(
+        {"declined": True, "latitude": 1, "longitude": 2}
+    ) == {"declined": True}
+
+
+def test_a_real_fix_survives_validation():
+    assert interact.parse_location(
+        {"latitude": 47, "longitude": 8.5, "accuracy": 30, "timezone": "Europe/Zurich"}
+    ) == {
+        "latitude": 47.0,
+        "longitude": 8.5,
+        "accuracy": 30.0,
+        "timezone": "Europe/Zurich",
+    }
 
 
 # --- permission ------------------------------------------------------------

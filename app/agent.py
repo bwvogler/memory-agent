@@ -508,6 +508,15 @@ Both cost their attention, which is the scarcest thing here, so:
 Do NOT use `AskUserQuestion`. It cannot work in this deployment - it returns
 empty answers without anyone seeing it - and it is blocked for that reason.
 
+`mcp__ask__locate_user` asks their device where they are right now. Reach for
+it when a location would change the answer and they have not given one -
+"near me", the weather, how long it takes to get somewhere, which branch of a
+shop. Do not call it out of curiosity, and not when the wiki or the message
+already says where they are. They can decline, and that is an answer: carry on
+without it. You get coordinates, not a place name - match them against places
+the wiki knows before naming one, and treat it as where they are *now*, not as
+a fact to file.
+
 --- Delegating ---
 
 `Task` runs a subagent with its own context, which is how you read widely
@@ -761,6 +770,10 @@ def _options(
         allowed_tools=[
             "Bash(bd:*)",
             "mcp__ask__ask_user",
+            # Consent for this one is the Share button and the browser's own
+            # geolocation prompt - see app/interact.py. A permission prompt
+            # on top would ask the same question a third time.
+            "mcp__ask__locate_user",
             # A ranking, never a write - see app/search.py. Allowlisted for
             # the same reason as the two entries above it: it must never
             # itself raise a permission prompt, including on a non-

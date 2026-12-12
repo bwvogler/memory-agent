@@ -198,3 +198,60 @@ is exactly the detail a reviewer wants.
 **A global `INTERACTIVE` config flag.** Interactivity varies per caller within
 one deployment — a browser turn and an MCP turn run in the same process — so it
 belongs on the `Turn`.
+
+## Amendment: the person's device is a tool too, and it answers "where"
+
+A question about what is nearby, the weather or a journey needs a location, and
+the only way to get one was `ask_user` and a typed address. `mcp__ask__locate_user`
+is a second tool on the same in-process `ask` server and the same mechanism: it
+appends a `locate` event, blocks on a future, and
+`POST /api/turns/{id}/location` resolves it with what the browser's
+`navigator.geolocation` returned.
+
+**The source is the browser the person already has open, and nothing else.** No
+background tracker, no stored last-known position, no geocoder. The agent gets
+coordinates, an accuracy radius and the device's time zone, and is told to match
+them against places the wiki already knows before naming one. That keeps this
+from being a data-flow change: no coordinate leaves the deployment except in the
+model call the turn was already making.
+
+Consent is the person's, and there are two layers of it, which is why the tool
+sits in `allowed_tools` and raises no Allow/Deny: a card with **Share**, **Not
+now** and **Always on this device**, and under it the browser's own permission
+prompt. "Always" is a `localStorage` flag, so it is per device, and it fires
+only when the turn belongs to the person signed in on that device - one
+person's standing consent never answers a request made in someone else's turn.
+A browser-level refusal clears it, or the device would decline silently forever.
+
+It resolves like a question, not like a permission: no answer within
+`LOCATE_TIMEOUT_SECONDS` (60) tells the agent to proceed without and not to ask
+again. A decline says the same, and says it is an answer rather than an error.
+A non-interactive turn is told there is no device.
+
+Three things to keep:
+
+* **Coordinates are not on the `located` event.** The conversation log is
+  durable and household-shared; it records that a location was shared and by
+  whom. The position itself reaches the agent as the tool result only.
+* **The result names whose device answered** when it was not the person whose
+  turn it is, for the same reason `_format_answer` does (ADR 0017).
+* **Auto-share is deferred 400 ms and re-checks the card.** A reload replays
+  `locate` immediately followed by its `located`; acting on the first without
+  waiting for the second would read the device again for a request long closed.
+
+What this costs: it only works while the app is open on a device, so an `/mcp`
+or reflection turn can never use it, and a laptop's fix is a network guess that
+the result labels as coarse. A phone tracker posting in the background would
+lift the first limit and was not built - it needs a second ingestion surface
+and a stored position, which is a different privacy posture from "asked, and
+answered, once".
+
+### Note on verification
+
+Measured: the fast tier covers the round-trip, the timeout, the decline, the
+validation of posted coordinates and the allowlist entry. The served JavaScript
+was driven in headless Chromium against stubbed endpoints for seven cases -
+share, decline, always, another person's turn, a replayed resolved request, and
+a browser-level block. Not measured: the tool being called by the real CLI
+(`--live`), the container tier, and a real phone - no Docker was available
+where this was written.

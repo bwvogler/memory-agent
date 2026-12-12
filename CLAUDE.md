@@ -460,6 +460,20 @@ preserve. An unanswered question returns text telling the agent to proceed and
 say that it did; an unanswered permission request is denied. A stalled turn is
 the worse failure for the first, and a wasted turn budget for the second.
 
+**The same server carries `mcp__ask__locate_user`, which asks the person's
+device where it is.** Same future, different answerer: a `locate` event draws a
+card (Share / Not now / Always on this device), the browser reads
+`navigator.geolocation`, and `POST /api/turns/{id}/location` resolves it. It is
+allowlisted because consent is already asked twice - the card and the browser's
+own prompt. There is no geocoder and no stored position: the agent gets
+coordinates, accuracy and a time zone and matches them against places the wiki
+knows. Coordinates go back as the tool result and are deliberately **not** on
+the `located` event, which lands in the durable household log. "Always" is a
+per-device `localStorage` flag honoured only for the person whose turn it is,
+and it waits 400 ms before acting so a replayed, already-resolved request never
+re-reads the device. It times out like a question (proceed without), after
+`LOCATE_TIMEOUT_SECONDS`. See the amendment in `docs/decisions/0013`.
+
 `can_use_tool` is only honoured in streaming mode — the SDK raises `ValueError`
 on a string prompt — so `_stream_prompt` now wraps every turn, not just image
 ones. Interactivity lives on the `Turn`, not in config: a browser turn is
@@ -1042,6 +1056,7 @@ See `app/config.py` for the full list. Required: `ANTHROPIC_API_KEY`,
 request — the UI mirrors the first of these, and the server is the authority),
 `ASK_TIMEOUT_SECONDS` / `PERMISSION_TIMEOUT_SECONDS` (600 / 300 — how long a turn
 waits for a person, and they resolve in opposite directions).
+`LOCATE_TIMEOUT_SECONDS` (60) is how long `locate_user` waits for a device.
 
 Outbound MCP servers (`app/mcp_catalog.py`) add their own variables, one set per
 entry in `CATALOG`, named by the entry rather than listed in `config.py`. Today

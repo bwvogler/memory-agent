@@ -1536,6 +1536,11 @@ async function resolveForm(path, body, box, verdict) {
   scroll();
 }
 
+// Set by "Always on this device" on a location card; cleared when the
+// browser itself refuses. Per device on purpose - a phone and a laptop are
+// different answers to "where am I".
+const LOCATE_ALWAYS_KEY = 'locate-always';
+
 function closeForm(e, timedOutNote, resolvedNote) {
   const d = parse(e); if (!d || !turnUI) return;
   const box = turnUI.forms.get(d.request_id);
@@ -1759,6 +1764,88 @@ function wireStreamHandlers(stream) {
     insertTop(box);
   });
 
+  // The agent asked where you are (mcp__ask__locate_user). One tap, or none
+  // if this device was told "always" - and then only for the person whose
+  // turn it is, so one person's standing consent never answers for another.
+  stream.addEventListener('locate', (e) => {
+    const d = parse(e); if (!d || !turnUI) return;
+    const turnId = turnUI.turnId;
+    const box = el('div', 'ask locate');
+    box.appendChild(el('div', 'q', 'Share where you are?'));
+    box.appendChild(el('div', 'sub', d.reason || 'The agent asked for your location.'));
+    const status = el('div', 'verdict', '');
+    status.hidden = true;
+
+    const send = async (body, note) => {
+      const r = await fetch('/api/turns/' + turnId + '/location', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ request_id: d.request_id, ...body }),
+      });
+      if (!r.ok) {
+        try { note = (await r.json()).detail || note; } catch {}
+      }
+      status.textContent = note;
+      scroll();
+    };
+    const begin = (note) => {
+      if (box.classList.contains('resolved')) return false;
+      box.classList.add('resolved');
+      status.hidden = false;
+      status.textContent = note;
+      return true;
+    };
+    const share = () => {
+      if (!begin('finding you…')) return;
+      if (!navigator.geolocation) {
+        send({ error: 'this browser has no location support' }, 'no location available');
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        (pos) => send({
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          accuracy: pos.coords.accuracy,
+          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+        }, 'location shared'),
+        (err) => {
+          // 1 is PERMISSION_DENIED. A browser-level "no" outranks an earlier
+          // "always", or this device would refuse silently on every request.
+          if (err.code === 1) {
+            localStorage.removeItem(LOCATE_ALWAYS_KEY);
+            send({ declined: true }, 'location blocked in this browser');
+          } else {
+            send({ error: err.code === 3 ? 'timed out' : 'position unavailable' },
+                 'could not find you');
+          }
+        },
+        { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 },
+      );
+    };
+
+    const actions = el('div', 'actions');
+    const no = el('button', '', 'Not now');
+    no.onclick = () => { if (begin('not shared')) send({ declined: true }, 'not shared'); };
+    const always = el('button', '', 'Always on this device');
+    always.onclick = () => { localStorage.setItem(LOCATE_ALWAYS_KEY, '1'); share(); };
+    const once = el('button', 'primary', 'Share');
+    once.onclick = share;
+    actions.appendChild(no);
+    actions.appendChild(always);
+    actions.appendChild(once);
+    box.appendChild(actions);
+    box.appendChild(status);
+    turnUI.forms.set(d.request_id, box);
+    insertTop(box);
+
+    // Deferred, not immediate: a reload replays this event followed at once
+    // by its `located`, and a request already resolved must not read the
+    // device again. One still waiting after the pause is genuinely open.
+    if (localStorage.getItem(LOCATE_ALWAYS_KEY) === '1' && d.for && d.for === myEmail) {
+      setTimeout(share, 400);
+    }
+  });
+
   stream.addEventListener('permission', (e) => {
     const d = parse(e); if (!d || !turnUI) return;
     const box = el('div', 'perm');
@@ -1782,6 +1869,9 @@ function wireStreamHandlers(stream) {
 
   stream.addEventListener('answered', (e) =>
     closeForm(e, 'nobody answered in time; the agent carried on', () => 'answered'));
+  stream.addEventListener('located', (e) =>
+    closeForm(e, 'no location arrived in time; the agent carried on',
+              (d) => d.shared ? 'location shared' : 'not shared'));
   stream.addEventListener('permission_resolved', (e) =>
     closeForm(e, 'not approved in time; denied', (d) => d.decision === 'allow' ? 'allowed' : 'denied'));
 

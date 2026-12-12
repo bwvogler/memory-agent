@@ -724,6 +724,30 @@ async def answer_turn(
     return {"answered": request_id}
 
 
+@app.post("/api/turns/{turn_id}/location")
+async def share_location(
+    turn_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """A device's answer to `mcp__ask__locate_user`: a fix, or a refusal.
+
+    The same 409 as `/answer` for a request that is no longer waiting, which
+    is ordinary here too: two of one person's devices may both answer.
+    """
+    turn = _pending_turn(turn_id, identity)
+    body = await request.json()
+    request_id = str(body.get("request_id") or "")
+    if not request_id:
+        raise HTTPException(400, "request_id is required")
+    try:
+        answer = interact.parse_location(body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    answer["actor"] = identity.email
+    if not turn.resolve(request_id, answer):
+        raise HTTPException(409, "that location request is no longer waiting")
+    return {"located": request_id}
+
+
 @app.post("/api/turns/{turn_id}/permission")
 async def decide_permission(
     turn_id: str, request: Request, identity: CurrentUser
