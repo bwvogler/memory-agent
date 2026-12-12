@@ -107,6 +107,10 @@ class Turn:
     # reflection/mcp turns, which are not a person speaking in a household
     # conversation. See docs/decisions/0017.
     actor_email: str | None = None
+    # Everyone whose message was injected into this turn after it started.
+    # `interact._locate` reads it: once a second person has spoken, "whose
+    # location did the agent just ask for" has no safe automatic answer.
+    injected_by: set[str] = field(default_factory=set, repr=False)
     session_id: str | None = None
     savepoint: str | None = None
     state: TurnState = TurnState.RUNNING
