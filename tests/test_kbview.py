@@ -9,6 +9,8 @@ entry, because an index that hides a file is worse than no index at all.
 
 from __future__ import annotations
 
+import pytest
+
 from app import kbview
 from app.kbview import Entry, Page, View
 
@@ -74,6 +76,16 @@ def test_a_full_spec_normalises_to_exactly_what_it_said():
     assert view.title_field == "dish"
     assert view.empty == "No recipes yet."
     assert page.header == ("cuisine",)
+
+
+@pytest.mark.parametrize("layout", sorted(kbview.LAYOUTS))
+def test_every_known_layout_is_accepted_without_a_warning(layout):
+    """`cards` joined the set later; a layout the docs offer must not be the
+    one that quietly degrades to a list with a warning above it."""
+    view, _, warnings = kbview.normalise(spec(layout=layout))
+
+    assert view.layout == layout
+    assert warnings == []
 
 
 def test_an_unknown_layout_falls_back_and_says_so():

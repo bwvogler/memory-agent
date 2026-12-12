@@ -54,15 +54,15 @@ Everything is optional. An absent `VIEW.md` gives a plain alphabetical list.
 | key | what it does |
 |---|---|
 | `v` | spec version. `1` today. An unknown version still renders, with a warning. |
-| `layout` | `table` or `list`. `list` is the default and is better when pages have long titles or you want excerpts. |
-| `fields` | ordered field names: the columns of a table, the metadata line of a list. |
+| `layout` | `table`, `list` or `cards`. `list` is the default and is better when pages have long titles or you want excerpts. `cards` is a grid, for pages you pick between rather than scan down. |
+| `fields` | ordered field names: the columns of a table, the metadata line of a list, the labelled rows on a card. |
 | `labels` | `{field: "Human Label"}`. Shared by the index and the page header. |
 | `title_field` | which field names the entry. Defaults to the page's `title`, then its first `#` heading, then its filename. |
-| `excerpt` | `true` to show each page's first paragraph. Useful in `list`, noise in `table`. |
+| `excerpt` | `true` to show each page's first paragraph. Useful in `list` and `cards`, noise in `table`. |
 | `sort` | ordered field names; `-field` sorts descending. Ties break on title, numerically ("Card 2" before "Card 10"). |
 | `group_by` | field to group on. If the field is a **list**, the entry appears under *every* one of its values. |
 | `group_order` | the order groups appear in. Groups you do not name are appended alphabetically. |
-| `counts` | `true` to show `(n)` beside each group heading. |
+| `counts` | `true` to show the number of entries beside each group heading. |
 | `empty_labels` | `{field: "Undealt"}` — what a *missing* value means. |
 | `value_labels` | `{field: {value: "Label"}}` — prettify particular values, e.g. `{msc_agreed: {false: "not yet agreed"}}`. |
 | `empty` | the message shown when the directory has no pages yet. |

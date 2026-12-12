@@ -416,6 +416,24 @@ main {
   vertical-align: -3px; accent-color: var(--md-sys-color-primary);
 }
 .checklist-box:disabled { cursor: default; opacity: .38; }
+/* Done is quieter, not gone. Skipped for an item with a nested list, where a
+   strike-through would run through children that are not done. */
+.prose li.checklist-item.is-done:not(:has(ul, ol)) {
+  color: var(--md-sys-color-on-surface-variant); text-decoration: line-through;
+}
+.checklist-progress { display: flex; align-items: center; gap: 12px; margin: 0 0 1.2em; }
+.checklist-track {
+  flex: 1; height: 4px; overflow: hidden;
+  background: var(--md-sys-color-surface-container-highest);
+  border-radius: var(--md-sys-shape-corner-full);
+}
+.checklist-fill {
+  height: 100%; width: 0; background: var(--md-sys-color-primary);
+  border-radius: var(--md-sys-shape-corner-full);
+  transition: width var(--md-sys-motion-duration-medium, 250ms) var(--md-sys-motion-easing-standard);
+}
+.checklist-count { font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant); white-space: nowrap; }
+.checklist-progress.complete .checklist-count { color: var(--md-sys-color-primary); }
 .empty {
   color: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-body-medium);
   padding: 32px 0; text-align: center;
@@ -433,7 +451,13 @@ nav .empty { padding: 24px 16px; }
 
 .kbview-group { font: var(--md-sys-typescale-title-medium); margin: 1.6em 0 .6em; }
 .kbview-group:first-child { margin-top: 0; }
-.kbview-count { color: var(--md-sys-color-on-surface-variant); font-weight: 400; }
+/* A badge beside the heading, not a parenthesis inside it. */
+.kbview-count {
+  display: inline-block; margin-left: 8px; padding: 2px 8px; vertical-align: 2px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-label-medium);
+}
 
 /* Without this wrapper a wide table overflows `main` and shoves the chat
    pane sideways - `main` is flex:1 with a min-width, so it gives way. It is
@@ -504,17 +528,52 @@ nav .empty { padding: 24px 16px; }
    band renders text an agent wrote from documents it was given, so it must
    never be able to look like the page's own heading. Label always shown. */
 .kbview-chips {
-  max-width: 720px; margin: 0 auto 1.2em;
-  display: flex; flex-wrap: wrap; gap: 8px;
+  max-width: 720px; margin: 0 auto 1.6em; padding: 12px 16px;
+  background: var(--md-sys-color-surface-container-low);
+  border-radius: var(--md-sys-shape-corner-medium);
 }
-.kbview-chip {
-  display: inline-flex; gap: 6px; align-items: baseline;
-  border: 1px solid var(--md-sys-color-outline-variant);
-  border-radius: var(--md-sys-shape-corner-small);
-  padding: 5px 12px; font: var(--md-sys-typescale-label-large);
+
+/* Label / value rows, shared by that header and by each card in a `cards`
+   index. Two classes deep on purpose: both sit inside `#content`, which is a
+   `.prose`, and `.prose` element rules out-rank a single class. */
+.prose .kbview-fields {
+  display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px;
+  margin: 0; padding: 0; font: var(--md-sys-typescale-body-medium);
 }
-.kbview-chip-label { color: var(--md-sys-color-on-surface-variant); text-transform: lowercase; font-weight: 400; }
-.kbview-chip-value { color: var(--md-sys-color-on-surface); }
+.prose .kbview-field-label { margin: 0; color: var(--md-sys-color-on-surface-variant); }
+.prose .kbview-field-value { margin: 0; color: var(--md-sys-color-on-surface); overflow-wrap: anywhere; }
+
+/* A list-valued field, one tag per item. */
+.kbview-tags { display: inline-flex; flex-wrap: wrap; gap: 4px; vertical-align: top; }
+.kbview-tag {
+  padding: 2px 8px; border-radius: var(--md-sys-shape-corner-small);
+  background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container);
+  font: var(--md-sys-typescale-label-medium); white-space: nowrap;
+}
+/* A directory's `empty_labels` text: an absence, drawn as one. */
+.kbview-blank { color: var(--md-sys-color-on-surface-variant); font-style: italic; }
+
+/* The `cards` layout: things you pick between rather than rows you scan. */
+.kbview-cards {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px;
+  margin-bottom: 1.2em;
+}
+.kbview-card {
+  display: flex; flex-direction: column; gap: 10px; padding: 16px; min-width: 0;
+  background: var(--md-sys-color-surface-container-low);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+.kbview .kbview-card .kbview-title { font: var(--md-sys-typescale-title-medium); color: var(--md-sys-color-on-surface); }
+.kbview .kbview-card .kbview-excerpt {
+  margin: 0; color: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-body-medium);
+}
+.kbview-card .kbview-fields { margin-top: auto; }
+
+/* A row, list item or card that opens its entry anywhere you press it. */
+.kbview-opens { cursor: pointer; transition: background var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard); }
+.kbview-card.kbview-opens:hover, .kbview-item.kbview-opens:hover { background: var(--md-sys-color-surface-container-high); }
+.kbview-table tr.kbview-opens:hover td { background: var(--state-hover); }
+.kbview-opens:active { opacity: .88; }
 
 /* --- right: chat ------------------------------------------------------ */
 
@@ -957,11 +1016,26 @@ form.dragover .input-row { outline: 2px dashed var(--md-sys-color-primary); outl
   background: var(--md-sys-color-error);
 }
 
+/* Phone: the special pages get finger-sized targets. Its own block, after the
+   layout one above, so it reads as one decision. */
+@media (max-width: 820px) {
+  .checklist-box { width: 22px; height: 22px; margin: 13px 12px 13px 2px; vertical-align: middle; }
+  .kbview .kbview-table th, .kbview .kbview-table td { padding: 14px 16px; }
+  .kbview-cards { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
   /* The pulse is the only sign of life during a long tool call, so it is
      slowed to a fade rather than removed. */
   .thinking span { animation-duration: 2.8s; }
+}
+
+/* The tree's "retry" link is a sentence's last word, not a tree row - `nav a`
+   would otherwise give it a row's height and push it onto a line of its own. */
+nav .empty a {
+  display: inline; min-height: 0; padding: 0; background: none;
+  color: var(--md-sys-color-primary); text-decoration: underline; font: inherit;
 }
 
 /* The reason a wiki request failed, under the message that says it did. */

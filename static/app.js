@@ -661,21 +661,60 @@ async function toggleChecklistItem(path, index, checked) {
 // never rendered as a real <input> either, so the two counts agree without
 // either side having to know about the other's skip logic.
 function wireChecklistCheckboxes(prose, path) {
-  prose.querySelectorAll('input[type=checkbox]').forEach((box, index) => {
+  const boxes = Array.from(prose.querySelectorAll('input[type=checkbox]'));
+  if (!boxes.length) return;
+
+  // A page of tick boxes is a job with an end, so it says how far along it is.
+  // Counted from the boxes on screen, which are the same boxes the server
+  // counts (see kb.toggle_checkbox) - never from a number stored anywhere.
+  let progress = null;
+  if (boxes.length > 1) {
+    progress = el('div', 'checklist-progress');
+    progress.setAttribute('role', 'progressbar');
+    progress.setAttribute('aria-valuemin', '0');
+    progress.setAttribute('aria-valuemax', String(boxes.length));
+    const track = el('div', 'checklist-track');
+    track.appendChild(el('div', 'checklist-fill'));
+    progress.appendChild(track);
+    progress.appendChild(el('span', 'checklist-count'));
+    const firstHeading = prose.querySelector('h1');
+    if (firstHeading) firstHeading.after(progress);
+    else prose.prepend(progress);
+  }
+  const refresh = () => {
+    let done = 0;
+    boxes.forEach((box) => {
+      if (box.checked) done += 1;
+      const item = box.closest('li');
+      if (item) item.classList.toggle('is-done', box.checked);
+    });
+    if (!progress) return;
+    progress.setAttribute('aria-valuenow', String(done));
+    progress.classList.toggle('complete', done === boxes.length);
+    progress.querySelector('.checklist-fill').style.width = (100 * done / boxes.length) + '%';
+    progress.querySelector('.checklist-count').textContent = `${done} of ${boxes.length} done`;
+  };
+
+  boxes.forEach((box, index) => {
     box.disabled = false;
     box.classList.add('checklist-box');
+    const item = box.closest('li');
+    if (item) item.classList.add('checklist-item');
     box.addEventListener('change', async () => {
       const checked = box.checked;
       box.disabled = true;
+      refresh();
       try {
         await toggleChecklistItem(path, index, checked);
       } catch {
         box.checked = !checked;
       } finally {
         box.disabled = false;
+        refresh();
       }
     });
   });
+  refresh();
 }
 
 function wireRelativeKbLinks(container, baseDir) {
