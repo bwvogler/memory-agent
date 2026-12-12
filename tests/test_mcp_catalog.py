@@ -499,6 +499,142 @@ INVENTORY = {
         "reply_to_email",
         "forward_email",
     },
+    # @piotr-agier/google-drive-mcp 2.15.0, scope drive.readonly, with
+    # GOOGLE_DRIVE_MCP_DISABLE_HOST_FILES=1 (which drops downloadFile,
+    # uploadPdfWithSplit, insertLocalImage and insertSlidesLocalImage). Unlike
+    # the two above this was READ OFF THE SOURCE - the package's TOOL_META table,
+    # which its tools/list handler serves unfiltered by scope - and is measured
+    # in the image by test_the_drive_inventory_is_what_the_pinned_server_registers
+    # in the container tier.
+    "drive": {
+        "addComment",
+        "addDataValidation",
+        "addDimensionGroup",
+        "addDocumentTab",
+        "addGoogleSheetConditionalFormat",
+        "addNamedRange",
+        "addPermission",
+        "addSheet",
+        "addSpreadsheetSheet",
+        "appendSpreadsheetRows",
+        "applyParagraphStyle",
+        "applyTextStyle",
+        "authGetStatus",
+        "authListScopes",
+        "authTestFileAccess",
+        "autoResizeColumns",
+        "autoResizeRows",
+        "batchUpdateGoogleSheetValues",
+        "bulkConvertFolderPdfs",
+        "convertPdfToGoogleDoc",
+        "copyFile",
+        "createCalendarEvent",
+        "createDocFromHTML",
+        "createFolder",
+        "createFootnote",
+        "createGoogleDoc",
+        "createGoogleSheet",
+        "createGoogleSlides",
+        "createGoogleSlidesShape",
+        "createGoogleSlidesTextBox",
+        "createParagraphBullets",
+        "createShortcut",
+        "createTextFile",
+        "deleteCalendarEvent",
+        "deleteComment",
+        "deleteDimensionGroup",
+        "deleteGoogleSlide",
+        "deleteItem",
+        "deleteRange",
+        "deleteSheet",
+        "deleteSlideElement",
+        "describeGoogleDocRange",
+        "duplicateSlide",
+        "editTableCell",
+        "exportSlideThumbnail",
+        "findAndReplaceInDoc",
+        "formatGoogleDocParagraph",
+        "formatGoogleDocText",
+        "formatGoogleSheetCells",
+        "formatGoogleSheetNumbers",
+        "formatGoogleSheetText",
+        "formatGoogleSlidesParagraph",
+        "formatGoogleSlidesText",
+        "getCalendarEvent",
+        "getCalendarEvents",
+        "getComment",
+        "getDocumentInfo",
+        "getGoogleDocContent",
+        "getGoogleDocContentPaginated",
+        "getGoogleDocImage",
+        "getGoogleDocStyleSummary",
+        "getGoogleSheetCells",
+        "getGoogleSheetContent",
+        "getGoogleSlidesContent",
+        "getGoogleSlidesSpeakerNotes",
+        "getRevisions",
+        "getSlideElementInfo",
+        "getSpreadsheetInfo",
+        "hideSheetDimension",
+        "insertImageFromUrl",
+        "insertSheetDimension",
+        "insertSlidesImageFromUrl",
+        "insertSmartChip",
+        "insertTable",
+        "insertText",
+        "listCalendars",
+        "listComments",
+        "listDimensionGroups",
+        "listDocumentTabs",
+        "listFolder",
+        "listGoogleDocs",
+        "listGoogleSheets",
+        "listPermissions",
+        "listSharedDrives",
+        "listSheets",
+        "lockFile",
+        "manage_accounts",
+        "mergeGoogleSheetCells",
+        "moveItem",
+        "moveSlideElement",
+        "protectRange",
+        "readGoogleDoc",
+        "readGoogleDocPaginated",
+        "readSmartChips",
+        "readTextFile",
+        "removePermission",
+        "renameDocumentTab",
+        "renameItem",
+        "renameSheet",
+        "reorderSlides",
+        "replaceAllTextInSlides",
+        "replaceSlideImage",
+        "replyToComment",
+        "restoreRevision",
+        "search",
+        "setColumnWidth",
+        "setElementText",
+        "setElementZOrder",
+        "setGoogleSheetBorders",
+        "setGoogleSlidesBackground",
+        "setRowHeight",
+        "setSlideVisibility",
+        "shareFile",
+        "showSheetDimension",
+        "styleDocTable",
+        "styleGoogleSlidesShape",
+        "unlockFile",
+        "updateCalendarEvent",
+        "updateDimensionGroup",
+        "updateGoogleDoc",
+        "updateGoogleSheet",
+        "updateGoogleSheetIfUnchanged",
+        "updateGoogleSlides",
+        "updateGoogleSlidesSpeakerNotes",
+        "updatePermission",
+        "updateTextFile",
+        "uploadFile",
+    },
 }
 
 
@@ -534,6 +670,9 @@ def test_every_tool_is_deliberately_placed():
             "download_attachment",
             "pair_recipient",
         },
+        # Nothing asks. Read-only was the requirement, the token cannot write,
+        # and a prompt that can only end in a scope error is worse than a refusal.
+        "drive": set(),
     }
     for name, inventory in INVENTORY.items():
         server = _entry(name)
@@ -557,18 +696,61 @@ def test_every_tool_is_deliberately_placed():
         assert not (prompts & refused), f"{name}: {sorted(prompts & refused)}"
 
 
-def test_both_google_entries_share_one_oauth_client():
-    """Three secrets, not four. If these diverge, scripts/google-auth.sh is
-    printing the wrong `fly secrets set` line."""
+def test_the_household_entries_share_one_oauth_client():
+    """Calendar and Gmail share a client; Drive names its own, because its
+    token is a different Google account and an Internal consent screen refuses
+    a personal one. If this set drifts, scripts/google-auth.sh is printing the
+    wrong `fly secrets set` line."""
     shared = "MCP_GOOGLE_OAUTH_KEYS"
 
     assert _entry("calendar").files["gcp-oauth.keys.json"] == shared
     assert _entry("gmail").files["gcp-oauth.keys.json"] == shared
+    assert _entry("drive").files["gcp-oauth.keys.json"] == "MCP_GDRIVE_OAUTH_KEYS"
     assert {v for s in mcp_catalog.CATALOG for v in s.needs()} == {
         shared,
         "MCP_GCAL_TOKEN",
         "MCP_GMAIL_TOKEN",
+        "MCP_GDRIVE_OAUTH_KEYS",
+        "MCP_GDRIVE_TOKEN",
     }
+
+
+def test_drive_is_read_only_at_every_layer_we_control():
+    """Three separate things make Drive read-only, and each is cheap to lose in
+    an edit that looks unrelated: the scope the server requests, every write
+    tool in `deny`, and nothing write-shaped silently approved. The token's own
+    scope is the fourth, and lives in scripts/google-auth.sh."""
+    drive = _entry("drive")
+
+    assert drive.env["GOOGLE_DRIVE_MCP_SCOPES"] == "drive.readonly"
+    assert set(mcp_catalog._DRIVE_WRITES) <= set(drive.deny)
+    assert not (set(drive.auto_approve) & set(mcp_catalog._DRIVE_WRITES))
+    for sharing in ("shareFile", "addPermission", "updatePermission", "deleteItem"):
+        assert sharing in drive.deny
+
+
+def test_drive_never_touches_this_containers_disk():
+    """Without this flag `downloadFile` writes wherever the model says and
+    `uploadFile` reads wherever it says - on the disk holding every other
+    server's credential files. The flag is the package's own guard for a
+    server whose callers do not own the machine, which is exactly this one."""
+    assert _entry("drive").env["GOOGLE_DRIVE_MCP_DISABLE_HOST_FILES"] == "1"
+    assert "downloadFile" not in INVENTORY["drive"]
+    assert "uploadPdfWithSplit" not in INVENTORY["drive"]
+
+
+def test_drive_reads_the_flat_token_google_auth_stores(monkeypatch):
+    """google-auth.sh stores Drive's token as the flat Google credential, so the
+    check reads it at the root. A v2 file would hide it under an alias chosen at
+    consent time, and the countdown would silently never start."""
+    drive = _entry("drive")
+    assert drive.oauth is not None
+    monkeypatch.setenv(drive.oauth.token_var, _token_json(1, nest=None))
+
+    token = mcp_catalog._token_object(drive.oauth)
+
+    assert token is not None
+    assert token["refresh_token"] == REFRESH_TOKEN
 
 
 def test_the_pinned_versions_match_the_dockerfile():
@@ -581,6 +763,8 @@ def test_the_pinned_versions_match_the_dockerfile():
     assert "GMAIL_MCP_VERSION=1.3.3" in text
     assert "@cocal/google-calendar-mcp@${GCAL_MCP_VERSION}" in text
     assert "@klodr/gmail-mcp@${GMAIL_MCP_VERSION}" in text
+    assert "GDRIVE_MCP_VERSION=2.15.0" in text
+    assert "@piotr-agier/google-drive-mcp@${GDRIVE_MCP_VERSION}" in text
     for server in mcp_catalog.CATALOG:
         assert f"command -v {server.command}" in text, (
             f"the Dockerfile must prove {server.command} is on PATH after install"

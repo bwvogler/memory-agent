@@ -95,14 +95,21 @@ RUN set -eux; \
 #
 # Net effect on the image is slightly NEGATIVE (1.57GB -> 1.53GB): the pinned
 # Node tarball above replaced Debian's nodejs+npm, which cost more than this.
+#
+# The Drive server brings a third googleapis copy (it pins a newer major, so npm
+# cannot dedupe it against the other two). Its size against the suspend ceiling
+# was not measured when it was added - check `docker image ls` on the next build.
 ENV GCAL_MCP_VERSION=2.6.2 \
-    GMAIL_MCP_VERSION=1.3.3
+    GMAIL_MCP_VERSION=1.3.3 \
+    GDRIVE_MCP_VERSION=2.15.0
 RUN npm install -g --omit=dev --no-audit --no-fund \
         "@cocal/google-calendar-mcp@${GCAL_MCP_VERSION}" \
         "@klodr/gmail-mcp@${GMAIL_MCP_VERSION}" \
+        "@piotr-agier/google-drive-mcp@${GDRIVE_MCP_VERSION}" \
     && find "$(npm root -g)" \( -name '*.d.ts' -o -name '*.map' \) -delete \
     && npm cache clean --force \
-    && command -v google-calendar-mcp && command -v gmail-mcp
+    && command -v google-calendar-mcp && command -v gmail-mcp \
+    && command -v google-drive-mcp
 
 WORKDIR /srv
 COPY requirements.txt .

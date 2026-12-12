@@ -368,3 +368,65 @@ that is the whole delivery mechanism — there is no scheduler in `app/`, which 
 the Conception gap ADR 0011 names. Somebody has to open the page or query the
 endpoint. Re-authorising is a laptop-and-browser job either way, so the ceiling on
 this is a reminder, not automation.
+
+## Amendment: Drive, read-only, and the first credential that is not the household's
+
+The third entry is Google Drive (`@piotr-agier/google-drive-mcp`, pinned), and
+it breaks the household-hub model on purpose: its token is **one person's own
+Google account**, chosen by that person. It is still household-shared in the
+sense this ADR always meant - one credential, every member's turns can use it,
+and the app cannot tell them apart behind it. That was asked for explicitly,
+and a per-person gate in `can_use_tool` was considered and declined. The
+catalog summary and the prompt both say whose Drive it is, so the agent can
+say whose data it is reading.
+
+### Read-only is enforced three times, and the token is the one that matters
+
+The token carries `drive.readonly` and nothing else; `google-auth.sh` refuses
+to store a grant that came back broader. Docs, Sheets and Slides are still
+readable, because those APIs accept `drive.readonly` for a read. In front of
+that, every tool the package marks as a write - 91 of them - is in `deny`, not
+left to ask: each would fail at Google after a person clicked Allow, and a
+prompt that can only end in an error teaches people to click without reading.
+It also means a future re-consent with a wider scope does not, by itself, make
+Drive writable; that takes a reviewed change to `_DRIVE_WRITES`.
+
+### This package needs a switch the other two did not
+
+Without `GOOGLE_DRIVE_MCP_DISABLE_HOST_FILES`, `downloadFile` writes to a path
+the model picks and `uploadFile` reads one - on the disk that holds every other
+server's credential files in `MCP_STATE_DIR`. The package exists for a
+laptop owner calling their own server; this is the opposite, and the flag is
+its own answer to that. It removes four tools from `tools/list` entirely.
+
+The package also carries a Calendar client. Its three calendar reads are
+denied as well, so "calendar" in a prompt means the household server and not
+one person's private calendar.
+
+### Its own OAuth client variable
+
+Drive reads `MCP_GDRIVE_OAUTH_KEYS`, not the shared `MCP_GOOGLE_OAUTH_KEYS`,
+though the script fills both from the same client by default. A household
+client on a Workspace domain with an Internal consent screen refuses a personal
+`@gmail.com`, and then Drive needs a client of its own; `--drive-keys` takes
+one. The cost is one more secret holding the same value in the common case.
+
+### The token is stored flat, not as the package writes it
+
+The package's `auth` writes a multi-account v2 file keyed by an alias picked at
+consent time, so there is no fixed path at which `OAuthCheck` can find the
+refresh token. The script stores the plain Google credential instead, which
+the package reads as its legacy v1 shape and migrates inside the container on
+first start. The health check reads that flat value from the environment, as
+it does for the other two.
+
+### What was not measured
+
+The tool inventory for this entry was read off the package's `TOOL_META` table
+rather than measured, because booting a third-party server was not available
+where this was written. The container tier now measures it -
+`test_the_drive_inventory_is_what_the_pinned_server_registers` boots the
+pinned binary and compares `tools/list` against `INVENTORY["drive"]` - so the
+claim is checked by CI before it ships, but it has not yet been run. Nor has
+the image size: this adds a third `googleapis` copy, against the 2GB suspend
+ceiling.
