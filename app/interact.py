@@ -111,7 +111,8 @@ _NO_LOCATION = (
 )
 
 _LOCATION_DECLINED = (
-    "{who} chose not to share a location. That is an answer, not an error: do "
+    "{who} did not share a location - they declined, or their device blocks "
+    "it. That is an answer, not an error: do "
     "not call this again this turn, and do not press them about it. Carry on "
     "without it, or ask them to name a place if the task cannot be done "
     "otherwise."
@@ -409,8 +410,11 @@ def _format_answer(answer: Mapping[str, Any], asker: str | None = None) -> str:
 # an Allow/Deny of its own - a third prompt would be asking the same question.
 #
 # The coordinates go to the agent as the tool result and are deliberately NOT
-# on the `located` event: that event lands in the durable, household-shared
-# conversation log, which only needs to say that a location was shared.
+# on the `located` or `tool_result` events: those land in the durable,
+# household-shared conversation log, which only needs to say that a location
+# was shared. That is a narrower promise than "never stored": the result is in
+# the CLI's own transcript on the volume like any tool result, and whatever
+# the agent then says or searches for with it is logged like anything else.
 
 
 def parse_location(body: Mapping[str, Any]) -> dict[str, Any]:
@@ -431,7 +435,9 @@ def parse_location(body: Mapping[str, Any]) -> dict[str, Any]:
         value = body.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{key} must be a number")  # noqa: TRY004
-        if not math.isfinite(value) or not low <= value <= high:
+        # Range first: an integer too large for a float makes `isfinite`
+        # raise OverflowError, which the route would turn into a 500.
+        if not low <= value <= high or not math.isfinite(value):
             raise ValueError(f"{key} is out of range")
         return float(value)
 
@@ -441,8 +447,8 @@ def parse_location(body: Mapping[str, Any]) -> dict[str, Any]:
     }
     if body.get("accuracy") is not None:
         fix["accuracy"] = number("accuracy", 0, 50_000_000)
-    timezone = str(body.get("timezone") or "").strip()
-    if timezone:
+    timezone = body.get("timezone")
+    if isinstance(timezone, str) and timezone.strip():
         fix["timezone"] = _clip(timezone, 64)
     return fix
 
@@ -452,13 +458,17 @@ async def _locate(turn: Turn, args: Mapping[str, Any]) -> str:
     if not turn.interactive:
         return _NO_DEVICE
 
+    shared = bool(turn.injected_by - {turn.actor_email})
     request_id = uuid.uuid4().hex
     payload = {
         "request_id": request_id,
         "reason": _clip(str(args.get("reason") or "")),
-        # Whose turn this is. A client that has opted into sharing without a
-        # click does so only for its own person - see static/app.js.
-        "for": turn.actor_email or "",
+        # Who a device may answer for without a click, if it opted in - see
+        # static/app.js. Empty once a second person has spoken in this turn:
+        # the turn is still the first person's, but the question may be the
+        # second's, and answering it with the first's position would hand one
+        # person's whereabouts to the other unasked. Everyone gets the card.
+        "for": "" if shared else (turn.actor_email or ""),
     }
     future = turn.open_request(request_id)
     turn.append("locate", _json(payload))
@@ -472,6 +482,13 @@ async def _locate(turn: Turn, args: Mapping[str, Any]) -> str:
         turn.append("located", _json({"request_id": request_id, "timeout": True}))
         log.info("turn %s: no location arrived within %ss", turn.id, timeout)
         return _NO_LOCATION.format(seconds=timeout)
+    except asyncio.CancelledError:
+        # Stop, a turn timeout, or `finish()` cancelling the future. Without a
+        # closing event the card stays open in the durable log, and a device
+        # set to "always" would answer it again on every reload.
+        turn.pending.pop(request_id, None)
+        turn.append("located", _json({"request_id": request_id, "cancelled": True}))
+        raise
 
     turn.append(
         "located",
@@ -483,11 +500,15 @@ async def _locate(turn: Turn, args: Mapping[str, Any]) -> str:
             }
         ),
     )
-    return _format_location(answer, turn.actor_email)
+    return _format_location(answer, turn.actor_email, shared=shared)
 
 
 def _format_location(
-    answer: Mapping[str, Any], asker: str | None = None, now: datetime | None = None
+    answer: Mapping[str, Any],
+    asker: str | None = None,
+    now: datetime | None = None,
+    *,
+    shared: bool = False,
 ) -> str:
     """The text handed back to the agent as the tool result. Pure.
 
@@ -497,7 +518,9 @@ def _format_location(
     wrong fact stated confidently.
     """
     actor = str(answer.get("actor") or "").strip()
-    other = bool(actor and asker and actor != asker)
+    # `shared`: more than one person has spoken in this turn, so even the
+    # starter's own device has to be named - "the person" is ambiguous.
+    other = bool(actor and (shared or (asker and actor != asker)))
     who = actor if other else "The person"
     if answer.get("declined"):
         return _LOCATION_DECLINED.format(who=who)
@@ -528,14 +551,15 @@ def _format_location(
             lines.append(f"Device time zone: {timezone}.")
     if other:
         lines.append(
-            f"This is {actor}'s position, not necessarily that of whoever "
-            "started this turn."
+            f"This is {actor}'s position, not necessarily that of whoever asked."
         )
     lines.append(
         "These are coordinates, not a place name. Match them against places "
         "the wiki already knows (home, work, a saved address) before naming "
         "one, and do not state a street address you have only inferred. This "
-        "is where they are now - do not write it into the wiki unless asked."
+        "is where they are now - do not write it into the wiki unless asked, "
+        "and do not repeat the raw coordinates in your reply or in a search "
+        "query when a town or neighbourhood would do."
     )
     return "\n".join(lines)
 
@@ -671,8 +695,17 @@ def _hook(turn: Turn, handler, what: str):
     return hook
 
 
+LOCATE_TOOL = "mcp__ask__locate_user"
+
+
 def _on_tool_result(turn: Turn, data: Mapping[str, Any]) -> None:
     response = data.get("tool_response")
+    # This event lands in the durable, household-shared log, and the first
+    # 200 characters of a location result are the coordinates. The CLI hands
+    # MCP results back as a list today, which the `str` test below drops -
+    # but that is its choice, so the exclusion is by name and not by luck.
+    if data.get("tool_name") == LOCATE_TOOL:
+        response = ""
     turn.append(
         "tool_result",
         _json(

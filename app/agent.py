@@ -515,7 +515,8 @@ shop. Do not call it out of curiosity, and not when the wiki or the message
 already says where they are. They can decline, and that is an answer: carry on
 without it. You get coordinates, not a place name - match them against places
 the wiki knows before naming one, and treat it as where they are *now*, not as
-a fact to file.
+a fact to file. Name a town or neighbourhood in your reply and in any search you
+run with it, not the raw coordinates - this conversation is shared and kept.
 
 --- Delegating ---
 

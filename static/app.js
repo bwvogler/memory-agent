@@ -1540,6 +1540,11 @@ async function resolveForm(path, body, box, verdict) {
 // browser itself refuses. Per device on purpose - a phone and a laptop are
 // different answers to "where am I".
 const LOCATE_ALWAYS_KEY = 'locate-always';
+// Turns this page itself sent a message into. "Always" answers only from the
+// device you are actually talking on: a laptop left open at home would
+// otherwise win the race against the phone in your hand, with a faster and
+// wronger fix. In memory on purpose - after a reload the card asks instead.
+const sentTurns = new Set();
 
 function closeForm(e, timedOutNote, resolvedNote) {
   const d = parse(e); if (!d || !turnUI) return;
@@ -1777,14 +1782,16 @@ function wireStreamHandlers(stream) {
     status.hidden = true;
 
     const send = async (body, note) => {
-      const r = await fetch('/api/turns/' + turnId + '/location', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ request_id: d.request_id, ...body }),
-      });
-      if (!r.ok) {
-        try { note = (await r.json()).detail || note; } catch {}
-      }
+      try {
+        const r = await fetch('/api/turns/' + turnId + '/location', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ request_id: d.request_id, ...body }),
+        });
+        if (!r.ok) {
+          try { note = (await r.json()).detail || note; } catch {}
+        }
+      } catch { note = 'could not send that'; }
       status.textContent = note;
       scroll();
     };
@@ -1801,26 +1808,29 @@ function wireStreamHandlers(stream) {
         send({ error: 'this browser has no location support' }, 'no location available');
         return;
       }
-      navigator.geolocation.getCurrentPosition(
-        (pos) => send({
-          latitude: pos.coords.latitude,
-          longitude: pos.coords.longitude,
-          accuracy: pos.coords.accuracy,
-          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
-        }, 'location shared'),
-        (err) => {
-          // 1 is PERMISSION_DENIED. A browser-level "no" outranks an earlier
-          // "always", or this device would refuse silently on every request.
-          if (err.code === 1) {
-            localStorage.removeItem(LOCATE_ALWAYS_KEY);
-            send({ declined: true }, 'location blocked in this browser');
-          } else {
-            send({ error: err.code === 3 ? 'timed out' : 'position unavailable' },
-                 'could not find you');
-          }
-        },
-        { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 },
-      );
+      const found = (pos) => send({
+        latitude: pos.coords.latitude,
+        longitude: pos.coords.longitude,
+        accuracy: pos.coords.accuracy,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+      }, 'location shared');
+      const attempt = (precise) => navigator.geolocation.getCurrentPosition(found, (err) => {
+        // 1 is PERMISSION_DENIED. A browser-level "no" outranks an earlier
+        // "always", or this device would refuse silently on every request.
+        if (err.code === 1) {
+          localStorage.removeItem(LOCATE_ALWAYS_KEY);
+          send({ declined: true }, 'location blocked in this browser');
+        } else if (precise) {
+          // GPS often cannot fix indoors. A network estimate is a worse
+          // answer than a precise one and a far better one than none, and
+          // the server tells the agent how coarse it is.
+          attempt(false);
+        } else {
+          send({ error: err.code === 3 ? 'timed out' : 'position unavailable' },
+               'could not find you');
+        }
+      }, { enableHighAccuracy: precise, timeout: precise ? 15000 : 10000, maximumAge: 60000 });
+      attempt(true);
     };
 
     const actions = el('div', 'actions');
@@ -1835,14 +1845,21 @@ function wireStreamHandlers(stream) {
     actions.appendChild(once);
     box.appendChild(actions);
     box.appendChild(status);
+    box.locateStatus = status;
     turnUI.forms.set(d.request_id, box);
     insertTop(box);
 
-    // Deferred, not immediate: a reload replays this event followed at once
-    // by its `located`, and a request already resolved must not read the
-    // device again. One still waiting after the pause is genuinely open.
-    if (localStorage.getItem(LOCATE_ALWAYS_KEY) === '1' && d.for && d.for === myEmail) {
-      setTimeout(share, 400);
+    // Without a click only when all of these hold: this device opted in, the
+    // server says the turn is this person's alone (`for` is empty once
+    // someone else has spoken in it), and this page sent a message into it.
+    // Deferred, and re-checked against the turn: a reload replays this event
+    // followed by its `located` or the turn's end, and a request that is
+    // closed - or whose turn is over - must never read the device again.
+    if (localStorage.getItem(LOCATE_ALWAYS_KEY) === '1' && d.for && d.for === myEmail
+        && sentTurns.has(turnId)) {
+      setTimeout(() => {
+        if (turnUI && turnUI.turnId === turnId && !turnUI.finished) share();
+      }, 400);
     }
   });
 
@@ -1869,9 +1886,21 @@ function wireStreamHandlers(stream) {
 
   stream.addEventListener('answered', (e) =>
     closeForm(e, 'nobody answered in time; the agent carried on', () => 'answered'));
-  stream.addEventListener('located', (e) =>
+  stream.addEventListener('located', (e) => {
+    const d = parse(e); if (!d || !turnUI) return;
+    const box = turnUI.forms.get(d.request_id);
+    // This device may already have marked its own card resolved ("finding
+    // you…") and then never got an answer out. The server's verdict is the
+    // truth either way, so it overwrites rather than being skipped.
+    if (box && box.classList.contains('resolved') && (d.timeout || d.cancelled)) {
+      box.locateStatus.textContent = d.timeout
+        ? 'no location arrived in time; the agent carried on' : 'the turn ended first';
+      return;
+    }
     closeForm(e, 'no location arrived in time; the agent carried on',
-              (d) => d.shared ? 'location shared' : 'not shared'));
+              (d) => d.cancelled ? 'the turn ended first'
+                   : d.shared ? 'location shared' : 'not shared');
+  });
   stream.addEventListener('permission_resolved', (e) =>
     closeForm(e, 'not approved in time; denied', (d) => d.decision === 'allow' ? 'allowed' : 'denied'));
 
@@ -2127,6 +2156,9 @@ form.addEventListener('submit', async (e) => {
         ...(context ? { context } : {}),
       }),
     });
+    if (res.ok) {
+      try { const sent = await res.clone().json(); if (sent.turn_id) sentTurns.add(sent.turn_id); } catch {}
+    }
     if (!res.ok) {
       // Surface the server's own reason. A rejected attachment answers 400
       // or 413 with a detail that names the file, and a 409 names who is

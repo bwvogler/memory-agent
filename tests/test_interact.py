@@ -371,7 +371,7 @@ def test_declining_to_share_is_an_answer_not_a_retry():
 
     answer, turn = asyncio.run(scenario())
 
-    assert "not to share" in answer
+    assert "did not share" in answer
     assert "do not call this again" in answer
     assert json.loads(turn.events[1].data)["shared"] is False
 
@@ -412,6 +412,84 @@ def test_someone_elses_position_is_named_as_theirs():
     assert "laura@example.com" not in own
 
 
+def test_once_a_second_person_has_spoken_no_device_answers_unasked():
+    """A starts the turn, B injects "near me": A's standing consent must not fire.
+
+    `for` is what a device set to "always" matches itself against, so it goes
+    empty, and the result names whoever did press Share - even the starter.
+    """
+
+    async def scenario() -> tuple[str, Turn]:
+        turn = Turn(id="t1", user_email="a@example.com", actor_email="a@example.com")
+        turn.injected_by.add("b@example.com")
+        locating = asyncio.create_task(interact._locate(turn, {"reason": "x"}))
+        turn.resolve(
+            await _asked(turn),
+            {"latitude": 1.0, "longitude": 2.0, "actor": "a@example.com"},
+        )
+        return await locating, turn
+
+    answer, turn = asyncio.run(scenario())
+
+    assert json.loads(turn.events[0].data)["for"] == ""
+    assert "a@example.com's position" in answer
+
+
+def test_a_turn_that_is_only_ever_one_persons_names_them_for_auto_share():
+    async def scenario() -> Turn:
+        turn = Turn(id="t1", user_email="a@example.com", actor_email="a@example.com")
+        turn.injected_by.add("a@example.com")  # their own follow-up
+        locating = asyncio.create_task(interact._locate(turn, {"reason": "x"}))
+        turn.resolve(await _asked(turn), {"declined": True})
+        await locating
+        return turn
+
+    turn = asyncio.run(scenario())
+
+    assert json.loads(turn.events[0].data)["for"] == "a@example.com"
+
+
+def test_a_turn_stopped_mid_request_still_closes_the_card():
+    """An open `locate` in the durable log is re-answered on every reload."""
+
+    async def scenario() -> Turn:
+        turn = _turn()
+        locating = asyncio.create_task(interact._locate(turn, {"reason": "x"}))
+        await _asked(turn)
+        turn.finish(TurnState.ERROR, error="stopped")
+        with pytest.raises(asyncio.CancelledError):
+            await locating
+        return turn
+
+    turn = asyncio.run(scenario())
+
+    assert [e.kind for e in turn.events] == ["locate", "located"]
+    assert json.loads(turn.events[1].data)["cancelled"] is True
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        "The person's device reports latitude 47.37690, longitude 8.54170.",
+        [{"type": "text", "text": "latitude 47.37690, longitude 8.54170"}],
+    ],
+)
+def test_the_tool_result_event_never_carries_the_position(response):
+    """Whatever shape the CLI hands the result back in - it is a list today."""
+    turn = _turn()
+    interact._on_tool_result(
+        turn,
+        {
+            "tool_name": interact.LOCATE_TOOL,
+            "tool_use_id": "u1",
+            "tool_response": response,
+        },
+    )
+
+    assert "47.3" not in turn.events[0].data
+    assert json.loads(turn.events[0].data)["ok"] is True
+
+
 def test_a_coarse_fix_says_it_is_coarse():
     text = interact._format_location(
         {"latitude": 1.0, "longitude": 2.0, "accuracy": 25_000.0}
@@ -444,6 +522,7 @@ def test_an_unknown_time_zone_is_quoted_rather_than_fatal():
         {"latitude": True, "longitude": 8.5},
         {"longitude": 8.5},
         {"latitude": 1, "longitude": 2, "accuracy": -1},
+        {"latitude": 10**400, "longitude": 0},
     ],
 )
 def test_a_position_that_is_not_on_the_globe_is_refused(body):
@@ -456,6 +535,12 @@ def test_a_refusal_carries_no_coordinates_even_if_some_were_sent():
     assert interact.parse_location(
         {"declined": True, "latitude": 1, "longitude": 2}
     ) == {"declined": True}
+
+
+def test_a_time_zone_that_is_not_text_is_dropped():
+    assert "timezone" not in interact.parse_location(
+        {"latitude": 1, "longitude": 2, "timezone": {"a": 1}}
+    )
 
 
 def test_a_real_fix_survives_validation():

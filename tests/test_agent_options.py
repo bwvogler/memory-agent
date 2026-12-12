@@ -17,7 +17,7 @@ from typing import cast
 
 import pytest
 
-from app import agent
+from app import agent, interact
 from app.turns import Turn
 
 
@@ -122,6 +122,8 @@ def test_asking_a_question_never_itself_raises_a_prompt(isolated):
     assert "mcp__ask__ask_user" in opts.allowed_tools
     # Consent is the Share button plus the browser's own prompt.
     assert "mcp__ask__locate_user" in opts.allowed_tools
+    # The name the tool-result hook blanks by must be this same one.
+    assert interact.LOCATE_TOOL == "mcp__ask__locate_user"
     assert "TodoWrite" in opts.allowed_tools
     assert "Task" in opts.allowed_tools
 

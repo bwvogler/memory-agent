@@ -505,6 +505,7 @@ async def post_message(
         running.inbox.put_nowait(
             (prompt, images or None, identity.email, viewer_context)
         )
+        running.injected_by.add(identity.email)
         return JSONResponse(
             {"turn_id": running.id, "injected": True, "seq": event.seq}, status_code=202
         )
@@ -735,6 +736,8 @@ async def share_location(
     """
     turn = _pending_turn(turn_id, identity)
     body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "expected a JSON object")
     request_id = str(body.get("request_id") or "")
     if not request_id:
         raise HTTPException(400, "request_id is required")
