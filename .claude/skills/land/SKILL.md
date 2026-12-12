@@ -90,6 +90,9 @@ Merging *is* shipping, so a batch that lands is live minutes later.
 10. **Merging is deploying - treat the merge as the production decision.**
     A push to `main` that touches the image runs `fly deploy` from CI once
     every check passes, with no further question (see "Deploying" below).
+    That is when `deploy/target` says `fly`. When it says `pi`, CI deploys
+    nothing and the Raspberry Pi pulls the merge itself within a few minutes
+    of CI passing (ADR 0022) - the merge is still the production decision.
     Invoking `/land` was always authorization to merge (rule 1); it is now
     authorization to ship that merge too, so do not merge a batch you would
     not deploy. Never run `fly deploy` by hand from here as well - the
@@ -156,12 +159,15 @@ doing anything else:
 CI does this, for every push to `main` - see the `deploy` job in
 `.github/workflows/ci.yml`. This skill's part is to watch it, not to run it.
 
-1. `plan deploy` skips when nothing image-relevant changed since the last
+1. `plan deploy` skips when `deploy/target` is not `fly` (the Pi is
+   production and deploys itself - report that, and that the result is on the
+   Pi: `deploy/pi/deploy.sh status`, not in any CI job). Otherwise it skips
+   when nothing image-relevant changed since the last
    commit actually deployed (not since the previous merge): `app/`,
    `static/`, `skills/`, `bootstrap/`, `entrypoint.sh`, `scripts/`,
    `docs/shipped-beads.jsonl`, `requirements.txt`, `Dockerfile` or
    `fly.toml` - the exact set the Dockerfile `COPY`s or that `fly deploy`
-   reads. A batch confined to `.claude/`, `tests/`, `docs/decisions/` or
+   reads, kept in `scripts/image-relevant.sh`. A batch confined to `.claude/`, `tests/`, `docs/decisions/` or
    `.github/` produces a byte-identical image, so it gets no outage. It also
    skips when main has already moved past the run's commit, since the newer
    run ships it.

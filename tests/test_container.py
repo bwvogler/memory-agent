@@ -220,6 +220,27 @@ def test_bd_is_installed_and_pinned(stack):
     )
 
 
+def test_tigerfs_is_pinned(stack):
+    """Unpinned, the installer ships whatever its latest.txt says that day.
+
+    Two hosts build this image at different times (fly.toml, deploy/pi), so an
+    unpinned filesystem is also two hosts running different ones. The build
+    already greps for the version; this asserts the same of the image that is
+    actually running, read from the Dockerfile rather than restated.
+    """
+    out = app_exec("tigerfs", "version").stdout
+
+    pin = re.search(
+        r"^ENV TIGERFS_VERSION=(\S+)",
+        (REPO_ROOT / "Dockerfile").read_text(),
+        re.MULTILINE,
+    )
+    assert pin, "Dockerfile no longer declares ENV TIGERFS_VERSION"
+    assert f"TigerFS {pin.group(1)}" in out, (
+        f"TigerFS drifted from the Dockerfile pin {pin.group(1)}: {out}"
+    )
+
+
 def test_bootstrap_skills_are_seeded_into_the_kb(stack):
     """Regression: bootstrap/ was absent from the image, so this never ran."""
     listing = app_exec("ls", "/mnt/kb/memory/skills/").stdout

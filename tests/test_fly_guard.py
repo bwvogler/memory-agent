@@ -1,10 +1,11 @@
-"""The read-only guard in `scripts/fly.sh`.
+"""The read-only guard in `scripts/fly.sh` and `scripts/pi.sh`.
 
-That script reaches a bead graph on an unreplicated Fly volume with no savepoint
-covering it, so `--write` is the whole of the protection: past the flag there is
-no confirmation and no undo. The guard works by matching the bd verb against a
-list, which makes it exactly as good as that list is complete - and a verb nobody
-added is not a weaker guard, it is no guard, silently.
+Each script reaches a bead graph on one unreplicated volume with no savepoint
+covering it - Fly's, or the Raspberry Pi's - so `--write` is the whole of the
+protection: past the flag there is no confirmation and no undo. The guard works
+by matching the bd verb against a list, which makes it exactly as good as that
+list is complete - and a verb nobody added is not a weaker guard, it is no
+guard, silently.
 
 `bd sql` is the case that motivated these tests. It reads like a query and takes
 arbitrary SQL, so `fly.sh bd sql 'DELETE FROM issues'` looked read-only and went
@@ -13,6 +14,12 @@ straight through.
 Nothing here touches the network. `check_read_only` runs *before* `wake` by
 design - the script's own comment says a refusal should cost nothing - and the
 stubs below prove it rather than trust it.
+
+Every test runs once per host. The guard itself is one file both scripts source
+(`scripts/lib/ledger-guard.sh`), which is what keeps them from drifting - but
+"both source it" is a claim about today's code, and what has to stay true is
+that neither transport is reachable past a refusal. `scripts/prod.sh` picks
+between the two from `deploy/target`, and is covered at the bottom.
 """
 
 from __future__ import annotations
@@ -24,7 +31,14 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
-FLY = REPO / "scripts" / "fly.sh"
+SCRIPTS = REPO / "scripts"
+
+# script, the command it reaches the machine with, and the variable that skips
+# slug discovery.
+HOSTS = {
+    "fly": ("fly.sh", "flyctl", "FLY_USER_SLUG"),
+    "pi": ("pi.sh", "ssh", "PI_USER_SLUG"),
+}
 
 # Verbs that change the deployed graph and must be refused without --write.
 MUTATING = ["create", "close", "update", "sql", "admin", "migrate", "dolt"]
@@ -33,9 +47,14 @@ MUTATING = ["create", "close", "update", "sql", "admin", "migrate", "dolt"]
 READING = ["ready", "list", "show", "export"]
 
 
+@pytest.fixture(params=sorted(HOSTS))
+def host(request):
+    return request.param
+
+
 @pytest.fixture
-def env(tmp_path):
-    """A PATH where flyctl and curl are stubs that record being called.
+def env(tmp_path, host):
+    """A PATH where flyctl, ssh and curl are stubs that record being called.
 
     The recording is the point. "The guard refused" and "the guard refused
     before reaching the network" are different claims, and only the second one
@@ -45,24 +64,27 @@ def env(tmp_path):
     bin_dir.mkdir()
     log = tmp_path / "calls.log"
 
-    for name in ("flyctl", "curl"):
+    for name in ("flyctl", "ssh", "curl"):
         stub = bin_dir / name
         stub.write_text(f'#!/bin/sh\necho "{name} $*" >> "{log}"\nexit 0\n')
         stub.chmod(0o755)
 
+    script, transport, slug_var = HOSTS[host]
     return {
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         # Skip slug discovery, which would otherwise ask the stub where the
         # ledgers are and correctly conclude there are none.
-        "FLY_USER_SLUG": "someone_example",
+        slug_var: "someone_example",
         "_CALL_LOG": str(log),
+        "_SCRIPT": str(SCRIPTS / script),
+        "_TRANSPORT": transport,
     }
 
 
 def run(env, *args):
     return subprocess.run(
-        [str(FLY), *args],
+        [env["_SCRIPT"], *args],
         capture_output=True,
         text=True,
         env=env,
@@ -104,7 +126,7 @@ def test_write_lets_a_mutating_verb_through(env, verb):
     result = run(env, "--write", "bd", verb, "whatever")
 
     assert result.returncode == 0, result.stderr
-    assert "flyctl" in calls(env)
+    assert env["_TRANSPORT"] in calls(env)
 
 
 @pytest.mark.parametrize("verb", READING)
@@ -113,7 +135,7 @@ def test_a_reading_verb_needs_no_flag(env, verb):
     result = run(env, "bd", verb)
 
     assert result.returncode == 0, result.stderr
-    assert "flyctl" in calls(env)
+    assert env["_TRANSPORT"] in calls(env)
 
 
 def test_sql_is_guarded_even_though_it_reads_like_a_query(env):
@@ -126,3 +148,110 @@ def test_sql_is_guarded_even_though_it_reads_like_a_query(env):
 
     assert result.returncode != 0
     assert calls(env) == ""
+
+
+def test_the_refusal_names_the_script_that_was_run(env, host):
+    """The message is a command to copy, so it has to be the right command."""
+    result = run(env, "bd", "close", "kb-1")
+
+    assert f"scripts/{HOSTS[host][0]} --write bd close" in result.stderr
+
+
+def test_pi_sends_nothing_a_remote_shell_could_reinterpret(tmp_path):
+    """ssh runs a shell on the far side; fly's transport does not.
+
+    So a bead title with a quote, a `$(...)` or a semicolon in it must not
+    reach that shell as text. The program travels as a list of byte values,
+    and this asserts that is all the remote command line contains.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "calls.log"
+    stub = bin_dir / "ssh"
+    stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "{log}"\nexit 0\n')
+    stub.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "PI_USER_SLUG": "someone_example",
+        "PI_HOST": "the-pi",
+    }
+
+    hostile = "it's $(rm -rf /); `id`"
+    result = subprocess.run(
+        [str(SCRIPTS / "pi.sh"), "--write", "bd", "create", hostile],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=REPO,
+        timeout=60,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    host_arg, remote = log.read_text().splitlines()
+    assert host_arg == "the-pi"
+    prefix = "docker exec -i memory-agent python3 -c 'exec(bytes(["
+    suffix = "]).decode())'"
+    assert remote.startswith(prefix), remote
+    assert remote.endswith(suffix), remote
+    encoded = remote[len(prefix) : -len(suffix)]
+    assert set(encoded) <= set("0123456789,"), encoded
+    # And it round-trips: what arrives is the argv that was typed.
+    program = bytes(int(b) for b in encoded.split(",")).decode()
+    assert repr(hostile) in program
+
+
+# --- scripts/prod.sh ---------------------------------------------------------
+
+
+def _prod(tmp_path, target: str | None, **extra):
+    """Run a copy of prod.sh beside stub fly.sh/pi.sh and a deploy/target."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "prod.sh").write_text((SCRIPTS / "prod.sh").read_text())
+    (scripts / "prod.sh").chmod(0o755)
+    for name in ("fly.sh", "pi.sh"):
+        stub = scripts / name
+        stub.write_text(f'#!/bin/sh\necho "{name} $*"\n')
+        stub.chmod(0o755)
+    (tmp_path / "deploy").mkdir()
+    if target is not None:
+        (tmp_path / "deploy" / "target").write_text(target)
+    return subprocess.run(
+        [str(scripts / "prod.sh"), "--write", "bd", "note", "kb-1", "two words"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, **extra},
+        timeout=60,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(("target", "script"), [("fly\n", "fly.sh"), ("pi\n", "pi.sh")])
+def test_prod_hands_everything_to_the_host_the_target_names(tmp_path, target, script):
+    result = _prod(tmp_path, target)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"{script} --write bd note kb-1 two words"
+
+
+def test_prod_can_be_pointed_at_the_other_host_for_one_call(tmp_path):
+    """How you look at the host you just moved away from."""
+    result = _prod(tmp_path, "pi\n", PROD_TARGET="fly")
+
+    assert result.stdout.startswith("fly.sh ")
+
+
+@pytest.mark.parametrize("target", ["", "both\n", "Fly\n"])
+def test_prod_refuses_a_target_it_does_not_know(tmp_path, target):
+    """Guessing a host here means reading or writing the wrong ledger."""
+    result = _prod(tmp_path, target)
+
+    assert result.returncode != 0
+    assert result.stdout == ""
+    assert "expected fly or pi" in result.stderr
+
+
+def test_the_committed_target_is_one_prod_understands():
+    assert (REPO / "deploy" / "target").read_text().strip() in HOSTS

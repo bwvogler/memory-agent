@@ -84,7 +84,9 @@ goes stale silently if it isn't beside the rule.
 |---|---|---|
 | `ruff`, `ty` | `requirements-dev.txt` **and** `.github/workflows/ci.yml`'s `RUFF_VERSION`/`TY_VERSION` | nothing else — `scripts/pre-commit-checks.sh` reads these pins rather than duplicating them |
 | `playwright` | `requirements-dev.txt` | re-run `.venv/bin/python -m playwright install chromium` |
-| `BEADS_VERSION` | `Dockerfile` | `scripts/fly.sh doctor` compares this against the deployed binary — read its migration-plan warning in CLAUDE.md before bumping |
+| `BEADS_VERSION` | `Dockerfile` | `scripts/prod.sh doctor` compares this against the deployed binary — read its migration-plan warning in CLAUDE.md before bumping |
+| `TIGERFS_VERSION` | `Dockerfile` | nothing else — the build greps `tigerfs version` for it and `test_tigerfs_is_pinned` reads the pin. Check the release exists for both `x86_64` and `arm64` first |
+| `cloudflared` | `deploy/pi/compose.yml` (tag **and** digest) | nothing else; it only runs on the Pi, which applies it on its next deploy |
 | Google MCP servers | `Dockerfile`'s `GCAL_MCP_VERSION`/`GMAIL_MCP_VERSION` | `scripts/google-auth.sh`'s `CAL_VERSION`/`GM_VERSION` constants — the script's own comment says to keep them in step |
 
 There is **no** `.pre-commit-config.yaml` in this repo — an old comment in
@@ -93,8 +95,9 @@ anywhere else, it's equally stale.
 
 ## Notes
 
-- CI runs four jobs on every push: `ruff`, `ty`, fast `pytest`, and
-  `pytest --container`. The commit hook only runs the static pair (ruff+ty)
+- CI runs five jobs on every push: `ruff`, `ty`, fast `pytest`, and
+  `pytest --container` on amd64 and again on arm64 (the Raspberry Pi's
+  architecture, ADR 0022). The commit hook only runs the static pair (ruff+ty)
   deliberately — a hook slow enough to need Docker gets `--no-verify`'d until
   it may as well not be installed.
 - Full reasoning: CLAUDE.md's "Local dev", "Tests", and "Linting and types"

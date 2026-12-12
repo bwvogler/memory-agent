@@ -1,0 +1,12 @@
+# Installed by deploy/pi/install.sh, which fills in @REPO_DIR@ and @USER@.
+[Unit]
+Description=memory-agent: back up Postgres and the work volume
+After=docker.service
+
+[Service]
+Type=oneshot
+User=@USER@
+# Uncomment and point at another disk; see the warning in backup.sh.
+# Environment=BACKUP_DIR=/mnt/backup/memory-agent
+ExecStart=@REPO_DIR@/deploy/pi/backup.sh
+TimeoutStartSec=60min

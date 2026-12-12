@@ -1,7 +1,8 @@
 ---
 name: prod-ops
 description: >
-  Reach the deployed Fly machine or its volume safely: scripts/fly.sh's
+  Reach the deployed machine (Fly or the Raspberry Pi, whichever
+  deploy/target names) or its volume safely: scripts/prod.sh's
   --write guard and verb allowlist, scripts/mount-kb.sh's read-only-vs-
   writable production mount, scripts/beads-pull.sh's upsert semantics, and
   the Google OAuth 7-day re-auth clock. Use when asked to touch production,
@@ -16,9 +17,19 @@ Nothing here is undoable through a savepoint — the volume that holds the bead
 ledger, `kb.git`, and per-user scratch is unreplicated (ADR 0009). Every rule
 below exists because a version of it already went wrong once.
 
+## Which machine
+
+There are two supported hosts and one is live: `deploy/target` says `fly` or
+`pi` (ADR 0022). `scripts/prod.sh` reads it and hands every argument to
+`scripts/fly.sh` or `scripts/pi.sh`, which share subcommands and one guard
+(`scripts/lib/ledger-guard.sh`). Use `prod.sh` in every recipe below. Reach for
+a host's own script, or `PROD_TARGET=fly scripts/prod.sh ...`, only when you
+mean the host that is *not* live - and remember what that is: a copy that
+stopped changing on the day of the cutover, which still answers.
+
 ## Non-Negotiable Rules
 
-1. **`scripts/fly.sh` is read-only by default.** Mutating `bd` verbs need
+1. **`scripts/prod.sh` is read-only by default.** Mutating `bd` verbs need
    `--write`, and past the flag there is no confirmation and no undo.
 2. **The `--write` guard is a verb allowlist, not a semantic check** — `run`
    and `shell` bypass it entirely, deliberately (they're the documented
@@ -32,11 +43,15 @@ below exists because a version of it already went wrong once.
 4. **`--prod --writable` is the one combination that can destroy production
    from a laptop.** It prompts for the database host as confirmation — read
    that prompt, don't reflexively type it.
-5. **Never `fly scale count`.** The volume, bead ledger, and savepoints are
-   single-machine by design (ADR 0009) — a second machine gets its own copies
-   of all three while sharing one knowledge base with the first. `fly deploy`
-   updates in place, so every deploy is a short outage; that's expected, not
-   a bug to chase.
+5. **Never `fly scale count` above one.** The volume, bead ledger, and
+   savepoints are single-machine by design (ADR 0009) — a second machine gets
+   its own copies of all three while sharing one knowledge base with the
+   first. A deploy on either host updates in place, so every deploy is a short
+   outage; that's expected, not a bug to chase.
+6. **Never run both hosts as production.** Moving between Fly and the Pi is
+   `docs/pi-cutover.md`, which moves the database and the volume together;
+   flipping `deploy/target` without it points the scripts at a host with
+   stale data.
 
 ## Task Recipes
 
@@ -57,7 +72,7 @@ revert deliberate local work; that's measured, not assumed.
 ### Look at prod without pulling
 
 ```sh
-scripts/fly.sh bd list --all      # any read verb — no --write needed
+scripts/prod.sh bd list --all     # any read verb — no --write needed
 ```
 
 Touches no local state. Use this to spot a bead that *should* carry the
@@ -67,7 +82,7 @@ so an idea filed without it stays stranded on the volume forever.
 ### Rescue a stranded bead
 
 ```sh
-scripts/fly.sh --write bd label <id> image
+scripts/prod.sh --write bd label <id> image
 ```
 then pull.
 
@@ -78,8 +93,8 @@ if it needs to go back to `deferred` (image beads only), say so explicitly in
 a second command:
 
 ```sh
-scripts/fly.sh --write bd reopen <id>
-scripts/fly.sh --write bd update <id> --status deferred   # image beads only
+scripts/prod.sh --write bd reopen <id>
+scripts/prod.sh --write bd update <id> --status deferred   # image beads only
 ```
 
 Miss the second command and the bead starts showing up in the prod agent's
@@ -110,7 +125,9 @@ nothing on its own.
 The clock: a consent screen left in "Testing" mode expires refresh tokens
 every 7 days, and nothing schedules the renewal. Run
 `scripts/google-auth.sh <path-to-client.json>` on a laptop (needs a browser),
-apply the printed `fly secrets set` line, then check `/healthz`'s
+apply the printed `fly secrets set` line (on the Pi: put the same three values
+in `deploy/pi/app.env` and `docker compose -f deploy/pi/compose.yml up -d`),
+then check `/healthz`'s
 `mcp_catalog` block for `"state": "ready"` and a valid `refresh` — `missing`
 means the config isn't there at all, which is a different problem from an
 expired token.
@@ -124,10 +141,19 @@ expired token.
   whether `--writable` was actually passed (Rule 3).
 - `fly.sh` seems to hang: it wakes a suspended machine itself before running
   anything — give the wake a few seconds before assuming it's stuck.
+- `pi.sh` fails with an ssh error: it reaches the Pi as `ssh memory-agent-pi`
+  unless `PI_HOST` says otherwise; that name is a `Host` alias each laptop
+  defines in `~/.ssh/config`, not something in this repo.
+- The Pi did not deploy a merge: `ssh memory-agent-pi
+  <checkout>/deploy/pi/deploy.sh status`, then `journalctl -u
+  memory-agent-deploy`. It deploys only when `deploy/target` is `pi`, CI is
+  green for that exact commit, and something image-relevant changed; a commit
+  that failed there once is not retried without `--force`.
 
 ## Notes
 
-- Full reasoning: CLAUDE.md's "The work ledger" section, and
-  `docs/decisions/0009` for why exactly one machine.
+- Full reasoning: CLAUDE.md's "The work ledger" section,
+  `docs/decisions/0009` for why exactly one machine, and `docs/decisions/0022`
+  for the two hosts.
 - The companion skill for the other half of this ritual — closing a bead
   *after* code has shipped — is `/ship`.

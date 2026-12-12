@@ -62,8 +62,27 @@ jobs:
       - run: .venv/bin/python -m pytest
 
   container:
-    name: pytest --container
-    runs-on: ubuntu-latest
+    # Twice: once per architecture a supported host runs. Fly is amd64 and the
+    # Raspberry Pi is arm64 (docs/decisions/0022), and the image differs between
+    # them in exactly the places a unit test cannot see - a different Node
+    # tarball, a different bd and TigerFS binary, and a FUSE mount on a
+    # different kernel.
+    #
+    # The amd64 job keeps the bare name `pytest --container`, with no suffix,
+    # because main's branch protection requires a check by that exact name and a
+    # renamed job would leave every pull request waiting on one that never
+    # reports. deploy/pi/deploy.sh requires both names before the Pi deploys;
+    # tests/test_pi_deploy.py holds the two lists together.
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: pytest --container
+            runner: ubuntu-latest
+          - name: pytest --container (arm64)
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     # Builds the real image and stands up Postgres + FUSE. Slower than the rest
     # of this file put together, and the only tier that can tell a completely
     # broken `bd` from a working one - kb.py logs-and-continues when the ledger
@@ -106,7 +125,15 @@ jobs:
 
       # A deploy is a real outage for the household, so a merge that cannot
       # change the image does not get one. The list is the set the Dockerfile
-      # COPYs or `fly deploy` reads - the same list the `land` skill uses.
+      # COPYs or `fly deploy` reads, and lives in scripts/image-relevant.sh so
+      # the Raspberry Pi's own deploy script reads the same one.
+      #
+      # This job only ever plans a FLY deploy. When deploy/target says `pi`,
+      # the Pi is production and pulls main itself (deploy/pi/deploy.sh): the
+      # repo is public, so no job here is given a way into that machine. The
+      # skip is also what keeps the deployment history honest - nothing is
+      # recorded against `production` for a commit Fly never received, so
+      # flipping the target back diffs from the last commit Fly really ran.
       #
       # The base of the diff is the last commit that was actually deployed:
       # the newest successful deployment to the `production` environment,
@@ -132,6 +159,9 @@ jobs:
           head=$(git rev-parse origin/main)
           [ "$head" = "$GITHUB_SHA" ] || skip "main has moved on to $head; that run deploys this commit too."
 
+          target=$(tr -d '[:space:]' < deploy/target)
+          [ "$target" = "fly" ] || skip "deploy/target is '$target', not fly; that host deploys itself. Nothing to do here."
+
           base=""
           for id in $(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=production&per_page=30" --jq '.[].id'); do
             state=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""')
@@ -147,7 +177,7 @@ jobs:
           changed=$(git diff --name-only "$base" "$GITHUB_SHA")
           echo "Changed since last deploy ($base):"
           echo "$changed"
-          if grep -qE '^(app/|static/|skills/|bootstrap/|scripts/|entrypoint\.sh$|Dockerfile$|fly\.toml$|requirements\.txt$|docs/shipped-beads\.jsonl$)' <<<"$changed"; then
+          if scripts/image-relevant.sh fly <<<"$changed"; then
             ship "Image-relevant changes since the last deploy; deploying."
           fi
           skip "Nothing image-relevant changed since the last deploy; skipping."

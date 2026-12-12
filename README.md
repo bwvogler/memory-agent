@@ -106,6 +106,12 @@ authentication completely and the app logs an error at startup saying so.
 
 ## Deploy
 
+There are two supported hosts and exactly one is live at a time:
+`deploy/target` holds the word `fly` or `pi`, and CI, the Pi and the laptop
+scripts all read it (`docs/decisions/0022`). The steps below are Fly, the
+original and still the default. [Deploy to a Raspberry Pi](#deploy-to-a-raspberry-pi)
+is the other; the Cloudflare Access setup in step 4 is the same for both.
+
 **1. Postgres.** Any provider, free tier is fine. Note its region.
 
 **2. Fly.** Same region as the database.
@@ -231,6 +237,53 @@ reading after every deploy for exactly that reason.
 **5. Seed the knowledge base.** Create `memory/CLAUDE.md` in the mount. The
 agent reads it at the start of every session.
 
+## Deploy to a Raspberry Pi
+
+The same image, on a machine at home: a Pi 5 with its storage on an SSD.
+`deploy/pi/` is the whole of it, and `docs/pi-cutover.md` is the step-by-step
+runbook, including how to move an existing Fly deployment's data across and
+how to go back. What differs from Fly, and why:
+
+| | Fly | Raspberry Pi |
+|---|---|---|
+| Postgres | hosted, same region | on the Pi (`localdb` profile); hosted still works, slowly |
+| Requests arrive via | Fly's proxy, public `.fly.dev` origin | a Cloudflare Tunnel; the origin listens on loopback only |
+| A merge deploys by | CI running `fly deploy` | the Pi pulling main on a timer, once CI is green |
+| Idle cost | suspends, bills storage | always on |
+| Backups | the database provider's, plus an unreplicated volume | yours: `deploy/pi/backup.sh`, nightly |
+| Reach the ledger with | `scripts/fly.sh` | `scripts/pi.sh` |
+
+```bash
+# on the Pi, from a clone of this repo
+cp deploy/pi/env.example deploy/pi/.env          # compose: profiles, db password, tunnel token
+cp deploy/pi/app.env.example deploy/pi/app.env   # the app: what `fly secrets` holds
+sudo deploy/pi/install.sh                        # the deploy and backup timers
+deploy/pi/deploy.sh --sha HEAD                   # first start
+```
+
+**The Pi deploys itself, and nothing reaches into it.** This repository is
+public, and a self-hosted Actions runner on a public repository lets a fork's
+pull request run code on it - here, inside a home network. So
+`deploy/pi/deploy.sh` runs from a systemd timer and asks instead: every five
+minutes it deploys main's head if `deploy/target` says `pi`, CI passed for that
+exact commit (including the arm64 container tier), and something
+image-relevant changed. It waits for a running turn first, exactly as the CI
+job does. `deploy/pi/deploy.sh status` says what is running; a failed deploy is
+a failed `memory-agent-deploy` unit in `journalctl`, not a red check anywhere.
+
+**Why there is a tunnel here** when the section below explains why there is
+none on Fly: a Pi does not suspend, so a tunnel started beside the app stays
+up. It runs as its own pinned container and is given the token there; the app
+container still never sees a `TUNNEL_TOKEN`. The app's port is published on
+`127.0.0.1` only, so unlike `<app>.fly.dev` there is no public origin for
+Access to fail to cover.
+
+**The backup is not optional and is not finished by default.** The wiki, the
+ledger and the savepoints are all on one SSD. `backup.sh` writes a dated
+directory of two database dumps and the volume every night - onto that same
+SSD until you point `BACKUP_DIR` at another disk or copy the directories
+elsewhere.
+
 ## What to check after deploying
 
 **Streaming actually streams.** Cloudflare and `cloudflared` will happily buffer
@@ -306,28 +359,35 @@ so, everything under the mountpoint is production: an editor save lands there
 with no review and no deploy in between. That is why `--prod` has to be said out
 loud, and why the script prints which host it mounted every time.
 
-**Everything else is on the Fly volume** — the bead ledger, `kb.git`, per-user
-scratch, the SDK transcripts — attached to exactly one machine
+**Everything else is on the machine's volume** — the bead ledger, `kb.git`,
+per-user scratch, the SDK transcripts — attached to exactly one machine
 (`docs/decisions/0009`). Reach it with:
 
 ```bash
-scripts/fly.sh doctor            # slug, volume usage, bd versions
-scripts/fly.sh bd ready --json   # the deployed ledger
-scripts/fly.sh run ls -la /work
-scripts/fly.sh shell
+scripts/prod.sh doctor            # slug, volume usage, bd versions
+scripts/prod.sh bd ready --json   # the deployed ledger
+scripts/prod.sh run ls -la /work
+scripts/prod.sh shell
 ```
 
-It is read-only by default: `bd close` and friends need `--write`, because that
-graph sits on an unreplicated volume and no savepoint covers it. Two things it
-handles that a hand-written `fly ssh` does not — the machine is suspended
-(`min_machines_running = 0`, and SSH is not proxy traffic, so it must be woken
+`prod.sh` reads `deploy/target` and hands everything to `scripts/fly.sh` or
+`scripts/pi.sh`, which take the same subcommands; call one of those directly
+only when you mean that host whichever is live (`PROD_TARGET=fly scripts/prod.sh
+...` does the same for one call). `pi.sh` reaches the Pi as `ssh
+memory-agent-pi` unless `PI_HOST` says otherwise - a `Host` alias in
+`~/.ssh/config`, so the machine's address stays out of the repository.
+
+All of them are read-only by default: `bd close` and friends need `--write`,
+because that graph sits on an unreplicated volume and no savepoint covers it.
+Two things `fly.sh` handles that a hand-written `fly ssh` does not — the
+machine is suspended (`min_machines_running = 0`, and SSH is not proxy traffic, so it must be woken
 over HTTP first), and `flyctl ssh console -C` runs no shell, strips quote
 characters and splits on whitespace, so any argument containing a space arrives
 mangled unless it is encoded.
 
 Keep local `bd` on the version the `Dockerfile` pins. bd refuses to open a
 database written by a newer schema, and this repo now has a `.beads` of its own
-— a newer local bd would upgrade it in place. `scripts/fly.sh doctor` prints
+— a newer local bd would upgrade it in place. `scripts/prod.sh doctor` prints
 both versions side by side.
 
 ## Curating the wiki with Claude Code
@@ -400,9 +460,13 @@ app/
   main.py            HTTP surface
 static/index.html    Minimal chat UI, SSE, per-turn revert button
 skills/kb-curator/   Teaches the agent how to tend the knowledge base
-scripts/             Operational tooling: mount-kb.sh, fly.sh, beads-pull.sh,
+scripts/             Operational tooling: mount-kb.sh, prod.sh (and the
+                     fly.sh / pi.sh it picks between), beads-pull.sh,
                      kb_guard_hook.py (the laptop-side guards), plus the
                      original Phase 0 de-risking spikes
+deploy/              target: which host is production, `fly` or `pi`.
+                     pi/: the Raspberry Pi's compose stack, its self-deploy
+                     and backup scripts and their systemd timers
 .claude/             Claude Code's own config for this repo — skills, and the
                      settings.json wiring the guard hook. Dead in production:
                      the app sets setting_sources=[]
