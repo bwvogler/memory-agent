@@ -199,6 +199,64 @@ def test_the_outbound_mcp_servers_are_installed_and_pinned(stack):
     """
     assert "2.6.2" in app_exec("google-calendar-mcp", "version").stdout
     assert app_exec("gmail-mcp", "--help").returncode == 0
+    assert "v2.15.0" in app_exec("google-drive-mcp", "version").stdout
+
+
+# Boots the pinned Drive server exactly as `mcp_catalog.resolved()` would - same
+# env, fake credentials - and asks it for tools/list over raw JSON-RPC. Raw
+# rather than through an MCP client library because the image has none on the
+# Python side, and the three messages involved are the whole protocol needed.
+# tools/list does not touch Google, so the fake token is never exercised.
+DRIVE_TOOLS_SCRIPT = """
+import json, os, subprocess, tempfile
+d = tempfile.mkdtemp()
+open(os.path.join(d, 'keys.json'), 'w').write(json.dumps(
+    {'installed': {'client_id': 'cid', 'client_secret': 'x'}}))
+open(os.path.join(d, 'tokens.json'), 'w').write(json.dumps(
+    {'access_token': 'at', 'refresh_token': 'rt', 'expiry_date': 1,
+     'scope': 'https://www.googleapis.com/auth/drive.readonly'}))
+env = dict(os.environ,
+    GOOGLE_DRIVE_OAUTH_CREDENTIALS=os.path.join(d, 'keys.json'),
+    GOOGLE_DRIVE_MCP_TOKEN_PATH=os.path.join(d, 'tokens.json'),
+    GOOGLE_DRIVE_MCP_SCOPES='drive.readonly',
+    GOOGLE_DRIVE_MCP_DISABLE_HOST_FILES='1')
+msgs = [
+    {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
+        'protocolVersion': '2025-06-18', 'capabilities': {},
+        'clientInfo': {'name': 'probe', 'version': '0'}}},
+    {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+    {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},
+]
+p = subprocess.Popen(['google-drive-mcp', 'start'], env=env, text=True,
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+for m in msgs:
+    p.stdin.write(json.dumps(m) + '\\n')
+p.stdin.flush()
+for line in p.stdout:
+    reply = json.loads(line)
+    if reply.get('id') == 2:
+        print(json.dumps(sorted(t['name'] for t in reply['result']['tools'])))
+        break
+p.kill()
+"""
+
+
+def test_the_drive_inventory_is_what_the_pinned_server_registers(stack):
+    """INVENTORY["drive"] in test_mcp_catalog.py was read off the package's
+    TOOL_META table, and img-df9 records that reading the source missed two
+    calendar tools once. This is the measurement that makes it a claim about
+    the binary rather than about the source - and it covers the env that hides
+    the host-path tools, since a server that ignored it would list four more.
+    """
+    from .test_mcp_catalog import INVENTORY  # noqa: PLC0415 - fast-tier data
+
+    out = app_exec("python", "-c", DRIVE_TOOLS_SCRIPT).stdout
+    registered = set(json.loads(out.strip().splitlines()[-1]))
+
+    assert registered == INVENTORY["drive"], (
+        f"unlisted {sorted(registered - INVENTORY['drive'])}, "
+        f"stale {sorted(INVENTORY['drive'] - registered)}"
+    )
 
 
 def test_bd_is_installed_and_pinned(stack):

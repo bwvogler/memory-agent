@@ -114,9 +114,10 @@ through a new door. And `/healthz` never awaits Google - it reads a cache and
 schedules a refresh, because it is unauthenticated, it drives the host's suspend
 decision, and its latency is not Google's to set.
 
-CATALOG's two entries are Google Calendar and Gmail, both pointing at one
-household account. See docs/decisions/0015 for why the credential is shared, and
-`Server` below for what each field controls.
+CATALOG holds Google Calendar and Gmail, both pointing at one household account,
+and Google Drive, read-only, pointing at one person's own account - shared with
+the household all the same. See docs/decisions/0015 for why the credential is
+shared, and `Server` below for what each field controls.
 """
 
 from __future__ import annotations
@@ -273,14 +274,121 @@ class Server:
         return Path(config.mcp_state_dir) / self.name
 
 
+# Every tool @piotr-agier/google-drive-mcp registers that changes something,
+# read off the package's own TOOL_META table (`opKind: "write"`) for the pinned
+# version, less the four that `GOOGLE_DRIVE_MCP_DISABLE_HOST_FILES` removes
+# from tools/list outright. All of them are DENIED rather than left to ask: the
+# token is `drive.readonly`, so each one would fail at Google after a person
+# clicked Allow, and a prompt that can only ever end in an error teaches people
+# to click without reading. Denying them here also means widening the scope at
+# the next consent is not, by itself, enough to make Drive writable - that takes
+# a reviewed change to this tuple.
+_DRIVE_WRITES: tuple[str, ...] = (
+    "addComment",
+    "addDataValidation",
+    "addDimensionGroup",
+    "addDocumentTab",
+    "addGoogleSheetConditionalFormat",
+    "addNamedRange",
+    "addPermission",
+    "addSheet",
+    "addSpreadsheetSheet",
+    "appendSpreadsheetRows",
+    "applyParagraphStyle",
+    "applyTextStyle",
+    "autoResizeColumns",
+    "autoResizeRows",
+    "batchUpdateGoogleSheetValues",
+    "bulkConvertFolderPdfs",
+    "convertPdfToGoogleDoc",
+    "copyFile",
+    "createCalendarEvent",
+    "createDocFromHTML",
+    "createFolder",
+    "createFootnote",
+    "createGoogleDoc",
+    "createGoogleSheet",
+    "createGoogleSlides",
+    "createGoogleSlidesShape",
+    "createGoogleSlidesTextBox",
+    "createParagraphBullets",
+    "createShortcut",
+    "createTextFile",
+    "deleteCalendarEvent",
+    "deleteComment",
+    "deleteDimensionGroup",
+    "deleteGoogleSlide",
+    "deleteItem",
+    "deleteRange",
+    "deleteSheet",
+    "deleteSlideElement",
+    "duplicateSlide",
+    "editTableCell",
+    "findAndReplaceInDoc",
+    "formatGoogleDocParagraph",
+    "formatGoogleDocText",
+    "formatGoogleSheetCells",
+    "formatGoogleSheetNumbers",
+    "formatGoogleSheetText",
+    "formatGoogleSlidesParagraph",
+    "formatGoogleSlidesText",
+    "hideSheetDimension",
+    "insertImageFromUrl",
+    "insertSheetDimension",
+    "insertSlidesImageFromUrl",
+    "insertSmartChip",
+    "insertTable",
+    "insertText",
+    "lockFile",
+    "mergeGoogleSheetCells",
+    "moveItem",
+    "moveSlideElement",
+    "protectRange",
+    "removePermission",
+    "renameDocumentTab",
+    "renameItem",
+    "renameSheet",
+    "reorderSlides",
+    "replaceAllTextInSlides",
+    "replaceSlideImage",
+    "replyToComment",
+    "restoreRevision",
+    "setColumnWidth",
+    "setElementText",
+    "setElementZOrder",
+    "setGoogleSheetBorders",
+    "setGoogleSlidesBackground",
+    "setRowHeight",
+    "setSlideVisibility",
+    "shareFile",
+    "showSheetDimension",
+    "styleDocTable",
+    "styleGoogleSlidesShape",
+    "unlockFile",
+    "updateCalendarEvent",
+    "updateDimensionGroup",
+    "updateGoogleDoc",
+    "updateGoogleSheet",
+    "updateGoogleSheetIfUnchanged",
+    "updateGoogleSlides",
+    "updateGoogleSlidesSpeakerNotes",
+    "updatePermission",
+    "updateTextFile",
+    "uploadFile",
+)
+
 # Both servers are baked into the image at pinned versions (see the Dockerfile)
 # rather than npx-ed at runtime, for the reason bd is pinned: an unpinned tool
 # can ship different behaviour on a rebuild nobody reviewed. Here that would
 # mean new TOOLS, which neither `auto_approve` nor `deny` would name - so a
 # version bump is a security review, not a chore. See kb-b82.
 #
-# One OAuth client serves both, so MCP_GOOGLE_OAUTH_KEYS is shared and the two
-# token files differ. Both point at the same household Google account.
+# One OAuth client serves calendar and gmail, so MCP_GOOGLE_OAUTH_KEYS is shared
+# and the two token files differ; both point at the same household account.
+# Drive names its OWN keys variable, though google-auth.sh fills it with the
+# same client by default: its token belongs to a different Google account, and
+# a household consent screen set to "Internal" on a Workspace domain refuses a
+# personal @gmail.com outright - so Drive may need a client of its own.
 CATALOG: tuple[Server, ...] = (
     Server(
         name="calendar",
@@ -385,6 +493,96 @@ CATALOG: tuple[Server, ...] = (
             keys_var="MCP_GOOGLE_OAUTH_KEYS",
             token_var="MCP_GMAIL_TOKEN",  # noqa: S106 - a variable name; see calendar
             token_path=("tokens",),
+        ),
+    ),
+    Server(
+        name="drive",
+        summary=(
+            "Google Drive, READ-ONLY, for one household member's PERSONAL "
+            "account - their own files, plus whatever is shared with them. "
+            "Everyone in the household can read it through you."
+        ),
+        command="google-drive-mcp",
+        args=("start",),
+        files={
+            "gcp-oauth.keys.json": "MCP_GDRIVE_OAUTH_KEYS",
+            "tokens.json": "MCP_GDRIVE_TOKEN",
+        },
+        env={
+            "GOOGLE_DRIVE_OAUTH_CREDENTIALS": "{dir}/gcp-oauth.keys.json",
+            "GOOGLE_DRIVE_MCP_TOKEN_PATH": "{dir}/tokens.json",
+            "GOOGLE_DRIVE_MCP_SCOPES": "drive.readonly",
+            # The package's own switch for exactly this deployment: callers who
+            # are not the machine's owner. Without it `downloadFile` writes to a
+            # path the MODEL chooses and `uploadFile` reads one - on a disk that
+            # holds every other server's credential files in MCP_STATE_DIR. It
+            # also removes four tools from tools/list entirely, which is why they
+            # appear in neither tuple below.
+            "GOOGLE_DRIVE_MCP_DISABLE_HOST_FILES": "1",
+        },
+        # Every tool the package itself marks `opKind: "read"` across Drive, Docs,
+        # Sheets and Slides, plus the two status tools - each satisfied by
+        # drive.readonly, which the Docs, Sheets and Slides APIs all accept for a
+        # read. Nothing here can change a file even if it tried: the token
+        # cannot.
+        auto_approve=(
+            "search",
+            "listFolder",
+            "listSharedDrives",
+            "readTextFile",
+            "listPermissions",
+            "getRevisions",
+            "listComments",
+            "getComment",
+            "listGoogleDocs",
+            "readGoogleDoc",
+            "readGoogleDocPaginated",
+            "getGoogleDocContent",
+            "getGoogleDocContentPaginated",
+            "getGoogleDocImage",
+            "getDocumentInfo",
+            "getGoogleDocStyleSummary",
+            "describeGoogleDocRange",
+            "listDocumentTabs",
+            "readSmartChips",
+            "listGoogleSheets",
+            "listSheets",
+            "getSpreadsheetInfo",
+            "getGoogleSheetContent",
+            "getGoogleSheetCells",
+            "listDimensionGroups",
+            "getGoogleSlidesContent",
+            "getGoogleSlidesSpeakerNotes",
+            "getSlideElementInfo",
+            "exportSlideThumbnail",
+            "authGetStatus",
+            "authListScopes",
+            "authTestFileAccess",
+        ),
+        deny=(
+            *_DRIVE_WRITES,
+            # Same argument as calendar's `manage-accounts`: it would add a
+            # second Google account by consent URL pasted into chat.
+            "manage_accounts",
+            # This package also carries a Calendar client. The token holds no
+            # calendar scope so these would fail anyway, but they are denied so
+            # that "calendar" means the household's `calendar` server and only
+            # that - a person's private calendar must not become reachable by a
+            # re-consent that happened to tick one more box.
+            "listCalendars",
+            "getCalendarEvents",
+            "getCalendarEvent",
+        ),
+        # The token is stored FLAT - the standard Google credential, the shape
+        # this package calls v1 - rather than the multi-account v2 file its own
+        # `auth` writes, because v2 keys the token by an alias chosen at consent
+        # time and so has no fixed path to read it at. google-auth.sh does the
+        # conversion; the server migrates the flat file to v2 on first start,
+        # inside its own state directory. An empty path reads the root.
+        oauth=OAuthCheck(
+            keys_var="MCP_GDRIVE_OAUTH_KEYS",
+            token_var="MCP_GDRIVE_TOKEN",  # noqa: S106 - a variable name; see calendar
+            token_path=(),
         ),
     ),
 )
@@ -672,8 +870,9 @@ async def _probe(check: OAuthCheck) -> str:
 async def refresh_health() -> None:
     """Re-probe every catalog entry that has a credential to check.
 
-    Sequential rather than gathered: there are two entries sharing one OAuth
-    client, and nothing here is worth hitting Google in parallel for.
+    Sequential rather than gathered: there are a handful of entries, mostly
+    sharing one OAuth client, and nothing here is worth hitting Google in
+    parallel for.
     """
     global _refresh_checked_at  # noqa: PLW0603 - process-wide probe cache
     # Stamped before the work, not after, so a slow round of probes cannot let
@@ -777,8 +976,10 @@ def summaries() -> str:
         "for a service listed above, that is a real defect: say so plainly "
         "rather than concluding the service is unreachable.\n\n"
         "They belong to the household, not to the person you are talking to: "
-        "one shared account per service, so treat what you read through them as "
-        "shared and say whose data you are looking at when it matters. Some of "
+        "one shared account per service, usually the household's own and in "
+        "one case a single person's, as its line above says. Treat what you "
+        "read through them as shared and say whose data you are looking at "
+        "when it matters. Some of "
         "their tools will ask the human for permission before running, which is "
         "deliberate - call the tool and let them decide. A few are refused "
         "outright; do not look for another route to the same effect.\n\n"
