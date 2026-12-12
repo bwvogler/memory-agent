@@ -150,6 +150,81 @@ def test_sql_is_guarded_even_though_it_reads_like_a_query(env):
     assert calls(env) == ""
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--json", "close", "kb-1"),
+        ("-q", "update", "kb-1", "--status", "closed"),
+        ("--db", "/work/x/.beads", "sql", "DELETE FROM issues"),
+    ],
+    ids=["long-flag", "short-flag", "flag-with-a-value"],
+)
+def test_a_flag_ahead_of_the_verb_does_not_hide_it(env, args):
+    """bd takes global flags before its verb, and the guard read only word one.
+
+    `bd --json close kb-1` was therefore checked as the verb `--json`, matched
+    nothing in the list, and closed a bead on the deployed ledger with no
+    --write. Found by review, on both hosts, and older than the second host.
+    """
+    result = run(env, "bd", *args)
+
+    assert result.returncode != 0, f"`bd {' '.join(args)}` was allowed through"
+    assert "--write" in result.stderr, result.stderr
+    assert calls(env) == ""
+
+
+def test_a_flag_ahead_of_a_reading_verb_still_needs_no_write(env):
+    result = run(env, "bd", "--json", "ready")
+
+    assert result.returncode == 0, result.stderr
+    assert env["_TRANSPORT"] in calls(env)
+
+
+def test_a_mutating_word_after_a_plain_verb_is_only_an_argument(env):
+    """`bd show close` reads; only a leading flag makes every word suspect."""
+    result = run(env, "bd", "show", "close")
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_pi_slug_lookup_leaves_stdin_for_the_command(tmp_path):
+    """`pi.sh --write bd import - < file` must deliver the file to bd.
+
+    Slug discovery is a first ssh call, and ssh drains stdin unless told not
+    to, so the lookup ate the input and the import ran on nothing.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    seen = tmp_path / "stdin"
+    count = tmp_path / "count"
+    stub = bin_dir / "ssh"
+    stub.write_text(
+        "#!/bin/sh\n"
+        f'n=$(cat "{count}" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "{count}"\n'
+        f'cat > "{seen}.$n"\n'
+        '[ "$n" = 1 ] && echo someone_example\n'
+        "exit 0\n"
+    )
+    stub.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "PI_USER_SLUG"}
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+
+    result = subprocess.run(
+        [str(SCRIPTS / "pi.sh"), "--write", "bd", "import", "-"],
+        input="the ledger\n",
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=REPO,
+        timeout=60,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert Path(f"{seen}.1").read_text() == ""
+    assert Path(f"{seen}.2").read_text() == "the ledger\n"
+
+
 def test_the_refusal_names_the_script_that_was_run(env, host):
     """The message is a command to copy, so it has to be the right command."""
     result = run(env, "bd", "close", "kb-1")

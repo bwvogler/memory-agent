@@ -206,10 +206,21 @@ sudo chown "$USER" /mnt/backup/memory-agent
 ```
 
 `nofail` matters: without it a dead SD card stops the Pi booting. Later, when
-`docs/pi-cutover.md` has you install the timers, uncomment the
-`Environment=BACKUP_DIR=/mnt/backup/memory-agent` line in
-`/etc/systemd/system/memory-agent-backup.service` and run
-`sudo systemctl daemon-reload`.
+`docs/pi-cutover.md` has you install the timers, `install.sh` creates
+`/etc/default/memory-agent`. Uncomment its `BACKUP_DIR` line there:
+
+```bash
+sudoedit /etc/default/memory-agent     # BACKUP_DIR=/mnt/backup/memory-agent
+```
+
+That file is the right place because `install.sh` never overwrites it. The
+installed unit files look like the obvious place and are not: they are
+rewritten every time `install.sh` runs.
+
+`nofail` has a cost to know about. If the card dies or is pulled out,
+`/mnt/backup` is then just an empty folder on the SSD, and the backups quietly
+land there. `findmnt /mnt/backup` printing a line means the card is really
+mounted; check it whenever you look at the backups.
 
 This protects against the SSD failing. It does not protect against the Pi
 being stolen or the house flooding; copy `/mnt/backup/memory-agent` off the

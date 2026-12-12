@@ -146,9 +146,11 @@ expired token.
   defines in `~/.ssh/config`, not something in this repo.
 - The Pi did not deploy a merge: `ssh memory-agent-pi
   <checkout>/deploy/pi/deploy.sh status`, then `journalctl -u
-  memory-agent-deploy`. It deploys only when `deploy/target` is `pi`, CI is
-  green for that exact commit, and something image-relevant changed; a commit
-  that failed there once is not retried without `--force`.
+  memory-agent-deploy`. It deploys only when `deploy/target` is `pi`, main's
+  own CI run is green for that exact commit, and something image-relevant
+  changed. A commit that failed there once is not retried without `--force`
+  (which still requires CI), and after a `--sha` rollback main's head is held
+  off until something newer is merged - `status` prints `held by --sha`.
 
 ## Notes
 

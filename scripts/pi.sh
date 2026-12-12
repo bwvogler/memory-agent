@@ -68,6 +68,9 @@ print(repr(sys.argv[1:]))
 slug() {
     [[ -n "$SLUG_OVERRIDE" ]] && { printf '%s\n' "$SLUG_OVERRIDE"; return 0; }
 
+    # </dev/null because ssh reads stdin unless told not to, and this lookup
+    # runs first: without it `pi.sh bd import - < file` fed the file to the
+    # lookup and left the import an empty stdin.
     local found
     found="$(remote_py '
 import os
@@ -76,7 +79,7 @@ print("\n".join(sorted(
     d for d in os.listdir(base)
     if os.path.isdir(os.path.join(base, d, ".beads"))
 )))
-')"
+' </dev/null)"
     found="$(printf '%s' "$found" | tr -d '\r' | sed '/^$/d')"
 
     [[ -z "$found" ]] && die "no ledger found under /work on $HOST. \
@@ -99,7 +102,7 @@ source "$(dirname "$0")/lib/ledger-guard.sh"
 
 cmd_bd() {
     [[ $# -gt 0 ]] || die "usage: scripts/pi.sh bd <args...>"
-    check_read_only "$1"   # before any ssh: a refusal should cost nothing
+    check_read_only "$@"   # before any ssh: a refusal should cost nothing
     local dir argv
     dir="/work/$(slug)"
     argv="$(python3 -c 'import sys;print(repr(["bd","-C",sys.argv[1]]+sys.argv[2:]))' "$dir" "$@")"

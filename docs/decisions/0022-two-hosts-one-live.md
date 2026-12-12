@@ -133,3 +133,60 @@ Not measured by anyone yet: a FUSE mount on arm64 (the new CI job is the first
 attempt), this stack on a real Pi, the tunnel, a timer-driven deploy end to
 end, and the data cutover. `docs/pi-cutover.md` is written from the
 documentation of the tools it uses, not from having run it.
+
+## Amendment: what an independent review found before any of it ran
+
+The first version was reviewed by a second agent reading the diff cold, before
+merge. It found ten defects on the Pi side, four reproduced, none touching
+Fly. They are recorded because each is a way this design fails *quietly*, and
+quiet failure is the property the context section says to design against.
+
+**A rollback was undone five minutes later.** `--sha <older>` succeeded, and
+the next timer run saw main's head not deployed and deployed it - the commit
+just rolled away from. `--sha` now writes a `hold` naming main's head; the
+timer leaves exactly that commit alone, and a newer merge or `--force`
+releases it.
+
+**"CI green" was read from the wrong thing.** Check runs were matched by name,
+and one commit can carry two runs of every check - this branch's head had a
+push's and a pull request's. The script took whichever the API listed first.
+It now reads main's own push run of `ci.yml` for that commit, newest wins, so
+the list of names (and the test tying it to `ci.yml`) is gone; what is pinned
+instead is that the arm64 tier is a job inside that workflow. `--force`
+skipped the CI check too, which was more than "retry a commit that failed
+here" needed, and no longer does.
+
+**A broken path filter read as "nothing to deploy"**, on both hosts: any
+non-zero exit was treated as exit 1. Only 1 means no now. The Pi also runs the
+filter from the commit being deployed rather than the one checked out, or a
+change to the filter could not ship itself.
+
+**A backup without its databases was published as complete.** Whether a local
+database existed was inferred from what was running, so a database that was
+down looked like "Postgres is hosted". It is read from the compose
+configuration now, and a configured database that cannot be dumped fails the
+run. tar's exit 1 ("a file changed as we read it") is kept with a warning
+instead of discarding two good dumps. `tests/test_pi_backup.py` covers both.
+
+**`BACKUP_DIR` had nowhere durable to live.** The runbook said to edit the
+installed unit, which `install.sh` rewrites. Both units now read
+`/etc/default/memory-agent`, which `install.sh` creates once.
+
+**The cutover lost writes.** It copied the data and then left Fly answering
+through the tunnel setup. The runbook now proves the Pi on scratch data first
+and copies only after Fly is off its hostname; going back replaces `/work`
+rather than unpacking over it.
+
+**A `$` in an env file was silently cut**, because Compose interpolates both
+files. Measured: `abc$def` arrives as `abc`, double quotes do not help, single
+quotes do. The templates and runbook say so.
+
+**The read-only ledger guard read only the first word after `bd`**, so
+`bd --json close` needed no `--write`. That one predates the Pi and applied to
+Fly as well. When the first word is a flag every word is now checked.
+
+Smaller: `pi.sh`'s slug lookup drained stdin ahead of the command it was
+looking up for; a fetch failure during an internet outage failed the unit
+every five minutes; an `ssh://` origin URL was not recognised.
+
+Still not measured by anyone: everything in the note above that needed a Pi.

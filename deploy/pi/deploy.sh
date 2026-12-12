@@ -15,17 +15,29 @@
 #      that already failed here (a broken build is not retried every 5 minutes).
 #   3. Something image-relevant must have changed - scripts/image-relevant.sh,
 #      the same list CI uses.
-#   4. CI must have passed for that exact commit.
+#   4. CI must have passed for that exact commit: main's own run of the CI
+#      workflow, which includes the arm64 container tier.
 #   5. Build, wait for the agent to be idle, restart, and require /healthz to
 #      report a mounted KB and a ready transcript store.
 #
 # Usage:
 #   deploy/pi/deploy.sh              what the timer runs
-#   deploy/pi/deploy.sh --force      retry main's head even if it failed here
-#                                    before or changes nothing image-relevant
+#   deploy/pi/deploy.sh --force      deploy main's head even if it failed here
+#                                    before, changes nothing image-relevant, or
+#                                    a --sha rollback is holding. CI must still
+#                                    have passed.
 #   deploy/pi/deploy.sh --sha REV    deploy exactly REV: no target, relevance
 #                                    or CI check. First bring-up and rollback.
+#                                    Holds there until main moves (see below).
 #   deploy/pi/deploy.sh status       what is deployed, and what main wants
+#
+# State, under PI_STATE_DIR (/var/lib/memory-agent):
+#   deployed   the commit running here, written only after /healthz agreed
+#   failed     a commit that did not deploy here; not retried without --force
+#   hold       main's head at the moment of a --sha rollback. While main is
+#              still that commit the timer leaves the rollback alone - without
+#              this, five minutes after rolling back from a bad commit the
+#              timer would put it straight back.
 set -euo pipefail
 
 # Everything is inside main() and the file ends with `main "$@"; exit`. Bash
@@ -39,17 +51,8 @@ main() {
     state="${PI_STATE_DIR:-/var/lib/memory-agent}"
     app_url="${PI_APP_URL:-http://127.0.0.1:8080}"
 
-    # The check runs CI must have passed. Names, because that is what the API
-    # returns; tests/test_pi_deploy.py fails if one stops matching a job name
-    # in .github/workflows/ci.yml, since a name that matches nothing reads as
-    # "still pending" forever and the Pi would silently stop deploying.
-    local -a required_checks=(
-        "ruff"
-        "ty"
-        "pytest (fast)"
-        "pytest --container"
-        "pytest --container (arm64)"
-    )
+    # The workflow whose run on main must have succeeded. See ci_state.
+    local ci_workflow=".github/workflows/ci.yml"
 
     local idle_wait="${PI_IDLE_WAIT_SECONDS:-1800}"
     local idle_poll="${PI_IDLE_POLL_SECONDS:-20}"
@@ -63,7 +66,7 @@ main() {
 
     cd "$repo"
     github_repo="${PI_GITHUB_REPO:-$(git remote get-url origin \
-        | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')}"
+        | sed -E 's#^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)##; s#\.git$##')}"
 
     local mode=auto sha=""
     case "${1:-}" in
@@ -77,6 +80,7 @@ main() {
     if [[ $mode == status ]]; then
         printf 'deployed here   %s\n' "$(recorded deployed || true)"
         printf 'failed here     %s\n' "$(recorded failed || true)"
+        printf 'held by --sha   %s\n' "$(recorded hold || true)"
         printf 'checkout        %s\n' "$(git rev-parse HEAD)"
         printf 'origin/main     %s (as of the last fetch)\n' "$(git rev-parse origin/main 2>/dev/null || echo unknown)"
         printf 'deploy/target   %s (on origin/main)\n' \
@@ -86,6 +90,10 @@ main() {
     fi
 
     mkdir -p "$state" || die "cannot create $state; run deploy/pi/install.sh, or set PI_STATE_DIR"
+    # A `sudo deploy.sh` would leave root-owned state files and git objects
+    # behind. The timer's user could then build and restart but not record it,
+    # and would redeploy the same commit on every run.
+    [[ -O "$state" ]] || die "$state belongs to another user. Run this as the user the timer runs as (not with sudo)."
 
     # One deploy at a time: the timer and a person at the keyboard can overlap.
     # flock rather than a lock directory, because this machine can lose power
@@ -97,16 +105,27 @@ main() {
 
     # --- decide ---------------------------------------------------------------
 
-    local deployed failed
+    local deployed failed hold new_hold=""
     deployed="$(recorded deployed)"
     failed="$(recorded failed)"
+    hold="$(recorded hold)"
 
     if [[ $mode == sha ]]; then
         git fetch -q origin || log "WARNING: fetch failed; deploying $sha from what is already here."
         sha="$(git rev-parse --verify "${sha}^{commit}")" || die "no such commit: $sha"
         log "deploying $sha because you asked for it by name."
+        # Anything other than main's head is a rollback (or a bring-up before
+        # the target flips), and the timer must not undo it. Written only once
+        # the deploy has succeeded, below.
+        new_hold="$(git rev-parse --verify -q origin/main || true)"
+        [[ "$new_hold" != "$sha" ]] || new_hold=""
     else
-        git fetch -q origin main || die "could not fetch origin/main"
+        # Not fatal: a home connection drops, and a unit that fails every five
+        # minutes for the length of an outage buries the failures that matter.
+        if ! git fetch -q origin main; then
+            log "could not fetch origin/main; will try again next run."
+            return 0
+        fi
         sha="$(git rev-parse origin/main)"
 
         local target
@@ -121,6 +140,11 @@ main() {
         fi
 
         if [[ $mode != force ]]; then
+            if [[ -n "$hold" && "$sha" == "$hold" ]]; then
+                log "holding at ${deployed:-nothing}: you deployed it with --sha while main was at $sha. A new commit on main, or --force, releases the hold."
+                return 0
+            fi
+
             if [[ "$sha" == "$failed" ]]; then
                 log "$sha already failed to deploy here; waiting for a new commit. --force retries it."
                 return 0
@@ -134,21 +158,38 @@ main() {
             # Captured, then fed in - not piped. The filter exits at its first
             # match, and under pipefail a `git diff` killed by that closed pipe
             # would turn "yes, relevant" into a non-zero status that reads as no.
+            #
+            # The filter is the NEW commit's copy, run from a temp file: the
+            # checkout still holds the old one, and a commit that adds a path
+            # to the list is exactly the commit the old list would skip. And
+            # only exit status 1 means "nothing relevant". Anything else - a
+            # missing file, a syntax error - is a broken filter, and reading
+            # that as "no" would stop every deploy while reporting nothing.
             if [[ -n "$deployed" ]] && git cat-file -e "${deployed}^{commit}" 2>/dev/null; then
-                local changed
+                local changed filter rc=0
                 changed="$(git diff --name-only "$deployed" "$sha")"
-                if ! scripts/image-relevant.sh pi <<<"$changed"; then
-                    return 0
-                fi
+                filter="$(mktemp)"
+                git show "$sha:scripts/image-relevant.sh" > "$filter" \
+                    || { rm -f "$filter"; die "cannot read scripts/image-relevant.sh at $sha"; }
+                bash "$filter" pi <<<"$changed" || rc=$?
+                rm -f "$filter"
+                case $rc in
+                    0) ;;
+                    1) return 0 ;;
+                    *) die "scripts/image-relevant.sh at $sha exited $rc; cannot tell whether $sha needs deploying." ;;
+                esac
             fi
-
-            case "$(ci_state "$sha")" in
-                green)   ;;
-                pending) log "CI has not finished for $sha; will look again next run."; return 0 ;;
-                failed)  log "CI FAILED for $sha; not deploying it."; return 0 ;;
-                *)       log "could not read CI results for $sha; will look again next run."; return 0 ;;
-            esac
         fi
+
+        # Not skipped by --force. Forcing is for "it failed here" and "the
+        # filter says nothing changed"; it is not a way to ship a commit whose
+        # tests did not pass. --sha is the one way past this, and says so.
+        case "$(ci_state "$sha")" in
+            green)   ;;
+            pending) log "CI has not finished for $sha (or never ran, e.g. [skip ci]); will look again next run."; return 0 ;;
+            failed)  log "CI FAILED for $sha; not deploying it."; return 0 ;;
+            *)       log "could not read CI results for $sha; will look again next run."; return 0 ;;
+        esac
         log "deploying $sha (was ${deployed:-nothing})."
     fi
 
@@ -191,7 +232,17 @@ main() {
         body="$(curl -sS --max-time 30 "$app_url/healthz" 2>/dev/null || true)"
         if jq -e '.kb_mounted == true and .transcripts == "ready"' <<<"$body" >/dev/null 2>&1; then
             echo "$sha" > "$state/deployed"
-            rm -f "$state/failed"
+            # A rollback must not forgive the commit it rolled back from, so
+            # --sha clears the marker only for the commit it names.
+            if [[ $mode != sha || "$sha" == "$failed" ]]; then
+                rm -f "$state/failed"
+            fi
+            if [[ -n "$new_hold" ]]; then
+                echo "$new_hold" > "$state/hold"
+                log "holding here while main stays at $new_hold."
+            else
+                rm -f "$state/hold"
+            fi
             log "deployed $sha: $(jq -c '{kb_mounted, transcripts, busy, search: .search.state}' <<<"$body")"
             # Old image layers pile up on a small SSD. Dangling ones only.
             docker image prune -f >/dev/null 2>&1 || true
@@ -210,21 +261,33 @@ Roll back with: deploy/pi/deploy.sh --sha ${deployed:-<previous commit>}"
 
 # green | pending | failed | unknown, for one commit.
 #
+# Asks for main's own run of the CI workflow on this commit - the push event,
+# on the branch main - and reads the run's overall conclusion. One answer for
+# the whole workflow, so there is no list of job names here to drift from
+# ci.yml, and a job added there is required here the day it merges.
+#
+# It was a list of check-run names first, and that was wrong in a way that
+# only real data showed: one commit can carry the same check name several
+# times (a branch pushed at the same commit, a pull request's run beside the
+# push's), and a cancelled duplicate read as "CI failed". Scoping to main's
+# push run is what makes the answer about the merge and nothing else. If there
+# are several (a re-run is the same run; a second push of the same commit is
+# not), the newest decides.
+#
 # Unauthenticated on purpose: the repo is public, and a token on this machine
 # would be one more secret for nothing. That means GitHub's anonymous rate
 # limit (60 requests an hour per address), which is why this is the LAST check
 # rather than the first - it is only reached when there is really something new.
 ci_state() {
-    local sha="$1" body need
+    local sha="$1" body
     body="$(curl -fsS --max-time 30 -H 'Accept: application/vnd.github+json' \
-        "https://api.github.com/repos/${github_repo}/commits/${sha}/check-runs?per_page=100")" \
+        "https://api.github.com/repos/${github_repo}/actions/runs?head_sha=${sha}&branch=main&event=push&per_page=50")" \
         || { echo unknown; return 0; }
-    need="$(printf '%s\n' "${required_checks[@]}" | jq -R . | jq -cs .)"
-    jq -r --argjson need "$need" '
-        (.check_runs // []) as $runs
-        | [ $need[] as $n | ([ $runs[] | select(.name == $n) ] | first) ] as $got
-        | if any($got[]; . == null or .status != "completed") then "pending"
-          elif all($got[]; .conclusion == "success") then "green"
+    jq -r --arg wf "$ci_workflow" '
+        [ .workflow_runs[] | select(.path == $wf and .event == "push" and .head_branch == "main") ]
+        | sort_by(.created_at) | last
+        | if . == null or .status != "completed" then "pending"
+          elif .conclusion == "success" then "green"
           else "failed" end' <<<"$body" 2>/dev/null || echo unknown
 }
 

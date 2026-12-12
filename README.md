@@ -281,8 +281,9 @@ Access to fail to cover.
 **The backup is not optional and is not finished by default.** The wiki, the
 ledger and the savepoints are all on one SSD. `backup.sh` writes a dated
 directory of two database dumps and the volume every night - onto that same
-SSD until you point `BACKUP_DIR` at another disk or copy the directories
-elsewhere.
+SSD until you set `BACKUP_DIR` in `/etc/default/memory-agent` to another disk
+or copy the directories elsewhere. A run that cannot dump a database it is
+configured to have fails rather than publishing a partial backup.
 
 ## What to check after deploying
 

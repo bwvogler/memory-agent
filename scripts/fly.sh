@@ -125,7 +125,7 @@ source "$(dirname "$0")/lib/ledger-guard.sh"
 
 cmd_bd() {
     [[ $# -gt 0 ]] || die "usage: scripts/fly.sh bd <args...>"
-    check_read_only "$1"   # before wake: a refusal should cost nothing
+    check_read_only "$@"   # before wake: a refusal should cost nothing
     wake
     local dir argv
     dir="/work/$(slug)"

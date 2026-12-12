@@ -31,13 +31,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def required_checks() -> list[str]:
-    """The check names deploy.sh insists on, read out of the script itself."""
-    block = re.search(
-        r"required_checks=\(\n(.*?)\n\s*\)", (PI / "deploy.sh").read_text(), re.DOTALL
-    )
-    assert block, "deploy.sh no longer declares required_checks"
-    return re.findall(r'"([^"]+)"', block.group(1))
+CI_WORKFLOW = ".github/workflows/ci.yml"
 
 
 # --- the path filter ---------------------------------------------------------
@@ -135,14 +129,14 @@ class Pi:
             d.mkdir()
 
         # curl answers from files, by which URL it was asked for. A missing
-        # check-runs file is a failed request, like GitHub being unreachable.
+        # runs file is a failed request, like GitHub being unreachable.
         (bin_dir / "curl").write_text(
             "#!/bin/sh\n"
             'for a in "$@"; do url="$a"; done\n'
             f'echo "curl $url" >> "{self.calls}"\n'
             'case "$url" in\n'
-            f'  *check-runs*) [ -f "{self.fixtures}/checks.json" ] || exit 22;'
-            f' cat "{self.fixtures}/checks.json" ;;\n'
+            f'  *actions/runs*) [ -f "{self.fixtures}/runs.json" ] || exit 22;'
+            f' cat "{self.fixtures}/runs.json" ;;\n'
             f'  *healthz*) cat "{self.fixtures}/healthz.json" 2>/dev/null ;;\n'
             "esac\n"
         )
@@ -203,27 +197,28 @@ class Pi:
         self.git(self.upstream, "push", "-q", "origin", "main")
         return self.git(self.upstream, "rev-parse", "HEAD")
 
-    def ci(self, **overrides: tuple[str, str | None] | None) -> None:
-        """Every required check passed, except the ones named.
+    def ci(self, *runs: dict[str, object]) -> None:
+        """What GitHub says about CI for main's head.
 
-        An override is (status, conclusion), or None for "no such run yet".
-        Keys are check names with non-identifier characters dropped.
+        With no arguments: one finished, successful run of the CI workflow for
+        a push to main. Otherwise each dict is a run, overriding those fields.
         """
-        runs = []
-        for name in required_checks():
-            key = re.sub(r"\W", "", name)
-            status, conclusion = "completed", "success"
-            if key in overrides:
-                override = overrides[key]
-                if override is None:
-                    continue
-                status, conclusion = override
-            runs.append({"name": name, "status": status, "conclusion": conclusion})
-        # Unrelated runs must not matter either way.
-        runs.append(
-            {"name": "fly deploy", "status": "completed", "conclusion": "skipped"}
-        )
-        (self.fixtures / "checks.json").write_text(json.dumps({"check_runs": runs}))
+        base = {
+            "path": CI_WORKFLOW,
+            "event": "push",
+            "head_branch": "main",
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": "2026-01-01T00:00:00Z",
+        }
+        body = {"workflow_runs": [{**base, **run} for run in (runs or ({},))]}
+        (self.fixtures / "runs.json").write_text(json.dumps(body))
+
+    def no_ci_runs(self) -> None:
+        (self.fixtures / "runs.json").write_text(json.dumps({"workflow_runs": []}))
+
+    def break_github(self) -> None:
+        (self.fixtures / "runs.json").unlink(missing_ok=True)
 
     def healthy(self, **fields: object) -> None:
         body = {"kb_mounted": True, "transcripts": "ready", "busy": False, **fields}
@@ -302,16 +297,9 @@ def test_an_already_deployed_head_costs_nothing(pi):
     assert pi.log() == []
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"pytestcontainerarm64": None},  # the run has not been created yet
-        {"pytestcontainer": ("in_progress", None)},
-        {"ruff": ("queued", None)},
-    ],
-)
-def test_ci_that_has_not_finished_is_waited_for_not_failed(pi, overrides):
-    pi.ci(**overrides)
+@pytest.mark.parametrize("status", ["queued", "in_progress"])
+def test_ci_that_has_not_finished_is_waited_for_not_failed(pi, status):
+    pi.ci({"status": status, "conclusion": None})
 
     result = pi.deploy()
 
@@ -322,8 +310,20 @@ def test_ci_that_has_not_finished_is_waited_for_not_failed(pi, overrides):
     assert "not finished" in result.stderr
 
 
-def test_a_commit_that_failed_ci_is_never_deployed(pi):
-    pi.ci(pytestfast=("completed", "failure"))
+def test_a_commit_ci_has_not_started_on_is_not_deployed(pi):
+    """The first minute after a merge: GitHub has no run for the commit yet."""
+    pi.no_ci_runs()
+
+    result = pi.deploy()
+
+    assert result.returncode == 0
+    assert pi.docker() == []
+    assert pi.recorded("failed") == ""
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
+def test_a_commit_that_failed_ci_is_never_deployed(pi, conclusion):
+    pi.ci({"conclusion": conclusion})
 
     result = pi.deploy()
 
@@ -332,11 +332,83 @@ def test_a_commit_that_failed_ci_is_never_deployed(pi):
     assert "FAILED" in result.stderr
 
 
+def test_only_mains_own_ci_run_decides(pi):
+    """One commit can carry several runs, and only one of them is the merge's.
+
+    Measured, not imagined: this branch's own head had two runs of every
+    check, a push's and a pull request's. The first version of deploy.sh read
+    check runs by name and took whichever came first, so a cancelled run for
+    some other branch at the same commit read as "CI failed" - and a green one
+    could have passed a commit whose run on main had not.
+    """
+    pi.ci(
+        {"event": "pull_request", "head_branch": "feature", "conclusion": "cancelled"},
+        {"head_branch": "feature", "conclusion": "failure"},
+        {"path": ".github/workflows/other.yml", "conclusion": "failure"},
+        {},  # main's push run of ci.yml: green
+    )
+
+    assert pi.deploy().returncode == 0
+
+    assert any(" up -d" in c for c in pi.docker())
+
+
+@pytest.mark.parametrize(
+    "elsewhere",
+    [
+        {"head_branch": "feature"},
+        {"event": "pull_request"},
+        {"path": ".github/workflows/other.yml"},
+    ],
+    ids=["another-branch", "another-event", "another-workflow"],
+)
+def test_a_green_run_elsewhere_does_not_stand_in_for_mains(pi, elsewhere):
+    """Each of the three things that make a run "main's" is checked alone.
+
+    The stand-in is the *newer* run on purpose. With equal timestamps main's
+    run sorts last by accident, and dropping any one of the three conditions
+    from the filter still passed - which is how this was found.
+    """
+    pi.ci(
+        {"status": "in_progress", "conclusion": None},  # main's: still going
+        {**elsewhere, "created_at": "2026-01-02T00:00:00Z"},
+    )
+
+    assert pi.deploy().returncode == 0
+
+    assert pi.docker() == []
+
+
+def test_the_newest_of_mains_runs_wins(pi):
+    """A second push run of the same commit replaces the first's answer."""
+    pi.ci(
+        {"created_at": "2026-01-01T00:00:00Z"},
+        {"created_at": "2026-01-02T00:00:00Z", "conclusion": "failure"},
+    )
+
+    assert pi.deploy().returncode == 0
+
+    assert pi.docker() == []
+
+
 def test_an_unreachable_github_is_not_read_as_green(pi):
-    # No checks.json at all: the stub fails the request.
+    pi.break_github()
+
     result = pi.deploy()
 
     assert result.returncode == 0
+    assert pi.docker() == []
+
+
+def test_a_home_connection_that_is_down_is_not_a_failed_unit(pi):
+    """An outage must not bury real failures under one red run per 5 minutes."""
+    pi.ci()
+    pi.git(pi.checkout, "remote", "set-url", "origin", str(pi.tmp / "gone.git"))
+
+    result = pi.deploy()
+
+    assert result.returncode == 0
+    assert "could not fetch" in result.stderr
     assert pi.docker() == []
 
 
@@ -370,6 +442,43 @@ def test_an_app_change_after_a_docs_change_is_still_seen(pi):
 
     assert any(" up -d" in c for c in pi.docker())
     assert pi.recorded("deployed") == head
+
+
+def test_the_path_list_is_read_from_the_commit_being_deployed(pi):
+    """A commit that ADDS a path to the list is the one the old list skips."""
+    pi.ci()
+    assert pi.deploy().returncode == 0
+    pi.forget_calls()
+    head = pi.push(
+        {
+            "scripts/image-relevant.sh": "#!/bin/sh\ngrep -qE '^(newdir/)'\n",
+            "newdir/thing": "x\n",
+        }
+    )
+    # scripts/ is relevant to the OLD list too, which would hide the point, so
+    # follow it with a commit only the new list cares about.
+    assert pi.deploy().returncode == 0
+    assert pi.recorded("deployed") == head
+    pi.forget_calls()
+    head = pi.push({"newdir/thing": "y\n"})
+
+    assert pi.deploy().returncode == 0
+
+    assert pi.recorded("deployed") == head
+
+
+def test_a_broken_path_filter_is_an_error_not_a_quiet_skip(pi):
+    """Exit 1 means "nothing relevant". Nothing else is allowed to."""
+    pi.ci()
+    assert pi.deploy().returncode == 0
+    pi.forget_calls()
+    pi.push({"scripts/image-relevant.sh": "#!/bin/sh\nexit 2\n", "app/main.py": "x\n"})
+
+    result = pi.deploy()
+
+    assert result.returncode != 0
+    assert "image-relevant.sh" in result.stderr
+    assert pi.docker() == []
 
 
 def test_a_compose_change_is_a_reason_to_deploy_on_the_pi(pi):
@@ -432,6 +541,97 @@ def test_force_retries_a_commit_that_failed_here(pi):
     assert pi.recorded("failed") == ""
 
 
+def test_force_does_not_ship_a_commit_that_failed_ci(pi):
+    """--force is for "it failed here", never for "its tests did not pass"."""
+    pi.ci({"conclusion": "failure"})
+
+    result = pi.deploy("--force")
+
+    assert result.returncode == 0
+    assert pi.docker() == []
+    assert "FAILED" in result.stderr
+
+
+def test_a_rollback_is_not_undone_by_the_next_timer_run(pi):
+    """The bug a review reproduced: roll back, and five minutes later the
+    timer redeploys the commit you rolled back from."""
+    good = pi.git(pi.upstream, "rev-parse", "HEAD")
+    pi.ci()
+    assert pi.deploy().returncode == 0
+    bad = pi.push({"app/main.py": "bad\n"})
+    pi.healthy(kb_mounted=False)
+    assert pi.deploy().returncode != 0
+    assert pi.recorded("failed") == bad
+
+    pi.healthy()
+    assert pi.deploy("--sha", good).returncode == 0
+    assert pi.recorded("deployed") == good
+    pi.forget_calls()
+
+    for _ in range(3):
+        result = pi.deploy()
+        assert result.returncode == 0
+        assert pi.docker() == [], "the timer redeployed the bad commit"
+    assert "holding" in result.stderr
+    assert pi.recorded("deployed") == good
+    # And the rollback did not forgive the commit it rolled back from.
+    assert pi.recorded("failed") == bad
+
+
+def test_a_rollback_from_a_healthy_commit_holds_too(pi):
+    """Rolled back because it was wrong, not because it failed to start."""
+    good = pi.git(pi.upstream, "rev-parse", "HEAD")
+    pi.ci()
+    assert pi.deploy().returncode == 0
+    pi.push({"app/main.py": "healthy but wrong\n"})
+    assert pi.deploy().returncode == 0
+
+    assert pi.deploy("--sha", good).returncode == 0
+    pi.forget_calls()
+
+    assert pi.deploy().returncode == 0
+    assert pi.docker() == []
+    assert pi.recorded("deployed") == good
+
+
+def test_a_new_commit_releases_a_rollback(pi):
+    good = pi.git(pi.upstream, "rev-parse", "HEAD")
+    pi.ci()
+    assert pi.deploy().returncode == 0
+    pi.push({"app/main.py": "bad\n"})
+    assert pi.deploy().returncode == 0
+    assert pi.deploy("--sha", good).returncode == 0
+    fixed = pi.push({"app/main.py": "fixed\n"})
+
+    assert pi.deploy().returncode == 0
+
+    assert pi.recorded("deployed") == fixed
+    assert pi.recorded("hold") == ""
+
+
+def test_force_releases_a_rollback(pi):
+    good = pi.git(pi.upstream, "rev-parse", "HEAD")
+    pi.ci()
+    assert pi.deploy().returncode == 0
+    head = pi.push({"app/main.py": "two\n"})
+    assert pi.deploy().returncode == 0
+    assert pi.deploy("--sha", good).returncode == 0
+
+    assert pi.deploy("--force").returncode == 0
+
+    assert pi.recorded("deployed") == head
+    assert pi.recorded("hold") == ""
+
+
+def test_deploying_mains_head_by_name_holds_nothing(pi):
+    """First bring-up is `--sha HEAD`, and must not freeze the timer."""
+    head = pi.git(pi.upstream, "rev-parse", "HEAD")
+
+    assert pi.deploy("--sha", head).returncode == 0
+
+    assert pi.recorded("hold") == ""
+
+
 def test_a_new_commit_clears_an_old_failure(pi):
     pi.ci()
     pi.healthy(kb_mounted=False)
@@ -456,7 +656,7 @@ def test_sha_deploys_a_named_commit_without_asking_anyone(pi):
     assert result.returncode == 0, result.stderr
     assert pi.recorded("deployed") == first
     assert pi.git(pi.checkout, "rev-parse", "HEAD") == first
-    assert not any("check-runs" in c for c in pi.log())
+    assert not any("actions/runs" in c for c in pi.log())
 
 
 def test_a_busy_agent_is_waited_for_and_then_restarted_anyway(pi):
@@ -496,27 +696,57 @@ def test_status_reads_without_deploying(pi):
 # --- the lists that have to agree --------------------------------------------
 
 
-def test_every_check_the_pi_waits_for_is_a_job_ci_actually_runs():
-    """A required name that matches no job reads as "pending" forever.
+def workflow() -> str:
+    return (REPO / CI_WORKFLOW).read_text()
 
-    The Pi would then never deploy again, and say only that CI has not
-    finished - which is true of nothing and looks like patience.
+
+def job(name: str) -> str:
+    """One job's block out of ci.yml, by its key."""
+    match = re.search(
+        rf"^  {name}:\n(.*?)(?=^  \S|\Z)", workflow(), re.MULTILINE | re.DOTALL
+    )
+    assert match, f"no job `{name}` in ci.yml"
+    return match.group(1)
+
+
+def test_the_pi_reads_the_workflow_that_actually_exists():
+    """deploy.sh asks GitHub for runs of one workflow file, by path.
+
+    A path that matches nothing reads as "CI has not finished" forever: the
+    Pi would stop deploying and report only patience.
     """
-    workflow = (REPO / ".github" / "workflows" / "ci.yml").read_text()
-    names = set(re.findall(r"^\s+(?:- )?name: (.+)$", workflow, re.MULTILINE))
-
-    missing = [c for c in required_checks() if c not in names]
-    assert not missing, f"deploy.sh waits for checks ci.yml never reports: {missing}"
-
-
-def test_the_pi_waits_for_the_arm64_container_tier():
-    """It is the only check that ran the image on the Pi's own architecture."""
-    assert "pytest --container (arm64)" in required_checks()
+    declared = re.search(r'ci_workflow="([^"]+)"', (PI / "deploy.sh").read_text())
+    assert declared, "deploy.sh no longer names the workflow it waits for"
+    assert declared.group(1) == CI_WORKFLOW
+    assert (REPO / CI_WORKFLOW).exists()
 
 
-def test_the_amd64_container_job_keeps_the_name_branch_protection_requires():
-    workflow = (REPO / ".github" / "workflows" / "ci.yml").read_text()
-    assert re.search(r"^\s+- name: pytest --container$", workflow, re.MULTILINE)
+def test_a_green_workflow_run_means_the_arm64_tier_passed():
+    """The Pi trusts the run's overall conclusion, so the tier that ran the
+    image on the Pi's architecture has to be part of that run - a matrix leg
+    of a job, not something `continue-on-error` or a separate workflow."""
+    container = job("container")
+
+    assert "runner: ubuntu-24.04-arm" in container
+    assert "runs-on: ${{ matrix.runner }}" in container
+    assert "continue-on-error" not in workflow()
+
+
+def test_the_container_checks_keep_the_names_branch_protection_requires():
+    """main requires a check named exactly `pytest --container`.
+
+    The job takes its name from the matrix, so both halves are pinned: the
+    job-level line that makes the matrix names the check names, and the names.
+    Dropping the first renames both checks to `container (...)` and leaves
+    every pull request waiting on one that never reports.
+    """
+    container = job("container")
+
+    assert re.search(r"^    name: \$\{\{ matrix\.name \}\}$", container, re.MULTILINE)
+    assert re.findall(r"^          - name: (.+)$", container, re.MULTILINE) == [
+        "pytest --container",
+        "pytest --container (arm64)",
+    ]
 
 
 # --- the compose file --------------------------------------------------------

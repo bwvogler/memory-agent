@@ -32,15 +32,28 @@ MUTATING="create close update note priority delete dep init import reopen assign
 label tag comment edit link merge-slot promote supersede set-state remember
 forget migrate-personal sync backup restore sql admin migrate dolt"
 
+# Takes bd's whole argument list, not just its first word.
+#
+# It took only "$1" once, on the assumption that the verb comes first - and bd
+# accepts global flags ahead of it, so `bd --json close kb-1` was checked as
+# the verb "--json", matched nothing, and went through with no --write. When
+# the first word is a flag we cannot tell which later word is the verb without
+# knowing which flags take a value, so every word is checked. That
+# over-refuses (`bd --json show close` needs --write), which is the cheap
+# direction to be wrong in.
 check_read_only() {
-    local verb="$1" m
-    for m in $MUTATING; do
-        if [[ "$verb" == "$m" ]]; then
-            [[ ${WRITE:-0} == 1 ]] && return 0
-            die "\`bd $verb\` changes the deployed ledger, which is read-only from here.
+    local m word
+    local -a words=("${1:-}")
+    [[ "${1:-}" == -* ]] && words=("$@")
+    for word in "${words[@]}"; do
+        for m in $MUTATING; do
+            if [[ "$word" == "$m" ]]; then
+                [[ ${WRITE:-0} == 1 ]] && return 0
+                die "\`bd $word\` changes the deployed ledger, which is read-only from here.
 Pass --write if you mean it:
-    ${GUARD_SELF} --write bd $verb ...
+    ${GUARD_SELF} --write bd $*
 That graph is on an unreplicated volume and no savepoint covers it."
-        fi
+            fi
+        done
     done
 }

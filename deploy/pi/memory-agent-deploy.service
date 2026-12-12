@@ -7,6 +7,7 @@ After=network-online.target docker.service
 [Service]
 Type=oneshot
 User=@USER@
+EnvironmentFile=-/etc/default/memory-agent
 ExecStart=@REPO_DIR@/deploy/pi/deploy.sh
 # Up to 30 minutes waiting for a running turn, plus an image build on a Pi.
 TimeoutStartSec=90min

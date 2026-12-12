@@ -363,9 +363,15 @@ region rule: a house is in no region, and every TigerFS `stat` would cross a
 residential link. **The Pi pulls its deploys on a timer** because this
 repository is public, and a self-hosted Actions runner on a public repo lets a
 fork's pull request run on it — inside a home network. `deploy.sh` requires CI
-green for the exact commit, by check *name*, so `tests/test_pi_deploy.py` ties
-its list to `ci.yml`'s job names: a name matching nothing reads as "pending"
-forever, and the Pi would stop deploying while reporting patience. **A
+green for the exact commit, and reads that from **main's own push run of
+`ci.yml`**, not from check runs by name: one commit can carry several runs of
+every check (a push's and a pull request's, measured on this very branch), and
+the first version took whichever came first. `--force` skips the relevance and
+already-failed checks and still requires CI. `tests/test_pi_deploy.py` ties the
+workflow path to the file and pins that the arm64 tier is a job *in* it, since
+"the run was green" has to mean the Pi's architecture passed. A rollback
+(`--sha`) writes a `hold` naming main's head, so the next timer run does not
+put back the commit just rolled away from. **A
 Cloudflare Tunnel runs as its own pinned container**, which Fly could not do
 (it suspended with the machine); the app's port is loopback-only, and the app
 container still never sees `TUNNEL_TOKEN`, so `entrypoint.sh`'s warning stays
@@ -1121,8 +1127,10 @@ records nothing, and the Pi deploys itself: `deploy/pi/deploy.sh` on a
 five-minute timer, with the same rules as below (CI green for that commit, an
 image-relevant diff from the commit really running, wait for an idle agent,
 then require `kb_mounted` and `transcripts: ready`). Its differences are that a
-failure is a failed systemd unit rather than a red check, and that a commit
-which failed there is not retried without `--force`. The path list both use is
+failure is a failed systemd unit rather than a red check, that a commit
+which failed there is not retried without `--force` (which still requires
+CI), and that `--sha` rolls back and holds main's head off until something
+newer is merged. The path list both use is
 `scripts/image-relevant.sh`.
 
 Two jobs at the end of `.github/workflows/ci.yml`

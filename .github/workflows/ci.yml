@@ -177,10 +177,17 @@ jobs:
           changed=$(git diff --name-only "$base" "$GITHUB_SHA")
           echo "Changed since last deploy ($base):"
           echo "$changed"
-          if scripts/image-relevant.sh fly <<<"$changed"; then
-            ship "Image-relevant changes since the last deploy; deploying."
-          fi
-          skip "Nothing image-relevant changed since the last deploy; skipping."
+          # Only exit 1 means "nothing relevant". Anything else is the filter
+          # itself failing, and reading that as "skip" would leave an app
+          # change merged, green and undeployed - so it fails the job instead.
+          relevant=0
+          scripts/image-relevant.sh fly <<<"$changed" || relevant=$?
+          case "$relevant" in
+            0) ship "Image-relevant changes since the last deploy; deploying." ;;
+            1) skip "Nothing image-relevant changed since the last deploy; skipping." ;;
+            *) echo "::error::scripts/image-relevant.sh exited $relevant; refusing to guess whether to deploy."
+               exit 1 ;;
+          esac
 
   deploy:
     name: fly deploy
