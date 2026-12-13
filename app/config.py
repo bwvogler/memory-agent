@@ -96,6 +96,12 @@ class Config:
     permission_timeout_seconds: float = float(
         os.environ.get("PERMISSION_TIMEOUT_SECONDS", "300")
     )
+    # A location request resolves like a question (the agent proceeds without)
+    # but is far shorter: it is answered by one tap or by nobody, and a turn
+    # waiting ten minutes for a device fix is waiting for a closed tab.
+    locate_timeout_seconds: float = float(
+        os.environ.get("LOCATE_TIMEOUT_SECONDS", "60")
+    )
 
     # Identity for a machine caller (the /mcp surface). Cloudflare Access
     # service tokens carry `common_name`, not `email`, so verify() would reject

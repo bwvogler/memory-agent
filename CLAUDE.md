@@ -460,6 +460,28 @@ preserve. An unanswered question returns text telling the agent to proceed and
 say that it did; an unanswered permission request is denied. A stalled turn is
 the worse failure for the first, and a wasted turn budget for the second.
 
+**The same server carries `mcp__ask__locate_user`, which asks the person's
+device where it is.** Same future, different answerer: a `locate` event draws a
+card (Share / Not now / Always on this device), the browser reads
+`navigator.geolocation`, and `POST /api/turns/{id}/location` resolves it. It is
+allowlisted because consent is already asked twice - the card and the browser's
+own prompt. There is no geocoder and no stored position: the agent gets
+coordinates, accuracy and a time zone and matches them against places the wiki
+knows. Coordinates go back as the tool result and are deliberately **not** on
+the `located` or `tool_result` events, which land in the durable household log
+(`_on_tool_result` blanks this tool by name). That is narrower than "never
+stored": the result is in the CLI transcript on the volume like any other.
+
+"Always" is a per-device `localStorage` flag, and the three conditions on it are
+each there for a failure a review found: the turn is this person's, **nobody
+else has spoken in it** (`Turn.injected_by` empties the event's `for` - without
+it, B's injected "near me" was answered silently with A's position), and **this
+page sent a message into it** (or a laptop left open at home beats the phone in
+your hand). It waits 400 ms and re-checks the card and the turn, and a cancelled
+turn appends `located` too, so a replayed request that is closed or orphaned
+never re-reads the device. It times out like a question (proceed without), after
+`LOCATE_TIMEOUT_SECONDS`. See the amendment in `docs/decisions/0013`.
+
 `can_use_tool` is only honoured in streaming mode — the SDK raises `ValueError`
 on a string prompt — so `_stream_prompt` now wraps every turn, not just image
 ones. Interactivity lives on the `Turn`, not in config: a browser turn is
@@ -1042,6 +1064,7 @@ See `app/config.py` for the full list. Required: `ANTHROPIC_API_KEY`,
 request — the UI mirrors the first of these, and the server is the authority),
 `ASK_TIMEOUT_SECONDS` / `PERMISSION_TIMEOUT_SECONDS` (600 / 300 — how long a turn
 waits for a person, and they resolve in opposite directions).
+`LOCATE_TIMEOUT_SECONDS` (60) is how long `locate_user` waits for a device.
 
 Outbound MCP servers (`app/mcp_catalog.py`) add their own variables, one set per
 entry in `CATALOG`, named by the entry rather than listed in `config.py`. Today

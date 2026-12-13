@@ -808,6 +808,7 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 }
 .resolved { border-color: var(--md-sys-color-outline-variant); opacity: .6; }
 .resolved .actions { display: none; }
+.ask.locate .actions { flex-wrap: wrap; }
 .verdict { font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant); margin-top: 8px; }
 /* A text button: present on every finished turn, so the quietest kind. */
 .revert {
