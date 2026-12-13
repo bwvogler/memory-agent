@@ -1177,6 +1177,17 @@ rather than skipping it. `fly deploy` by hand still
 works for an emergency, but do not run it while a pipeline deploy is in
 flight - two deploys restart the one machine twice.
 
+One app secret travels through the pipeline instead of `fly secrets set`:
+`TYPESAFE_API_KEY`, if set on the `production` environment, is staged on Fly
+(`flyctl secrets import --stage`, value on stdin) just before `flyctl deploy`,
+which applies it without a second restart. Unset is skipped; set-but-unstageable
+fails the job, because a deploy that silently dropped the key would look like
+the feature being off. Two things to know: it only reaches Fly when something
+deploys, so rotating it does nothing until the next image-changing merge; and
+whether a *deploy* token may set secrets was not confirmed when this was
+written - Fly's docs do not say - so the first deploy with the secret set is
+the test.
+
 Bootstrap seeding (`AGENT_GUIDE.md`, `memory/skills/`) runs automatically at
 startup when the KB mount is live. It is idempotent — existing files are never
 overwritten.

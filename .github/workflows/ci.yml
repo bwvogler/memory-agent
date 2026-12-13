@@ -243,6 +243,37 @@ jobs:
             exit 1
           fi
 
+      # Optional secrets the app reads, kept on this environment beside the
+      # deploy token so a key is entered once, in GitHub, and never typed into
+      # a shell. Staged, not set: `--stage` saves the value without touching
+      # the machine, and the `flyctl deploy` below is what applies it - so this
+      # costs no second restart. Through stdin rather than as an argument, so
+      # the value never appears in a process list.
+      #
+      # A secret that is not configured is skipped, which is the shipped state:
+      # unset means app/decide.py never makes a request (docs/decisions/0022).
+      # One that IS configured and cannot be staged fails the job rather than
+      # deploying without it - a deploy that quietly dropped the key would
+      # look exactly like the feature being off. If that is ever in the way of
+      # an urgent deploy, delete the secret from the environment and re-merge.
+      #
+      # It reaches Fly only when something deploys: rotating the key here does
+      # nothing until the next merge that changes the image.
+      - name: Stage optional secrets
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
+        run: |
+          if [ -z "$TYPESAFE_API_KEY" ]; then
+            echo "TYPESAFE_API_KEY is not set on the 'production' environment; nothing to stage."
+            exit 0
+          fi
+          if ! printf 'TYPESAFE_API_KEY=%s\n' "$TYPESAFE_API_KEY" | flyctl secrets import --stage; then
+            echo "::error::Could not stage TYPESAFE_API_KEY on Fly. If the deploy token may not set secrets, either set it by hand (fly secrets set TYPESAFE_API_KEY=... -a memory-agent-proud-island-3747) and remove it from this environment, or replace FLY_API_TOKEN with a token that can."
+            exit 1
+          fi
+          echo "Staged TYPESAFE_API_KEY; the deploy below applies it."
+
       - name: Deploy
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
