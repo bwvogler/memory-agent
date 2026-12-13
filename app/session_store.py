@@ -23,7 +23,9 @@ deployment needs exactly one Postgres.
 
 from __future__ import annotations
 
+import json
 import logging
+from typing import Any
 
 import asyncpg
 
@@ -70,6 +72,43 @@ CREATE TABLE IF NOT EXISTS turn_skill_uses (
 );
 
 CREATE INDEX IF NOT EXISTS turn_skill_uses_skill_idx ON turn_skill_uses (skill);
+
+-- What each turn cost, as the CLI itself reported it on the turn's final
+-- ResultMessage (app/signals.py). ADD COLUMN IF NOT EXISTS rather than a new
+-- CREATE TABLE: this table already exists in every deployment, and CREATE
+-- TABLE IF NOT EXISTS above would silently leave an old one without them.
+-- All nullable - a turn recorded before these existed, or one that died
+-- before its result arrived, has no figures, and NULL says so where 0 would
+-- claim the turn was free. `kind` is chat, mcp or reflection.
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS kind TEXT;
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS input_tokens BIGINT;
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS output_tokens BIGINT;
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS cache_read_tokens BIGINT;
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS cache_write_tokens BIGINT;
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION;
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS model_rounds INTEGER;
+
+-- Every question app/decide.py put to Jev, beside what the existing rule did
+-- (`baseline`), what the answer said to do (`verdict`), whether that changed
+-- anything (`acted`) and - where the app later learns it - what happened
+-- (`outcome`). `detail` carries probabilities and references, never a copy of
+-- the text that was sent. See docs/decisions/0022.
+CREATE TABLE IF NOT EXISTS jev_decisions (
+    id TEXT PRIMARY KEY,
+    asked_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    purpose TEXT NOT NULL,
+    turn_id TEXT,
+    model TEXT,
+    input_tokens BIGINT NOT NULL DEFAULT 0,
+    baseline TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    acted BOOLEAN NOT NULL,
+    detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+    outcome JSONB
+);
+
+CREATE INDEX IF NOT EXISTS jev_decisions_purpose_idx
+    ON jev_decisions (purpose, asked_at);
 
 -- Household-shared, durable chat conversations (app/conversations.py). A
 -- conversation is the unit a reload rejoins and multiple people watch live;
@@ -199,22 +238,46 @@ class PostgresSessionStore:
         outcome: str,
         terminal_reason: str | None,
         skills: list[str],
+        *,
+        kind: str | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> None:
-        """Record one finished turn and the skills it used."""
+        """Record one finished turn, the skills it used and what it cost.
+
+        `usage` is whatever signals.usage_of read off the turn's last
+        ResultMessage; a key it does not carry is stored as NULL, not 0.
+        """
+        usage = usage or {}
         async with self._ready().acquire() as conn, conn.transaction():
             await conn.execute(
                 """
                 INSERT INTO turn_outcomes
-                    (turn_id, user_email, outcome, terminal_reason)
-                VALUES ($1, $2, $3, $4)
+                    (turn_id, user_email, outcome, terminal_reason, kind,
+                     input_tokens, output_tokens, cache_read_tokens,
+                     cache_write_tokens, cost_usd, model_rounds)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 ON CONFLICT (turn_id) DO UPDATE
                     SET outcome = EXCLUDED.outcome,
-                        terminal_reason = EXCLUDED.terminal_reason
+                        terminal_reason = EXCLUDED.terminal_reason,
+                        kind = EXCLUDED.kind,
+                        input_tokens = EXCLUDED.input_tokens,
+                        output_tokens = EXCLUDED.output_tokens,
+                        cache_read_tokens = EXCLUDED.cache_read_tokens,
+                        cache_write_tokens = EXCLUDED.cache_write_tokens,
+                        cost_usd = EXCLUDED.cost_usd,
+                        model_rounds = EXCLUDED.model_rounds
                 """,
                 turn_id,
                 user_email,
                 outcome,
                 terminal_reason,
+                kind,
+                usage.get("input_tokens"),
+                usage.get("output_tokens"),
+                usage.get("cache_read_tokens"),
+                usage.get("cache_write_tokens"),
+                usage.get("cost_usd"),
+                usage.get("model_rounds"),
             )
             if skills:
                 await conn.executemany(
@@ -293,6 +356,132 @@ class PostgresSessionStore:
                 """
             )
         return dict(row) if row else {}
+
+    # -- cost ledger ---------------------------------------------------------
+
+    async def cost_summary(self) -> list[dict]:
+        """Spend by week and kind of turn, newest week first.
+
+        `turns` counts every recorded turn and `costed` only those that carry
+        a figure, so a week of turns recorded before the cost columns existed
+        reads as "12 turns, 0 costed" rather than as twelve free ones. The
+        median is beside the total because one long ingest moves a week's sum
+        further than fifty ordinary turns do.
+        """
+        async with self._ready().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT to_char(date_trunc('week', recorded_at), 'YYYY-MM-DD') AS week,
+                       COALESCE(kind, 'unknown')                  AS kind,
+                       count(*)                                   AS turns,
+                       count(cost_usd)                            AS costed,
+                       COALESCE(sum(cost_usd), 0)::float8         AS cost_usd,
+                       (percentile_cont(0.5) WITHIN GROUP (ORDER BY cost_usd))::float8
+                                                                  AS median_cost_usd,
+                       COALESCE(sum(input_tokens), 0)::bigint       AS input_tokens,
+                       COALESCE(sum(cache_read_tokens), 0)::bigint
+                                                                  AS cache_read_tokens,
+                       COALESCE(sum(cache_write_tokens), 0)::bigint
+                                                                  AS cache_write_tokens,
+                       COALESCE(sum(output_tokens), 0)::bigint      AS output_tokens,
+                       COALESCE(sum(model_rounds), 0)::bigint       AS model_rounds
+                FROM   turn_outcomes
+                GROUP  BY 1, 2
+                ORDER  BY 1 DESC, 2
+                """
+            )
+        return [dict(r) for r in rows]
+
+    # -- Jev decision log (app/decide.py) ------------------------------------
+
+    async def record_decision(
+        self,
+        decision_id: str,
+        purpose: str,
+        turn_id: str | None,
+        model: str,
+        input_tokens: int,
+        baseline: str,
+        verdict: str,
+        *,
+        acted: bool,
+        detail: dict[str, Any],
+    ) -> None:
+        async with self._ready().acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO jev_decisions
+                    (id, purpose, turn_id, model, input_tokens, baseline,
+                     verdict, acted, detail)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+                """,
+                decision_id,
+                purpose,
+                turn_id,
+                model,
+                input_tokens,
+                baseline,
+                verdict,
+                acted,
+                json.dumps(detail),
+            )
+
+    async def set_decision_outcome(
+        self, decision_id: str, outcome: dict[str, Any]
+    ) -> None:
+        async with self._ready().acquire() as conn:
+            await conn.execute(
+                "UPDATE jev_decisions SET outcome = $2::jsonb WHERE id = $1",
+                decision_id,
+                json.dumps(outcome),
+            )
+
+    async def reflect_skips_since_reflection(self) -> int:
+        """Reflections Jev's answer skipped since a reflection turn last ran.
+
+        The backstop in agent._reflection_gate reads this: a wrong "skip"
+        must only ever delay reflection, so after enough of them one runs
+        regardless. Counted from the ledger rather than held in memory so a
+        deploy does not reset it.
+        """
+        async with self._ready().acquire() as conn:
+            return await conn.fetchval(
+                """
+                SELECT count(*)
+                FROM   jev_decisions
+                WHERE  purpose = 'reflect' AND acted
+                  AND  asked_at > COALESCE(
+                           (SELECT max(recorded_at) FROM turn_outcomes
+                            WHERE  kind = 'reflection'),
+                           '-infinity'::timestamptz)
+                """
+            )
+
+    async def decision_summary(self) -> list[dict]:
+        """Per purpose: how often Jev was asked, agreed, acted, and was right.
+
+        One row per (purpose, verdict, result), where `result` is the label
+        the caller settled the decision with, or `unknown` while none has
+        arrived - which is most rows, since a skipped action has no outcome
+        to observe. `agreed` is verdict = baseline: the share of the time
+        Jev would have done what the existing rule did.
+        """
+        async with self._ready().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT purpose,
+                       verdict,
+                       COALESCE(outcome->>'result', 'unknown')  AS result,
+                       count(*)                                 AS decisions,
+                       count(*) FILTER (WHERE verdict = baseline) AS agreed,
+                       count(*) FILTER (WHERE acted)            AS acted,
+                       COALESCE(sum(input_tokens), 0)::bigint   AS input_tokens
+                FROM   jev_decisions
+                GROUP  BY 1, 2, 3
+                ORDER  BY 1, 2, 3
+                """
+            )
+        return [dict(r) for r in rows]
 
     async def sessions_for(self, user_email: str, limit: int = 20) -> list[dict]:
         async with self._ready().acquire() as conn:

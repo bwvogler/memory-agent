@@ -292,13 +292,10 @@ def _this_turn(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows[start:]
 
 
-def unfiled_deferral(rows: list[dict[str, Any]]) -> str | None:
-    """Return the deferral phrase that was never filed, or None.
-
-    Pure over parsed transcript rows so the whole decision is unit-testable
-    without a live agent.
-    """
+def _reply(rows: list[dict[str, Any]]) -> tuple[str, bool]:
+    """What the assistant said this turn, and whether it ran a filing command."""
     said: list[str] = []
+    filed = False
     for row in _this_turn(rows):
         message = row.get("message") or {}
         if message.get("role") != "assistant":
@@ -310,10 +307,119 @@ def unfiled_deferral(rows: list[dict[str, Any]]) -> str | None:
                 said.append(block.get("text") or "")
             elif block.get("type") == "tool_use":
                 command = (block.get("input") or {}).get("command") or ""
-                if _FILED.search(command):
-                    return None  # it reached the ledger; nothing to enforce
-    match = _DEFERRAL.search("\n".join(said))
+                filed = filed or bool(_FILED.search(command))
+    return "\n".join(said), filed
+
+
+def unfiled_deferral(rows: list[dict[str, Any]]) -> str | None:
+    """Return the deferral phrase that was never filed, or None.
+
+    Pure over parsed transcript rows so the whole decision is unit-testable
+    without a live agent.
+    """
+    said, filed = _reply(rows)
+    if filed:
+        return None  # it reached the ledger; nothing to enforce
+    match = _DEFERRAL.search(said)
     return match.group(0) if match else None
+
+
+# --- a second opinion on the regex ------------------------------------------
+#
+# `_DEFERRAL` matches words, and `_FILE_IT` already admits what that costs: it
+# fires on "that was the follow-up you asked for" as readily as on "a
+# follow-up for a later session", and a false alarm is a whole extra round of
+# the main model re-reading its context to say "nothing to file".
+#
+# So when - and only when - the regex has already fired, the reply is put to
+# Jev (app/decide.py) as one yes/no question. The asymmetry is the design: the
+# block is CLEARED only on a confident "no" (DEFERRAL_CLEAR_AT), and anything
+# else - a middling answer, a timeout, no key - blocks exactly as before.
+# Wrongly clearing loses work from the ledger, which is the failure this guard
+# exists to end; wrongly blocking costs one round. Those are not the same size
+# of mistake and the threshold is set accordingly.
+
+DEFERRAL_CLEAR_AT = 0.2
+_DEFERRAL_TIMEOUT_SECONDS = 1.5  # this runs inside a Stop hook
+_DEFERRAL_REPLY_CHARS = 4000  # the end of the reply, where deferrals live
+
+# Blocks whose effect is not yet known, by CLI session: on the hook's re-entry
+# the transcript shows whether the forced round filed anything, which is the
+# label that says whether the block was right.
+_pending_deferrals: dict[str, str] = {}
+
+
+async def _left_undone(reply: str, phrase: str, session: str, *, enforce: bool) -> bool:
+    """Ask Jev whether the reply really defers work; True clears the block.
+
+    Logs the decision either way. Never raises - a guard's second opinion
+    failing must leave the guard's first one standing.
+    """
+    from . import decide  # noqa: PLC0415 - keeps httpx off this module's import path
+
+    try:
+        answers = await decide.ask(
+            reply[-_DEFERRAL_REPLY_CHARS:],
+            {
+                "left_undone": decide.noul(
+                    "The reply says that some piece of work was left undone and "
+                    "should be done later, in another session or turn.",
+                    true="It names something still to do and puts it off.",
+                    false="It only describes work already finished in this "
+                    "reply, or uses words like 'follow up' or 'later' about "
+                    "something other than unfinished work.",
+                )
+            },
+            purpose="deferral",
+            timeout=_DEFERRAL_TIMEOUT_SECONDS,
+        )
+        probability = answers.noul("left_undone") if answers else None
+        if answers is None or probability is None:
+            return False
+        clear = probability <= DEFERRAL_CLEAR_AT
+        decision = await decide.record(
+            "deferral",
+            answers=answers,
+            baseline="block",
+            verdict="clear" if clear else "block",
+            acted=enforce and clear,
+            detail={"left_undone": probability, "phrase": phrase},
+        )
+        if decision and session and not (enforce and clear):
+            _pending_deferrals[session] = decision
+    except Exception:
+        log.exception("deferral second opinion failed; blocking as before")
+        return False
+    return clear
+
+
+async def _false_alarm(rows: list[dict[str, Any]], phrase: str, session: str) -> bool:
+    """Whether to let the turn end despite the regex. False without Jev."""
+    from . import decide  # noqa: PLC0415 - as above
+    from .turns import spawn  # noqa: PLC0415 - as above
+
+    gate = decide.mode("deferral")
+    if gate == "off":
+        return False
+    reply, _ = _reply(rows)
+    if gate != "enforce":
+        # Shadow: nothing will act on the answer, so the turn does not wait
+        # for it. The block below goes ahead regardless.
+        spawn(_left_undone(reply, phrase, session, enforce=False), name="deferral")
+        return False
+    return await _left_undone(reply, phrase, session, enforce=True)
+
+
+async def _settle_deferral(input_data: Mapping[str, Any]) -> None:
+    """On re-entry, record whether the round the block forced filed anything."""
+    decision = _pending_deferrals.pop(str(input_data.get("session_id") or ""), None)
+    path = input_data.get("transcript_path")
+    if not decision or not path:
+        return
+    from . import decide  # noqa: PLC0415 - as above
+
+    _, filed = _reply(_transcript_rows(path))
+    await decide.settle(decision, {"result": "filed" if filed else "nothing_filed"})
 
 
 # Mapping, not dict: the SDK hands hooks a TypedDict, which is not assignable
@@ -331,12 +437,17 @@ async def stop_guard(
     """
     try:
         if input_data.get("stop_hook_active"):
+            await _settle_deferral(input_data)
             return {}
         path = input_data.get("transcript_path")
         if not path:
             return {}
-        phrase = unfiled_deferral(_transcript_rows(path))
+        rows = _transcript_rows(path)
+        phrase = unfiled_deferral(rows)
         if not phrase:
+            return {}
+        if await _false_alarm(rows, phrase, str(input_data.get("session_id") or "")):
+            log.info("stop guard: %r matched, but the reply defers nothing", phrase)
             return {}
 
         log.info("stop guard: deferred work (%r) was never filed as a bead", phrase)

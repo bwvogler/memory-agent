@@ -1,0 +1,477 @@
+"""The reranker app/search.py puts between the fusion query and the agent.
+
+`rerank` is pure and is table-tested here. The rest pins the three promises
+docs/decisions/0022 makes about it:
+
+- with the purpose off, or on any failure, the agent gets exactly what it got
+  before - same hits, same order, nothing omitted;
+- in shadow mode it also gets exactly that, and does not wait for an answer
+  nothing will act on;
+- a trim is announced, and never trims below RERANK_KEEP_AT_LEAST.
+
+The search itself is faked - the fusion SQL has its own coverage in the
+container tier - and Jev is faked at `decide.ask`, one layer above the HTTP
+client tests/test_decide.py covers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import types
+from typing import Any
+
+import pytest
+from claude_agent_sdk.types import AssistantMessage, TextBlock, ToolUseBlock
+
+from app import decide, search, turns
+from app.config import JEV_PURPOSES
+from app.search import Hit, render_results, rerank
+
+
+def _hit(path: str, heading: str = "", **kw) -> Hit:
+    defaults: dict[str, Any] = {
+        "path": path,
+        "heading": heading,
+        "snippet": "a snippet",
+        "score": 0.5,
+        "dense_rank": None,
+        "lexical_rank": 1,
+        "content": f"the whole chunk of {path}",
+    }
+    defaults.update(kw)
+    return Hit(**defaults)
+
+
+POOL = [_hit(f"wiki/{name}.md") for name in ("a", "b", "c", "d", "e", "f")]
+
+
+def _paths(hits):
+    return [h.path for h in hits]
+
+
+# --- rerank: pure -----------------------------------------------------------
+
+
+def test_rerank_orders_by_relevance_and_records_it():
+    hits, omitted = rerank(POOL[:3], [0.4, 0.9, 0.6], limit=3)
+
+    assert _paths(hits) == ["wiki/b.md", "wiki/c.md", "wiki/a.md"]
+    assert [h.relevance for h in hits] == [0.9, 0.6, 0.4]
+    assert omitted == 0
+
+
+def test_ties_keep_the_fused_order():
+    hits, _ = rerank(POOL[:4], [0.5, 0.5, 0.9, 0.5], limit=4)
+
+    assert _paths(hits) == ["wiki/c.md", "wiki/a.md", "wiki/b.md", "wiki/d.md"]
+
+
+def test_a_candidate_from_beyond_the_limit_can_be_promoted_into_it():
+    """The whole point of overfetching: RRF's ninth may be the right answer."""
+    hits, _ = rerank(POOL, [0.5, 0.5, 0.5, 0.5, 0.5, 0.99], limit=2)
+
+    assert _paths(hits) == ["wiki/f.md", "wiki/a.md"]
+
+
+def test_low_relevance_passages_are_dropped_and_counted():
+    hits, omitted = rerank(POOL, [0.9, 0.8, 0.7, 0.6, 0.1, 0.05], limit=6)
+
+    assert _paths(hits) == ["wiki/a.md", "wiki/b.md", "wiki/c.md", "wiki/d.md"]
+    assert omitted == 2
+
+
+def test_at_least_three_survive_however_poorly_they_score():
+    """An empty result reads as "the wiki has nothing", which Jev cannot know."""
+    hits, omitted = rerank(POOL, [0.01] * 6, limit=6)
+
+    assert len(hits) == search.RERANK_KEEP_AT_LEAST
+    assert omitted == 3
+
+
+def test_omitted_counts_only_what_the_caller_would_have_been_shown():
+    """Candidates beyond `limit` were never going to be returned at all."""
+    _, omitted = rerank(POOL, [0.9, 0.9, 0.9, 0.9, 0.1, 0.1], limit=4)
+
+    assert omitted == 0
+
+
+def test_rerank_does_not_mutate_the_pool():
+    rerank(POOL[:2], [0.1, 0.9], limit=2)
+
+    assert all(h.relevance is None for h in POOL)
+
+
+def test_a_relevance_list_of_the_wrong_length_is_an_error_not_a_guess():
+    with pytest.raises(ValueError, match="zip"):
+        rerank(POOL[:3], [0.5, 0.5], limit=3)
+
+
+# --- rendering --------------------------------------------------------------
+
+
+def test_an_omission_is_announced_and_points_at_grep():
+    text = render_results([_hit("wiki/a.md")], "q", "hybrid", omitted=2)
+
+    assert "2 lower-relevance passages omitted" in text
+    assert "Grep" in text
+
+
+def test_one_omission_is_singular():
+    text = render_results([_hit("wiki/a.md")], "q", "hybrid", omitted=1)
+
+    assert "1 lower-relevance passage omitted" in text
+
+
+def test_no_omission_no_note():
+    assert "omitted" not in render_results([_hit("wiki/a.md")], "q", "hybrid")
+
+
+def test_relevance_is_shown_beside_the_provenance():
+    text = render_results([_hit("wiki/a.md", relevance=0.934)], "q", "hybrid")
+
+    assert "[lexical #1; relevance 0.93]" in text
+
+
+def test_a_hit_nothing_reranked_shows_no_relevance():
+    text = render_results([_hit("wiki/a.md")], "q", "hybrid")
+
+    assert "[lexical #1]" in text
+
+
+def test_the_chunk_text_sent_to_the_reranker_is_never_rendered():
+    text = render_results([_hit("wiki/a.md")], "q", "hybrid")
+
+    assert "the whole chunk" not in text
+
+
+# --- rank_for_agent ---------------------------------------------------------
+
+
+def _config(*, enforce=()) -> types.SimpleNamespace:
+    return types.SimpleNamespace(
+        typesafe_api_key="k",
+        jev_model="jev-1.14.0",
+        jev_purposes=list(JEV_PURPOSES),
+        jev_enforce=list(enforce),
+    )
+
+
+class _Store:
+    def __init__(self):
+        self.decisions = []
+        self.outcomes = {}
+
+    async def record_decision(self, decision_id, purpose, *args, **kwargs):
+        self.decisions.append({"id": decision_id, "purpose": purpose, **kwargs})
+        self.verdict = args[-1]
+
+    async def set_decision_outcome(self, decision_id, outcome):
+        self.outcomes[decision_id] = outcome
+
+    async def reflect_skips_since_reflection(self):
+        return 0
+
+
+@pytest.fixture
+def store():
+    fake = _Store()
+    decide.attach_store(fake)
+    search.forget_rerank()
+    yield fake
+    decide.attach_store(None)
+    search.forget_rerank()
+
+
+def _fake_search(monkeypatch, pool):
+    calls = []
+
+    async def fake(query_text, limit=8, *, fetch=None):
+        calls.append((query_text, limit, fetch))
+        return pool[: max(limit, fetch or 0)]
+
+    monkeypatch.setattr(search, "search", fake)
+    return calls
+
+
+def _fake_jev(monkeypatch, relevance):
+    """Answer p0..pn with `relevance`; None makes the call fail."""
+    asked = []
+
+    async def fake_ask(state, questions, *, purpose, **_bounds):
+        asked.append((state, questions, purpose))
+        if relevance is None:
+            return None
+        return decide.Answers(
+            model="jev-1.14.0",
+            input_tokens=100,
+            answers={f"p{i}": {"noul": p} for i, p in enumerate(relevance)},
+        )
+
+    monkeypatch.setattr(decide, "ask", fake_ask)
+    return asked
+
+
+async def _rank(query="tea", limit=3):
+    result = await search.rank_for_agent(query, limit)
+    # Shadow mode asks on a detached task; let it finish before asserting.
+    await asyncio.gather(*turns._background)
+    return result
+
+
+def test_with_the_purpose_off_the_search_is_untouched(monkeypatch):
+    calls = _fake_search(monkeypatch, POOL)
+    asked = _fake_jev(monkeypatch, [0.1] * 6)
+
+    hits, omitted = asyncio.run(_rank())
+
+    assert _paths(hits) == ["wiki/a.md", "wiki/b.md", "wiki/c.md"]
+    assert omitted == 0
+    assert calls == [("tea", 3, None)]  # no overfetch either
+    assert asked == []
+
+
+def test_shadow_mode_returns_the_fused_order_and_logs_what_jev_would_do(
+    monkeypatch, store
+):
+    monkeypatch.setattr(decide, "config", _config())
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, [0.1, 0.2, 0.3, 0.9, 0.8, 0.7])
+
+    hits, omitted = asyncio.run(_rank())
+
+    assert _paths(hits) == ["wiki/a.md", "wiki/b.md", "wiki/c.md"]
+    assert all(h.relevance is None for h in hits)
+    assert omitted == 0
+    (logged,) = store.decisions
+    assert logged["purpose"] == "search"
+    assert store.verdict == "reordered"
+    assert logged["acted"] is False
+
+
+def test_shadow_mode_does_not_wait_for_the_answer(monkeypatch, store):
+    monkeypatch.setattr(decide, "config", _config())
+    _fake_search(monkeypatch, POOL)
+    release = asyncio.Event()
+
+    async def slow_ask(*args, **kwargs):
+        await release.wait()
+
+    monkeypatch.setattr(decide, "ask", slow_ask)
+
+    async def run():
+        hits, _ = await asyncio.wait_for(search.rank_for_agent("tea", 3), 1)
+        release.set()
+        await asyncio.gather(*turns._background)
+        return hits
+
+    assert _paths(asyncio.run(run())) == ["wiki/a.md", "wiki/b.md", "wiki/c.md"]
+
+
+def test_enforce_mode_reorders_trims_and_says_what_it_did(monkeypatch, store):
+    monkeypatch.setattr(decide, "config", _config(enforce=["search"]))
+    calls = _fake_search(monkeypatch, POOL)
+    asked = _fake_jev(monkeypatch, [0.1, 0.2, 0.25, 0.9, 0.8, 0.1])
+
+    hits, omitted = asyncio.run(_rank(limit=4))
+
+    assert calls == [("tea", 4, 12)]
+    # d and e are relevant; c is the best of the rest and survives only
+    # because three always do; b made the top four and was dropped.
+    assert _paths(hits) == ["wiki/d.md", "wiki/e.md", "wiki/c.md"]
+    assert omitted == 1
+    (logged,) = store.decisions
+    assert logged["acted"] is True
+    assert logged["detail"]["omitted"] == 1
+    # The query is the state; each passage rides in its own question.
+    state, questions, purpose = asked[0]
+    assert (state, purpose) == ("tea", "search")
+    assert "the whole chunk of wiki/d.md" in questions["p3"]["instructions"]
+
+
+def test_the_log_holds_references_and_probabilities_never_the_text(monkeypatch, store):
+    monkeypatch.setattr(decide, "config", _config(enforce=["search"]))
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, [0.9, 0.8, 0.7, 0.6, 0.5, 0.4])
+
+    asyncio.run(_rank())
+
+    detail = store.decisions[0]["detail"]
+    assert "the whole chunk" not in repr(detail)
+    assert "tea" not in repr(detail)
+    assert detail["candidates"][0] == {
+        "path": "wiki/a.md",
+        "heading": "",
+        "rrf_rank": 1,
+        "relevance": 0.9,
+    }
+
+
+def test_agreeing_with_the_fused_order_is_logged_as_agreement(monkeypatch, store):
+    monkeypatch.setattr(decide, "config", _config(enforce=["search"]))
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, [0.9, 0.8, 0.7, 0.6, 0.5, 0.4])
+
+    hits, _ = asyncio.run(_rank())
+
+    assert _paths(hits) == ["wiki/a.md", "wiki/b.md", "wiki/c.md"]
+    assert store.verdict == "rrf"
+    assert store.decisions[0]["acted"] is False
+
+
+def test_no_answer_keeps_the_fused_order_even_when_enforcing(monkeypatch, store):
+    monkeypatch.setattr(decide, "config", _config(enforce=["search"]))
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, None)
+
+    hits, omitted = asyncio.run(_rank())
+
+    assert _paths(hits) == ["wiki/a.md", "wiki/b.md", "wiki/c.md"]
+    assert omitted == 0
+    assert store.decisions == []
+
+
+def test_one_unreadable_probability_discards_the_whole_answer(monkeypatch, store):
+    monkeypatch.setattr(decide, "config", _config(enforce=["search"]))
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, [0.9, "high", 0.7, 0.6, 0.5, 0.4])
+
+    hits, _ = asyncio.run(_rank())
+
+    assert _paths(hits) == ["wiki/a.md", "wiki/b.md", "wiki/c.md"]
+    assert store.decisions == []
+
+
+def test_a_single_result_is_not_worth_a_request(monkeypatch, store):
+    monkeypatch.setattr(decide, "config", _config(enforce=["search"]))
+    _fake_search(monkeypatch, POOL[:1])
+    asked = _fake_jev(monkeypatch, [0.9])
+
+    hits, _ = asyncio.run(_rank())
+
+    assert _paths(hits) == ["wiki/a.md"]
+    assert asked == []
+
+
+def test_a_reranker_that_raises_costs_nothing(monkeypatch, store):
+    monkeypatch.setattr(decide, "config", _config(enforce=["search"]))
+    _fake_search(monkeypatch, POOL)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(decide, "ask", boom)
+
+    hits, omitted = asyncio.run(_rank())
+
+    assert _paths(hits) == ["wiki/a.md", "wiki/b.md", "wiki/c.md"]
+    assert omitted == 0
+
+
+# --- the free label: which result the agent opened ---------------------------
+
+
+def test_path_ranks_take_a_files_best_passage_in_each_ordering():
+    pool = [
+        _hit("wiki/a.md", "Intro"),
+        _hit("wiki/b.md"),
+        _hit("wiki/a.md", "Method"),
+    ]
+
+    ranks = search._path_ranks(pool, [0.2, 0.5, 0.9])
+
+    assert ranks == {"wiki/a.md": (1, 1), "wiki/b.md": (2, 2)}
+
+
+def _reads(path: str) -> AssistantMessage:
+    return AssistantMessage(
+        content=[
+            TextBlock(text="Opening it."),
+            ToolUseBlock(id="t1", name="Read", input={"file_path": path}),
+        ],
+        model="m",
+    )
+
+
+def _search_then_read(monkeypatch, relevance, path):
+    monkeypatch.setattr(decide, "config", _config())
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, relevance)
+
+    async def run():
+        await _rank()
+        await search.observe_message(_reads(path))
+        # A second read must not relabel the same decision.
+        await search.observe_message(_reads("/mnt/kb/memory/wiki/a.md"))
+
+    asyncio.run(run())
+
+
+def test_reading_a_result_jev_ranked_higher_is_credited_to_jev(monkeypatch, store):
+    _search_then_read(
+        monkeypatch, [0.1, 0.2, 0.3, 0.9, 0.8, 0.7], "/mnt/kb/memory/wiki/d.md"
+    )
+
+    (outcome,) = store.outcomes.values()
+    assert outcome == {
+        "result": "jev_better",
+        "read": "wiki/d.md",
+        "rrf_rank": 4,
+        "jev_rank": 1,
+    }
+
+
+def test_reading_a_result_rrf_ranked_higher_is_credited_to_rrf(monkeypatch, store):
+    _search_then_read(
+        monkeypatch, [0.1, 0.2, 0.3, 0.9, 0.8, 0.7], "/mnt/kb/memory/wiki/a.md"
+    )
+
+    (outcome,) = store.outcomes.values()
+    assert outcome["result"] == "rrf_better"
+    assert (outcome["rrf_rank"], outcome["jev_rank"]) == (1, 6)
+
+
+def test_reading_something_the_search_never_returned_settles_nothing(
+    monkeypatch, store
+):
+    _search_then_read(
+        monkeypatch, [0.9, 0.8, 0.7, 0.6, 0.5, 0.4], "/mnt/kb/memory/wiki/zzz.md"
+    )
+
+    # The first read matched nothing; the helper's second read of a.md did.
+    (outcome,) = store.outcomes.values()
+    assert outcome["read"] == "wiki/a.md"
+    assert outcome["result"] == "tie"
+
+
+def test_a_path_that_merely_ends_the_same_way_is_not_a_match(monkeypatch, store):
+    monkeypatch.setattr(decide, "config", _config())
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, [0.9, 0.8, 0.7, 0.6, 0.5, 0.4])
+
+    async def run():
+        await _rank()
+        await search.observe_message(_reads("/mnt/kb/memory/other-wiki/a.md"))
+
+    asyncio.run(run())
+
+    assert store.outcomes == {}
+
+
+def test_a_new_turn_forgets_a_search_nobody_followed_up(monkeypatch, store):
+    monkeypatch.setattr(decide, "config", _config())
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, [0.9, 0.8, 0.7, 0.6, 0.5, 0.4])
+
+    async def run():
+        await _rank()
+        search.forget_rerank()
+        await search.observe_message(_reads("/mnt/kb/memory/wiki/a.md"))
+
+    asyncio.run(run())
+
+    assert store.outcomes == {}
+
+
+def test_observing_a_message_never_raises():
+    asyncio.run(search.observe_message(object()))
+    asyncio.run(search.observe_message(None))

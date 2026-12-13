@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import PurePosixPath
-from typing import Protocol
+from typing import Any, Protocol
 
 from claude_agent_sdk.types import AssistantMessage, ResultMessage, ToolUseBlock
 
@@ -86,6 +86,9 @@ class TurnOutcomeStore(Protocol):
         outcome: str,
         terminal_reason: str | None,
         skills: list[str],
+        *,
+        kind: str | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> None: ...
 
     async def mark_turn_outcome(self, turn_id: str, outcome: str) -> None: ...
@@ -156,6 +159,36 @@ def _denied_tool(denial: object) -> str:
     return str(getattr(denial, "tool_name", None) or "unknown")
 
 
+def _count(value: object) -> int | None:
+    """A token count, or None for anything that is not one."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def usage_of(message: ResultMessage) -> dict[str, Any]:
+    """What a turn cost, as the CLI reported it. Missing figures stay None.
+
+    The CLI's own numbers rather than a price table of ours: `total_cost_usd`
+    already covers subagents and whichever model actually served the turn,
+    and a table here would be wrong the day a price or a default model moved.
+
+    One caveat, stated because no test tier can see it. A turn that had a
+    message injected into it produces more than one ResultMessage, and the
+    last one wins here. That is right if the CLI reports running totals and
+    an undercount if it reports each run separately; which it does was not
+    measured. Such turns are rare, and the figure is a floor either way.
+    """
+    usage = message.usage if isinstance(message.usage, dict) else {}
+    cost = message.total_cost_usd
+    return {
+        "input_tokens": _count(usage.get("input_tokens")),
+        "output_tokens": _count(usage.get("output_tokens")),
+        "cache_read_tokens": _count(usage.get("cache_read_input_tokens")),
+        "cache_write_tokens": _count(usage.get("cache_creation_input_tokens")),
+        "cost_usd": float(cost) if isinstance(cost, int | float) else None,
+        "model_rounds": _count(message.num_turns),
+    }
+
+
 def observe_message(turn: Turn, message: object) -> None:
     """Fold one SDK message into the turn's signal state. Never raises."""
     try:
@@ -172,6 +205,7 @@ def observe_message(turn: Turn, message: object) -> None:
             turn.permission_denials = [
                 _denied_tool(d) for d in (message.permission_denials or [])
             ]
+            turn.usage = usage_of(message)
     except Exception:  # observation must never break a turn
         log.exception("failed to observe message for turn %s", turn.id)
 
@@ -210,6 +244,45 @@ def _denial_targets(turn: Turn, tool: str) -> str:
     if not details:
         return "not recorded (refused before the permission callback saw it)"
     return "; ".join(sorted(set(details)))
+
+
+def _unexpected_denials(turn: Turn) -> set[str]:
+    """Tools refused by neither a guard nor a person - see record_turn."""
+    return (
+        set(turn.permission_denials) - set(turn.guard_denials) - set(turn.human_denials)
+    )
+
+
+def describe(turn: Turn) -> str:
+    """What went wrong on a turn, as plain text.
+
+    The same facts `record_turn` writes into signal beads, in one block, for
+    a reader that has to judge the turn as a whole (agent._reflection_gate).
+    Built from the turn rather than by reading the beads back out of `bd`:
+    the turn is in hand, and a subprocess per bead is not free.
+    """
+    lines = [f"Outcome of the turn: {_outcome(turn)}"]
+    if turn.error:
+        lines.append(f"Error: {_clip(turn.error, 500)}")
+    lines.extend(
+        f"A person refused to let the assistant use the tool {tool} "
+        f"(aimed at: {_denial_targets(turn, tool)})"
+        for tool in sorted(set(turn.human_denials))
+    )
+    lines.extend(
+        f"The assistant was denied the tool {tool} with nobody present to allow it"
+        for tool in sorted(_unexpected_denials(turn))
+    )
+    lines.extend(
+        f"A call to the tool {tool} failed: "
+        f"{_clip((turn.tool_failure_details.get(tool) or [''])[0], 500)}"
+        for tool in sorted(set(turn.tool_failures))
+    )
+    lines.append(f"Written skills the assistant read first: {_skill_list(turn)}")
+    lines.append(
+        f"What the assistant was asked:\n{_clip(turn.prompt, MAX_PROMPT_CHARS)}"
+    )
+    return "\n".join(lines)
 
 
 def _clip(text: str, limit: int) -> str:
@@ -290,6 +363,8 @@ async def record_turn(turn: Turn, user_slug: str) -> list[str]:
                     outcome,
                     turn.terminal_reason,
                     sorted(turn.skills),
+                    kind=turn.kind,
+                    usage=turn.usage,
                 )
             except Exception:  # the beads below still matter
                 log.exception(
@@ -362,11 +437,7 @@ async def record_turn(turn: Turn, user_slug: str) -> list[str]:
         # denials are subtracted for the same reason, one layer up: the SDK
         # reports them through this identical channel, and a person clicking
         # Deny is not a missing allowlist entry.
-        unexpected = (
-            set(turn.permission_denials)
-            - set(turn.guard_denials)
-            - set(turn.human_denials)
-        )
+        unexpected = _unexpected_denials(turn)
         filed.extend(
             [
                 await _file_signal(

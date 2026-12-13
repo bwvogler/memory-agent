@@ -23,7 +23,17 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import agent, interact, kb, kbview, mcp_catalog, mcp_server, search, signals
+from . import (
+    agent,
+    decide,
+    interact,
+    kb,
+    kbview,
+    mcp_catalog,
+    mcp_server,
+    search,
+    signals,
+)
 from .auth import Identity, current_identity, display_name_for
 from .config import config
 from .conversations import conversations
@@ -134,6 +144,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     if config.session_database_url:
         store = await _start_session_store()
     signals.attach_store(store)
+    decide.attach_store(store)
     conversations.attach_store(store)
     # Before the first request, while no turn can be running.
     if closed := await conversations.close_orphaned_turns():
@@ -227,6 +238,15 @@ async def healthz() -> JSONResponse:
             # must not be indistinguishable from outside. See
             # docs/decisions/0020.
             "search": search.status(),
+            # The typed-decision model (app/decide.py). `state` is `off` (no
+            # TYPESAFE_API_KEY - the shipped default, and it means no request
+            # is ever made), `ready`, or `unavailable` (the last call failed).
+            # `enforcing` is the part to read: a purpose that is asked but not
+            # listed there is being logged and changes nothing. Never awaits
+            # TypeSafe and is not part of `ok` - every caller already does
+            # what it did before when a decision is missing, so no restart
+            # would improve anything. See docs/decisions/0022.
+            "decisions": decide.status(),
         },
         status_code=200 if mounted else 503,
     )
@@ -799,6 +819,51 @@ async def signal_summary() -> dict[str, Any]:
         # Turns that read no skill at all: invisible in `skills` by
         # construction, and the bucket where a fix cannot be a skill edit.
         "no_skill": await store.no_skill_totals(),
+    }
+
+
+@app.get("/api/costs", dependencies=AUTHENTICATED)
+async def cost_summary() -> dict[str, Any]:
+    """What turns have cost, by week and by kind of turn.
+
+    Until this existed nothing recorded a token: the SDK reported usage and
+    cost on every result and `signals.observe_message` read three other
+    fields. `costed` is the number of turns in a row that carry a cost at all
+    - rows written before the columns existed have none, and a turn that died
+    before the CLI reported a result never will - so a median is over `costed`
+    turns, not `turns`.
+    """
+    if not store:
+        return {"weeks": [], "note": "no session store configured"}
+    return {"weeks": await store.cost_summary()}
+
+
+@app.get("/api/decisions", dependencies=AUTHENTICATED)
+async def decision_summary() -> dict[str, Any]:
+    """What the typed-decision model was asked, and whether it was right.
+
+    One row per purpose, verdict and outcome. `agreed` counts decisions that
+    matched what the existing rule did anyway; `acted` counts the ones that
+    actually changed something, which is zero for a purpose not listed in
+    `JEV_ENFORCE`. A row whose `result` is `unknown` is a decision the app
+    never learned the truth about. This is the evidence to read before enforcing a
+    purpose - see docs/decisions/0022.
+    """
+    status = decide.status()
+    if not store:
+        return {
+            "status": status,
+            "decisions": [],
+            "note": "no session store configured",
+        }
+    rows = await store.decision_summary()
+    tokens = sum(int(row.get("input_tokens") or 0) for row in rows)
+    return {
+        "status": status,
+        "decisions": rows,
+        "input_tokens": tokens,
+        # Output is free, so input tokens are the whole bill.
+        "estimated_cost_usd": round(tokens * decide.PRICE_PER_MTOK / 1_000_000, 6),
     }
 
 

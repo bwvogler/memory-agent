@@ -44,6 +44,16 @@ services:
       # outbound call. `:-` not `:?` - an unset key must not refuse to start
       # the stack, unlike ANTHROPIC_API_KEY above.
       VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
+      # Typed decisions from TypeSafe's Jev (app/decide.py). Unset is the
+      # default and means no request is ever made. JEV_PURPOSES is what is
+      # asked at all; JEV_ENFORCE is what may act on an answer, and is empty
+      # until /api/decisions says a purpose has earned it. The purposes
+      # default is spelled out because an EMPTY value means "ask nothing",
+      # which `:-` alone would turn an unset variable into. See
+      # docs/decisions/0022.
+      TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
+      JEV_PURPOSES: ${JEV_PURPOSES:-reflect,search,deferral}
+      JEV_ENFORCE: ${JEV_ENFORCE:-}
     ports: ["8080:8080"]
     cap_add: ["SYS_ADMIN"]
     devices: ["/dev/fuse"]
