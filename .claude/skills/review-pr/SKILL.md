@@ -46,7 +46,8 @@ read "Verify mode" after the rules). Otherwise follow the steps.
 5. **Run only** the fast test tier, `ruff`, `ty`, and throwaway scripts of
    your own in `SCRATCH`. Never `--container`, `--live`, Docker,
    `scripts/fly.sh`, `scripts/mount-kb.sh`, a `bd` write, or anything that
-   calls a third-party service or production.
+   calls a third-party service or production. Running the PR's tests is
+   executing the PR, so it has its own conditions: see step 8.
 6. **No secrets, tokens or personal details in a finding.** Quote code, not
    credentials. The script refuses token shapes, addresses and live
    `@mentions`, but it is a net, not the rule.
@@ -100,12 +101,28 @@ out in full; `REPO` below is the repository root.
 8. **Reproduce when it is cheap**: a throwaway script in `SCRATCH`, or
    ```sh
    cd SCRATCH/pr-<pr>
-   REPO/.venv/bin/python -m pytest -q tests/test_x.py   # or the whole fast tier
+   env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN \
+     REPO/.venv/bin/python -m pytest -q tests/test_x.py   # or the whole fast tier
    REPO/.venv/bin/ruff check app tests
    REPO/.venv/bin/ty check app tests --python REPO/.venv
    ```
    The pinned tools in `.venv`, never a system `ruff`. No `.venv`: say so in
    `not_checked`; do not install one.
+
+   pytest imports the PR's `tests/conftest.py`, its test modules and `app/`
+   into your own process before you have read them, and code needs no
+   cooperation from you: rule 3 cannot stop a `conftest.py` that calls
+   `gh api`. So, before the first run:
+   - **Only a PR whose head branch is in this repository.** `--context`
+     prints the head repo; for a fork, run nothing from the tree and say so
+     in `not_checked`.
+   - **Read first** the diff of everything that runs at collection:
+     `tests/conftest.py`, `pytest.ini`, `pyproject.toml`, any new
+     `conftest.py` or plugin, and what those import. Anything that reaches
+     the network, the environment or `gh` is a `high` finding, and the tier
+     is not run.
+   - **Run with the GitHub tokens out of the environment**, as above. It is
+     a net, not the rule: a stored `gh` login is still on disk.
 9. **Write `SCRATCH/findings.json`.** Read
    [references/schema.md](references/schema.md) first: every field, and a
    worked example.

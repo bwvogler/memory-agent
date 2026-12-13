@@ -831,6 +831,10 @@ def show_context(repo: str, number: int) -> int:
     out(f"repo:     {repo}")
     out(f"pr:       {number} ({state}; {size} in {pr.get('changed_files')} files)")
     out(f"head_sha: {head}")
+    head_repo = ((pr["head"].get("repo") or {}).get("full_name")) or "unknown"
+    same = head_repo.lower() == repo.lower()
+    origin = "this repository" if same else "A FORK: run nothing from its tree"
+    out(f"head_repo: {head_repo} ({origin})")
     out(f"base:     {base_ref}")
     out(f"fetch:    git fetch origin {base_ref} && git fetch origin pull/{number}/head")
     out(f"diff:     git diff origin/{base_ref}...{head}")

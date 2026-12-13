@@ -3,9 +3,9 @@
 
     python3 .claude/skills/review-pr/scripts/test_post_review.py
 
-Not collected by the repo's pytest (`testpaths = tests`); run it after any
-change to the script. What it pins is the one thing a reviewer cannot see for
-itself: which lines GitHub will take a comment on, and that a finding which
+Runs standalone under a bare python3, and in the repo's fast tier through
+tests/test_post_review.py, which loads this file by path. What it pins is the
+one thing a reviewer cannot see for itself: which lines GitHub will take a comment on, and that a finding which
 cannot be inline is moved to the body rather than lost.
 """
 

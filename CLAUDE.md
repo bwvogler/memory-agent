@@ -715,6 +715,9 @@ the rule's `baseline`, Jev's `verdict`, whether it `acted`, and an `outcome`
 the app fills in for free - did the reflection that ran change anything, which
 search result did the agent `Read` next and where did each ordering put it,
 did the round the block forced file a bead. `GET /api/decisions` groups them.
+For `search`, a read of the hit shown *first* is labelled `first_shown` and
+counted for neither ordering: in shadow the agent is always shown RRF's order,
+so those reads would credit RRF by construction.
 The thresholds are TypeSafe's starting points, not values fitted here; that
 table is how they get fitted, and a purpose goes into `JEV_ENFORCE` only after
 it.
@@ -1146,7 +1149,8 @@ but empty asks nothing) is what may be sent, `JEV_ENFORCE` (default empty) is
 what may act, and `JEV_MODEL` is pinned to `jev-1.14.0`. `config.validate()`
 reports a misspelt purpose, because the alternative is one that is silently
 never asked. In `docker-compose.yml` the purposes default is spelled out
-rather than `${JEV_PURPOSES:-}`, which would turn "unset" into "ask nothing".
+rather than `${JEV_PURPOSES:-}`, which would turn "unset" into "ask nothing",
+and with `-` rather than `:-`, which would turn "empty" into "ask everything".
 
 ## Deploying
 

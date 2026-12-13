@@ -49,10 +49,12 @@ services:
       # asked at all; JEV_ENFORCE is what may act on an answer, and is empty
       # until /api/decisions says a purpose has earned it. The purposes
       # default is spelled out because an EMPTY value means "ask nothing",
-      # which `:-` alone would turn an unset variable into. See
+      # and it is `-`, not `:-`, for the same reason: `:-` substitutes the
+      # default for an empty value too, so `JEV_PURPOSES=` in .env would ask
+      # all three - the opposite of what .env.example says it does. See
       # docs/decisions/0022.
       TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
-      JEV_PURPOSES: ${JEV_PURPOSES:-reflect,search,deferral}
+      JEV_PURPOSES: ${JEV_PURPOSES-reflect,search,deferral}
       JEV_ENFORCE: ${JEV_ENFORCE:-}
     ports: ["8080:8080"]
     cap_add: ["SYS_ADMIN"]

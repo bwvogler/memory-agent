@@ -332,3 +332,24 @@ Not fixed, and not knowable from here: whether Fly accepts a re-staged secret
 whose value has not changed. `flyctl` itself does not compare values and exits
 zero once the API accepts the update; what the API does with an identical value
 is not in its source. The second deploy with the key set is the test.
+
+## Amendment: the search label partly measured what was shown
+
+The first review posted to the pull request itself found two faults in the
+`search` outcome, the label this document says will decide whether that purpose
+is enforced.
+
+It matched a `Read` to a search result by suffix, so reading
+`recipes/GUIDE.md` — which every write into that directory does — was recorded
+as opening a root `GUIDE.md` the search had returned. The match is now on the
+whole path under the workspace root.
+
+And in shadow the agent is shown RRF's order. An agent that opens whatever
+heads the list can then only ever yield `rrf_better` or `tie`, never
+`jev_better`, whichever ordering is better; once enforced the same habit would
+credit Jev. A read of the hit shown first is now labelled `first_shown` and
+counted for neither side, and every outcome records `shown_rank`. So the
+comparison in `/api/decisions` is among `jev_better`, `rrf_better` and `tie`
+only, and a large `first_shown` share means the table says little yet. How
+closely the deployed agent's first read follows the listing is not known; that
+is the thing `shown_rank` is there to show.

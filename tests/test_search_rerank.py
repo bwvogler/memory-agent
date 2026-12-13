@@ -418,17 +418,50 @@ def test_reading_a_result_jev_ranked_higher_is_credited_to_jev(monkeypatch, stor
         "read": "wiki/d.md",
         "rrf_rank": 4,
         "jev_rank": 1,
+        "shown_rank": None,  # fourth of six, and only three were shown
     }
 
 
 def test_reading_a_result_rrf_ranked_higher_is_credited_to_rrf(monkeypatch, store):
     _search_then_read(
-        monkeypatch, [0.1, 0.2, 0.3, 0.9, 0.8, 0.7], "/mnt/kb/memory/wiki/a.md"
+        monkeypatch, [0.1, 0.2, 0.3, 0.9, 0.8, 0.7], "/mnt/kb/memory/wiki/b.md"
     )
 
     (outcome,) = store.outcomes.values()
     assert outcome["result"] == "rrf_better"
+    assert (outcome["rrf_rank"], outcome["jev_rank"]) == (2, 5)
+    assert outcome["shown_rank"] == 2
+
+
+def test_reading_the_hit_shown_first_is_credited_to_neither(monkeypatch, store):
+    """An agent that opens whatever heads the list says which ordering it was
+    shown, not which is better - and in shadow it is always shown RRF's. Those
+    reads would credit RRF by construction, so they are set apart."""
+    _search_then_read(
+        monkeypatch, [0.1, 0.2, 0.3, 0.9, 0.8, 0.7], "/mnt/kb/memory/wiki/a.md"
+    )
+
+    (outcome,) = store.outcomes.values()
+    assert outcome["result"] == "first_shown"
     assert (outcome["rrf_rank"], outcome["jev_rank"]) == (1, 6)
+    assert outcome["shown_rank"] == 1
+
+
+def test_in_enforce_mode_first_shown_means_first_in_jevs_order(monkeypatch, store):
+    monkeypatch.setattr(decide, "config", _config(enforce=["search"]))
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, [0.1, 0.2, 0.3, 0.9, 0.8, 0.7])
+
+    async def run():
+        hits, _ = await _rank()
+        search.observe_message(_reads("/mnt/kb/memory/" + hits[0].path))
+        await asyncio.gather(*turns._background)
+
+    asyncio.run(run())
+
+    (outcome,) = store.outcomes.values()
+    assert outcome["read"] == "wiki/d.md"
+    assert outcome["result"] == "first_shown"
 
 
 def test_reading_something_the_search_never_returned_settles_nothing(
@@ -441,7 +474,35 @@ def test_reading_something_the_search_never_returned_settles_nothing(
     # The first read matched nothing; the helper's second read of a.md did.
     (outcome,) = store.outcomes.values()
     assert outcome["read"] == "wiki/a.md"
-    assert outcome["result"] == "tie"
+    assert outcome["result"] == "first_shown"
+
+
+@pytest.mark.parametrize(
+    ("candidate", "read"),
+    [
+        ("GUIDE.md", "/mnt/kb/memory/recipes/GUIDE.md"),
+        ("wiki/a.md", "/mnt/kb/memory/archive/wiki/a.md"),
+        ("wiki/a.md", "/work/dev/wiki/a.md"),
+    ],
+)
+def test_a_deeper_file_of_the_same_name_is_not_the_search_result(
+    monkeypatch, store, candidate, read
+):
+    """`recipes/GUIDE.md` is read before every write into that directory; a
+    suffix match called that "opening the root GUIDE.md the search found"."""
+    monkeypatch.setattr(decide, "config", _config())
+    _fake_search(monkeypatch, [_hit(candidate), _hit("wiki/z.md")])
+    _fake_jev(monkeypatch, [0.9, 0.8])
+
+    async def run():
+        await _rank()
+        search.observe_message(_reads(read))
+        await asyncio.gather(*turns._background)
+
+    asyncio.run(run())
+
+    assert store.outcomes == {}
+    assert search._pending_rerank is not None  # still waiting for the real read
 
 
 def test_a_path_that_merely_ends_the_same_way_is_not_a_match(monkeypatch, store):

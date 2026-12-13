@@ -770,10 +770,11 @@ def rerank(
     return kept, len(ordered) - len(kept)
 
 
-# The most recent rerank whose effect is not yet known: its decision id, and
-# for each candidate path the position RRF gave it and the position Jev gave
-# it. One slot is enough because one turn runs at a time (Registry.begin).
-_pending_rerank: tuple[str, dict[str, tuple[int, int]]] | None = None
+# The most recent rerank whose effect is not yet known: its decision id, for
+# each candidate path the position RRF gave it and the position Jev gave it,
+# and the position each path had in the list the agent was actually shown.
+# One slot is enough because one turn runs at a time (Registry.begin).
+_pending_rerank: tuple[str, dict[str, tuple[int, int]], dict[str, int]] | None = None
 # Which turn the slot belongs to. A shadow rerank runs detached and Jev may
 # answer after the turn that searched has ended; without this its result
 # would land in the next turn's slot and credit that turn's first Read to a
@@ -864,7 +865,12 @@ async def _reranked(
             },
         )
         if decision and epoch == _rerank_epoch:
-            _pending_rerank = (decision, _path_ranks(pool, relevance))
+            shown = hits if enforce else pool[:limit]
+            _pending_rerank = (
+                decision,
+                _path_ranks(pool, relevance),
+                _shown_ranks(shown),
+            )
     except Exception:
         log.exception("search rerank failed; keeping the fused order")
         return None
@@ -886,6 +892,14 @@ def _path_ranks(pool: list[Hit], relevance: list[float]) -> dict[str, tuple[int,
     return ranks
 
 
+def _shown_ranks(shown: list[Hit]) -> dict[str, int]:
+    """Each path's best position in the list the agent was shown, 1-based."""
+    ranks: dict[str, int] = {}
+    for i, hit in enumerate(shown):
+        ranks.setdefault(hit.path, i + 1)
+    return ranks
+
+
 def observe_message(message: object) -> None:
     """Notice which search result the agent actually opened. Never raises.
 
@@ -893,25 +907,36 @@ def observe_message(message: object) -> None:
     path that search returned says which result was the useful one, and its
     position in each ordering says which ordering served the agent better.
     Called for every SDK message of a turn, beside signals.observe_message.
+
+    One reading is counted for neither side: the hit shown FIRST. An agent
+    that opens whatever heads the list says nothing about which ordering is
+    better, only which one it was shown - in shadow that is always RRF's, so
+    those reads would credit RRF by construction. They are labelled
+    `first_shown`, and `shown_rank` is recorded on every outcome so the rest
+    can be read for what they are.
     """
     global _pending_rerank  # noqa: PLW0603 - one slot; see _pending_rerank
     try:
         if _pending_rerank is None or not isinstance(message, AssistantMessage):
             return
-        decision, ranks = _pending_rerank
+        decision, ranks, shown = _pending_rerank
+        root = kb.workspace_root()
         for block in message.content:
             if not isinstance(block, ToolUseBlock) or block.name != "Read":
                 continue
             target = str((block.input or {}).get("file_path") or "")
             # Search paths are relative to the workspace; a Read is absolute.
-            path = next(
-                (p for p in ranks if target.endswith("/" + p.lstrip("/"))), None
-            )
+            # Compared whole, not by suffix: `GUIDE.md` at the root is not
+            # `recipes/GUIDE.md`, which every write into a directory reads.
+            path = next((p for p in ranks if target == str(root / p.lstrip("/"))), None)
             if path is None:
                 continue
             rrf, jev = ranks[path]
+            shown_rank = shown.get(path)
             _pending_rerank = None
-            if jev < rrf:
+            if shown_rank == 1:
+                result = "first_shown"
+            elif jev < rrf:
                 result = "jev_better"
             elif rrf < jev:
                 result = "rrf_better"
@@ -922,7 +947,13 @@ def observe_message(message: object) -> None:
             spawn(
                 decide.settle(
                     decision,
-                    {"result": result, "read": path, "rrf_rank": rrf, "jev_rank": jev},
+                    {
+                        "result": result,
+                        "read": path,
+                        "rrf_rank": rrf,
+                        "jev_rank": jev,
+                        "shown_rank": shown_rank,
+                    },
                 ),
                 name="rerank-outcome",
             )
