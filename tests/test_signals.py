@@ -565,7 +565,9 @@ def test_describe_states_what_went_wrong_in_plain_words():
     assert "connection reset by peer" in text
     assert "A person refused to let the assistant use the tool WebFetch" in text
     assert "denied the tool Bash with nobody present" in text
-    assert "A call to the tool Write failed: EIO: input/output error" in text
+    assert "A call to the tool Write failed" in text
+    # A failed tool's output is whatever it was reading; only its name leaves.
+    assert "EIO" not in text
     assert "ingest" in text
     assert "add the ragu recipe" in text
 

@@ -24,7 +24,7 @@ import types
 
 import pytest
 
-from app import agent, decide
+from app import agent, decide, turns
 from app.config import JEV_PURPOSES
 from app.turns import Turn, TurnState
 
@@ -194,7 +194,132 @@ def test_shadow_mode_reflects_anyway_and_logs_the_skip_it_would_have_made(
     }
 
 
+# What _run_turn calls. The gate above is only ever waited for when its answer
+# decides something.
+
+
+def _reflect_on(monkeypatch, *, started="r1", reflection=None):
+    """Run agent._reflect_on; return what maybe_reflect was called with, in order
+    with the moments Jev was asked."""
+    order = []
+
+    async def fake_maybe_reflect(user_slug, trigger, decision=None):
+        order.append(("reflect", trigger, decision))
+        return started
+
+    monkeypatch.setattr(agent, "maybe_reflect", fake_maybe_reflect)
+    monkeypatch.setattr(
+        agent.registry, "get", lambda turn_id: reflection if turn_id else None
+    )
+    real_ask = decide.ask
+
+    async def recording_ask(*args, **kwargs):
+        order.append(("ask",))
+        return await real_ask(*args, **kwargs)
+
+    monkeypatch.setattr(decide, "ask", recording_ask)
+
+    async def run():
+        await agent._reflect_on(_turn(), "dev", ["kb-1"])
+        waited_for = list(order)  # what had happened when the caller got control
+        await asyncio.gather(*turns._background)
+        return waited_for
+
+    return asyncio.run(run()), order
+
+
+def test_with_the_purpose_off_reflection_starts_and_nothing_is_asked(monkeypatch):
+    asked = _jev(monkeypatch, OUTAGE)
+
+    _, order = _reflect_on(monkeypatch)
+
+    assert order == [("reflect", "signal kb-1", None)]
+    assert asked == []
+
+
+def test_shadow_mode_starts_the_reflection_before_it_asks(monkeypatch):
+    """Waiting for an answer nothing acts on left the instance free for up to
+    five seconds after the turn finished, and a message arriving in that gap
+    took the reflection's place. Shadow must not change what runs."""
+    monkeypatch.setattr(decide, "config", _config())
+    _jev(monkeypatch, OUTAGE)
+    store = _attach()
+    reflection = Turn(id="r1", user_email="reflection@dev")
+
+    waited_for, order = _reflect_on(monkeypatch, reflection=reflection)
+
+    assert waited_for == [("reflect", "signal kb-1", None)]  # Jev not yet asked
+    assert order[1] == ("ask",)
+    (logged,) = store.decisions
+    assert logged["verdict"] == "skip"
+    assert logged["acted"] is False
+    # The running reflection is told which decision to report back on.
+    assert reflection.gate_decision == logged["id"]
+    assert store.outcomes == {}
+
+
+def test_a_shadow_answer_that_arrives_after_the_reflection_is_settled_here(
+    monkeypatch,
+):
+    monkeypatch.setattr(decide, "config", _config())
+    _jev(monkeypatch, OUTAGE)
+    store = _attach()
+    reflection = Turn(id="r1", user_email="reflection@dev")
+    reflection.finish(TurnState.DONE)
+
+    _reflect_on(monkeypatch, reflection=reflection)
+
+    (logged,) = store.decisions
+    assert store.outcomes == {logged["id"]: {"result": "unchanged"}}
+
+
+def test_a_shadow_decision_about_a_reflection_that_never_ran_says_so(monkeypatch):
+    monkeypatch.setattr(decide, "config", _config())
+    _jev(monkeypatch, OUTAGE)
+    store = _attach()
+
+    _reflect_on(monkeypatch, started=None)  # the instance was busy
+
+    (logged,) = store.decisions
+    assert store.outcomes == {logged["id"]: {"result": "not_run"}}
+
+
+def test_enforce_mode_waits_for_the_answer_and_can_skip(monkeypatch):
+    monkeypatch.setattr(decide, "config", _config(enforce=["reflect"]))
+    _jev(monkeypatch, OUTAGE)
+    _attach(skips=0)
+
+    _, order = _reflect_on(monkeypatch)
+
+    assert order == [("ask",)]  # asked, and no reflection started
+
+
+def test_enforce_mode_hands_the_decision_to_the_reflection_it_allows(monkeypatch):
+    monkeypatch.setattr(decide, "config", _config(enforce=["reflect"]))
+    _jev(monkeypatch, FIXABLE)
+    store = _attach()
+
+    _, order = _reflect_on(monkeypatch)
+
+    assert order == [("ask",), ("reflect", "signal kb-1", store.decisions[0]["id"])]
+
+
 # --- enforce ----------------------------------------------------------------
+
+
+def test_a_skip_that_could_not_be_logged_is_not_taken(monkeypatch):
+    """The backstop counts skips from the ledger, so one it could never count
+    would be a skip nothing bounds."""
+    monkeypatch.setattr(decide, "config", _config(enforce=["reflect"]))
+    _jev(monkeypatch, OUTAGE)
+    store = _attach(skips=0)
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("session store is down")
+
+    monkeypatch.setattr(store, "record_decision", broken)
+
+    assert _gate() == (True, None)
 
 
 def test_enforce_mode_skips_an_outage(monkeypatch):

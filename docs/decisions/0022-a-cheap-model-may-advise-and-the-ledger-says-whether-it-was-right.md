@@ -273,3 +273,62 @@ alarm from the sentence that lost the work in `kb-3cl`, on the right side of
 the person who wrote the questions, and a model that is right on them says
 nothing about the ambiguous replies a threshold exists for. `JEV_ENFORCE`
 stays empty and `img-u33` stays open; what moved is its first step.
+
+## Amendment: what a review of the pull request found
+
+A reviewer read the whole change before it merged and found four places where
+the code did not do what this document says. All four are fixed; they are
+recorded because each is a way the design above can be quietly wrong again.
+
+**Shadow waited.** Rule 3 says a shadow question runs detached. Two of the
+three purposes did; `reflect` awaited its answer, for up to five seconds, in
+the gap between a turn finishing and `Registry.begin` — so a message arriving
+in that gap took the instance and the reflection that would have run was
+dropped. Observing changed the thing observed. `agent._reflect_on` now starts
+the reflection first, with no `await` in between, and asks afterwards; the
+decision is handed to the running reflection so it can still report what it
+bought, and a reflection that could not start is labelled `not_run`.
+
+An *enforcing* gate still has that gap, because there the answer decides
+whether anything starts. That is a cost of enforcing `reflect`, not a defect
+of shadow, and `img-u33` should weigh it: `/healthz` reports the instance idle
+during it, and a `/mcp` call that files a signal answers that much later.
+
+**The deferral question could be asked about the wrong text.** `_DEFERRAL`
+reads the whole reply and only its last 4,000 characters were sent, so a real
+deferral followed by a long tail was judged on the tail, and with the purpose
+enforced would have been cleared. The row for `deferral` in the table above is
+superseded: a reply of up to 4,000 characters is sent whole, and a longer one
+is cut down to 500 characters either side of *every* phrase the regex matched
+(`guards.deferral_excerpt`). Every phrase, because judging the first alone
+would clear a real deferral that followed a false alarm. If they do not all
+fit in 4,000 characters nothing is asked and the block stands.
+
+**More left the process, and more was kept, than the table said.**
+`signals.describe` sent the first 500 characters of each failed tool's output,
+which is whatever that tool was reading; it now sends the tool's name, as the
+table always claimed. The price is real and is stated: the gate can no longer
+see *why* a tool failed, only that it did, unless the turn itself errored. And
+the `deferral` row in `jev_decisions` stored the matched phrase, a piece of the
+reply; it now stores the probability alone.
+
+**A label could land on the wrong turn.** Shadow answers arrive on detached
+tasks, and two pieces of bookkeeping assumed they arrive promptly. A rerank
+answered after its turn ended sat in the next turn's slot, where that turn's
+first `Read` was credited to a search it never made; the slot now carries the
+turn it belongs to. A blocked turn that was stopped before its re-entry left
+its block pending for whichever turn next stopped on that session; a first
+entry now discards it. Neither could block or change a turn. Both would have
+corrupted the table this whole design leans on.
+
+Smaller, same review: the fusion queries had no tie-break, so asking for 30
+rows could order two equal scores differently from asking for 8, and "shadow
+returns exactly what `search()` returned" was not guaranteed; a skipped
+reflection whose log row failed to write was a skip the backstop could never
+count, and is now not taken; and the two outcome writes that sat inline in a
+turn — one in its message loop, one in its `Stop` hook — are detached.
+
+Not fixed, and not knowable from here: whether Fly accepts a re-staged secret
+whose value has not changed. `flyctl` itself does not compare values and exits
+zero once the API accepts the update; what the API does with an identical value
+is not in its source. The second deploy with the key set is the test.

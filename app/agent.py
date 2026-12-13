@@ -1379,7 +1379,7 @@ async def _run_turn(
                 for kind, data in _render(message):
                     turn.append(kind, data)
                 signals.observe_message(turn, message)
-                await search.observe_message(message)
+                search.observe_message(message)
                 session_id = _extract_session_id(message)
                 if session_id and not turn.session_id:
                     turn.session_id = session_id
@@ -1451,11 +1451,49 @@ async def _run_turn(
         filed = await signals.record_turn(turn, user_slug)
 
     if filed:
+        await _reflect_on(turn, user_slug, filed)
+
+
+async def _reflect_on(turn: Turn, user_slug: str, filed: list[str]) -> None:
+    """Start the reflection the signals `turn` filed call for, if any.
+
+    Only an enforcing gate is waited for, because only then does its answer
+    decide anything. Off or in shadow, the reflection starts at once - with no
+    await between the turn finishing and `Registry.begin`, exactly as before
+    there was a gate - and a shadow question is put on a detached task.
+    Waiting in shadow was a behaviour change dressed as an observation: a
+    message arriving during the wait took the instance, and the reflection
+    that would have run was dropped.
+    """
+    trigger = f"signal {', '.join(filed)}"
+    gate = decide.mode("reflect")
+    if gate == "enforce":
         reflect, decision = await _reflection_gate(turn, filed)
         if reflect:
-            await maybe_reflect(
-                user_slug, trigger=f"signal {', '.join(filed)}", decision=decision
-            )
+            await maybe_reflect(user_slug, trigger=trigger, decision=decision)
+        return
+    started = await maybe_reflect(user_slug, trigger=trigger)
+    if gate == "shadow":
+        spawn(_shadow_gate(turn, filed, started), name=f"reflect-gate-{turn.id}")
+
+
+async def _shadow_gate(turn: Turn, filed: list[str], started: str | None) -> None:
+    """Log what the gate would have said about a reflection already decided.
+
+    `started` is the reflection turn's id, or None if the instance was busy
+    and none ran. The decision is handed to that turn so it can report what
+    it bought; if it has somehow finished first, that is reported here.
+    """
+    _, decision = await _reflection_gate(turn, filed)
+    if decision is None:
+        return
+    reflection = registry.get(started) if started else None
+    if reflection is None:
+        await decide.settle(decision, {"result": "not_run"})
+        return
+    reflection.gate_decision = decision
+    if reflection.finished:
+        await _settle_reflection(reflection)
 
 
 # --- whether a signal is worth a reflection turn ----------------------------
@@ -1561,6 +1599,11 @@ async def _reflection_gate(turn: Turn, filed: list[str]) -> tuple[bool, str | No
                 "backstop": backstop,
             },
         )
+        if skip and decision is None:
+            # The backstop counts skips from the ledger. One that could not be
+            # written is one it would never count, so it is not taken.
+            log.warning("could not log a skipped reflection; reflecting instead")
+            skip = False
         if skip:
             log.info(
                 "not reflecting on %s: fixable %.2f, transient %.2f",

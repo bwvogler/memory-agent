@@ -255,7 +255,9 @@ jobs:
       # One that IS configured and cannot be staged fails the job rather than
       # deploying without it - a deploy that quietly dropped the key would
       # look exactly like the feature being off. If that is ever in the way of
-      # an urgent deploy, delete the secret from the environment and re-merge.
+      # an urgent deploy, delete the secret from the environment and re-run:
+      # the step is then skipped. Deleting it here does NOT remove a key
+      # already on Fly - that takes `fly secrets unset TYPESAFE_API_KEY`.
       #
       # It reaches Fly only when something deploys: rotating the key here does
       # nothing until the next merge that changes the image.

@@ -399,9 +399,10 @@ def _search_then_read(monkeypatch, relevance, path):
 
     async def run():
         await _rank()
-        await search.observe_message(_reads(path))
+        search.observe_message(_reads(path))
         # A second read must not relabel the same decision.
-        await search.observe_message(_reads("/mnt/kb/memory/wiki/a.md"))
+        search.observe_message(_reads("/mnt/kb/memory/wiki/a.md"))
+        await asyncio.gather(*turns._background)  # the label is written detached
 
     asyncio.run(run())
 
@@ -450,7 +451,8 @@ def test_a_path_that_merely_ends_the_same_way_is_not_a_match(monkeypatch, store)
 
     async def run():
         await _rank()
-        await search.observe_message(_reads("/mnt/kb/memory/other-wiki/a.md"))
+        search.observe_message(_reads("/mnt/kb/memory/other-wiki/a.md"))
+        await asyncio.gather(*turns._background)
 
     asyncio.run(run())
 
@@ -465,13 +467,73 @@ def test_a_new_turn_forgets_a_search_nobody_followed_up(monkeypatch, store):
     async def run():
         await _rank()
         search.forget_rerank()
-        await search.observe_message(_reads("/mnt/kb/memory/wiki/a.md"))
+        search.observe_message(_reads("/mnt/kb/memory/wiki/a.md"))
+        await asyncio.gather(*turns._background)
 
     asyncio.run(run())
 
     assert store.outcomes == {}
 
 
+def test_an_answer_that_arrives_after_the_turn_ended_is_not_the_next_turns(
+    monkeypatch, store
+):
+    """A shadow rerank is detached, so Jev can answer once the next turn has
+    begun. Its result must not sit in that turn's slot, where the turn's first
+    Read would be credited to a search it never made."""
+    monkeypatch.setattr(decide, "config", _config())
+    _fake_search(monkeypatch, POOL)
+    release = asyncio.Event()
+
+    async def slow_ask(state, questions, *, purpose, **_bounds):
+        await release.wait()
+        return decide.Answers(
+            model="jev-1.14.0",
+            input_tokens=100,
+            answers={f"p{i}": {"noul": 0.5} for i in range(len(POOL))},
+        )
+
+    monkeypatch.setattr(decide, "ask", slow_ask)
+
+    async def run():
+        await search.rank_for_agent("tea", 3)  # turn A searches; Jev is slow
+        search.forget_rerank()  # turn B starts
+        release.set()
+        await asyncio.gather(*turns._background)
+        search.observe_message(_reads("/mnt/kb/memory/wiki/a.md"))  # B reads
+        await asyncio.gather(*turns._background)
+
+    asyncio.run(run())
+
+    assert len(store.decisions) == 1  # the answer is still logged
+    assert store.outcomes == {}  # and labelled by nobody
+    assert search._pending_rerank is None
+
+
+def test_the_label_is_written_without_holding_the_turn(monkeypatch, store):
+    """observe_message runs in the turn's message loop; a stalled session
+    database must cost a label, not the turn."""
+    monkeypatch.setattr(decide, "config", _config())
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, [0.9, 0.8, 0.7, 0.6, 0.5, 0.4])
+    stalled = asyncio.Event()
+
+    async def never(decision_id, outcome):
+        await stalled.wait()
+
+    monkeypatch.setattr(store, "set_decision_outcome", never)
+
+    async def run():
+        await _rank()
+        search.observe_message(_reads("/mnt/kb/memory/wiki/a.md"))  # returns
+        pending = list(turns._background)
+        stalled.set()
+        await asyncio.gather(*pending)
+        return len(pending)
+
+    assert asyncio.run(run()) == 1
+
+
 def test_observing_a_message_never_raises():
-    asyncio.run(search.observe_message(object()))
-    asyncio.run(search.observe_message(None))
+    search.observe_message(object())
+    search.observe_message(None)

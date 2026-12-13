@@ -360,11 +360,11 @@ def test_a_half_written_final_line_is_skipped(tmp_path):
 # clearing loses work from the ledger; wrongly blocking costs one round.
 
 
-def _jev_config(*, enforce=()):
+def _jev_config(*, enforce=(), purposes=("reflect", "search", "deferral")):
     return types.SimpleNamespace(
         typesafe_api_key="k",
         jev_model="jev-1.14.0",
-        jev_purposes=["reflect", "search", "deferral"],
+        jev_purposes=list(purposes),
         jev_enforce=list(enforce),
     )
 
@@ -522,15 +522,151 @@ def test_a_turn_the_regex_did_not_flag_is_never_sent(monkeypatch, tmp_path, deci
     assert asked == []
 
 
-def test_only_the_end_of_a_long_reply_is_sent(monkeypatch, tmp_path, decisions):
+def test_a_short_reply_is_sent_whole(monkeypatch, tmp_path, decisions):
     monkeypatch.setattr(decide, "config", _jev_config())
     asked = _left_undone(monkeypatch, 0.9)
 
-    rows = [_user("Go."), _says("x" * 9000 + " Noted as a follow-up for later.")]
-    _stop(tmp_path, rows)
+    _stop(tmp_path, FALSE_ALARM)
 
-    assert len(asked[0][0]) == guards._DEFERRAL_REPLY_CHARS
-    assert asked[0][0].endswith("follow-up for later.")
+    assert asked[0][0] == FALSE_ALARM[1]["message"]["content"][0]["text"]
+
+
+DEFERS = "I'll leave the index rebuild as a follow-up for a later session."
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        DEFERS + " " + "x" * 9000,  # the deferral, then a long tail
+        "x" * 9000 + " " + DEFERS,
+        "x" * 5000 + " " + DEFERS + " " + "x" * 5000,
+    ],
+    ids=["at-the-start", "at-the-end", "in-the-middle"],
+)
+def test_a_long_reply_is_cut_down_to_the_text_around_the_phrase(reply):
+    """The regex reads the whole reply, so what Jev is shown must contain what
+    the regex found. Sending only the end let a real deferral followed by
+    4,000 characters of narration be judged on the narration alone."""
+    excerpt = guards.deferral_excerpt(reply)
+
+    assert excerpt is not None
+    assert DEFERS in excerpt
+    assert len(excerpt) <= guards._DEFERRAL_REPLY_CHARS
+
+
+def test_every_phrase_is_shown_not_just_the_first():
+    """A false alarm early in a reply must not be the only thing judged when a
+    real deferral follows it."""
+    reply = (
+        "That was the follow-up you asked for. "
+        + "x" * 9000
+        + " The broken links are left for a later session."
+    )
+
+    excerpt = guards.deferral_excerpt(reply)
+
+    assert excerpt is not None
+    assert "follow-up you asked for" in excerpt
+    assert "left for a later session" in excerpt
+    assert "[...]" in excerpt
+
+
+def test_phrases_that_cannot_all_be_shown_are_not_put_to_jev_at_all(
+    monkeypatch, tmp_path, decisions
+):
+    """A partial view may not clear a block, so it is not asked for one."""
+    monkeypatch.setattr(decide, "config", _jev_config(enforce=["deferral"]))
+    asked = _left_undone(monkeypatch, 0.01)
+    reply = ("Noted as a follow-up. " + "x" * 2000 + " ") * 6
+
+    assert guards.deferral_excerpt(reply) is None
+    assert _stop(tmp_path, [_user("Go."), _says(reply)])["decision"] == "block"
+    assert asked == []
+
+
+def test_a_real_deferral_buried_under_narration_is_still_what_jev_reads(
+    monkeypatch, tmp_path, decisions
+):
+    monkeypatch.setattr(decide, "config", _jev_config(enforce=["deferral"]))
+    asked = _left_undone(monkeypatch, 0.9)
+
+    rows = [_user("Go."), _says(DEFERS + " " + "x" * 9000)]
+
+    assert _stop(tmp_path, rows)["decision"] == "block"
+    assert DEFERS in asked[0][0]
+
+
+def test_the_logged_decision_holds_no_piece_of_the_reply(
+    monkeypatch, tmp_path, decisions
+):
+    monkeypatch.setattr(decide, "config", _jev_config())
+    _left_undone(monkeypatch, 0.6)
+
+    _stop(tmp_path, FALSE_ALARM)
+
+    (logged,) = decisions.decisions
+    assert logged["detail"] == {"left_undone": 0.6}
+
+
+def test_a_block_whose_turn_never_came_back_is_not_labelled_by_the_next_one(
+    monkeypatch, tmp_path, decisions
+):
+    """Stopped or timed out between the block and the re-entry: that block's
+    label is unknowable, and must not be taken from a later turn's round."""
+    monkeypatch.setattr(decide, "config", _jev_config())
+    _left_undone(monkeypatch, 0.6)
+
+    _stop(tmp_path, FALSE_ALARM)  # blocked; the turn is then cancelled
+    monkeypatch.setattr(decide, "config", _jev_config(purposes=[]))
+    _stop(tmp_path, FALSE_ALARM)  # a later turn on the same session blocks
+    _stop(tmp_path, [*FALSE_ALARM, _says("Nothing to file.")], reentry=True)
+
+    assert decisions.outcomes == {}
+    assert guards._pending_deferrals == {}
+
+
+def test_an_answer_slower_than_the_forced_round_is_still_labelled(
+    monkeypatch, tmp_path, decisions
+):
+    """The pending entry is made when the block is, not when Jev answers, so a
+    re-entry that beats the answer waits for it, not past it."""
+    monkeypatch.setattr(decide, "config", _jev_config())
+    release = asyncio.Event()
+
+    async def slow_ask(state, questions, *, purpose, **_bounds):
+        await release.wait()
+        return decide.Answers(
+            model="jev-1.14.0",
+            input_tokens=80,
+            answers={"left_undone": {"noul": 0.6}},
+        )
+
+    monkeypatch.setattr(decide, "ask", slow_ask)
+    transcript = tmp_path / "t.jsonl"
+
+    async def stop(rows, *, reentry):
+        transcript.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+        return await guards.stop_guard(
+            {
+                "stop_hook_active": reentry,
+                "transcript_path": str(transcript),
+                "session_id": "s1",
+            },
+            None,
+            None,
+        )
+
+    async def run():
+        assert (await stop(FALSE_ALARM, reentry=False))["decision"] == "block"
+        forced = [*FALSE_ALARM, _says("Nothing durable was deferred.")]
+        assert await stop(forced, reentry=True) == {}  # Jev has not answered
+        release.set()
+        await asyncio.gather(*turns._background)
+
+    asyncio.run(run())
+
+    (logged,) = decisions.decisions
+    assert decisions.outcomes == {logged["id"]: {"result": "nothing_filed"}}
 
 
 @pytest.mark.parametrize(

@@ -273,10 +273,11 @@ def describe(turn: Turn) -> str:
         f"The assistant was denied the tool {tool} with nobody present to allow it"
         for tool in sorted(_unexpected_denials(turn))
     )
+    # The name only. A failed tool's output is whatever the tool was reading -
+    # a wiki page, a mail body - and "which tools failed" is all ADR 0022 says
+    # leaves the process. The turn's own error, above, is the app's wording.
     lines.extend(
-        f"A call to the tool {tool} failed: "
-        f"{_clip((turn.tool_failure_details.get(tool) or [''])[0], 500)}"
-        for tool in sorted(set(turn.tool_failures))
+        f"A call to the tool {tool} failed" for tool in sorted(set(turn.tool_failures))
     )
     lines.append(f"Written skills the assistant read first: {_skill_list(turn)}")
     lines.append(

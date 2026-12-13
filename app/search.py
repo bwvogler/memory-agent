@@ -585,7 +585,11 @@ SELECT live.path, live.heading, f.score, f.dense_rank, f.lexical_rank,
            'StartSel=**, StopSel=**, FragmentDelimiter= … ') AS snippet
 FROM   fused f
 JOIN   live USING (file_id, chunk_index), q
-ORDER  BY f.score DESC
+-- The tie-break is load-bearing, not tidy: a passage only the dense side
+-- found at rank k and one only the lexical side found at rank k score
+-- exactly the same, and without a total order the rows a larger LIMIT
+-- returns first need not be the rows a smaller one returned.
+ORDER  BY f.score DESC, f.file_id, f.chunk_index
 LIMIT  $5
 """
 )
@@ -618,7 +622,7 @@ SELECT live.path, live.heading,
            'StartSel=**, StopSel=**, FragmentDelimiter= … ') AS snippet
 FROM   lexical x
 JOIN   live USING (file_id, chunk_index), q
-ORDER  BY score DESC
+ORDER  BY score DESC, x.file_id, x.chunk_index
 LIMIT  $4
 """
 )
@@ -770,12 +774,18 @@ def rerank(
 # for each candidate path the position RRF gave it and the position Jev gave
 # it. One slot is enough because one turn runs at a time (Registry.begin).
 _pending_rerank: tuple[str, dict[str, tuple[int, int]]] | None = None
+# Which turn the slot belongs to. A shadow rerank runs detached and Jev may
+# answer after the turn that searched has ended; without this its result
+# would land in the next turn's slot and credit that turn's first Read to a
+# search it never made.
+_rerank_epoch = 0
 
 
 def forget_rerank() -> None:
     """Drop a rerank whose result nobody opened. Called as each turn starts."""
-    global _pending_rerank  # noqa: PLW0603 - one slot; see _pending_rerank
+    global _pending_rerank, _rerank_epoch  # noqa: PLW0603 - one slot; see above
     _pending_rerank = None
+    _rerank_epoch += 1
 
 
 async def rank_for_agent(query_text: str, limit: int) -> tuple[list[Hit], int]:
@@ -796,18 +806,24 @@ async def rank_for_agent(query_text: str, limit: int) -> tuple[list[Hit], int]:
     baseline = pool[:limit]
     if len(pool) < 2:  # noqa: PLR2004 - nothing to reorder
         return baseline, 0
+    # The epoch is read here, in the turn that searched, and not inside the
+    # task: a detached task does not start until the loop next yields.
+    asking = _reranked(
+        query_text, pool, limit, enforce=gate == "enforce", epoch=_rerank_epoch
+    )
     if gate != "enforce":
-        spawn(_reranked(query_text, pool, limit, enforce=False), name="rerank")
+        spawn(asking, name="rerank")
         return baseline, 0
-    return await _reranked(query_text, pool, limit, enforce=True) or (baseline, 0)
+    return await asking or (baseline, 0)
 
 
 async def _reranked(
-    query_text: str, pool: list[Hit], limit: int, *, enforce: bool
+    query_text: str, pool: list[Hit], limit: int, *, enforce: bool, epoch: int
 ) -> tuple[list[Hit], int] | None:
     """Ask Jev about `pool`, log the decision, return its ordering. Never raises.
 
-    None means no usable answer - the caller keeps the fused order.
+    None means no usable answer - the caller keeps the fused order. `epoch` is
+    the turn that searched (see _rerank_epoch).
     """
     global _pending_rerank  # noqa: PLW0603 - one slot; see _pending_rerank
     try:
@@ -847,7 +863,7 @@ async def _reranked(
                 "omitted": omitted,
             },
         )
-        if decision:
+        if decision and epoch == _rerank_epoch:
             _pending_rerank = (decision, _path_ranks(pool, relevance))
     except Exception:
         log.exception("search rerank failed; keeping the fused order")
@@ -870,7 +886,7 @@ def _path_ranks(pool: list[Hit], relevance: list[float]) -> dict[str, tuple[int,
     return ranks
 
 
-async def observe_message(message: object) -> None:
+def observe_message(message: object) -> None:
     """Notice which search result the agent actually opened. Never raises.
 
     The free label for the reranker: after a search, the first `Read` of a
@@ -901,9 +917,14 @@ async def observe_message(message: object) -> None:
                 result = "rrf_better"
             else:
                 result = "tie"
-            await decide.settle(
-                decision,
-                {"result": result, "read": path, "rrf_rank": rrf, "jev_rank": jev},
+            # Detached: this is called from the turn's own message loop, and
+            # a label is not worth holding a turn on a stalled database for.
+            spawn(
+                decide.settle(
+                    decision,
+                    {"result": result, "read": path, "rrf_rank": rrf, "jev_rank": jev},
+                ),
+                name="rerank-outcome",
             )
             return
     except Exception:

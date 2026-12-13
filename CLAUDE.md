@@ -702,6 +702,11 @@ anything (`guards._false_alarm`). Three rules hold for all of them:
 - **Asked is not acted.** `JEV_PURPOSES` is what may be *sent* (default: all
   three); `JEV_ENFORCE` is what may *act* (default: nothing). In shadow the
   question runs on a detached task, so collecting evidence adds no latency.
+  That holds for all three now and did not at first: the reflection gate
+  awaited its answer between a turn finishing and `Registry.begin`, so a
+  message arriving in that gap took the reflection's place.
+  `agent._reflect_on` starts the reflection first and asks afterwards; only
+  an *enforcing* gate is waited for.
 
 The price is not the argument - the whole Jev bill here is cents a year. The
 saving is only the main-model rounds a *correct* decision avoids, so the part
@@ -719,7 +724,10 @@ what bounds an instruction injected into the state (Jev follows them): a
 skipped reflection loses no bead and `REFLECT_BACKSTOP` reflects anyway after
 five skips, counted from the ledger so a deploy does not reset it; a trimmed
 search result says how many passages it omitted and never goes below three;
-the deferral block clears only at <= 0.2, so "not sure" still blocks. Jev is
+the deferral block clears only at <= 0.2, so "not sure" still blocks. The
+deferral question is asked about the text around *every* phrase the regex
+matched (`guards.deferral_excerpt`), never just the end of the reply, and not
+at all if they do not fit: a partial view may not clear a block. Jev is
 never asked about `kb_hazard`, a tool permission, or what an index shows.
 
 `/healthz` reports `decisions` (`off`/`ready`/`unavailable`, plus `asking`
@@ -1186,7 +1194,8 @@ the feature being off. Two things to know: it only reaches Fly when something
 deploys, so rotating it does nothing until the next image-changing merge; and
 whether a *deploy* token may set secrets was not confirmed when this was
 written - Fly's docs do not say - so the first deploy with the secret set is
-the test.
+the test. Deleting the secret from GitHub stops the staging and does not remove
+the key from Fly; that takes `fly secrets unset TYPESAFE_API_KEY`.
 
 Bootstrap seeding (`AGENT_GUIDE.md`, `memory/skills/`) runs automatically at
 startup when the KB mount is live. It is idempotent — existing files are never
