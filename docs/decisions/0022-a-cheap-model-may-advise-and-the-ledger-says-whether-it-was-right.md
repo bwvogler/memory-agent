@@ -353,3 +353,26 @@ comparison in `/api/decisions` is among `jev_better`, `rrf_better` and `tie`
 only, and a large `first_shown` share means the table says little yet. How
 closely the deployed agent's first read follows the listing is not known; that
 is the thing `shown_rank` is there to show.
+
+## Amendment: the fix for the search label leaned the other way
+
+The amendment above set aside a read of the hit *shown* first. A re-review
+showed that this over-corrects: in shadow "shown first" is "RRF's first", so it
+discarded RRF's clearest wins and kept Jev's, and under enforcement it would
+have done the reverse. The reviewer simulated two orderings of identical
+quality and the surviving labels read 51% to 37% for Jev in shadow and 52% to
+36% for RRF once enforced — a lead for whichever ordering was *not* shown, in
+the table meant to decide whether to enforce.
+
+`first_shown` is gone. `search.outcome_label` now depends on the two ranks and
+on nothing about what was shown: a file either ordering put first is
+`set_aside`, and so is one outside either ordering's top `limit`, since the
+shown ordering's extras are easy to open and the other's are invisible. Among
+files both would have shown, the lower rank wins. Swapping the orderings swaps
+the label and does no more, which a test asserts over every pair of ranks.
+
+That removes the asymmetry and not the bias. An agent still favours what is
+higher on the list in front of it, so the comparison leans toward the shown
+ordering — in shadow, toward RRF, which is at least the cautious direction.
+`shown_rank` stays on every outcome for that reason. Expect most rows to be
+`set_aside`: this label is now honest and slow.

@@ -772,9 +772,12 @@ def rerank(
 
 # The most recent rerank whose effect is not yet known: its decision id, for
 # each candidate path the position RRF gave it and the position Jev gave it,
-# and the position each path had in the list the agent was actually shown.
+# the position each path had in the list the agent was actually shown, and
+# how long that list was allowed to be.
 # One slot is enough because one turn runs at a time (Registry.begin).
-_pending_rerank: tuple[str, dict[str, tuple[int, int]], dict[str, int]] | None = None
+_pending_rerank: tuple[str, dict[str, tuple[int, int]], dict[str, int], int] | None = (
+    None
+)
 # Which turn the slot belongs to. A shadow rerank runs detached and Jev may
 # answer after the turn that searched has ended; without this its result
 # would land in the next turn's slot and credit that turn's first Read to a
@@ -870,6 +873,7 @@ async def _reranked(
                 decision,
                 _path_ranks(pool, relevance),
                 _shown_ranks(shown),
+                limit,
             )
     except Exception:
         log.exception("search rerank failed; keeping the fused order")
@@ -900,26 +904,50 @@ def _shown_ranks(shown: list[Hit]) -> dict[str, int]:
     return ranks
 
 
+def outcome_label(rrf: int, jev: int, limit: int) -> str:
+    """Which ordering a read speaks for, from the two ranks alone.
+
+    The agent only ever sees ONE ordering - RRF's in shadow, Jev's once
+    enforced - and reads what it is shown. So the label must not depend on
+    which one that was, or the table that decides enforcement measures the
+    presentation. Two rules make it a function of the ranks and nothing else,
+    so that swapping the two orderings swaps the label and does no more:
+
+    - A file either ordering put FIRST is `set_aside`. Opening whatever heads
+      the list is a habit, not a preference, and it credits the shown
+      ordering; excluding only the shown ordering's first hit (which this did
+      for one commit) credits the other instead.
+    - A file outside either ordering's top `limit` is `set_aside` too. The
+      shown ordering's own extras are easy to open and the other's are
+      invisible, so only files BOTH would have shown are compared.
+
+    What is left still leans toward the shown ordering, since an agent favours
+    whatever is higher on the list in front of it. `shown_rank` is recorded
+    beside every label so that can be seen instead of assumed.
+    """
+    if min(rrf, jev) == 1 or max(rrf, jev) > limit:
+        return "set_aside"
+    if jev < rrf:
+        return "jev_better"
+    if rrf < jev:
+        return "rrf_better"
+    return "tie"
+
+
 def observe_message(message: object) -> None:
     """Notice which search result the agent actually opened. Never raises.
 
     The free label for the reranker: after a search, the first `Read` of a
     path that search returned says which result was the useful one, and its
-    position in each ordering says which ordering served the agent better.
+    position in each ordering says which ordering served the agent better
+    (see outcome_label for when it says nothing).
     Called for every SDK message of a turn, beside signals.observe_message.
-
-    One reading is counted for neither side: the hit shown FIRST. An agent
-    that opens whatever heads the list says nothing about which ordering is
-    better, only which one it was shown - in shadow that is always RRF's, so
-    those reads would credit RRF by construction. They are labelled
-    `first_shown`, and `shown_rank` is recorded on every outcome so the rest
-    can be read for what they are.
     """
     global _pending_rerank  # noqa: PLW0603 - one slot; see _pending_rerank
     try:
         if _pending_rerank is None or not isinstance(message, AssistantMessage):
             return
-        decision, ranks, shown = _pending_rerank
+        decision, ranks, shown, limit = _pending_rerank
         root = kb.workspace_root()
         for block in message.content:
             if not isinstance(block, ToolUseBlock) or block.name != "Read":
@@ -934,14 +962,7 @@ def observe_message(message: object) -> None:
             rrf, jev = ranks[path]
             shown_rank = shown.get(path)
             _pending_rerank = None
-            if shown_rank == 1:
-                result = "first_shown"
-            elif jev < rrf:
-                result = "jev_better"
-            elif rrf < jev:
-                result = "rrf_better"
-            else:
-                result = "tie"
+            result = outcome_label(rrf, jev, limit)
             # Detached: this is called from the turn's own message loop, and
             # a label is not worth holding a turn on a stalled database for.
             spawn(

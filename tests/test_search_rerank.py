@@ -407,61 +407,104 @@ def _search_then_read(monkeypatch, relevance, path):
     asyncio.run(run())
 
 
+# With limit 3 over six candidates, this relevance makes Jev's order a, c, b:
+# `a` is first in both, `b` and `c` swap places, and d-f are outside both.
+SWAPPED = [0.9, 0.5, 0.8, 0.1, 0.1, 0.1]
+
+
+@pytest.mark.parametrize(
+    ("rrf", "jev", "limit", "expected"),
+    [
+        (3, 2, 3, "jev_better"),
+        (2, 3, 3, "rrf_better"),
+        (2, 2, 3, "tie"),
+        (1, 3, 3, "set_aside"),  # first in RRF's order
+        (3, 1, 3, "set_aside"),  # first in Jev's
+        (1, 1, 3, "set_aside"),
+        (4, 2, 3, "set_aside"),  # RRF would not have shown it
+        (2, 4, 3, "set_aside"),  # Jev would not have
+    ],
+)
+def test_the_label_is_a_function_of_the_two_ranks(rrf, jev, limit, expected):
+    assert search.outcome_label(rrf, jev, limit) == expected
+
+
+def test_swapping_the_orderings_swaps_the_label_and_nothing_else():
+    """The agent is shown RRF's order in shadow and Jev's once enforced. A
+    label that leans toward either - by counting the shown ordering's easy
+    first hit, or by discarding only that - would read two equally good
+    orderings as a lead for one of them, and flip when enforcement began."""
+    mirror = {"jev_better": "rrf_better", "rrf_better": "jev_better"}
+    limit = 8
+    for rrf in range(1, 25):
+        for jev in range(1, 25):
+            label = search.outcome_label(rrf, jev, limit)
+            assert search.outcome_label(jev, rrf, limit) == mirror.get(label, label)
+
+
 def test_reading_a_result_jev_ranked_higher_is_credited_to_jev(monkeypatch, store):
+    _search_then_read(monkeypatch, SWAPPED, "/mnt/kb/memory/wiki/c.md")
+
+    (outcome,) = store.outcomes.values()
+    assert outcome == {
+        "result": "jev_better",
+        "read": "wiki/c.md",
+        "rrf_rank": 3,
+        "jev_rank": 2,
+        "shown_rank": 3,
+    }
+
+
+def test_reading_a_result_rrf_ranked_higher_is_credited_to_rrf(monkeypatch, store):
+    _search_then_read(monkeypatch, SWAPPED, "/mnt/kb/memory/wiki/b.md")
+
+    (outcome,) = store.outcomes.values()
+    assert outcome["result"] == "rrf_better"
+    assert (outcome["rrf_rank"], outcome["jev_rank"]) == (2, 3)
+    assert outcome["shown_rank"] == 2
+
+
+def test_reading_the_first_hit_is_credited_to_neither(monkeypatch, store):
+    _search_then_read(monkeypatch, SWAPPED, "/mnt/kb/memory/wiki/a.md")
+
+    (outcome,) = store.outcomes.values()
+    assert outcome["result"] == "set_aside"
+    assert outcome["shown_rank"] == 1
+
+
+def test_a_result_only_one_ordering_would_show_is_credited_to_neither(
+    monkeypatch, store
+):
+    """d.md is fourth under RRF, so it was not shown; Jev puts it first. The
+    agent finding it anyway looks like Jev's best case, and the mirror of it
+    under enforcement is a file the agent could not see at all."""
     _search_then_read(
         monkeypatch, [0.1, 0.2, 0.3, 0.9, 0.8, 0.7], "/mnt/kb/memory/wiki/d.md"
     )
 
     (outcome,) = store.outcomes.values()
-    assert outcome == {
-        "result": "jev_better",
-        "read": "wiki/d.md",
-        "rrf_rank": 4,
-        "jev_rank": 1,
-        "shown_rank": None,  # fourth of six, and only three were shown
-    }
+    assert outcome["result"] == "set_aside"
+    assert (outcome["rrf_rank"], outcome["jev_rank"]) == (4, 1)
+    assert outcome["shown_rank"] is None
 
 
-def test_reading_a_result_rrf_ranked_higher_is_credited_to_rrf(monkeypatch, store):
-    _search_then_read(
-        monkeypatch, [0.1, 0.2, 0.3, 0.9, 0.8, 0.7], "/mnt/kb/memory/wiki/b.md"
-    )
-
-    (outcome,) = store.outcomes.values()
-    assert outcome["result"] == "rrf_better"
-    assert (outcome["rrf_rank"], outcome["jev_rank"]) == (2, 5)
-    assert outcome["shown_rank"] == 2
-
-
-def test_reading_the_hit_shown_first_is_credited_to_neither(monkeypatch, store):
-    """An agent that opens whatever heads the list says which ordering it was
-    shown, not which is better - and in shadow it is always shown RRF's. Those
-    reads would credit RRF by construction, so they are set apart."""
-    _search_then_read(
-        monkeypatch, [0.1, 0.2, 0.3, 0.9, 0.8, 0.7], "/mnt/kb/memory/wiki/a.md"
-    )
-
-    (outcome,) = store.outcomes.values()
-    assert outcome["result"] == "first_shown"
-    assert (outcome["rrf_rank"], outcome["jev_rank"]) == (1, 6)
-    assert outcome["shown_rank"] == 1
-
-
-def test_in_enforce_mode_first_shown_means_first_in_jevs_order(monkeypatch, store):
+def test_the_label_does_not_change_when_jevs_order_is_the_one_shown(monkeypatch, store):
+    """Same ranks as the shadow case above, read under enforcement."""
     monkeypatch.setattr(decide, "config", _config(enforce=["search"]))
     _fake_search(monkeypatch, POOL)
-    _fake_jev(monkeypatch, [0.1, 0.2, 0.3, 0.9, 0.8, 0.7])
+    _fake_jev(monkeypatch, SWAPPED)
 
     async def run():
         hits, _ = await _rank()
-        search.observe_message(_reads("/mnt/kb/memory/" + hits[0].path))
+        assert _paths(hits) == ["wiki/a.md", "wiki/c.md", "wiki/b.md"]
+        search.observe_message(_reads("/mnt/kb/memory/wiki/c.md"))
         await asyncio.gather(*turns._background)
 
     asyncio.run(run())
 
     (outcome,) = store.outcomes.values()
-    assert outcome["read"] == "wiki/d.md"
-    assert outcome["result"] == "first_shown"
+    assert outcome["result"] == "jev_better"
+    assert outcome["shown_rank"] == 2  # second in the list actually shown
 
 
 def test_reading_something_the_search_never_returned_settles_nothing(
@@ -474,7 +517,7 @@ def test_reading_something_the_search_never_returned_settles_nothing(
     # The first read matched nothing; the helper's second read of a.md did.
     (outcome,) = store.outcomes.values()
     assert outcome["read"] == "wiki/a.md"
-    assert outcome["result"] == "first_shown"
+    assert outcome["result"] == "set_aside"
 
 
 @pytest.mark.parametrize(

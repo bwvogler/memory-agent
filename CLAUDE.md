@@ -715,9 +715,11 @@ the rule's `baseline`, Jev's `verdict`, whether it `acted`, and an `outcome`
 the app fills in for free - did the reflection that ran change anything, which
 search result did the agent `Read` next and where did each ordering put it,
 did the round the block forced file a bead. `GET /api/decisions` groups them.
-For `search`, a read of the hit shown *first* is labelled `first_shown` and
-counted for neither ordering: in shadow the agent is always shown RRF's order,
-so those reads would credit RRF by construction.
+For `search` the label is a function of the two ranks and nothing else
+(`search.outcome_label`), because the agent only ever sees one ordering and
+the table must not measure which. A file either ordering put first, or that
+either would not have shown, is `set_aside`; swapping the orderings swaps the
+label and does no more, and a test asserts exactly that.
 The thresholds are TypeSafe's starting points, not values fitted here; that
 table is how they get fitted, and a purpose goes into `JEV_ENFORCE` only after
 it.
