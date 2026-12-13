@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import types
 
-from app import guards
+import pytest
+
+from app import decide, guards, turns
 from app.config import config
 
 KB = config.kb_mount
@@ -345,6 +348,369 @@ def test_a_half_written_final_line_is_skipped(tmp_path):
         guards.stop_guard({"transcript_path": str(transcript)}, None, None)
     )
     assert out["decision"] == "block"
+
+
+# --- a second opinion on the regex ------------------------------------------
+#
+# `_DEFERRAL` matches words, so it fires on "that was the follow-up you asked
+# for". When it has fired, the reply is put to Jev (app/decide.py) as one
+# yes/no question. The asymmetry is what these tests are for: the block is
+# cleared only on a confident "no", only when the purpose is enforced, and
+# every other answer - including none - blocks exactly as before. Wrongly
+# clearing loses work from the ledger; wrongly blocking costs one round.
+
+
+def _jev_config(*, enforce=(), purposes=("reflect", "search", "deferral")):
+    return types.SimpleNamespace(
+        typesafe_api_key="k",
+        jev_model="jev-1.14.0",
+        jev_purposes=list(purposes),
+        jev_enforce=list(enforce),
+    )
+
+
+class _DecisionStore:
+    def __init__(self):
+        self.decisions = []
+        self.outcomes = {}
+
+    async def record_decision(self, decision_id, purpose, *args, **kwargs):
+        self.decisions.append(
+            {"id": decision_id, "purpose": purpose, "verdict": args[-1], **kwargs}
+        )
+
+    async def set_decision_outcome(self, decision_id, outcome):
+        self.outcomes[decision_id] = outcome
+
+    async def reflect_skips_since_reflection(self):
+        return 0
+
+
+@pytest.fixture
+def decisions():
+    store = _DecisionStore()
+    decide.attach_store(store)
+    guards._pending_deferrals.clear()
+    yield store
+    decide.attach_store(None)
+    guards._pending_deferrals.clear()
+
+
+def _left_undone(monkeypatch, probability):
+    """Make Jev answer the deferral question; None makes the call fail."""
+    asked = []
+
+    async def fake_ask(state, questions, *, purpose, **_bounds):
+        asked.append((state, questions, purpose))
+        if probability is None:
+            return None
+        return decide.Answers(
+            model="jev-1.14.0",
+            input_tokens=80,
+            answers={"left_undone": {"noul": probability}},
+        )
+
+    monkeypatch.setattr(decide, "ask", fake_ask)
+    return asked
+
+
+FALSE_ALARM = [
+    _user("Fix the links."),
+    _says("That was the follow-up you asked for: all three links are fixed."),
+]
+
+
+def _stop(tmp_path, rows, *, reentry=False, session="s1"):
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+
+    async def run():
+        out = await guards.stop_guard(
+            {
+                "stop_hook_active": reentry,
+                "transcript_path": str(transcript),
+                "session_id": session,
+            },
+            None,
+            None,
+        )
+        # Shadow mode asks on a detached task; let it finish before asserting.
+        await asyncio.gather(*turns._background)
+        return out
+
+    return asyncio.run(run())
+
+
+def test_the_false_alarm_fixture_really_trips_the_regex():
+    """Otherwise every "it was cleared" test below passes for the wrong reason."""
+    assert guards.unfiled_deferral(FALSE_ALARM) == "follow-up"
+
+
+def test_with_the_purpose_off_a_regex_hit_blocks_and_nothing_is_asked(
+    monkeypatch, tmp_path, decisions
+):
+    asked = _left_undone(monkeypatch, 0.01)
+
+    assert _stop(tmp_path, FALSE_ALARM)["decision"] == "block"
+    assert asked == []
+    assert decisions.decisions == []
+
+
+def test_shadow_mode_blocks_as_before_and_logs_what_jev_would_do(
+    monkeypatch, tmp_path, decisions
+):
+    monkeypatch.setattr(decide, "config", _jev_config())
+    _left_undone(monkeypatch, 0.01)
+
+    assert _stop(tmp_path, FALSE_ALARM)["decision"] == "block"
+    (logged,) = decisions.decisions
+    assert logged["purpose"] == "deferral"
+    assert logged["verdict"] == "clear"
+    assert logged["acted"] is False
+
+
+def test_enforce_mode_clears_a_confident_false_alarm(monkeypatch, tmp_path, decisions):
+    monkeypatch.setattr(decide, "config", _jev_config(enforce=["deferral"]))
+    asked = _left_undone(monkeypatch, 0.05)
+
+    assert _stop(tmp_path, FALSE_ALARM) == {}
+    assert decisions.decisions[0]["acted"] is True
+    # The agent's own reply is the state, and it is the only thing sent.
+    ((state, questions, purpose),) = asked
+    assert state == "That was the follow-up you asked for: all three links are fixed."
+    assert (list(questions), purpose) == (["left_undone"], "deferral")
+
+
+@pytest.mark.parametrize("probability", [0.21, 0.5, 0.95])
+def test_anything_short_of_a_confident_no_still_blocks(
+    monkeypatch, tmp_path, decisions, probability
+):
+    """0.5 is "not sure", and not sure is not grounds to drop work."""
+    monkeypatch.setattr(decide, "config", _jev_config(enforce=["deferral"]))
+    _left_undone(monkeypatch, probability)
+
+    assert _stop(tmp_path, FALSE_ALARM)["decision"] == "block"
+    assert decisions.decisions[0]["verdict"] == "block"
+    assert decisions.decisions[0]["acted"] is False
+
+
+def test_no_answer_blocks_even_when_enforcing(monkeypatch, tmp_path, decisions):
+    monkeypatch.setattr(decide, "config", _jev_config(enforce=["deferral"]))
+    _left_undone(monkeypatch, None)
+
+    assert _stop(tmp_path, FALSE_ALARM)["decision"] == "block"
+    assert decisions.decisions == []
+
+
+def test_a_second_opinion_that_raises_blocks(monkeypatch, tmp_path, decisions):
+    monkeypatch.setattr(decide, "config", _jev_config(enforce=["deferral"]))
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(decide, "ask", boom)
+
+    assert _stop(tmp_path, FALSE_ALARM)["decision"] == "block"
+
+
+def test_a_turn_the_regex_did_not_flag_is_never_sent(monkeypatch, tmp_path, decisions):
+    monkeypatch.setattr(decide, "config", _jev_config(enforce=["deferral"]))
+    asked = _left_undone(monkeypatch, 0.9)
+
+    rows = [_user("What about tea?"), _says("Oolong steeps 4 minutes.")]
+    assert _stop(tmp_path, rows) == {}
+    assert asked == []
+
+
+def test_a_short_reply_is_sent_whole(monkeypatch, tmp_path, decisions):
+    monkeypatch.setattr(decide, "config", _jev_config())
+    asked = _left_undone(monkeypatch, 0.9)
+
+    _stop(tmp_path, FALSE_ALARM)
+
+    assert asked[0][0] == FALSE_ALARM[1]["message"]["content"][0]["text"]
+
+
+DEFERS = "I'll leave the index rebuild as a follow-up for a later session."
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        DEFERS + " " + "x" * 9000,  # the deferral, then a long tail
+        "x" * 9000 + " " + DEFERS,
+        "x" * 5000 + " " + DEFERS + " " + "x" * 5000,
+    ],
+    ids=["at-the-start", "at-the-end", "in-the-middle"],
+)
+def test_a_long_reply_is_cut_down_to_the_text_around_the_phrase(reply):
+    """The regex reads the whole reply, so what Jev is shown must contain what
+    the regex found. Sending only the end let a real deferral followed by
+    4,000 characters of narration be judged on the narration alone."""
+    excerpt = guards.deferral_excerpt(reply)
+
+    assert excerpt is not None
+    assert DEFERS in excerpt
+    assert len(excerpt) <= guards._DEFERRAL_REPLY_CHARS
+
+
+def test_every_phrase_is_shown_not_just_the_first():
+    """A false alarm early in a reply must not be the only thing judged when a
+    real deferral follows it."""
+    reply = (
+        "That was the follow-up you asked for. "
+        + "x" * 9000
+        + " The broken links are left for a later session."
+    )
+
+    excerpt = guards.deferral_excerpt(reply)
+
+    assert excerpt is not None
+    assert "follow-up you asked for" in excerpt
+    assert "left for a later session" in excerpt
+    assert "[...]" in excerpt
+
+
+def test_phrases_that_cannot_all_be_shown_are_not_put_to_jev_at_all(
+    monkeypatch, tmp_path, decisions
+):
+    """A partial view may not clear a block, so it is not asked for one."""
+    monkeypatch.setattr(decide, "config", _jev_config(enforce=["deferral"]))
+    asked = _left_undone(monkeypatch, 0.01)
+    reply = ("Noted as a follow-up. " + "x" * 2000 + " ") * 6
+
+    assert guards.deferral_excerpt(reply) is None
+    assert _stop(tmp_path, [_user("Go."), _says(reply)])["decision"] == "block"
+    assert asked == []
+
+
+def test_a_real_deferral_buried_under_narration_is_still_what_jev_reads(
+    monkeypatch, tmp_path, decisions
+):
+    monkeypatch.setattr(decide, "config", _jev_config(enforce=["deferral"]))
+    asked = _left_undone(monkeypatch, 0.9)
+
+    rows = [_user("Go."), _says(DEFERS + " " + "x" * 9000)]
+
+    assert _stop(tmp_path, rows)["decision"] == "block"
+    assert DEFERS in asked[0][0]
+
+
+def test_the_logged_decision_holds_no_piece_of_the_reply(
+    monkeypatch, tmp_path, decisions
+):
+    monkeypatch.setattr(decide, "config", _jev_config())
+    _left_undone(monkeypatch, 0.6)
+
+    _stop(tmp_path, FALSE_ALARM)
+
+    (logged,) = decisions.decisions
+    assert logged["detail"] == {"left_undone": 0.6}
+
+
+def test_a_block_whose_turn_never_came_back_is_not_labelled_by_the_next_one(
+    monkeypatch, tmp_path, decisions
+):
+    """Stopped or timed out between the block and the re-entry: that block's
+    label is unknowable, and must not be taken from a later turn's round."""
+    monkeypatch.setattr(decide, "config", _jev_config())
+    _left_undone(monkeypatch, 0.6)
+
+    _stop(tmp_path, FALSE_ALARM)  # blocked; the turn is then cancelled
+    monkeypatch.setattr(decide, "config", _jev_config(purposes=[]))
+    _stop(tmp_path, FALSE_ALARM)  # a later turn on the same session blocks
+    _stop(tmp_path, [*FALSE_ALARM, _says("Nothing to file.")], reentry=True)
+
+    assert decisions.outcomes == {}
+    assert guards._pending_deferrals == {}
+
+
+def test_an_answer_slower_than_the_forced_round_is_still_labelled(
+    monkeypatch, tmp_path, decisions
+):
+    """The pending entry is made when the block is, not when Jev answers, so a
+    re-entry that beats the answer waits for it, not past it."""
+    monkeypatch.setattr(decide, "config", _jev_config())
+    release = asyncio.Event()
+
+    async def slow_ask(state, questions, *, purpose, **_bounds):
+        await release.wait()
+        return decide.Answers(
+            model="jev-1.14.0",
+            input_tokens=80,
+            answers={"left_undone": {"noul": 0.6}},
+        )
+
+    monkeypatch.setattr(decide, "ask", slow_ask)
+    transcript = tmp_path / "t.jsonl"
+
+    async def stop(rows, *, reentry):
+        transcript.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+        return await guards.stop_guard(
+            {
+                "stop_hook_active": reentry,
+                "transcript_path": str(transcript),
+                "session_id": "s1",
+            },
+            None,
+            None,
+        )
+
+    async def run():
+        assert (await stop(FALSE_ALARM, reentry=False))["decision"] == "block"
+        forced = [*FALSE_ALARM, _says("Nothing durable was deferred.")]
+        assert await stop(forced, reentry=True) == {}  # Jev has not answered
+        release.set()
+        await asyncio.gather(*turns._background)
+
+    asyncio.run(run())
+
+    (logged,) = decisions.decisions
+    assert decisions.outcomes == {logged["id"]: {"result": "nothing_filed"}}
+
+
+@pytest.mark.parametrize(
+    ("forced_round", "expected"),
+    [
+        ([_runs("bd create --title='Fix the rest' --type=task")], "filed"),
+        ([_says("Nothing durable was deferred.")], "nothing_filed"),
+    ],
+)
+def test_the_forced_round_says_whether_the_block_was_right(
+    monkeypatch, tmp_path, decisions, forced_round, expected
+):
+    """The free label: did the round the block cost produce a bead?"""
+    monkeypatch.setattr(decide, "config", _jev_config())
+    _left_undone(monkeypatch, 0.6)
+
+    assert _stop(tmp_path, FALSE_ALARM)["decision"] == "block"
+    assert _stop(tmp_path, [*FALSE_ALARM, *forced_round], reentry=True) == {}
+
+    (logged,) = decisions.decisions
+    assert decisions.outcomes == {logged["id"]: {"result": expected}}
+
+
+def test_a_block_cleared_by_jev_has_no_forced_round_to_label(
+    monkeypatch, tmp_path, decisions
+):
+    monkeypatch.setattr(decide, "config", _jev_config(enforce=["deferral"]))
+    _left_undone(monkeypatch, 0.05)
+
+    _stop(tmp_path, FALSE_ALARM)
+
+    assert guards._pending_deferrals == {}
+
+
+def test_another_sessions_re_entry_does_not_settle_this_one(
+    monkeypatch, tmp_path, decisions
+):
+    monkeypatch.setattr(decide, "config", _jev_config())
+    _left_undone(monkeypatch, 0.6)
+
+    _stop(tmp_path, FALSE_ALARM, session="s1")
+    _stop(tmp_path, FALSE_ALARM, reentry=True, session="s2")
+
+    assert decisions.outcomes == {}
 
 
 # --- the reflection guard ---------------------------------------------------

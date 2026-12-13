@@ -39,6 +39,17 @@ id and content hash and checked against the live row on every read, so a stale
 result is invisible rather than wrong. Semantic ranking is off until you set
 `VOYAGE_API_KEY`; full-text ranking needs nothing. See `docs/decisions/0020`.
 
+**Every turn's cost is recorded, and a cheap model may give a second
+opinion.** `GET /api/costs` reports tokens and dollars by week and by kind of
+turn, read off the agent runtime's own figures. Separately, and off until you
+set `TYPESAFE_API_KEY`, three decisions a blunt rule makes today — whether a
+failure is worth a self-improvement turn, which search results are relevant,
+whether a reply really left work undone — can be put to TypeSafe's Jev, a
+model that answers typed questions with probabilities for a small fraction of
+a cent. It advises and is logged; it changes nothing until you list a purpose
+in `JEV_ENFORCE`, and `GET /api/decisions` is the evidence for doing so. See
+`docs/decisions/0022`.
+
 **Every turn gets a savepoint.** The agent is checkpointed before it touches
 anything, so a bad write is one atomic undo away — and TigerFS undo is itself
 reversible. This is what makes "let an agent write to my knowledge base" a

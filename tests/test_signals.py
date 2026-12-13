@@ -8,6 +8,9 @@ ledger without erroring anywhere. These tests pin the shapes we rely on.
 from __future__ import annotations
 
 import asyncio
+from typing import Any
+
+from claude_agent_sdk.types import ResultMessage
 
 from app import signals
 from app.turns import Turn, TurnState
@@ -442,3 +445,146 @@ def test_no_skill_failures_is_zero_when_the_ledger_is_unreachable():
         assert asyncio.run(signals.no_skill_failures()) == 0
     finally:
         signals.attach_store(None)
+
+
+# --- what a turn cost -------------------------------------------------------
+#
+# Nothing recorded a token until this existed: the CLI reported usage and cost
+# on every result, and observe_message read three other fields. Every saving
+# docs/decisions/0022 hopes for is measured against these columns.
+
+
+def _result(**kwargs) -> ResultMessage:
+    defaults: dict[str, Any] = {
+        "subtype": "success",
+        "duration_ms": 1000,
+        "duration_api_ms": 900,
+        "is_error": False,
+        "num_turns": 4,
+        "session_id": "s1",
+    }
+    return ResultMessage(**{**defaults, **kwargs})
+
+
+def test_usage_and_cost_are_read_off_the_result():
+    turn = _turn()
+    signals.observe_message(
+        turn,
+        _result(
+            total_cost_usd=0.0421,
+            usage={
+                "input_tokens": 12,
+                "output_tokens": 340,
+                "cache_read_input_tokens": 9000,
+                "cache_creation_input_tokens": 1500,
+            },
+        ),
+    )
+
+    assert turn.usage == {
+        "input_tokens": 12,
+        "output_tokens": 340,
+        "cache_read_tokens": 9000,
+        "cache_write_tokens": 1500,
+        "cost_usd": 0.0421,
+        "model_rounds": 4,
+    }
+
+
+def test_a_figure_the_cli_did_not_report_is_none_not_zero():
+    """Zero would read as "this turn was free" in every sum and median."""
+    usage = signals.usage_of(_result(usage=None, total_cost_usd=None))
+
+    assert usage["cost_usd"] is None
+    assert usage["input_tokens"] is None
+    assert usage["model_rounds"] == 4
+
+
+def test_a_usage_payload_of_the_wrong_shape_does_not_break_the_turn():
+    odd = {"input_tokens": "12", "output_tokens": True}
+    usage = signals.usage_of(_result(usage=odd))
+
+    assert usage["input_tokens"] is None
+    assert usage["output_tokens"] is None
+
+
+def test_a_turn_with_no_result_has_no_figure():
+    assert _turn().usage == {}
+
+
+def test_the_kind_of_turn_is_how_it_started():
+    assert _turn().kind == "mcp"
+    assert _turn(conversation_id="c1").kind == "chat"
+    assert _turn(reflection=True, conversation_id="c1").kind == "reflection"
+
+
+class _RecordingStore(_BrokenStore):
+    def __init__(self):
+        self.rows = []
+
+    async def record_turn_outcome(self, *args, **kwargs) -> None:
+        self.rows.append((args, kwargs))
+
+
+def test_the_ledger_row_carries_the_kind_and_the_cost(monkeypatch):
+    monkeypatch.setattr(signals.kb, "list_beads", _empty_list)
+    store = _RecordingStore()
+    signals.attach_store(store)
+    try:
+        turn = _turn(
+            state=TurnState.DONE,
+            conversation_id="c1",
+            usage={"cost_usd": 0.05, "input_tokens": 7},
+        )
+        asyncio.run(signals.record_turn(turn, "dev_localhost"))
+    finally:
+        signals.attach_store(None)
+
+    ((_, kwargs),) = store.rows
+    assert kwargs == {"kind": "chat", "usage": {"cost_usd": 0.05, "input_tokens": 7}}
+
+
+# --- describing a turn to a reader that has to judge it ---------------------
+
+
+def test_describe_states_what_went_wrong_in_plain_words():
+    turn = _turn(
+        state=TurnState.ERROR,
+        error="connection reset by peer",
+        prompt="add the ragu recipe",
+        skills={"ingest"},
+        tool_failures=["Write"],
+        tool_failure_details={"Write": ["EIO: input/output error"]},
+        permission_denials=["WebFetch", "Bash"],
+        human_denials=["WebFetch"],
+    )
+
+    text = signals.describe(turn)
+
+    assert "Outcome of the turn: error" in text
+    assert "connection reset by peer" in text
+    assert "A person refused to let the assistant use the tool WebFetch" in text
+    assert "denied the tool Bash with nobody present" in text
+    assert "A call to the tool Write failed" in text
+    # A failed tool's output is whatever it was reading; only its name leaves.
+    assert "EIO" not in text
+    assert "ingest" in text
+    assert "add the ragu recipe" in text
+
+
+def test_describe_does_not_call_a_human_refusal_an_unexplained_denial():
+    """The same subtraction record_turn makes, or the gate would be told that
+    a person saying no was a deployment defect."""
+    turn = _turn(permission_denials=["WebFetch"], human_denials=["WebFetch"])
+
+    assert "nobody present" not in signals.describe(turn)
+
+
+def test_describe_bounds_what_it_quotes():
+    """This text leaves the process; the bounds are the data-flow statement."""
+    turn = _turn(state=TurnState.ERROR, error="e" * 5000, prompt="p" * 5000)
+
+    text = signals.describe(turn)
+
+    assert text.count("e" * 501) == 0
+    assert text.count("p" * (signals.MAX_PROMPT_CHARS + 1)) == 0

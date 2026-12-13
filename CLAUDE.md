@@ -27,6 +27,9 @@ the TigerFS workspace.
 - `app/mcp_server.py` — the four capabilities as MCP tools, for a machine caller
 - `app/mcp_catalog.py` — the opposite direction: outbound MCP servers the agent
   may connect to, defined in the image and credentialed from the environment
+- `app/decide.py` — the one door to TypeSafe's Jev: typed yes/no decisions that
+  advise three existing rules, logged beside what the rule did, and off without
+  a key (`docs/decisions/0022`)
 - `app/config.py` — all config read from environment variables
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
 - `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect); editable in the KB
@@ -690,6 +693,82 @@ to stay denied when deferred by a live test, mutation-checked. See
 auto-reflection holds the instance after any turn that files a signal, so live
 tests POST through `conftest.post_when_free`.
 
+**What a turn costs is recorded, and it was not before.** The CLI reports
+`usage`, `total_cost_usd` and `num_turns` on every `ResultMessage`;
+`signals.observe_message` used to read three other fields and drop those, so
+"Anthropic tokens dominate" was a claim nothing here could check.
+`signals.usage_of` now copies them onto `Turn.usage`, `record_turn` writes
+them to `turn_outcomes` with the turn's `kind` (`chat`, `mcp`, `reflection`),
+and `GET /api/costs` reports them by week and kind. The CLI's own figure
+rather than a price table of ours: it already covers subagents and whichever
+model actually served the turn. A missing figure is `NULL`, never zero, and
+`costed` sits beside `turns` so a week from before the columns existed does
+not read as free. The titling call is deliberately **not** recorded: those
+rows are the denominator for per-skill failure rates, and a title is not a
+turn.
+
+**A cheap model may advise; it may not act until the ledger says it was
+right.** `app/decide.py` asks TypeSafe's Jev - a model that returns a
+probability per typed question and writes no text - about three decisions a
+blunter rule already makes: whether a filed signal is worth a reflection turn
+(`agent._reflection_gate`), which search candidates are relevant
+(`search.rank_for_agent`), and whether a `_DEFERRAL` regex hit really deferred
+anything (`guards._false_alarm`). Three rules hold for all of them:
+
+- **No key, no request.** `decide.mode()` is checked before an
+  `httpx.AsyncClient` exists, exactly as `embed.enabled()` is. A test
+  transport raises if touched.
+- **`None` means "do what you did before".** `ask` never raises and never
+  retries; a timeout, a 429, a partial answer and an unset key are all `None`,
+  and every caller treats `None` as yesterday's behaviour.
+- **Asked is not acted.** `JEV_PURPOSES` is what may be *sent* (default: all
+  three); `JEV_ENFORCE` is what may *act* (default: nothing). In shadow the
+  question runs on a detached task, so collecting evidence adds no latency.
+  That holds for all three now and did not at first: the reflection gate
+  awaited its answer between a turn finishing and `Registry.begin`, so a
+  message arriving in that gap took the reflection's place.
+  `agent._reflect_on` starts the reflection first and asks afterwards; only
+  an *enforcing* gate is waited for.
+
+The price is not the argument - the whole Jev bill here is cents a year. The
+saving is only the main-model rounds a *correct* decision avoids, so the part
+to preserve is the measurement: every decision lands in `jev_decisions` with
+the rule's `baseline`, Jev's `verdict`, whether it `acted`, and an `outcome`
+the app fills in for free - did the reflection that ran change anything, which
+search result did the agent `Read` next and where did each ordering put it,
+did the round the block forced file a bead. `GET /api/decisions` groups them.
+For `search` the label is a function of the two ranks and nothing else
+(`search.outcome_label`), because the agent only ever sees one ordering and
+the table must not measure which. A file either ordering put first, or that
+either would not have shown, is `set_aside`; swapping the orderings swaps the
+label and does no more, and a test asserts exactly that.
+The thresholds are TypeSafe's starting points, not values fitted here; that
+table is how they get fitted, and a purpose goes into `JEV_ENFORCE` only after
+it.
+
+Each enforced decision has a recovery cheaper than its mistake, and that is
+what bounds an instruction injected into the state (Jev follows them): a
+skipped reflection loses no bead and `REFLECT_BACKSTOP` reflects anyway after
+five skips, counted from the ledger so a deploy does not reset it; a trimmed
+search result says how many passages it omitted and never goes below three;
+the deferral block clears only at <= 0.2, so "not sure" still blocks. The
+deferral question is asked about the text around *every* phrase the regex
+matched (`guards.deferral_excerpt`), never just the end of the reply, and not
+at all if they do not fit: a partial view may not clear a block. Jev is
+never asked about `kb_hazard`, a tool permission, or what an index shows.
+
+`/healthz` reports `decisions` (`off`/`ready`/`unavailable`, plus `asking`
+and `enforcing`), not folded into `ok`. The model is pinned to a version, not
+`jev-latest`, because the thresholds are numbers about one model. The shapes
+were taken from TypeSafe's OpenAPI document and then checked against the
+service: `tests/test_live_decide.py` (needs `--live` and a key) passes, and
+the amendment in ADR 0022 records the first measured answers and latencies.
+That proves the wire format and that a passage inside a question is read; it
+fits no threshold, so `img-u33` still gates enforcing anything. `conftest.py`
+blanks the key for every fast-tier
+test and for the container stack in both tiers, for the reason it blanks
+Voyage's. See `docs/decisions/0022`, including what each purpose sends.
+
 **Signals are captured, not acted on.** `app/signals.py` observes every turn:
 which skills it read, whether it errored, exhausted `max_turns`, or was denied
 a tool. A Revert click is the valuable one — an explicit, human-labelled "that
@@ -1089,6 +1168,15 @@ neither. A caller on this list keeps their own real email rather than being
 mapped onto `MCP_IDENTITY_EMAIL`. Empty (the default) refuses every real
 identity here exactly as before.
 
+`TYPESAFE_API_KEY` enables `app/decide.py`; unset (the default) means no
+request is ever made. `JEV_PURPOSES` (default `reflect,search,deferral`; set
+but empty asks nothing) is what may be sent, `JEV_ENFORCE` (default empty) is
+what may act, and `JEV_MODEL` is pinned to `jev-1.14.0`. `config.validate()`
+reports a misspelt purpose, because the alternative is one that is silently
+never asked. In `docker-compose.yml` the purposes default is spelled out
+rather than `${JEV_PURPOSES:-}`, which would turn "unset" into "ask nothing",
+and with `-` rather than `:-`, which would turn "empty" into "ask everything".
+
 ## Deploying
 
 **Merging to `main` deploys.** Two jobs at the end of `.github/workflows/ci.yml`
@@ -1125,6 +1213,18 @@ environment. Without it a merge that changes the image fails the job loudly
 rather than skipping it. `fly deploy` by hand still
 works for an emergency, but do not run it while a pipeline deploy is in
 flight - two deploys restart the one machine twice.
+
+One app secret travels through the pipeline instead of `fly secrets set`:
+`TYPESAFE_API_KEY`, if set on the `production` environment, is staged on Fly
+(`flyctl secrets import --stage`, value on stdin) just before `flyctl deploy`,
+which applies it without a second restart. Unset is skipped; set-but-unstageable
+fails the job, because a deploy that silently dropped the key would look like
+the feature being off. Two things to know: it only reaches Fly when something
+deploys, so rotating it does nothing until the next image-changing merge; and
+whether a *deploy* token may set secrets was not confirmed when this was
+written - Fly's docs do not say - so the first deploy with the secret set is
+the test. Deleting the secret from GitHub stops the staging and does not remove
+the key from Fly; that takes `fly secrets unset TYPESAFE_API_KEY`.
 
 Bootstrap seeding (`AGENT_GUIDE.md`, `memory/skills/`) runs automatically at
 startup when the KB mount is live. It is idempotent — existing files are never

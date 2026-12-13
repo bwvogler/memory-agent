@@ -68,7 +68,7 @@ from claude_agent_sdk.types import (
     ToolUseBlock,
 )
 
-from . import evolve, guards, interact, kb, mcp_catalog, search, signals
+from . import decide, evolve, guards, interact, kb, mcp_catalog, search, signals
 from .auth import display_name_for
 from .config import config
 from .conversations import conversations
@@ -1004,6 +1004,24 @@ async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
         if not turn.finished:
             turn.finish(TurnState.ERROR, error="reflection ended unexpectedly")
         await signals.record_turn(turn, user_slug)
+        await _settle_reflection(turn)
+
+
+async def _settle_reflection(turn: Turn) -> None:
+    """Tell the gate that let this reflection through what it bought.
+
+    A reflection that changed nothing is the one a "skip" would have been
+    right about, so this is the label that makes the gate tunable. A no-op
+    for a reflection no decision started - a manual one, or any with the
+    purpose off - and it never raises (decide.settle does not).
+    """
+    if turn.state is not TurnState.DONE:
+        result = "failed"
+    elif turn.evolved or turn.guide_gap_filed:
+        result = "changed"
+    else:
+        result = "unchanged"
+    await decide.settle(turn.gate_decision, {"result": result})
 
 
 def _speaker_prefix(actor_email: str | None) -> str:
@@ -1329,6 +1347,9 @@ async def _run_turn(
         # The raw prompt now, the annotated one below: a turn that stalls in
         # setup still files its signal bead quoting what was asked.
         turn.prompt = prompt
+        # A search the previous turn never followed up on must not be
+        # credited with a Read this turn makes for its own reasons.
+        search.forget_rerank()
         async with asyncio.timeout(config.turn_timeout_seconds):
             # Recorded first, so a turn that stalls in the setup below still has a
             # row saying it started.
@@ -1372,6 +1393,7 @@ async def _run_turn(
                 for kind, data in _render(message):
                     turn.append(kind, data)
                 signals.observe_message(turn, message)
+                search.observe_message(message)
                 session_id = _extract_session_id(message)
                 if session_id and not turn.session_id:
                     turn.session_id = session_id
@@ -1443,7 +1465,170 @@ async def _run_turn(
         filed = await signals.record_turn(turn, user_slug)
 
     if filed:
-        await maybe_reflect(user_slug, trigger=f"signal {', '.join(filed)}")
+        await _reflect_on(turn, user_slug, filed)
+
+
+async def _reflect_on(turn: Turn, user_slug: str, filed: list[str]) -> None:
+    """Start the reflection the signals `turn` filed call for, if any.
+
+    Only an enforcing gate is waited for, because only then does its answer
+    decide anything. Off or in shadow, the reflection starts at once - with no
+    await between the turn finishing and `Registry.begin`, exactly as before
+    there was a gate - and a shadow question is put on a detached task.
+    Waiting in shadow was a behaviour change dressed as an observation: a
+    message arriving during the wait took the instance, and the reflection
+    that would have run was dropped.
+    """
+    trigger = f"signal {', '.join(filed)}"
+    gate = decide.mode("reflect")
+    if gate == "enforce":
+        reflect, decision = await _reflection_gate(turn, filed)
+        if reflect:
+            await maybe_reflect(user_slug, trigger=trigger, decision=decision)
+        return
+    started = await maybe_reflect(user_slug, trigger=trigger)
+    if gate == "shadow":
+        spawn(_shadow_gate(turn, filed, started), name=f"reflect-gate-{turn.id}")
+
+
+async def _shadow_gate(turn: Turn, filed: list[str], started: str | None) -> None:
+    """Log what the gate would have said about a reflection already decided.
+
+    `started` is the reflection turn's id, or None if the instance was busy
+    and none ran. The decision is handed to that turn so it can report what
+    it bought; if it has somehow finished first, that is reported here.
+    """
+    _, decision = await _reflection_gate(turn, filed)
+    if decision is None:
+        return
+    reflection = registry.get(started) if started else None
+    if reflection is None:
+        await decide.settle(decision, {"result": "not_run"})
+        return
+    reflection.gate_decision = decision
+    if reflection.finished:
+        await _settle_reflection(reflection)
+
+
+# --- whether a signal is worth a reflection turn ----------------------------
+#
+# A reflection is the most expensive thing this app does without being asked:
+# a cold start, up to MAX_REFLECTION_TURNS rounds, on the main model. And any
+# newly filed signal bead starts one - a network timeout and a person clicking
+# Deny on an optional tool included, neither of which a skill edit can fix.
+#
+# So the turn that filed the signal is described to Jev (app/decide.py) and two
+# questions decide whether to spend a reflection on it now. The bead is filed
+# either way, before this runs and regardless of the answer: what is gated is
+# the spend, never the evidence. A skipped signal is still in the ledger for
+# the next reflection to read, and REFLECT_BACKSTOP bounds how long "next" can
+# be - so a wrong skip delays a reflection and cannot lose one.
+
+# Both thresholds are TypeSafe's own starting points for a yes/no answer (0.7
+# for yes, 0.3 for no), not values fitted to this deployment. `jev_decisions`
+# is where the evidence to move them accumulates.
+REFLECT_FIXABLE_AT = 0.7
+REFLECT_TRANSIENT_BELOW = 0.3
+# After this many skips in a row, reflect regardless of the answer.
+REFLECT_BACKSTOP = 5
+_REFLECT_TIMEOUT_SECONDS = 5.0
+
+_REFLECT_QUESTIONS = {
+    "instruction_fixable": decide.noul(
+        "A change to the written instructions the assistant follows would have "
+        "prevented what went wrong on this turn.",
+        true="The assistant chose a wrong tool, path, format or approach that "
+        "clearer written guidance would have corrected.",
+        false="Nothing the assistant decided caused it: a service was down, a "
+        "request timed out, a credential expired, or a person declined an "
+        "optional action.",
+    ),
+    "transient_infra": decide.noul(
+        "What went wrong was a temporary infrastructure failure, not a "
+        "decision the assistant made.",
+        true="A timeout, network error, overloaded or unavailable service, "
+        "expired token, or stalled filesystem.",
+        false="The assistant's own choice of tool, path, format or approach.",
+    ),
+}
+
+
+def worth_reflecting(fixable: float, transient: float) -> bool:
+    """Whether two probabilities say this signal deserves a reflection now.
+
+    Both must agree. A failure that looks fixable AND looks like an outage is
+    the model being unsure what it read, and unsure is not grounds to spend.
+    """
+    return fixable >= REFLECT_FIXABLE_AT and transient < REFLECT_TRANSIENT_BELOW
+
+
+async def _reflection_gate(turn: Turn, filed: list[str]) -> tuple[bool, str | None]:
+    """Decide whether the signals this turn filed start a reflection.
+
+    Returns `(reflect, decision id)`. With the purpose off, or on any failure
+    to get an answer, that is `(True, None)` - today's behaviour, exactly.
+
+    In shadow mode the answer is logged and reflection runs regardless; the
+    reflection then reports back whether it changed anything (see
+    run_reflection), which is the label that says whether a "skip" would have
+    been right. Never raises.
+    """
+    try:
+        gate = decide.mode("reflect")
+        if gate == "off":
+            return True, None
+        answers = await decide.ask(
+            signals.describe(turn),
+            _REFLECT_QUESTIONS,
+            purpose="reflect",
+            timeout=_REFLECT_TIMEOUT_SECONDS,
+        )
+        if answers is None:
+            return True, None
+        fixable = answers.noul("instruction_fixable")
+        transient = answers.noul("transient_infra")
+        if fixable is None or transient is None:
+            return True, None
+
+        verdict = "reflect" if worth_reflecting(fixable, transient) else "skip"
+        skip = verdict == "skip" and gate == "enforce"
+        backstop = False
+        if skip:
+            # An unknown count reflects: the backstop is the one promise this
+            # gate makes, and it cannot be kept on a number nobody could read.
+            skipped = await decide.reflect_skips()
+            backstop = skipped is None or skipped + 1 >= REFLECT_BACKSTOP
+            skip = not backstop
+        decision = await decide.record(
+            "reflect",
+            turn_id=turn.id,
+            answers=answers,
+            baseline="reflect",
+            verdict=verdict,
+            acted=skip,
+            detail={
+                "instruction_fixable": fixable,
+                "transient_infra": transient,
+                "filed": filed,
+                "backstop": backstop,
+            },
+        )
+        if skip and decision is None:
+            # The backstop counts skips from the ledger. One that could not be
+            # written is one it would never count, so it is not taken.
+            log.warning("could not log a skipped reflection; reflecting instead")
+            skip = False
+        if skip:
+            log.info(
+                "not reflecting on %s: fixable %.2f, transient %.2f",
+                ", ".join(filed),
+                fixable,
+                transient,
+            )
+    except Exception:  # a broken gate must not cost a reflection
+        log.exception("reflection gate failed; reflecting as before")
+        return True, None
+    return not skip, decision
 
 
 # One reflection at a time, process-wide. Two concurrent reflections would race
@@ -1451,7 +1636,9 @@ async def _run_turn(
 _reflecting = asyncio.Lock()
 
 
-async def maybe_reflect(user_slug: str, trigger: str) -> str | None:
+async def maybe_reflect(
+    user_slug: str, trigger: str, decision: str | None = None
+) -> str | None:
     """Start a reflection turn if it is safe to, otherwise skip it quietly.
 
     Skipping is the common case and is not a failure: the signal that would
@@ -1476,6 +1663,7 @@ async def maybe_reflect(user_slug: str, trigger: str) -> str | None:
         log.info("a turn is running; skipping reflection (%s)", trigger)
         return None
     turn.reflection = True
+    turn.gate_decision = decision
 
     async def _run() -> None:
         async with _reflecting:
