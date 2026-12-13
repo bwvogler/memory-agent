@@ -724,11 +724,13 @@ never asked about `kb_hazard`, a tool permission, or what an index shows.
 
 `/healthz` reports `decisions` (`off`/`ready`/`unavailable`, plus `asking`
 and `enforcing`), not folded into `ok`. The model is pinned to a version, not
-`jev-latest`, because the thresholds are numbers about one model. **No live
-call was made when this was built** - the shapes come from TypeSafe's OpenAPI
-document, and `tests/test_live_decide.py` (needs `--live` and a key) is the
-check against the service, and running it is the first step of `img-u33`, the
-bead that gates enforcing anything. `conftest.py` blanks the key for every fast-tier
+`jev-latest`, because the thresholds are numbers about one model. The shapes
+were taken from TypeSafe's OpenAPI document and then checked against the
+service: `tests/test_live_decide.py` (needs `--live` and a key) passes, and
+the amendment in ADR 0022 records the first measured answers and latencies.
+That proves the wire format and that a passage inside a question is read; it
+fits no threshold, so `img-u33` still gates enforcing anything. `conftest.py`
+blanks the key for every fast-tier
 test and for the container stack in both tiers, for the reason it blanks
 Voyage's. See `docs/decisions/0022`, including what each purpose sends.
 

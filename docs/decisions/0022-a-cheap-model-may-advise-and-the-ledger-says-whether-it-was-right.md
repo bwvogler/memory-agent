@@ -242,3 +242,34 @@ check, which reads like a broken Dockerfile and is not one. The two container
 tests added here were therefore left to CI's `pytest --container` job. Nothing in the new SQL is
 version-specific, but "ran on 16" and "ran in the image" are different
 claims and only the first is made here.
+
+## Amendment: the wire format was checked against the service (`img-u33`)
+
+The note above says no request had been made to TypeSafe. That stopped being
+true the day after: a key was saved on the development environment and
+`pytest --live tests/test_live_decide.py` passed, both tests, against
+`jev-1.14.0`. The request and response shapes taken from the OpenAPI document
+are the real ones.
+
+Four requests were made by hand as well, and the figures are worth keeping
+because they are the first measured ones in this document:
+
+| Question | Answer | Round trip |
+|---|---|---|
+| a true and a false statement about one sentence of state | 0.98 / 0.02, 301 input tokens | 0.29 s |
+| two passages, each inside its own question, one on topic | 0.90 / 0.02, 344 input tokens | 0.08 s |
+| the deferral question, on "That was the follow-up you asked for: all three links are fixed." | 0.02 | 0.09 s |
+| the deferral question, on "The missing GUIDE.md is noted as a follow-up for a later session." | 0.93 | 0.11 s |
+
+Two things this settles and one it does not. **A passage carried inside a
+question is read** - the arrangement `app/search.py` uses, listed above as
+reasoned rather than measured, separated an on-topic passage from an
+off-topic one by 0.88. And the deferral question separates the regex's false
+alarm from the sentence that lost the work in `kb-3cl`, on the right side of
+`DEFERRAL_CLEAR_AT` in both cases, inside a tenth of a second - well under the
+1.5 s the Stop hook allows.
+
+**It does not fit a single threshold.** These are four easy examples chosen by
+the person who wrote the questions, and a model that is right on them says
+nothing about the ambiguous replies a threshold exists for. `JEV_ENFORCE`
+stays empty and `img-u33` stays open; what moved is its first step.
