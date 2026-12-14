@@ -23,13 +23,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from claude_agent_sdk import create_sdk_mcp_server, tool
+from claude_agent_sdk.types import AssistantMessage, ToolUseBlock
 
-from . import embed, kb
+from . import decide, embed, kb
+from .turns import spawn
 
 if TYPE_CHECKING:
     from claude_agent_sdk.types import McpSdkServerConfig
@@ -577,12 +579,17 @@ fused AS (
            ON d.file_id = x.file_id AND d.chunk_index = x.chunk_index
 )
 SELECT live.path, live.heading, f.score, f.dense_rank, f.lexical_rank,
+       live.content,
        ts_headline('english', live.content, q.tsq,
            'MaxFragments=2, MinWords=8, MaxWords=26, '
            'StartSel=**, StopSel=**, FragmentDelimiter= … ') AS snippet
 FROM   fused f
 JOIN   live USING (file_id, chunk_index), q
-ORDER  BY f.score DESC
+-- The tie-break is load-bearing, not tidy: a passage only the dense side
+-- found at rank k and one only the lexical side found at rank k score
+-- exactly the same, and without a total order the rows a larger LIMIT
+-- returns first need not be the rows a smaller one returned.
+ORDER  BY f.score DESC, f.file_id, f.chunk_index
 LIMIT  $5
 """
 )
@@ -609,12 +616,13 @@ lexical AS (
 SELECT live.path, live.heading,
        1.0::float8 / ($3 + x.rank) AS score,
        NULL::bigint AS dense_rank, x.rank AS lexical_rank,
+       live.content,
        ts_headline('english', live.content, q.tsq,
            'MaxFragments=2, MinWords=8, MaxWords=26, '
            'StartSel=**, StopSel=**, FragmentDelimiter= … ') AS snippet
 FROM   lexical x
 JOIN   live USING (file_id, chunk_index), q
-ORDER  BY score DESC
+ORDER  BY score DESC, x.file_id, x.chunk_index
 LIMIT  $4
 """
 )
@@ -628,14 +636,29 @@ class Hit:
     score: float
     dense_rank: int | None
     lexical_rank: int | None
+    # The whole chunk, for the reranker to read. Never rendered and never
+    # serialised to the UI - the snippet is what a reader is shown.
+    content: str = ""
+    # Jev's probability that this passage helps answer the query; None when
+    # nothing reranked it, which is every hit outside rank_for_agent.
+    relevance: float | None = None
 
 
-async def search(query_text: str, limit: int = 8) -> list[Hit]:
-    """Run the fusion query. Empty list on any failure - never raises."""
+async def search(
+    query_text: str, limit: int = 8, *, fetch: int | None = None
+) -> list[Hit]:
+    """Run the fusion query. Empty list on any failure - never raises.
+
+    `fetch` returns more than `limit` rows from the same candidate set, for a
+    caller that is going to rerank them; the candidates each side contributes
+    are sized by `limit` either way, so asking for more never changes which
+    rows the first `limit` are.
+    """
     if _state == "unavailable":
         return []
     limit = max(1, min(limit, 20))
     over = limit * OVERFETCH
+    returned = max(limit, fetch or 0)
     try:
         conn_pool = await kb.pool()
         vector = await embed.embed_query(query_text) if _state == "hybrid" else None
@@ -647,11 +670,11 @@ async def search(query_text: str, limit: int = 8) -> list[Hit]:
                     query_text,
                     over,
                     RRF_K,
-                    limit,
+                    returned,
                 )
             else:
                 rows = await conn.fetch(
-                    _FUSION_LEXICAL_SQL, query_text, over, RRF_K, limit
+                    _FUSION_LEXICAL_SQL, query_text, over, RRF_K, returned
                 )
     except Exception:
         log.exception("search query failed")
@@ -670,9 +693,294 @@ async def search(query_text: str, limit: int = 8) -> list[Hit]:
             score=float(r["score"]),
             dense_rank=r["dense_rank"],
             lexical_rank=r["lexical_rank"],
+            content=r["content"] or "",
         )
         for r in rows
     ]
+
+
+# ---------------------------------------------------------------------------
+# Reranking - the agent's tool only, never the viewer's search box
+# ---------------------------------------------------------------------------
+#
+# RRF fuses two rankings without reading a word of what it ranks. Whatever it
+# puts in the top eight then sits in the main model's context for every
+# remaining round of the turn, and a wrong first hit costs a Grep and a Read
+# to recover from. ADR 0020 wanted a reranker and found none it could run:
+# not in Postgres on this host, and not in a 2 GB machine.
+#
+# Jev can be one. The candidates the fusion query already overfetched are put
+# to it as one yes/no question each, in a single request, and sorted by the
+# probability that comes back. The query is the request's `state` and each
+# passage rides in its own question, because the state is billed once and the
+# questions are evaluated in isolation - so no passage can distract from
+# another.
+#
+# That arrangement - passage in the question, not in the state - is the one
+# thing here that is reasoned rather than measured: TypeSafe's own reranking
+# cookbook sends one request per passage with the passage as state. It ships
+# in shadow for that reason. `jev_decisions` records, for every search, where
+# the page the agent went on to Read sat in each ordering; if this ordering
+# is not the better one, that table says so before anything acts on it.
+#
+# Dropping low-relevance passages is the half that needs defending against
+# invariant 1 at the top of this file. This tool has always returned a
+# ranking's head, never a listing, and says so on every result; trimming the
+# head further does not change what kind of answer it is. But a trim is
+# announced in the result ("N lower-relevance passages omitted"), at least
+# RERANK_KEEP_AT_LEAST always survive, and Glob and Grep are untouched.
+
+RERANK_POOL_MAX = 30  # candidates put to Jev per search
+RERANK_PASSAGE_CHARS = 1200  # of each chunk; long state lowers accuracy
+RERANK_DROP_BELOW = 0.3  # TypeSafe's own starting point for "no"
+RERANK_KEEP_AT_LEAST = 3
+_RERANK_TIMEOUT_SECONDS = 3.0
+
+_RELEVANT = "The passage below states something usable in answering the request."
+
+
+def _relevance_questions(pool: list[Hit]) -> dict[str, dict[str, Any]]:
+    return {
+        f"p{i}": decide.noul(
+            f"{_RELEVANT}\n\nPassage, from {hit.path}"
+            f"{' - ' + hit.heading if hit.heading else ''}:\n"
+            f"{hit.content[:RERANK_PASSAGE_CHARS]}"
+        )
+        for i, hit in enumerate(pool)
+    }
+
+
+def rerank(
+    pool: list[Hit], relevance: list[float], limit: int
+) -> tuple[list[Hit], int]:
+    """Order `pool` by relevance and trim it. Returns `(hits, omitted)`.
+
+    Pure. Ties keep their fused order, so two passages Jev cannot separate
+    stay where RRF put them. `omitted` counts passages that made the top
+    `limit` and were then dropped for scoring under RERANK_DROP_BELOW - not
+    the candidates beyond `limit`, which no caller was ever shown.
+    """
+    scored = [replace(hit, relevance=p) for hit, p in zip(pool, relevance, strict=True)]
+    ordered = sorted(scored, key=lambda h: -(h.relevance or 0.0))[:limit]
+    kept = [
+        hit
+        for i, hit in enumerate(ordered)
+        if i < RERANK_KEEP_AT_LEAST or (hit.relevance or 0.0) >= RERANK_DROP_BELOW
+    ]
+    return kept, len(ordered) - len(kept)
+
+
+# The most recent rerank whose effect is not yet known: its decision id, for
+# each candidate path the position RRF gave it and the position Jev gave it,
+# the position each path had in the list the agent was actually shown, and
+# how long that list was allowed to be.
+# One slot is enough because one turn runs at a time (Registry.begin).
+_pending_rerank: tuple[str, dict[str, tuple[int, int]], dict[str, int], int] | None = (
+    None
+)
+# Which turn the slot belongs to. A shadow rerank runs detached and Jev may
+# answer after the turn that searched has ended; without this its result
+# would land in the next turn's slot and credit that turn's first Read to a
+# search it never made.
+_rerank_epoch = 0
+
+
+def forget_rerank() -> None:
+    """Drop a rerank whose result nobody opened. Called as each turn starts."""
+    global _pending_rerank, _rerank_epoch  # noqa: PLW0603 - one slot; see above
+    _pending_rerank = None
+    _rerank_epoch += 1
+
+
+async def rank_for_agent(query_text: str, limit: int) -> tuple[list[Hit], int]:
+    """Search, then - if allowed - let Jev reorder and trim the result.
+
+    Returns `(hits, omitted)`. With the purpose off and on any failure that is
+    exactly `(search(query_text, limit), 0)`. In shadow mode it is too, and
+    the question is put to Jev on a detached task: nothing waits on an answer
+    that nothing will act on, so collecting evidence costs a turn no latency.
+    """
+    gate = decide.mode("search")
+    if gate == "off":
+        return await search(query_text, limit), 0
+    limit = max(1, min(limit, 20))
+    pool = await search(
+        query_text, limit, fetch=min(limit * OVERFETCH, RERANK_POOL_MAX)
+    )
+    baseline = pool[:limit]
+    if len(pool) < 2:  # noqa: PLR2004 - nothing to reorder
+        return baseline, 0
+    # The epoch is read here, in the turn that searched, and not inside the
+    # task: a detached task does not start until the loop next yields.
+    asking = _reranked(
+        query_text, pool, limit, enforce=gate == "enforce", epoch=_rerank_epoch
+    )
+    if gate != "enforce":
+        spawn(asking, name="rerank")
+        return baseline, 0
+    return await asking or (baseline, 0)
+
+
+async def _reranked(
+    query_text: str, pool: list[Hit], limit: int, *, enforce: bool, epoch: int
+) -> tuple[list[Hit], int] | None:
+    """Ask Jev about `pool`, log the decision, return its ordering. Never raises.
+
+    None means no usable answer - the caller keeps the fused order. `epoch` is
+    the turn that searched (see _rerank_epoch).
+    """
+    global _pending_rerank  # noqa: PLW0603 - one slot; see _pending_rerank
+    try:
+        answers = await decide.ask(
+            query_text,
+            _relevance_questions(pool),
+            purpose="search",
+            timeout=_RERANK_TIMEOUT_SECONDS,
+        )
+        if answers is None:
+            return None
+        relevance = [answers.noul(f"p{i}") or 0.0 for i in range(len(pool))]
+        if any(answers.noul(f"p{i}") is None for i in range(len(pool))):
+            return None
+        hits, omitted = rerank(pool, relevance, limit)
+
+        def key(hit: Hit) -> tuple[str, str]:
+            return hit.path, hit.heading
+
+        same = [key(h) for h in hits] == [key(h) for h in pool[:limit]]
+        decision = await decide.record(
+            "search",
+            answers=answers,
+            baseline="rrf",
+            verdict="rrf" if same else "reordered",
+            acted=enforce and not same,
+            detail={
+                "candidates": [
+                    {
+                        "path": hit.path,
+                        "heading": hit.heading,
+                        "rrf_rank": i + 1,
+                        "relevance": relevance[i],
+                    }
+                    for i, hit in enumerate(pool)
+                ],
+                "omitted": omitted,
+            },
+        )
+        if decision and epoch == _rerank_epoch:
+            shown = hits if enforce else pool[:limit]
+            _pending_rerank = (
+                decision,
+                _path_ranks(pool, relevance),
+                _shown_ranks(shown),
+                limit,
+            )
+    except Exception:
+        log.exception("search rerank failed; keeping the fused order")
+        return None
+    return hits, omitted
+
+
+def _path_ranks(pool: list[Hit], relevance: list[float]) -> dict[str, tuple[int, int]]:
+    """Each path's best position under RRF and under Jev, 1-based.
+
+    Best, because a Read opens a file: a file's rank is that of its
+    highest-placed passage in each ordering.
+    """
+    by_relevance = sorted(range(len(pool)), key=lambda i: -relevance[i])
+    jev_rank = {i: n + 1 for n, i in enumerate(by_relevance)}
+    ranks: dict[str, tuple[int, int]] = {}
+    for i, hit in enumerate(pool):
+        rrf, jev = ranks.get(hit.path, (i + 1, jev_rank[i]))
+        ranks[hit.path] = (min(rrf, i + 1), min(jev, jev_rank[i]))
+    return ranks
+
+
+def _shown_ranks(shown: list[Hit]) -> dict[str, int]:
+    """Each path's best position in the list the agent was shown, 1-based."""
+    ranks: dict[str, int] = {}
+    for i, hit in enumerate(shown):
+        ranks.setdefault(hit.path, i + 1)
+    return ranks
+
+
+def outcome_label(rrf: int, jev: int, limit: int) -> str:
+    """Which ordering a read speaks for, from the two ranks alone.
+
+    The agent only ever sees ONE ordering - RRF's in shadow, Jev's once
+    enforced - and reads what it is shown. So the label must not depend on
+    which one that was, or the table that decides enforcement measures the
+    presentation. Two rules make it a function of the ranks and nothing else,
+    so that swapping the two orderings swaps the label and does no more:
+
+    - A file either ordering put FIRST is `set_aside`. Opening whatever heads
+      the list is a habit, not a preference, and it credits the shown
+      ordering; excluding only the shown ordering's first hit (which this did
+      for one commit) credits the other instead.
+    - A file outside either ordering's top `limit` is `set_aside` too. The
+      shown ordering's own extras are easy to open and the other's are
+      invisible, so only files BOTH would have shown are compared.
+
+    What is left still leans toward the shown ordering, since an agent favours
+    whatever is higher on the list in front of it. `shown_rank` is recorded
+    beside every label so that can be seen instead of assumed.
+    """
+    if min(rrf, jev) == 1 or max(rrf, jev) > limit:
+        return "set_aside"
+    if jev < rrf:
+        return "jev_better"
+    if rrf < jev:
+        return "rrf_better"
+    return "tie"
+
+
+def observe_message(message: object) -> None:
+    """Notice which search result the agent actually opened. Never raises.
+
+    The free label for the reranker: after a search, the first `Read` of a
+    path that search returned says which result was the useful one, and its
+    position in each ordering says which ordering served the agent better
+    (see outcome_label for when it says nothing).
+    Called for every SDK message of a turn, beside signals.observe_message.
+    """
+    global _pending_rerank  # noqa: PLW0603 - one slot; see _pending_rerank
+    try:
+        if _pending_rerank is None or not isinstance(message, AssistantMessage):
+            return
+        decision, ranks, shown, limit = _pending_rerank
+        root = kb.workspace_root()
+        for block in message.content:
+            if not isinstance(block, ToolUseBlock) or block.name != "Read":
+                continue
+            target = str((block.input or {}).get("file_path") or "")
+            # Search paths are relative to the workspace; a Read is absolute.
+            # Compared whole, not by suffix: `GUIDE.md` at the root is not
+            # `recipes/GUIDE.md`, which every write into a directory reads.
+            path = next((p for p in ranks if target == str(root / p.lstrip("/"))), None)
+            if path is None:
+                continue
+            rrf, jev = ranks[path]
+            shown_rank = shown.get(path)
+            _pending_rerank = None
+            result = outcome_label(rrf, jev, limit)
+            # Detached: this is called from the turn's own message loop, and
+            # a label is not worth holding a turn on a stalled database for.
+            spawn(
+                decide.settle(
+                    decision,
+                    {
+                        "result": result,
+                        "read": path,
+                        "rrf_rank": rrf,
+                        "jev_rank": jev,
+                        "shown_rank": shown_rank,
+                    },
+                ),
+                name="rerank-outcome",
+            )
+            return
+    except Exception:
+        log.exception("could not record which search result was read")
 
 
 # ---------------------------------------------------------------------------
@@ -703,15 +1011,28 @@ _HEADER = (
 
 def _provenance(hit: Hit) -> str:
     if hit.dense_rank is not None and hit.lexical_rank is not None:
-        return f"[both: dense #{hit.dense_rank}, lexical #{hit.lexical_rank}]"
-    if hit.dense_rank is not None:
-        return f"[dense #{hit.dense_rank}]"
-    if hit.lexical_rank is not None:
-        return f"[lexical #{hit.lexical_rank}]"
-    return ""
+        found = f"both: dense #{hit.dense_rank}, lexical #{hit.lexical_rank}"
+    elif hit.dense_rank is not None:
+        found = f"dense #{hit.dense_rank}"
+    elif hit.lexical_rank is not None:
+        found = f"lexical #{hit.lexical_rank}"
+    else:
+        found = ""
+    if hit.relevance is not None:
+        relevance = f"relevance {hit.relevance:.2f}"
+        found = f"{found}; {relevance}" if found else relevance
+    return f"[{found}]" if found else ""
 
 
-def render_results(hits: list[Hit], query_text: str, state: str) -> str:
+_OMITTED_NOTE = (
+    "\n({n} lower-relevance passage{s} omitted. They still exist - Grep or "
+    "Glob will find them.)"
+)
+
+
+def render_results(
+    hits: list[Hit], query_text: str, state: str, omitted: int = 0
+) -> str:
     """The text block the MCP tool returns. Pure - see tests/test_search_render.py."""
     if state == "unavailable":
         return _UNAVAILABLE_TEXT
@@ -730,6 +1051,8 @@ def render_results(hits: list[Hit], query_text: str, state: str) -> str:
             lines.append(f"   ...{snippet}...")
         lines.append("")
     text = "\n".join(lines).rstrip()
+    if omitted:
+        text += _OMITTED_NOTE.format(n=omitted, s="" if omitted == 1 else "s")
     if state == "lexical":
         text += _LEXICAL_ONLY_NOTE
     return text
@@ -788,8 +1111,8 @@ def search_server() -> McpSdkServerConfig:
     async def search_tool(args: dict[str, Any]) -> dict[str, Any]:
         query_text = str(args.get("query") or "")
         limit = int(args.get("limit") or 8)
-        hits = await search(query_text, limit)
-        text = render_results(hits, query_text, _state)
+        hits, omitted = await rank_for_agent(query_text, limit)
+        text = render_results(hits, query_text, _state, omitted)
         return {"content": [{"type": "text", "text": text}]}
 
     _search_server = create_sdk_mcp_server("wiki", tools=[search_tool])

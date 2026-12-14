@@ -107,6 +107,10 @@ class Turn:
     # reflection/mcp turns, which are not a person speaking in a household
     # conversation. See docs/decisions/0017.
     actor_email: str | None = None
+    # Everyone whose message was injected into this turn after it started.
+    # `interact._locate` reads it: once a second person has spoken, "whose
+    # location did the agent just ask for" has no safe automatic answer.
+    injected_by: set[str] = field(default_factory=set, repr=False)
     session_id: str | None = None
     savepoint: str | None = None
     state: TurnState = TurnState.RUNNING
@@ -144,6 +148,10 @@ class Turn:
     skills: set[str] = field(default_factory=set)
     terminal_reason: str | None = None
     permission_denials: list[str] = field(default_factory=list)
+    # What the turn cost, read off its last ResultMessage by signals.usage_of.
+    # Empty for a turn that ended before a result arrived, which is recorded
+    # as "no figure" rather than as zero.
+    usage: dict[str, Any] = field(default_factory=dict)
     # Tools the HUMAN refused, as opposed to ones a guard or the permission
     # system refused. Same reason guard_denials exists below: signals files a P1
     # "check allowed_tools" bead for an unexplained denial, and a person
@@ -178,6 +186,9 @@ class Turn:
     # again: the filing happened in a subprocess, not as a tool call, so the
     # transcript alone cannot show it.
     guide_gap_filed: bool = False
+    # Set on a reflection turn that a Jev decision let through, so the turn
+    # can report back whether it changed anything - see agent._reflection_gate.
+    gate_decision: str | None = None
     # Tools OUR OWN hooks refused, as opposed to ones the permission system
     # refused. Without the distinction a guard doing its job files a P1 bead
     # reporting itself as a deployment defect.
@@ -191,6 +202,13 @@ class Turn:
     resolved: dict[str, dict] = field(default_factory=dict)
 
     _waiters: list[asyncio.Event] = field(default_factory=list, repr=False)
+
+    @property
+    def kind(self) -> str:
+        """Which of the three ways a turn starts this one is, for the cost ledger."""
+        if self.reflection:
+            return "reflection"
+        return "chat" if self.conversation_id else "mcp"
 
     def append(self, kind: str, data: str, *, actor: str | None = None) -> Event:
         """Record one event.

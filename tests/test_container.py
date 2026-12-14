@@ -1479,3 +1479,100 @@ def test_healthz_reports_search(stack):
     # specifically, rather than assuming this file's own state.
     if not os.environ.get("VOYAGE_API_KEY"):
         assert health["search"]["state"] == "lexical"
+
+
+# --- the cost ledger and the decision log (docs/decisions/0022) -------------
+#
+# Both are SQL the fast tier never executes: an aggregate with an ordered-set
+# median, a JSONB round trip, and a count that reads two tables. A typo in any
+# of them is invisible until someone opens the route in production.
+
+COST_AND_DECISION_SCRIPT = """
+import asyncio
+import uuid
+from app.config import config
+from app.session_store import PostgresSessionStore
+
+async def main():
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+    # Starting twice must be harmless: the ALTERs run on every boot.
+    await s.close()
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+
+    await s.record_turn_outcome(
+        'cost-1', 'dev@localhost', 'ok', None, [], kind='chat',
+        usage={'input_tokens': 10, 'output_tokens': 20, 'cache_read_tokens': 300,
+               'cache_write_tokens': 40, 'cost_usd': 0.02, 'model_rounds': 3})
+    await s.record_turn_outcome(
+        'cost-2', 'dev@localhost', 'ok', None, [], kind='chat',
+        usage={'cost_usd': 0.06, 'model_rounds': 5})
+    # A turn that ended before the CLI reported a result has no figure.
+    await s.record_turn_outcome('cost-3', 'dev@localhost', 'error', None, [],
+                                kind='chat', usage={})
+    chat = [r for r in await s.cost_summary() if r['kind'] == 'chat'][0]
+    assert chat['turns'] >= 3 and chat['costed'] >= 2, chat
+    assert chat['cost_usd'] >= 0.08 - 1e-9, chat
+    assert isinstance(chat['median_cost_usd'], float), chat
+    assert chat['cache_read_tokens'] >= 300, chat
+
+    # Skips are counted since the last reflection turn, so one has to exist
+    # first and the skips have to come after it.
+    await s.record_turn_outcome('refl-1', 'reflection@dev', 'ok', None, [],
+                                kind='reflection', usage={})
+    before = await s.reflect_skips_since_reflection()
+    # Fresh ids, so a second run against the same database is not a
+    # primary-key error that reads like a broken query.
+    skip, shadow = uuid.uuid4().hex, uuid.uuid4().hex
+    await s.record_decision(skip, 'reflect', 'cost-3', 'jev-1.14.0', 120,
+                            'reflect', 'skip', acted=True,
+                            detail={'instruction_fixable': 0.1, 'filed': ['kb-1']})
+    await s.record_decision(shadow, 'reflect', 'cost-3', 'jev-1.14.0', 130,
+                            'reflect', 'skip', acted=False, detail={})
+    assert await s.reflect_skips_since_reflection() == before + 1
+
+    await s.set_decision_outcome(shadow, {'result': 'unchanged'})
+    rows = await s.decision_summary()
+    settled = [r for r in rows if r['purpose'] == 'reflect'
+               and r['result'] == 'unchanged'][0]
+    assert settled['decisions'] >= 1 and settled['agreed'] == 0, settled
+    unknown = [r for r in rows if r['purpose'] == 'reflect'
+               and r['result'] == 'unknown'][0]
+    assert unknown['acted'] >= 1 and unknown['input_tokens'] >= 120, unknown
+
+    # A reflection running resets the count - that is the backstop's clock.
+    await s.record_turn_outcome('refl-2', 'reflection@dev', 'ok', None, [],
+                                kind='reflection', usage={})
+    assert await s.reflect_skips_since_reflection() == 0
+    await s.close()
+
+asyncio.run(main())
+"""
+
+
+def test_the_cost_ledger_and_decision_log_work_against_real_postgres(stack):
+    app_exec("python", "-c", COST_AND_DECISION_SCRIPT)
+
+    costs = httpx.get(f"{stack}/api/costs", timeout=10).json()
+    assert any(w["kind"] == "chat" and w["costed"] >= 2 for w in costs["weeks"])
+
+    decisions = httpx.get(f"{stack}/api/decisions", timeout=10).json()
+    assert any(row["purpose"] == "reflect" for row in decisions["decisions"])
+    assert decisions["input_tokens"] >= 250
+    assert decisions["estimated_cost_usd"] > 0
+
+
+def test_healthz_reports_the_decision_model_as_off_without_a_key(stack):
+    """conftest blanks TYPESAFE_API_KEY for this stack in every tier, so `off`
+    is the only correct answer here - and `off` means no request is ever made.
+    Not folded into `ok`: see the comment beside it in app/main.py."""
+    health = httpx.get(f"{stack}/healthz", timeout=10).json()
+
+    assert health["decisions"] == {
+        "state": "off",
+        "model": None,
+        "asking": [],
+        "enforcing": [],
+        "last_call": None,
+    }

@@ -29,6 +29,12 @@ def _name_map(name: str) -> dict[str, str]:
     return out
 
 
+# Every decision app/decide.py may ask Jev about. A name outside this set in
+# JEV_PURPOSES or JEV_ENFORCE is a typo, and a typo there is silent - the
+# purpose is simply never asked, or never acts - so validate() reports it.
+JEV_PURPOSES = ("reflect", "search", "deferral")
+
+
 @dataclass(frozen=True)
 class Config:
     anthropic_api_key: str = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -96,6 +102,12 @@ class Config:
     permission_timeout_seconds: float = float(
         os.environ.get("PERMISSION_TIMEOUT_SECONDS", "300")
     )
+    # A location request resolves like a question (the agent proceeds without)
+    # but is far shorter: it is answered by one tap or by nobody, and a turn
+    # waiting ten minutes for a device fix is waiting for a closed tab.
+    locate_timeout_seconds: float = float(
+        os.environ.get("LOCATE_TIMEOUT_SECONDS", "60")
+    )
 
     # Identity for a machine caller (the /mcp surface). Cloudflare Access
     # service tokens carry `common_name`, not `email`, so verify() would reject
@@ -126,6 +138,31 @@ class Config:
     # reachable from a turn. See docs/decisions/0020.
     voyage_api_key: str = os.environ.get("VOYAGE_API_KEY", "")
     voyage_model: str = os.environ.get("VOYAGE_MODEL", "voyage-4-lite")
+
+    # Typed decisions from TypeSafe's Jev model (app/decide.py). Same posture
+    # as VOYAGE_API_KEY above, for the same reason: UNSET IS THE DEFAULT, and
+    # with no key no request is made and every caller does what it did before
+    # this existed. Setting the key sends text out of this process - which text
+    # depends on the purpose, and docs/decisions/0022 lists each one.
+    #
+    # Two lists, because "may be asked" and "may change what the app does" are
+    # different grants. JEV_PURPOSES is what is asked at all, and defaults to
+    # every purpose so a key alone starts collecting evidence; narrow it to
+    # keep a class of text in-process. JEV_ENFORCE is what may ACT on an
+    # answer, and defaults to nothing: a purpose not listed there is asked,
+    # logged beside what today's rule did, and otherwise ignored.
+    #
+    # The model is pinned to a version, not `jev-latest`: every threshold in
+    # the callers was chosen against one model, and the alias moves a week
+    # after each preview.
+    typesafe_api_key: str = os.environ.get("TYPESAFE_API_KEY", "")
+    jev_model: str = os.environ.get("JEV_MODEL", "jev-1.14.0")
+    jev_purposes: list[str] = field(
+        default_factory=lambda: (
+            _csv("JEV_PURPOSES") if "JEV_PURPOSES" in os.environ else list(JEV_PURPOSES)
+        )
+    )
+    jev_enforce: list[str] = field(default_factory=lambda: _csv("JEV_ENFORCE"))
 
     # Attachments arrive base64-encoded inside a JSON body, which has no
     # natural size limit: without a cap, one large file is decoded into memory
@@ -165,6 +202,25 @@ class Config:
             problems.append(
                 "MCP_CLIENT_IDS is set but MCP_IDENTITY_EMAIL is not, so every "
                 "machine caller will be rejected"
+            )
+        unknown = sorted(
+            (set(self.jev_purposes) | set(self.jev_enforce)) - set(JEV_PURPOSES)
+        )
+        if unknown:
+            problems.append(
+                f"JEV_PURPOSES/JEV_ENFORCE name unknown purpose(s) {unknown}; "
+                f"the known ones are {list(JEV_PURPOSES)}"
+            )
+        unasked = sorted(set(self.jev_enforce) - set(self.jev_purposes))
+        if unasked:
+            problems.append(
+                f"JEV_ENFORCE lists {unasked}, which JEV_PURPOSES does not, so "
+                "they are never asked and can never act"
+            )
+        if self.jev_enforce and not self.typesafe_api_key:
+            problems.append(
+                "JEV_ENFORCE is set but TYPESAFE_API_KEY is not, so nothing is "
+                "asked and nothing is enforced"
             )
         return problems
 

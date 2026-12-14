@@ -43,3 +43,10 @@ def test_the_checkbox_write_requires_auth():
 def test_sw_is_reachable_without_auth():
     """Registration must work before, or without, a Cloudflare Access session."""
     assert current_identity not in _dependency_callables("/sw.js", "GET")
+
+
+def test_sharing_a_location_requires_auth():
+    """It names the actor from the identity, so it must have one."""
+    assert current_identity in _dependency_callables(
+        "/api/turns/{turn_id}/location", "POST"
+    )

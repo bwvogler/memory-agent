@@ -10,6 +10,7 @@ real thing tells "worked" apart from "did nothing".
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import subprocess
@@ -54,6 +55,26 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help="run one real agent turn (spends tokens; implies --container)",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_typesafe_key(request, monkeypatch):
+    """Keep a developer's TYPESAFE_API_KEY out of every test that did not ask.
+
+    `app.config.config` is read from the environment at import, and three
+    modules consult app/decide.py on paths the fast tier exercises (the Stop
+    guard, the search tool, the reflection gate). With a real key in the shell
+    those tests would send their fixtures to TypeSafe and, in shadow mode,
+    still pass - a tier documented as needing no key quietly making requests.
+    A test that wants a key swaps `decide.config` itself, after this runs.
+    """
+    if "live" in request.keywords:
+        return
+    from app import decide  # noqa: PLC0415 - conftest must import without app deps
+
+    monkeypatch.setattr(
+        decide, "config", dataclasses.replace(decide.config, typesafe_api_key="")
     )
 
 
@@ -178,6 +199,14 @@ def stack(request):
     # in this process's own environment.
     if not want_live:
         os.environ["VOYAGE_API_KEY"] = ""
+
+    # TYPESAFE_API_KEY too, and in BOTH tiers. A key in a developer's .env
+    # would otherwise have this stack sending turn descriptions and search
+    # queries to a second third party, in shadow mode, changing no assertion
+    # and saying nothing. Nothing that needs the stack asserts on Jev: the one
+    # test that talks to it (tests/test_live_decide.py) runs in this process
+    # and read its key at import, before this line.
+    os.environ["TYPESAFE_API_KEY"] = ""
 
     compose("up", "-d", "--build")
     try:

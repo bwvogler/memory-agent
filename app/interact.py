@@ -48,8 +48,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import uuid
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 from claude_agent_sdk import create_sdk_mcp_server, tool
 from claude_agent_sdk.types import PermissionResultAllow, PermissionResultDeny
@@ -91,6 +94,33 @@ _DENIED_BY_TIMEOUT = (
     "rather than left waiting. Carry on with the tools you already have. If "
     "this tool is genuinely necessary, say so plainly in your reply and file a "
     "bead for it rather than trying variations of the same call."
+)
+
+
+_NO_DEVICE = (
+    "There is no human in this session - it was started by a machine caller, "
+    "so there is no device to ask. Proceed without a location, and say that "
+    "you did if it mattered."
+)
+
+_NO_LOCATION = (
+    "No location arrived within {seconds:.0f}s - nobody has the app open, or "
+    "the request went unseen. Proceed without it and do not call this again "
+    "this turn. If the answer really depends on where they are, say so in "
+    "your reply and let them tell you."
+)
+
+_LOCATION_DECLINED = (
+    "{who} did not share a location - they declined, or their device blocks "
+    "it. That is an answer, not an error: do "
+    "not call this again this turn, and do not press them about it. Carry on "
+    "without it, or ask them to name a place if the task cannot be done "
+    "otherwise."
+)
+
+_LOCATION_UNAVAILABLE = (
+    "{who}'s device could not produce a location ({error}). Do not call this "
+    "again this turn. Carry on without it, or ask them to name a place."
 )
 
 
@@ -265,7 +295,30 @@ def ask_server_for(turn: Turn) -> McpSdkServerConfig:
     async def ask_user(args: dict[str, Any]) -> dict[str, Any]:
         return {"content": [{"type": "text", "text": await _ask(turn, args)}]}
 
-    return create_sdk_mcp_server("ask", tools=[ask_user])
+    @tool(
+        "locate_user",
+        "Find out where the person you are talking to is right now, read from "
+        "the device they have this app open on. Use it when their location "
+        "would change your answer - what is nearby, the weather, how long a "
+        "trip takes, which of two shops to send them to - instead of asking "
+        "them to type an address. They see the request and may decline. "
+        "Returns coordinates and a time zone, not a place name.",
+        {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "Why you want it, in a few words. Shown to "
+                    "the person beside the Share button.",
+                },
+            },
+            "required": ["reason"],
+        },
+    )
+    async def locate_user(args: dict[str, Any]) -> dict[str, Any]:
+        return {"content": [{"type": "text", "text": await _locate(turn, args)}]}
+
+    return create_sdk_mcp_server("ask", tools=[ask_user, locate_user])
 
 
 async def _ask(turn: Turn, args: Mapping[str, Any]) -> str:
@@ -339,6 +392,176 @@ def _format_answer(answer: Mapping[str, Any], asker: str | None = None) -> str:
             "yourself and move on."
         )
     return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Asking where they are
+# ---------------------------------------------------------------------------
+#
+# The same round-trip as a question, answered by a device rather than by
+# typing: the browser reads `navigator.geolocation` and posts the fix to
+# `POST /api/turns/{id}/location`. Nothing here leaves the deployment - there
+# is no geocoder, so the agent gets coordinates and matches them against the
+# places the wiki already knows.
+#
+# Consent is the person's, twice: a Share button on the card (or an "always on
+# this device" they chose earlier), and the browser's own permission prompt
+# underneath it. That is why the tool is in `allowed_tools` and never raises
+# an Allow/Deny of its own - a third prompt would be asking the same question.
+#
+# The coordinates go to the agent as the tool result and are deliberately NOT
+# on the `located` or `tool_result` events: those land in the durable,
+# household-shared conversation log, which only needs to say that a location
+# was shared. That is a narrower promise than "never stored": the result is in
+# the CLI's own transcript on the volume like any tool result, and whatever
+# the agent then says or searches for with it is logged like anything else.
+
+
+def parse_location(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate what a browser posted. Pure; raises ValueError on nonsense.
+
+    A decline or a device error is a legitimate answer and carries no
+    coordinates. Anything else must be a real point on the globe: the values
+    arrive from a client, and `nan` or a latitude of 400 handed to the model
+    as fact is worse than a 400 handed back to the browser.
+    """
+    if body.get("declined"):
+        return {"declined": True}
+    error = _clip(str(body.get("error") or ""), 80)
+    if error:
+        return {"error": error}
+
+    def number(key: str, low: float, high: float) -> float:
+        value = body.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{key} must be a number")  # noqa: TRY004
+        # Range first: an integer too large for a float makes `isfinite`
+        # raise OverflowError, which the route would turn into a 500.
+        if not low <= value <= high or not math.isfinite(value):
+            raise ValueError(f"{key} is out of range")
+        return float(value)
+
+    fix: dict[str, Any] = {
+        "latitude": number("latitude", -90, 90),
+        "longitude": number("longitude", -180, 180),
+    }
+    if body.get("accuracy") is not None:
+        fix["accuracy"] = number("accuracy", 0, 50_000_000)
+    timezone = body.get("timezone")
+    if isinstance(timezone, str) and timezone.strip():
+        fix["timezone"] = _clip(timezone, 64)
+    return fix
+
+
+async def _locate(turn: Turn, args: Mapping[str, Any]) -> str:
+    """Ask the person's device where it is. Never raises on timeout."""
+    if not turn.interactive:
+        return _NO_DEVICE
+
+    shared = bool(turn.injected_by - {turn.actor_email})
+    request_id = uuid.uuid4().hex
+    payload = {
+        "request_id": request_id,
+        "reason": _clip(str(args.get("reason") or "")),
+        # Who a device may answer for without a click, if it opted in - see
+        # static/app.js. Empty once a second person has spoken in this turn:
+        # the turn is still the first person's, but the question may be the
+        # second's, and answering it with the first's position would hand one
+        # person's whereabouts to the other unasked. Everyone gets the card.
+        "for": "" if shared else (turn.actor_email or ""),
+    }
+    future = turn.open_request(request_id)
+    turn.append("locate", _json(payload))
+    timeout = config.locate_timeout_seconds
+
+    try:
+        async with asyncio.timeout(timeout):
+            answer = await future
+    except TimeoutError:
+        turn.pending.pop(request_id, None)
+        turn.append("located", _json({"request_id": request_id, "timeout": True}))
+        log.info("turn %s: no location arrived within %ss", turn.id, timeout)
+        return _NO_LOCATION.format(seconds=timeout)
+    except asyncio.CancelledError:
+        # Stop, a turn timeout, or `finish()` cancelling the future. Without a
+        # closing event the card stays open in the durable log, and a device
+        # set to "always" would answer it again on every reload.
+        turn.pending.pop(request_id, None)
+        turn.append("located", _json({"request_id": request_id, "cancelled": True}))
+        raise
+
+    turn.append(
+        "located",
+        _json(
+            {
+                "request_id": request_id,
+                "shared": "latitude" in answer,
+                "actor": answer.get("actor") or "",
+            }
+        ),
+    )
+    return _format_location(answer, turn.actor_email, shared=shared)
+
+
+def _format_location(
+    answer: Mapping[str, Any],
+    asker: str | None = None,
+    now: datetime | None = None,
+    *,
+    shared: bool = False,
+) -> str:
+    """The text handed back to the agent as the tool result. Pure.
+
+    Names whose device answered when it was not the person whose turn this
+    is, for the reason `_format_answer` does: in a shared conversation either
+    person can press Share, and one person's position read as the other's is a
+    wrong fact stated confidently.
+    """
+    actor = str(answer.get("actor") or "").strip()
+    # `shared`: more than one person has spoken in this turn, so even the
+    # starter's own device has to be named - "the person" is ambiguous.
+    other = bool(actor and (shared or (asker and actor != asker)))
+    who = actor if other else "The person"
+    if answer.get("declined"):
+        return _LOCATION_DECLINED.format(who=who)
+    if "latitude" not in answer:
+        return _LOCATION_UNAVAILABLE.format(
+            who=who, error=answer.get("error") or "no reason given"
+        )
+
+    lines = [
+        f"{who}'s device reports latitude {answer['latitude']:.5f}, "
+        f"longitude {answer['longitude']:.5f}"
+    ]
+    accuracy = answer.get("accuracy")
+    if accuracy is not None:
+        lines[0] += f", accurate to about {accuracy:,.0f} m"
+        if accuracy > 5000:  # noqa: PLR2004 - a network guess, not a GPS fix
+            lines.append(
+                "That is a coarse, network-based estimate: good for a town, "
+                "not for a street."
+            )
+    lines[0] += "."
+    timezone = str(answer.get("timezone") or "")
+    if timezone:
+        try:
+            local = (now or datetime.now(UTC)).astimezone(ZoneInfo(timezone))
+            lines.append(f"Device time zone: {timezone} (now {local:%A %H:%M}).")
+        except Exception:  # noqa: BLE001 - an unknown zone name is still worth quoting
+            lines.append(f"Device time zone: {timezone}.")
+    if other:
+        lines.append(
+            f"This is {actor}'s position, not necessarily that of whoever asked."
+        )
+    lines.append(
+        "These are coordinates, not a place name. Match them against places "
+        "the wiki already knows (home, work, a saved address) before naming "
+        "one, and do not state a street address you have only inferred. This "
+        "is where they are now - do not write it into the wiki unless asked, "
+        "and do not repeat the raw coordinates in your reply or in a search "
+        "query when a town or neighbourhood would do."
+    )
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -472,8 +695,17 @@ def _hook(turn: Turn, handler, what: str):
     return hook
 
 
+LOCATE_TOOL = "mcp__ask__locate_user"
+
+
 def _on_tool_result(turn: Turn, data: Mapping[str, Any]) -> None:
     response = data.get("tool_response")
+    # This event lands in the durable, household-shared log, and the first
+    # 200 characters of a location result are the coordinates. The CLI hands
+    # MCP results back as a list today, which the `str` test below drops -
+    # but that is its choice, so the exclusion is by name and not by luck.
+    if data.get("tool_name") == LOCATE_TOOL:
+        response = ""
     turn.append(
         "tool_result",
         _json(

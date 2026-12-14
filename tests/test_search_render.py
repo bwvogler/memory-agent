@@ -8,13 +8,15 @@ list for a complete listing.
 
 from __future__ import annotations
 
+from typing import Any
+
 from app.search import Hit, render_results
 
 RANKS_NOT_LISTS = "RANKS; it does not list"
 
 
 def _hit(path="wiki/recipes/ragu.md", heading="Method", **kw):
-    defaults = {
+    defaults: dict[str, Any] = {
         "path": path,
         "heading": heading,
         "snippet": "brown the soffritto slowly",

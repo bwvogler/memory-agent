@@ -198,3 +198,81 @@ is exactly the detail a reviewer wants.
 **A global `INTERACTIVE` config flag.** Interactivity varies per caller within
 one deployment — a browser turn and an MCP turn run in the same process — so it
 belongs on the `Turn`.
+
+## Amendment: the person's device is a tool too, and it answers "where"
+
+A question about what is nearby, the weather or a journey needs a location, and
+the only way to get one was `ask_user` and a typed address. `mcp__ask__locate_user`
+is a second tool on the same in-process `ask` server and the same mechanism: it
+appends a `locate` event, blocks on a future, and
+`POST /api/turns/{id}/location` resolves it with what the browser's
+`navigator.geolocation` returned.
+
+**The source is the browser the person already has open, and nothing else.** No
+background tracker, no stored last-known position, no geocoder. The agent gets
+coordinates, an accuracy radius and the device's time zone, and is told to match
+them against places the wiki already knows before naming one. The tool itself
+sends nothing to a third party beyond the model call the turn was already
+making. What the agent does next is a separate matter: a weather or travel
+lookup made with the fix is an ordinary tool call, prompted for and logged like
+any other, so the prompt and the result both tell it to use a town rather than
+raw coordinates.
+
+Consent is the person's, and there are two layers of it, which is why the tool
+sits in `allowed_tools` and raises no Allow/Deny: a card with **Share**, **Not
+now** and **Always on this device**, and under it the browser's own permission
+prompt. "Always" is a `localStorage` flag, so it is per device, and it fires
+only when three things hold: the turn was started by the person signed in on
+that device, nobody else has spoken in it, and that page itself sent a message
+into it. The second is server-side (`Turn.injected_by` empties the event's
+`for`), because a second person's "near me" injected into the first person's
+turn would otherwise be answered, silently, with the first person's position.
+The third is why a laptop left open at home does not win the race against the
+phone in your hand with a faster and wronger fix. A browser-level refusal clears
+the flag, or the device would decline silently forever.
+
+It resolves like a question, not like a permission: no answer within
+`LOCATE_TIMEOUT_SECONDS` (60) tells the agent to proceed without and not to ask
+again. A decline says the same, and says it is an answer rather than an error.
+A non-interactive turn is told there is no device. A turn stopped while the card
+is up appends `located` with `cancelled`, because an open `locate` in a log that
+replays from seq 0 is a request every later reload would try to answer.
+
+Three things to keep:
+
+* **Coordinates are not on the `located` or `tool_result` events.** The
+  conversation log is durable and household-shared; it records that a location
+  was shared and by whom. `_on_tool_result` blanks this tool's detail by name -
+  the CLI hands MCP results back as a list today, which that hook already
+  drops, but that is the CLI's choice. This is narrower than "never stored":
+  the result sits in the CLI's own transcript on the volume like every tool
+  result, and `resume=` carries it through the rest of the conversation.
+* **The result names whose device answered** when it was not the person whose
+  turn it is, or whenever more than one person has spoken in the turn, for the
+  same reason `_format_answer` does (ADR 0017).
+* **Auto-share is deferred 400 ms and re-checks the card and the turn.** A
+  reload replays `locate` followed by its `located` or the turn's end; acting on
+  the first without waiting would read the device again for a request long
+  closed.
+
+What this costs: it only works while the app is open on a device, so an `/mcp`
+or reflection turn can never use it, and a laptop's fix is a network guess that
+the result labels as coarse. A phone tracker posting in the background would
+lift the first limit and was not built - it needs a second ingestion surface
+and a stored position, which is a different privacy posture from "asked, and
+answered, once".
+
+### Note on verification
+
+Measured: the fast tier covers the round-trip, the timeout, the decline, the
+validation of posted coordinates and the allowlist entry. The served JavaScript
+was driven in headless Chromium against stubbed endpoints for ten cases: share;
+decline; always from the page that sent the message; always on a page that did
+not; always in a turn someone else has spoken in; a replayed resolved request;
+an orphaned request whose turn failed; a cancelled request; a browser-level
+block; and a POST that fails. That script is not checked in. A review pass drove
+the bundled CLI against a fake Messages API and saw the tool result arrive at
+the `PostToolUse` hook as a list. Not measured: a real model calling the tool
+(`--live`), the container tier, and a real phone - no Docker was available where
+this was written. The high-accuracy-then-network fallback in the client is
+reasoned, not exercised.

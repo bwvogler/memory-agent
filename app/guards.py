@@ -42,6 +42,7 @@ bytes, which catches mechanisms nobody has characterised yet.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -292,13 +293,10 @@ def _this_turn(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows[start:]
 
 
-def unfiled_deferral(rows: list[dict[str, Any]]) -> str | None:
-    """Return the deferral phrase that was never filed, or None.
-
-    Pure over parsed transcript rows so the whole decision is unit-testable
-    without a live agent.
-    """
+def _reply(rows: list[dict[str, Any]]) -> tuple[str, bool]:
+    """What the assistant said this turn, and whether it ran a filing command."""
     said: list[str] = []
+    filed = False
     for row in _this_turn(rows):
         message = row.get("message") or {}
         if message.get("role") != "assistant":
@@ -310,10 +308,181 @@ def unfiled_deferral(rows: list[dict[str, Any]]) -> str | None:
                 said.append(block.get("text") or "")
             elif block.get("type") == "tool_use":
                 command = (block.get("input") or {}).get("command") or ""
-                if _FILED.search(command):
-                    return None  # it reached the ledger; nothing to enforce
-    match = _DEFERRAL.search("\n".join(said))
+                filed = filed or bool(_FILED.search(command))
+    return "\n".join(said), filed
+
+
+def unfiled_deferral(rows: list[dict[str, Any]]) -> str | None:
+    """Return the deferral phrase that was never filed, or None.
+
+    Pure over parsed transcript rows so the whole decision is unit-testable
+    without a live agent.
+    """
+    said, filed = _reply(rows)
+    if filed:
+        return None  # it reached the ledger; nothing to enforce
+    match = _DEFERRAL.search(said)
     return match.group(0) if match else None
+
+
+# --- a second opinion on the regex ------------------------------------------
+#
+# `_DEFERRAL` matches words, and `_FILE_IT` already admits what that costs: it
+# fires on "that was the follow-up you asked for" as readily as on "a
+# follow-up for a later session", and a false alarm is a whole extra round of
+# the main model re-reading its context to say "nothing to file".
+#
+# So when - and only when - the regex has already fired, the reply is put to
+# Jev (app/decide.py) as one yes/no question. The asymmetry is the design: the
+# block is CLEARED only on a confident "no" (DEFERRAL_CLEAR_AT), and anything
+# else - a middling answer, a timeout, no key - blocks exactly as before.
+# Wrongly clearing loses work from the ledger, which is the failure this guard
+# exists to end; wrongly blocking costs one round. Those are not the same size
+# of mistake and the threshold is set accordingly.
+
+DEFERRAL_CLEAR_AT = 0.2
+_DEFERRAL_TIMEOUT_SECONDS = 1.5  # this runs inside a Stop hook
+_DEFERRAL_REPLY_CHARS = 4000  # the most of a reply that is ever sent
+_DEFERRAL_CONTEXT_CHARS = 500  # either side of each phrase, in a long reply
+
+# Blocks whose effect is not yet known, by CLI session: on the hook's re-entry
+# the transcript shows whether the forced round filed anything, which is the
+# label that says whether the block was right. The value is a future for the
+# decision id, not the id itself: it is stored at the moment of the
+# block, so a slow answer cannot land after the re-entry and wait to be
+# credited to some later turn's forced round.
+_pending_deferrals: dict[str, asyncio.Future[str | None]] = {}
+_SETTLE_WAIT_SECONDS = 2.0
+
+
+def deferral_excerpt(reply: str) -> str | None:
+    """The part of a reply to put to Jev, or None if it cannot be shown whole.
+
+    A short reply is sent as it is. A long one is cut down to the text around
+    EVERY phrase the regex matched, because the question is about those
+    phrases: sending only the end of the reply let a real deferral followed by
+    4,000 characters of narration be judged on the narration, and judging only
+    the first match would clear a real deferral that came after a false alarm.
+    When the matches do not all fit, the answer is None and the caller blocks
+    as it always did - a partial view may not clear anything.
+    """
+    if len(reply) <= _DEFERRAL_REPLY_CHARS:
+        return reply
+    spans: list[tuple[int, int]] = []
+    for match in _DEFERRAL.finditer(reply):
+        start = max(0, match.start() - _DEFERRAL_CONTEXT_CHARS)
+        end = min(len(reply), match.end() + _DEFERRAL_CONTEXT_CHARS)
+        if spans and start <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], end)
+        else:
+            spans.append((start, end))
+    if not spans or sum(end - start for start, end in spans) > _DEFERRAL_REPLY_CHARS:
+        return None
+    return "\n[...]\n".join(reply[start:end] for start, end in spans)
+
+
+async def _left_undone(excerpt: str, *, enforce: bool) -> tuple[bool, str | None]:
+    """Ask Jev whether the reply really defers work.
+
+    Returns `(clear, decision id)`: True clears the block. Logs the decision
+    either way. Never raises - a guard's second opinion failing must leave the
+    guard's first one standing.
+    """
+    from . import decide  # noqa: PLC0415 - keeps httpx off this module's import path
+
+    try:
+        answers = await decide.ask(
+            excerpt,
+            {
+                "left_undone": decide.noul(
+                    "The reply says that some piece of work was left undone and "
+                    "should be done later, in another session or turn.",
+                    true="It names something still to do and puts it off.",
+                    false="It only describes work already finished in this "
+                    "reply, or uses words like 'follow up' or 'later' about "
+                    "something other than unfinished work.",
+                )
+            },
+            purpose="deferral",
+            timeout=_DEFERRAL_TIMEOUT_SECONDS,
+        )
+        probability = answers.noul("left_undone") if answers else None
+        if answers is None or probability is None:
+            return False, None
+        clear = probability <= DEFERRAL_CLEAR_AT
+        # The probability and nothing else: the phrase is a piece of the
+        # reply, and this table holds references, never text that was sent.
+        decision = await decide.record(
+            "deferral",
+            answers=answers,
+            baseline="block",
+            verdict="clear" if clear else "block",
+            acted=enforce and clear,
+            detail={"left_undone": probability},
+        )
+    except Exception:
+        log.exception("deferral second opinion failed; blocking as before")
+        return False, None
+    return clear, decision
+
+
+async def _false_alarm(rows: list[dict[str, Any]], session: str) -> bool:
+    """Whether to let the turn end despite the regex. False without Jev."""
+    from . import decide  # noqa: PLC0415 - as above
+    from .turns import spawn  # noqa: PLC0415 - as above
+
+    gate = decide.mode("deferral")
+    if gate == "off":
+        return False
+    reply, _ = _reply(rows)
+    excerpt = deferral_excerpt(reply)
+    if excerpt is None:
+        return False  # too many phrases to show Jev them all; block as before
+    enforce = gate == "enforce"
+
+    async def ask() -> str | None:
+        return (await _left_undone(excerpt, enforce=False))[1]
+
+    if not enforce:
+        # Shadow: nothing will act on the answer, so the turn does not wait
+        # for it. The block below goes ahead regardless.
+        task = spawn(ask(), name="deferral")
+        if session:
+            _pending_deferrals[session] = task
+        return False
+    clear, decision = await _left_undone(excerpt, enforce=True)
+    if decision and session and not clear:
+        known: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+        known.set_result(decision)
+        _pending_deferrals[session] = known
+    return clear
+
+
+async def _settle_deferral(input_data: Mapping[str, Any]) -> None:
+    """On re-entry, record whether the round the block forced filed anything.
+
+    The label is written on a detached task: this runs inside a Stop hook,
+    and a session database that has stalled must not hold the turn open.
+    """
+    pending = _pending_deferrals.pop(str(input_data.get("session_id") or ""), None)
+    path = input_data.get("transcript_path")
+    if pending is None or not path:
+        return
+    from . import decide  # noqa: PLC0415 - as above
+    from .turns import spawn  # noqa: PLC0415 - as above
+
+    _, filed = _reply(_transcript_rows(path))
+
+    async def settle() -> None:
+        # The forced round took a whole model call, so the answer is almost
+        # always in already; the bound is for the day it is not.
+        try:
+            decision = await asyncio.wait_for(pending, _SETTLE_WAIT_SECONDS)
+        except TimeoutError:
+            return
+        await decide.settle(decision, {"result": "filed" if filed else "nothing_filed"})
+
+    spawn(settle(), name="deferral-outcome")
 
 
 # Mapping, not dict: the SDK hands hooks a TypedDict, which is not assignable
@@ -331,12 +500,24 @@ async def stop_guard(
     """
     try:
         if input_data.get("stop_hook_active"):
+            await _settle_deferral(input_data)
             return {}
+        session = str(input_data.get("session_id") or "")
+        # A first entry with a block still pending means the turn that was
+        # blocked never came back - it was stopped or timed out. Its label is
+        # unknowable now, and must not be given to this turn's forced round.
+        stale = _pending_deferrals.pop(session, None)
+        if stale is not None:
+            stale.cancel()
         path = input_data.get("transcript_path")
         if not path:
             return {}
-        phrase = unfiled_deferral(_transcript_rows(path))
+        rows = _transcript_rows(path)
+        phrase = unfiled_deferral(rows)
         if not phrase:
+            return {}
+        if await _false_alarm(rows, session):
+            log.info("stop guard: %r matched, but the reply defers nothing", phrase)
             return {}
 
         log.info("stop guard: deferred work (%r) was never filed as a bead", phrase)
