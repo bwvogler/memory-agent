@@ -181,7 +181,7 @@ def test_healthz_reports_the_outbound_mcp_catalog(stack):
     """
     health = httpx.get(f"{stack}/healthz", timeout=10).json()
 
-    assert set(health["mcp_catalog"]) == {"calendar", "gmail"}
+    assert set(health["mcp_catalog"]) == {"calendar", "gmail", "drive"}
     for name, entry in health["mcp_catalog"].items():
         assert entry["state"] == "missing", f"{name}: {entry}"
         assert entry["missing"], f"{name}: state is missing but names no variable"
