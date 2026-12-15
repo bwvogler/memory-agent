@@ -124,6 +124,11 @@ of connected devices and use that. While you are in the router, give the Pi a
 
 ## 5. Check the Pi is really running from a healthy SSD
 
+Steps 5 to 8, and the clone in step 10, can be handed to a Claude Code session
+on your own computer, working over `ssh memory-agent-pi`: paste it the prompt
+in `docs/pi-prepare-agent-prompt.md`. It stops before anything that needs a
+secret. By hand:
+
 ```bash
 findmnt -n -o SOURCE /            # expect /dev/sda2, not /dev/mmcblk0p2
 lsblk -o NAME,SIZE,MODEL,TRAN     # the SSD, with TRAN = usb
