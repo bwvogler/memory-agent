@@ -1,0 +1,198 @@
+{
+  "collector_version": 1,
+  "collected_at": "2026-12-15T10:00:00Z",
+  "hostname": "memory-agent-pi",
+  "smart": {
+    "device": "/dev/sda",
+    "exit_status": 64,
+    "model": "Samsung SSD 840 EVO 250GB",
+    "serial": "S1DBNSADB86411M",
+    "firmware": "EXT0BB6Q",
+    "passed": true,
+    "power_on_hours": 41230,
+    "temperature_c": 31,
+    "self_test": {
+      "type": "Extended offline",
+      "status": "Completed without error",
+      "passed": true,
+      "lifetime_hours": 41221
+    },
+    "attributes": [
+      {
+        "id": 5,
+        "name": "Reallocated_Sector_Ct",
+        "value": 99,
+        "worst": 99,
+        "thresh": 10,
+        "raw": 32
+      },
+      {
+        "id": 177,
+        "name": "Wear_Leveling_Count",
+        "value": 94,
+        "worst": 94,
+        "thresh": 0,
+        "raw": 68
+      },
+      {
+        "id": 179,
+        "name": "Used_Rsvd_Blk_Cnt_Tot",
+        "value": 99,
+        "worst": 99,
+        "thresh": 10,
+        "raw": 32
+      },
+      {
+        "id": 183,
+        "name": "Runtime_Bad_Block",
+        "value": 99,
+        "worst": 99,
+        "thresh": 10,
+        "raw": 32
+      },
+      {
+        "id": 187,
+        "name": "Uncorrectable_Error_Cnt",
+        "value": 99,
+        "worst": 99,
+        "thresh": 0,
+        "raw": 681
+      },
+      {
+        "id": 199,
+        "name": "CRC_Error_Count",
+        "value": 100,
+        "worst": 100,
+        "thresh": 0,
+        "raw": 0
+      },
+      {
+        "id": 241,
+        "name": "Total_LBAs_Written",
+        "value": 99,
+        "worst": 99,
+        "thresh": 0,
+        "raw": 24117248130
+      }
+    ]
+  },
+  "power": {
+    "throttled": "0x0",
+    "soc_temp_c": 48.25
+  },
+  "disks": {
+    "root": {
+      "target": "/",
+      "source": "/dev/sda2",
+      "fstype": "ext4",
+      "size": 245107195904,
+      "used": 31457280000,
+      "avail": 201234567168
+    },
+    "backup": {
+      "path": "/mnt/backup",
+      "mounted": true,
+      "fs": {
+        "target": "/mnt/backup",
+        "source": "/dev/mmcblk0p1",
+        "fstype": "ext4",
+        "size": 125000000000,
+        "used": 2000000000,
+        "avail": 116000000000
+      }
+    }
+  },
+  "backups": {
+    "dir": "/var/backups/memory-agent",
+    "exists": true,
+    "count": 1,
+    "partials": 0,
+    "same_filesystem_as_root": true,
+    "newest": {
+      "name": "20261215T034000Z",
+      "size_bytes": 171000000,
+      "files": [
+        "kb.dump",
+        "sessions.dump",
+        "work.tgz"
+      ]
+    }
+  },
+  "timers": {
+    "units": {
+      "fstrim": {
+        "timer": {
+          "LoadState": "loaded",
+          "LastTriggerUSec": "@1797206400",
+          "NextElapseUSecRealtime": "@1797811200"
+        },
+        "service": {
+          "Result": "success",
+          "ActiveState": "inactive",
+          "ExecMainStatus": "0",
+          "LoadState": "loaded"
+        }
+      },
+      "memory-agent-backup": {
+        "timer": {
+          "LoadState": "loaded",
+          "LastTriggerUSec": "@1797306000",
+          "NextElapseUSecRealtime": "@1797392400"
+        },
+        "service": {
+          "Result": "success",
+          "ActiveState": "inactive",
+          "ExecMainStatus": "0",
+          "LoadState": "loaded"
+        }
+      },
+      "memory-agent-deploy": {
+        "timer": {
+          "LoadState": "loaded",
+          "LastTriggerUSec": "@1797328560",
+          "NextElapseUSecRealtime": "@1797328860"
+        },
+        "service": {
+          "Result": "success",
+          "ActiveState": "inactive",
+          "ExecMainStatus": "0",
+          "LoadState": "loaded"
+        }
+      }
+    },
+    "smartd": {
+      "Result": "success",
+      "ActiveState": "active",
+      "ExecMainStatus": "0",
+      "LoadState": "loaded"
+    }
+  },
+  "containers": {
+    "services": [
+      {
+        "name": "memory-agent",
+        "service": "app",
+        "state": "running",
+        "health": "healthy",
+        "started_at": "2026-12-15T09:00:00Z",
+        "restarts": 0
+      },
+      {
+        "name": "memory-agent-db-1",
+        "service": "db",
+        "state": "running",
+        "health": null,
+        "started_at": "2026-12-15T09:00:00Z",
+        "restarts": 0
+      }
+    ]
+  },
+  "system": {
+    "uptime_seconds": 93784.12,
+    "kernel": "6.18.65+rpt-rpi-2712",
+    "os": "Debian GNU/Linux 13 (trixie)",
+    "pending_upgrades": 2,
+    "apt_lists_updated_at": 1797062400,
+    "boot_order": "0xf146"
+  }
+}

@@ -23,7 +23,17 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import agent, interact, kb, kbview, mcp_catalog, mcp_server, search, signals
+from . import (
+    agent,
+    hosthealth,
+    interact,
+    kb,
+    kbview,
+    mcp_catalog,
+    mcp_server,
+    search,
+    signals,
+)
 from .auth import Identity, current_identity, display_name_for
 from .config import config
 from .conversations import conversations
@@ -802,6 +812,22 @@ async def signal_summary() -> dict[str, Any]:
     }
 
 
+@app.get("/api/host-health", dependencies=AUTHENTICATED)
+def host_health() -> dict[str, Any]:
+    """The Raspberry Pi's own health, judged, for the `/health` page.
+
+    Behind the same login as every other `/api/` route, and deliberately NOT
+    part of `/healthz`: that one is unauthenticated, and a drive's serial
+    number and error counts are not public. On Fly there is no snapshot, and
+    the answer says so with `status: not_collected` rather than an error.
+
+    A plain `def`, so FastAPI runs the two small file reads in its threadpool
+    rather than on the event loop. See app/hosthealth.py and the amendment in
+    docs/decisions/0022.
+    """
+    return hosthealth.read(Path(config.host_health_dir))
+
+
 @app.get("/api/kb/log", dependencies=AUTHENTICATED)
 async def kb_log() -> dict[str, Any]:
     """Recent knowledge-base operations, with per-user attribution."""
@@ -1015,6 +1041,7 @@ def _sse_escape(text: str) -> str:
 @app.get("/kb", dependencies=AUTHENTICATED)
 @app.get("/kb/{path:path}", dependencies=AUTHENTICATED)
 @app.get("/c/{conversation_id}", dependencies=AUTHENTICATED)
+@app.get("/health", dependencies=AUTHENTICATED)
 async def index() -> FileResponse:
     """The merged tree/renderer/chat page, at every URL that used to be two.
 
@@ -1029,7 +1056,8 @@ async def index() -> FileResponse:
     initial centre pane. Serving the same document rather than redirecting
     means a copied URL is the URL you land on. `/c/{conversation_id}` is the
     same trick for the conversation the chat pane opens - see
-    docs/decisions/0017.
+    docs/decisions/0017. `/health` is the host-health view in the centre pane
+    (app/hosthealth.py), and is this page for the same reason.
 
     `Cache-Control: no-cache` forces revalidation on every load rather than
     disabling caching outright - `ETag`/`Last-Modified` still short-circuit to

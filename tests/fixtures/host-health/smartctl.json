@@ -1,0 +1,38 @@
+{
+  "json_format_version": [1, 0],
+  "smartctl": {"version": [7, 4], "exit_status": 64, "messages": []},
+  "device": {"name": "/dev/sda", "type": "sat", "protocol": "ATA"},
+  "model_family": "Samsung based SSDs",
+  "model_name": "Samsung SSD 840 EVO 250GB",
+  "serial_number": "S1DBNSADB86411M",
+  "firmware_version": "EXT0BB6Q",
+  "smart_status": {"passed": true},
+  "power_on_time": {"hours": 41230},
+  "temperature": {"current": 31},
+  "ata_smart_attributes": {
+    "revision": 1,
+    "table": [
+      {"id": 5, "name": "Reallocated_Sector_Ct", "value": 99, "worst": 99, "thresh": 10, "raw": {"value": 32, "string": "32"}},
+      {"id": 9, "name": "Power_On_Hours", "value": 89, "worst": 89, "thresh": 0, "raw": {"value": 41230, "string": "41230"}},
+      {"id": 12, "name": "Power_Cycle_Count", "value": 98, "worst": 98, "thresh": 0, "raw": {"value": 1821, "string": "1821"}},
+      {"id": 177, "name": "Wear_Leveling_Count", "value": 94, "worst": 94, "thresh": 0, "raw": {"value": 68, "string": "68"}},
+      {"id": 179, "name": "Used_Rsvd_Blk_Cnt_Tot", "value": 99, "worst": 99, "thresh": 10, "raw": {"value": 32, "string": "32"}},
+      {"id": 181, "name": "Program_Fail_Cnt_Total", "value": 100, "worst": 100, "thresh": 10, "raw": {"value": 0, "string": "0"}},
+      {"id": 183, "name": "Runtime_Bad_Block", "value": 99, "worst": 99, "thresh": 10, "raw": {"value": 32, "string": "32"}},
+      {"id": 187, "name": "Uncorrectable_Error_Cnt", "value": 99, "worst": 99, "thresh": 0, "raw": {"value": 681, "string": "681"}},
+      {"id": 190, "name": "Airflow_Temperature_Cel", "value": 69, "worst": 51, "thresh": 0, "raw": {"value": 31, "string": "31"}},
+      {"id": 199, "name": "CRC_Error_Count", "value": 100, "worst": 100, "thresh": 0, "raw": {"value": 0, "string": "0"}},
+      {"id": 241, "name": "Total_LBAs_Written", "value": 99, "worst": 99, "thresh": 0, "raw": {"value": 24117248130, "string": "24117248130"}}
+    ]
+  },
+  "ata_smart_self_test_log": {
+    "standard": {
+      "revision": 1,
+      "table": [
+        {"type": {"value": 2, "string": "Extended offline"}, "status": {"value": 0, "string": "Completed without error", "passed": true}, "lifetime_hours": 41221},
+        {"type": {"value": 1, "string": "Short offline"}, "status": {"value": 0, "string": "Completed without error", "passed": true}, "lifetime_hours": 41190}
+      ],
+      "count": 2
+    }
+  }
+}

@@ -1016,12 +1016,87 @@ form.dragover .input-row { outline: 2px dashed var(--md-sys-color-primary); outl
   background: var(--md-sys-color-error);
 }
 
+/* --- host health (/health) ---------------------------------------------- */
+
+/* Material 3 has no warning role, and this file's rule is that a colour is a
+   role and never a hex, so the four states map onto roles the scheme already
+   has: ok is primary, warning is tertiary, a problem is error, unknown is the
+   neutral surface. Colour is never the only signal - every state carries its
+   own icon and word too (healthChip in app.js). */
+.health-ok      { --health-bg: var(--md-sys-color-primary-container);  --health-fg: var(--md-sys-color-on-primary-container); }
+.health-warn    { --health-bg: var(--md-sys-color-tertiary-container); --health-fg: var(--md-sys-color-on-tertiary-container); }
+.health-bad     { --health-bg: var(--md-sys-color-error-container);    --health-fg: var(--md-sys-color-on-error-container); }
+.health-unknown { --health-bg: var(--md-sys-color-surface-container-highest); --health-fg: var(--md-sys-color-on-surface-variant); }
+
+/* The header button carries the overall state as a badge, like the brand
+   mark's KB dot. */
+.health-btn { position: relative; }
+.health-btn .dot { top: 2px; right: 2px; }
+.dot.warn { background: var(--md-sys-color-tertiary); }
+
+/* The centre pane is a 720px reading column; a dashboard of cards is not
+   prose, and gets the width for two of them when there is room. */
+#content:has(.host-health) { max-width: 1040px; }
+.prose .host-health { max-width: 1040px; margin: 0 auto; }
+.host-health .health-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.prose .host-health .health-head h1 { margin: 0; }
+.prose .health-meta { margin: 4px 0 16px; color: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-body-medium); }
+
+.health-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 10px 2px 6px;
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--health-bg); color: var(--health-fg);
+  font: var(--md-sys-typescale-label-large); white-space: nowrap;
+}
+.health-chip .icon { width: 18px; height: 18px; fill: currentColor; }
+
+.health-banner {
+  display: flex; align-items: flex-start; gap: 12px; padding: 16px;
+  margin-bottom: 16px; border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--health-bg); color: var(--health-fg);
+  font: var(--md-sys-typescale-body-large);
+}
+.health-banner .icon { width: 24px; height: 24px; flex: none; fill: currentColor; }
+
+.health-cards {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 12px;
+  align-items: start;
+}
+/* A card's state is its border and its chip; the body stays a plain surface,
+   so a wall of green does not shout and a single red card does. */
+.health-card {
+  padding: 16px; border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid var(--md-sys-color-outline-variant);
+}
+.health-card.health-warn, .health-card.health-bad { border: 2px solid var(--health-bg); }
+.health-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.prose .health-card-head h2 { margin: 0; font: var(--md-sys-typescale-title-medium); }
+
+.prose .health-findings { list-style: none; padding: 0; margin: 0 0 12px; display: grid; gap: 6px; }
+.prose .health-findings li {
+  display: flex; gap: 8px; align-items: flex-start; margin: 0; padding: 8px 10px;
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--health-bg); color: var(--health-fg);
+  font: var(--md-sys-typescale-body-medium);
+}
+.health-findings .icon { width: 18px; height: 18px; flex: none; margin-top: 1px; fill: currentColor; }
+.prose .health-error { margin: 0 0 12px; color: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-body-medium); overflow-wrap: anywhere; }
+
+/* A row that is itself the problem gets its state's colour; an ok row stays
+   plain text, so the eye goes to the exceptions. */
+.prose .health-value.health-warn, .prose .health-value.health-bad {
+  justify-self: start; padding: 0 6px; border-radius: var(--md-sys-shape-corner-extra-small);
+  background: var(--health-bg); color: var(--health-fg);
+}
+
 /* Phone: the special pages get finger-sized targets. Its own block, after the
    layout one above, so it reads as one decision. */
 @media (max-width: 820px) {
   .checklist-box { width: 22px; height: 22px; margin: 13px 12px 13px 2px; vertical-align: middle; }
   .kbview .kbview-table th, .kbview .kbview-table td { padding: 14px 16px; }
   .kbview-cards { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+  .health-cards { grid-template-columns: 1fr; }
 }
 
 @media (prefers-reduced-motion: reduce) {

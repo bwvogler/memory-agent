@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install the two systemd timers on a Raspberry Pi: deploys and backups.
+# Install the systemd timers on a Raspberry Pi: deploys, backups, and the
+# host-health snapshot the app's /health page reads.
 #
 # Run once, with sudo, from the checkout the Pi will deploy from - the units
 # are written pointing at wherever this file lives, and run as the user who
@@ -35,6 +36,12 @@ if [[ "$user" != root ]] && ! id -nG "$user" | tr ' ' '\n' | grep -qx docker; th
 fi
 
 install -d -o "$user" /var/lib/memory-agent /var/backups/memory-agent
+# Root's, and readable by everyone: host-health.sh runs as root and writes it,
+# and compose.yml mounts exactly this directory read-only into the app. Made
+# here, before the stack starts, because a bind mount of a missing path makes
+# Docker create it - root-owned and empty, which would read as "the timer is
+# not installed" rather than as the mistake it was.
+install -d -o root -m 755 /var/lib/memory-agent/health
 
 # Where the timers' settings live. Created once and never overwritten, which is
 # the whole reason it is not the unit files: those are rewritten below on every
@@ -62,7 +69,7 @@ for unit in "$here"/memory-agent-*.service "$here"/memory-agent-*.timer; do
 done
 
 systemctl daemon-reload
-systemctl enable --now memory-agent-deploy.timer memory-agent-backup.timer
+systemctl enable --now memory-agent-deploy.timer memory-agent-backup.timer memory-agent-host-health.timer
 
 for f in .env app.env; do
     [[ -f "$here/$f" ]] || echo "NOTE: $here/$f does not exist yet; copy it from the .example beside it."

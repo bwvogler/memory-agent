@@ -190,3 +190,79 @@ looking up for; a fetch failure during an internet outage failed the unit
 every five minutes; an `ssh://` origin URL was not recognised.
 
 Still not measured by anyone: everything in the note above that needed a Pi.
+
+## Amendment: the host's health is a page inside the app, and `/healthz` stays as it was
+
+**On Fly the host was someone else's problem; on the Pi it is a 2013 SSD in a
+house.** The drive is a Samsung 840 EVO on old firmware with a history of read
+errors and a clean extended self-test, holding the wiki, the ledger and - until
+`BACKUP_DIR` is moved - the backups of both. `/healthz` says whether the
+*application* is up. Nothing said whether the drive was getting worse, the
+supply was sagging, the backup card was still mounted or last night's backup
+ran, and every one of those fails silently.
+
+**So there is a page, `/health`, inside the app, behind the same Cloudflare
+Access login as the wiki.** Three parts, each the smallest thing that keeps the
+privilege where it already was:
+
+- `deploy/pi/host-health.sh` runs on the host as root every five minutes
+  (`memory-agent-host-health.timer`), because `smartctl` needs the raw disk. It
+  only reads, and writes one JSON snapshot atomically to
+  `/var/lib/memory-agent/health/host.json`.
+- `deploy/pi/compose.yml` mounts exactly that directory into the app,
+  read-only. The container gains no root, no device and no other host path.
+- `app/hosthealth.py` judges the snapshot and `GET /api/host-health` (the same
+  auth dependency as every `/api/` route) returns the cards the page paints.
+
+**In the app, rather than a monitor or a `health.` hostname,** because the
+in-app page costs no new door. A second hostname is another tunnel route and
+another Access policy to keep right; Netdata or Beszel would want their own
+privileged access to the host for SMART, and neither knows what a backup of
+*this* app looks like or that its database dumps belong in it.
+
+**`/healthz` was left exactly as it was.** It is unauthenticated, by design: a
+pinger and `deploy.sh` read it without credentials. A drive's serial number,
+its error counts and the layout of the backup disks are not for the internet,
+and folding them in would also tie a liveness probe to `smartctl` on a sick
+drive. `tests/test_hosthealth.py` pins that `healthz` never reads them.
+
+Four choices in the code look arbitrary and are not:
+
+- **SMART counters are judged by growth over a baseline, never against zero.**
+  On 2026-12-15 this drive read 5 = 32, 179 = 32, 183 = 32, 187 = 681. Those
+  are its history. The collector writes `smart-baseline.json` beside the
+  snapshot on its first successful read and never again, and the page shows
+  each counter's delta. A baseline whose serial is not the drive's is ignored
+  and said so - delete it after replacing the drive. Firmware older than
+  EXT0DB6Q is a standing warning: it explains the history and is fixable.
+- **Thresholds live only in `app/hosthealth.py`**, each with its reason, and
+  the page paints states it is handed. The collector records raw values (the
+  `get_throttled` mask included) so no meaning is written down twice. That is
+  also what makes the next step small: a notifier that calls `read()` on the
+  same directory and pushes on a change of `state` judges exactly as the page
+  does.
+- **A snapshot older than 15 minutes withholds every card.** The page turns
+  to "collector not running" rather than showing old green numbers, and a
+  missing file says the timer is probably not installed. A host without the
+  directory at all - Fly - answers `not_collected`, which is not an error, and
+  the header button stays hidden there.
+- **Each section runs in its own subshell with errexit really on.** The
+  first version ran them as `if` conditions, where bash ignores `set -e`; a
+  test with a dead Docker daemon then got a snapshot reporting *no
+  containers*, as fact, instead of an error. One failing tool now costs its
+  own section and never the file, because a collector that dies on the first
+  missing tool would show the page "collector not running" and hide everything
+  else it knew.
+
+Material 3 has no warning colour role and `static/app.css` allows only roles,
+so warning is drawn in the tertiary role; every state also carries its own
+icon and word, so colour is never the only signal.
+
+**Measured versus reasoned.** The collector ran against stubbed host tools on
+a Mac and in CI (`tests/test_pi_host_health.py`); the stubs answer with
+smartctl JSON shaped from the drive's 2026-12-15 readings. The page was
+checked in a headless browser against the isolated test stack with the
+committed sample snapshot mounted. Nothing here has run on the Pi: `smartctl
+-j` against this bridge, `systemctl show --timestamp=unix` on trixie, the
+exact `findmnt -J` field types and `vcgencmd bootloader_config`'s output are
+all from documentation, and the first real snapshot is the check.

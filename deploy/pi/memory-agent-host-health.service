@@ -1,0 +1,16 @@
+# Installed by deploy/pi/install.sh, which fills in @REPO_DIR@.
+[Unit]
+Description=memory-agent: snapshot the Pi's health for the /health page
+
+[Service]
+Type=oneshot
+# Root, unlike the other two units: smartctl needs the raw disk. The script
+# only reads - it starts no self-test, runs no fstrim and no `apt update` -
+# and writes nothing but /var/lib/memory-agent/health.
+User=root
+# BACKUP_DIR comes from here, so the page looks where backup.sh writes.
+EnvironmentFile=-/etc/default/memory-agent
+ExecStart=@REPO_DIR@/deploy/pi/host-health.sh
+# smartctl on a sick drive can hang on a read; a stuck collector must not
+# pile up runs, and the page turns stale on its own after 15 minutes.
+TimeoutStartSec=3min

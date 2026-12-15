@@ -45,6 +45,13 @@ services:
       # The bead ledger, kb.git and per-user scratch - the Fly volume's twin,
       # and the reason there is one machine (docs/decisions/0009).
       - work:/work
+      # The host-health snapshot, for /health (app/hosthealth.py). Only this
+      # one directory of the host, and read-only: host-health.sh writes it as
+      # root on the host, because SMART needs the raw disk and this container
+      # should never have that. Same path inside, so HOST_HEALTH_DIR needs no
+      # setting here; on Fly the path does not exist, which is how the page
+      # knows it is on a host that collects nothing.
+      - /var/lib/memory-agent/health:/var/lib/memory-agent/health:ro
     depends_on:
       db:
         condition: service_healthy

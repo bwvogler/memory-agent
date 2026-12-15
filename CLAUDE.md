@@ -27,6 +27,10 @@ the TigerFS workspace.
 - `app/mcp_server.py` — the four capabilities as MCP tools, for a machine caller
 - `app/mcp_catalog.py` — the opposite direction: outbound MCP servers the agent
   may connect to, defined in the image and credentialed from the environment
+- `app/hosthealth.py` — the Raspberry Pi's own health: reads the snapshot
+  `deploy/pi/host-health.sh` writes on the host and judges it for `/health`.
+  Every threshold lives here, so a notifier reading the same file agrees with
+  the page; none of it is in the unauthenticated `/healthz` (`docs/decisions/0022`)
 - `app/config.py` — all config read from environment variables
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
 - `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect); editable in the KB
@@ -34,7 +38,7 @@ the TigerFS workspace.
   directory-index renderer, kept pure so a browser check can call it directly
 - `deploy/target` — one word, `fly` or `pi`: which of the two supported hosts
   is production. `deploy/pi/` is the Raspberry Pi's compose stack, its
-  self-deploy and backup scripts, and their systemd timers
+  self-deploy, backup and host-health scripts, and their systemd timers
   (`docs/decisions/0022`)
 
 ## Key design decisions
