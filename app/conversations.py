@@ -163,6 +163,21 @@ class Conversation:
                 self._pending = batch + self._pending
 
 
+class ConversationUnavailableError(Exception):
+    """A conversation could not be loaded because the store did not answer.
+
+    Raised rather than guessed around - see `ConversationRegistry.get_or_load`.
+    app/main.py answers it with a 503.
+    """
+
+    def __init__(self, conversation_id: str) -> None:
+        super().__init__(
+            "The conversation store did not answer, so this conversation "
+            "could not be loaded. Nothing was lost - try again in a moment."
+        )
+        self.conversation_id = conversation_id
+
+
 class ConversationRegistry:
     """In-process cache of live Conversations, backed by Postgres.
 
@@ -191,13 +206,19 @@ class ConversationRegistry:
         if self._store is not None:
             try:
                 conv.next_seq = await self._store.max_conversation_seq(conversation_id)
-            except Exception:
+            except Exception as exc:
+                # Refuse, and do NOT cache. Falling back to 0 here looked
+                # harmless and was silent data loss: new events took seq
+                # numbers the store already held, `ON CONFLICT DO NOTHING`
+                # discarded them, and the flush reported success - for the
+                # life of the process, since the object was cached. A caller
+                # that is told no can try again; the next call re-reads.
                 log.exception(
-                    "could not seed seq counter for conversation %s from the store; "
-                    "starting at 0, which is only safe for a conversation that has "
-                    "never been flushed",
+                    "could not seed seq counter for conversation %s from the "
+                    "store; refusing to load it rather than renumber from 0",
                     conversation_id,
                 )
+                raise ConversationUnavailableError(conversation_id) from exc
         self._conversations[conversation_id] = conv
         return conv
 
@@ -279,7 +300,12 @@ class ConversationRegistry:
             return []
         closed = []
         for conversation_id, turn_id in orphans:
-            conv = await self.get_or_load(conversation_id)
+            try:
+                conv = await self.get_or_load(conversation_id)
+            except ConversationUnavailableError:
+                # Already logged. Leaving this one open is the lesser harm:
+                # the client retires an unfinished turn when the next starts.
+                continue
             conv.append(
                 "turn_failed",
                 json.dumps(

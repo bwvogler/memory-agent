@@ -151,6 +151,30 @@ flight waited out the acquire budget (15s measured on the KB pool), which is
 the wrong thing to do to a turn someone just stopped.
 `tests/test_session_pool.py` shares the proxy with the KB test.
 
+An independent review of those two changes found five things, and four of them
+were the fix's own consequences - a hang had been hiding each. All are closed.
+`terminate()` *raises* on a connection asyncpg has already closed, which is
+what a database restart looks like, so the guard itself replaced the real error
+and skipped the retry; both pools now discard through `_discard`. A timeout
+cannot tell dead from slow, so `_read`'s first try keeps the 5s limit and its
+one retry, on a connection known to be fresh, gets the pool's 30s - a healthy
+read slower than 5s used to fail twice and be logged as a dead connection.
+`app/search.py` no longer touches `pool.acquire()`: its reads go through
+`kb.read`, its writes through `kb.connection()`, which is `_conn`'s twin (60s
+measured on a dead connection through the bare pool, one statement limit now).
+
+The other two were fallbacks that only became reachable once a dead connection
+raised instead of hanging, and the first is the one to remember.
+`ConversationRegistry.get_or_load` seeds a conversation's seq counter from the
+store; when that read failed it started at 0 and *cached the object*, so every
+later event took a seq the store already held, `ON CONFLICT DO NOTHING` dropped
+it, and the flush reported success for the life of the process. It now raises
+`ConversationUnavailableError`, caches nothing, and `main.py` answers 503 with
+a sentence the composer shows. And `signals.on_revert` had the ledger write and
+the bead in one `try`, the exact shape `record_turn` was already fixed for.
+The general lesson: **adding a timeout to something that used to hang makes
+every `except Exception` downstream of it live code for the first time.**
+
 `GET /api/kb/dir` costs no extra queries: `GUIDE.md` and `VIEW.md` are children
 like any other file. `GET /api/kb/spec` is the one-row subset so a *file* open
 does not pay for its directory's children. `/api/kb/file` gained `fields` — a

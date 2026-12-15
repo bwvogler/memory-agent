@@ -547,10 +547,20 @@ async def on_revert(
     prompted the turn now that a conversation is household-shared - either
     person can revert either turn. See docs/decisions/0017.
     """
+    # Two `try` blocks, ledger first, exactly as in `record_turn` and for the
+    # same reason: losing the denominator is survivable, losing the bead that
+    # says a human rejected this turn is not. They shared one block, so a
+    # ledger write on a dead connection took the bead with it.
     try:
         if _store:
             await _store.mark_turn_outcome(turn.id, OUTCOME_REVERTED)
+    except Exception:
+        log.exception(
+            "failed to mark turn %s reverted in the ledger; filing the bead anyway",
+            turn.id,
+        )
 
+    try:
         by_line = (
             f"Reverted by: {reverted_by}\n"
             if reverted_by and reverted_by != turn.actor_email
