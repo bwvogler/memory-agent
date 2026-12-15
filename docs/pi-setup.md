@@ -80,6 +80,10 @@ about to hold the only copy of the wiki's ledger and database.
 
 ## 3. Write Raspberry Pi OS to the SSD (this erases it)
 
+To hand this step to a Claude Code session on the computer the SSD is plugged
+into, paste it the prompt in `docs/pi-flash-agent-prompt.md`. It asks you to
+confirm the disk by serial number before anything is erased. By hand:
+
 1. Connect the SSD to the computer through the USB adapter.
 2. Install and open **Raspberry Pi Imager** (raspberrypi.com/software).
 3. Device: **Raspberry Pi 5**.
