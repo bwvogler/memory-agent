@@ -950,6 +950,13 @@ async def _read(method: str, sql: str, *args: Any) -> Any:
                 "KB query hit a dead connection (%s); retrying on a fresh one",
                 type(exc).__name__,
             )
+        except asyncio.CancelledError:
+            # Releasing a connection with a statement in flight waits for the
+            # cancellation to be acknowledged, which a dead socket never does:
+            # measured at the full 15s acquire budget. Nothing is worth
+            # salvaging from a connection in that state.
+            conn.terminate()
+            raise
         finally:
             await pool.release(conn)
     msg = "unreachable"
