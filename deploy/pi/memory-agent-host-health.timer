@@ -1,0 +1,12 @@
+[Unit]
+Description=memory-agent: snapshot the Pi's health every five minutes
+
+[Timer]
+OnBootSec=1min
+# Measured from when the last run FINISHED, so a slow smartctl is never
+# overlapped. The page calls a snapshot older than 15 minutes stale - three
+# missed runs, not one late one.
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target

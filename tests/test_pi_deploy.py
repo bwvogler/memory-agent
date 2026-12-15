@@ -806,7 +806,10 @@ def test_the_units_are_templates_install_sh_knows_how_to_fill():
     for unit in PI.glob("memory-agent-*.service"):
         text = unit.read_text()
         assert "ExecStart=@REPO_DIR@/deploy/pi/" in text, unit.name
-        assert "User=@USER@" in text, unit.name
+        # The one exception is deliberate: smartctl needs the raw disk, so the
+        # host-health collector runs as root (tests/test_pi_host_health.py).
+        user = "root" if unit.name == "memory-agent-host-health.service" else "@USER@"
+        assert f"User={user}" in text, unit.name
         script = re.search(r"ExecStart=@REPO_DIR@/(\S+)", text)
         assert script
         assert os.access(REPO / script.group(1), os.X_OK), script.group(1)

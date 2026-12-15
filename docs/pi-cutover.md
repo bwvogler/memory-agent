@@ -84,6 +84,26 @@ nothing, because `deploy/target` on main still says `fly`:
 sudo ~/memory-agent/deploy/pi/install.sh
 ```
 
+The same run installs `memory-agent-host-health.timer`, which writes a
+snapshot of the Pi's own health every five minutes for the app's `/health`
+page: the SSD's SMART counters, power, disk space, backups, timers. It needs
+nothing from the app, so the first snapshot is there within a minute:
+
+```bash
+systemctl list-timers memory-agent-host-health.timer --no-pager
+sudo jq '{collected_at, firmware: .smart.firmware, throttled: .power.throttled,
+          backup_mounted: .disks.backup.mounted,
+          errors: [to_entries[] | select(.value | type == "object" and has("error")) | .key]}' \
+    /var/lib/memory-agent/health/host.json
+sudo jq . /var/lib/memory-agent/health/smart-baseline.json   # written once, by that first run
+```
+
+`errors` should be empty. The baseline is what later readings are compared
+against, so check it holds what the drive read when it was prepared
+(attributes 5, 179 and 183 at 32, 187 at 681); a different number means the
+drive changed in between, and that is worth knowing before it becomes the
+yardstick. Once the stack is up, `/health` shows the same thing judged.
+
 ## 3. An empty database, and a first start to prove the machine
 
 ```bash

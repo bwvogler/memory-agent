@@ -45,6 +45,14 @@ class Config:
     session_database_url: str = os.environ.get("SESSION_DATABASE_URL", "")
     work_dir: str = os.environ.get("WORK_DIR", "/work")
 
+    # Where the Raspberry Pi's host-health snapshot is read from (/health,
+    # app/hosthealth.py). deploy/pi/compose.yml mounts the host's directory at
+    # this same path, read-only; everywhere else it does not exist, and that
+    # absence is what tells the page it is on a host that collects nothing.
+    host_health_dir: str = os.environ.get(
+        "HOST_HEALTH_DIR", "/var/lib/memory-agent/health"
+    )
+
     # Where app/mcp_catalog.py writes the credential files its servers insist on
     # reading from disk. Container-local ON PURPOSE, and the default should stay
     # that way: not WORK_DIR, because the volume outlives the process and has no

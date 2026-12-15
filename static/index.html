@@ -24,6 +24,9 @@
   </span>
   <h1>memory-agent</h1>
   <span class="who" id="who">…</span>
+  <!-- The Raspberry Pi's own health. Hidden until /api/host-health says this
+       host collects it, so Fly never shows a button that can only say "no". -->
+  <a class="icon-btn health-btn" id="open-health" href="/health" title="Host health" aria-label="Host health" hidden><span class="icon-slot" data-icon="monitor_heart"></span><span class="dot" id="host-dot"></span></a>
 </header>
 
 <div class="layout" id="layout">

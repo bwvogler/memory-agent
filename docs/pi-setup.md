@@ -229,7 +229,9 @@ rewritten every time `install.sh` runs.
 `nofail` has a cost to know about. If the card dies or is pulled out,
 `/mnt/backup` is then just an empty folder on the SSD, and the backups quietly
 land there. `findmnt /mnt/backup` printing a line means the card is really
-mounted; check it whenever you look at the backups.
+mounted; check it whenever you look at the backups. Once the app runs, its
+`/health` page checks it for you every five minutes and turns red when the
+card is missing, and warns while `BACKUP_DIR` still points at the SSD.
 
 This protects against the SSD failing. It does not protect against the Pi
 being stolen or the house flooding; copy `/mnt/backup/memory-agent` off the

@@ -60,7 +60,7 @@ function el(tag, cls, text) {
 // --- icons ---------------------------------------------------------------
 //
 // Material Symbols (Rounded, weight 400; Apache 2.0), as path data rather than
-// the icon font: the font is megabytes and this page uses fifteen glyphs.
+// the icon font: the font is megabytes and this page uses twenty glyphs.
 // Built with createElementNS, never innerHTML, and always aria-hidden - the
 // button around an icon carries the label. Static markup in index.html asks
 // for one with `data-icon`, hydrated once below, so a path lives in one place.
@@ -71,14 +71,19 @@ const ICONS = {
   auto_stories: 'M467-172.5q-6-1.5-11-5.5-44-29-93.57-45.5Q312.87-240 260-240q-42 0-82.5 11T100-198q-21 11-40.5-1T40-234v-482q0-11 5.5-21T62-752q46-24 96-36t102-12q58 0 113.5 15T480-740v506q51-33 107-49.5T700-300q36 0 78.5 7t81.5 29v-505q9.89 3.75 19.44 7.87Q889-757 898-752q10 6 16 15.68 6 9.67 6 20.32v482q0 23-19.5 35t-40.5 1q-37-20-77.5-31T700-240q-52.87 0-102.43 16.5Q548-207 504-178q-5 4-11 5.5t-13 1.5q-7 0-13-1.5ZM565-349q-8 6-16.5 2.5T540-360v-314q0-2.86 1-5.36 1-2.5 3-4.64l230-230q7-7 16.5-3.46T800-904v344q0 3-1.43 5.8T795-549L565-349Zm-145 85v-439q-34-19-79-28t-81-9q-47 0-87.5 10T100-704.47V-264q35-17 75.5-26.5t85-9.5q44.5 0 84.5 9.5t75 26.5Zm0 0v-439 439Z',
   bookmark: 'm480-240-196 84q-30 13-57-4.76-27-17.75-27-50.24v-574q0-24 18-42t42-18h440q24 0 42 18t18 42v574q0 32.49-27 50.24Q706-143 676-156l-196-84Zm0-64 220 93v-574H260v574l220-93Zm0-481H260h440-220Z',
   chat: 'M240-240 131-131q-14 14-32.5 6.34Q80-132.31 80-152v-668q0-24 18-42t42-18h680q24 0 42 18t18 42v520q0 24-18 42t-42 18H240Zm-26-60h606v-520H140v600l74-80Zm-74 0v-520 520Zm130-99h253q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H270q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-130h420q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H270q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-130h420q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H270q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Z',
+  check_circle: 'm424-408-86-86q-11-11-28-11t-28 11q-11 11-11 28t11 28l114 114q12 12 28 12t28-12l226-226q11-11 11-28t-11-28q-11-11-28-11t-28 11L424-408Zm56 328q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q134 0 227-93t93-227q0-134-93-227t-227-93q-134 0-227 93t-93 227q0 134 93 227t227 93Zm0-320Z',
   close: 'M480-438 270-228q-9 9-21 9t-21-9q-9-9-9-21t9-21l210-210-210-210q-9-9-9-21t9-21q9-9 21-9t21 9l210 210 210-210q9-9 21-9t21 9q9 9 9 21t-9 21L522-480l210 210q9 9 9 21t-9 21q-9 9-21 9t-21-9L480-438Z',
   description: 'M349-250h262q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H349q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-170h262q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H349q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5ZM220-80q-24 0-42-18t-18-42v-680q0-24 18-42t42-18h336q12.44 0 23.72 5T599-862l183 183q8 8 13 19.28 5 11.28 5 23.72v496q0 24-18 42t-42 18H220Zm331-584v-156H220v680h520v-494H581q-12.75 0-21.37-8.63Q551-651.25 551-664ZM220-820v186-186 680-680Z',
   edit_square: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h333q15 0 22.5 9.32t7.5 20.5q0 11.18-7.68 20.68-7.69 9.5-22.32 9.5H180v600h600v-336q0-15 9.32-22.5t20.5-7.5q11.18 0 20.68 7.5T840-516v336q0 24-18 42t-42 18H180Zm300-360Zm-120 90v-115q0-12.44 5-23.72T378-548l364-364q9-9 20-13t22-4q11 0 22.32 4.5Q817.63-920 827-911l83 84q8.61 8.96 13.3 19.78 4.7 10.83 4.7 22.02 0 11.2-4.5 22.7T910-742L548-378q-8 8-19.28 13-11.28 5-23.72 5H390q-12.75 0-21.37-8.63Q360-377.25 360-390Zm508-395-84-84 84 84ZM420-420h85l253-253-43-42-43-42-252 251v86Zm295-295-43-42 43 42 43 42-43-42Z',
+  error: 'M480-280q17 0 28.5-11.5T520-320q0-17-11.5-28.5T480-360q-17 0-28.5 11.5T440-320q0 17 11.5 28.5T480-280Zm0-160q17 0 28.5-11.5T520-480v-160q0-17-11.5-28.5T480-680q-17 0-28.5 11.5T440-640v160q0 17 11.5 28.5T480-440Zm0 360q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q134 0 227-93t93-227q0-134-93-227t-227-93q-134 0-227 93t-93 227q0 134 93 227t227 93Zm0-320Z',
   folder: 'M140-160q-24 0-42-18.5T80-220v-520q0-23 18-41.5t42-18.5h256q12.44 0 23.72 5t19.37 13.09L481-740h339q23 0 41.5 18.5T880-680v460q0 23-18.5 41.5T820-160H140Zm0-60h680v-460H456l-60-60H140v520Zm0 0v-520 520Z',
+  help: 'M478-240q21 0 35.5-14.5T528-290q0-21-14.5-35.5T478-340q-21 0-35.5 14.5T428-290q0 21 14.5 35.5T478-240Zm2 160q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q134 0 227-93t93-227q0-134-93-227t-227-93q-134 0-227 93t-93 227q0 134 93 227t227 93Zm0-320Zm4-172q25 0 43.5 16t18.5 40q0 22-13.5 39T502-525q-23 20-40.5 44T444-427q0 14 10.5 23.5T479-394q15 0 25.5-10t13.5-25q4-21 18-37.5t30-31.5q23-22 39.5-48t16.5-58q0-51-41.5-83.5T484-720q-38 0-72.5 16T359-655q-7 12-4.5 25.5T368-609q14 8 29 5t25-17q11-15 27.5-23t34.5-8Z',
   image: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h600q24 0 42 18t18 42v600q0 24-18 42t-42 18H180Zm0-60h600v-600H180v600Zm0 0v-600 600Zm86-97h429q8.5 0 12.75-8t-.75-16L590-457q-5-6-12-6t-12 6L446-302l-81-111q-5-6-12-6t-12 6l-86 112q-6 8-1.75 16t12.75 8Z',
+  monitor_heart: 'M80-720q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v80q0 17-11.5 28.5T840-600q-17 0-28.5-11.5T800-640v-80H160v80q0 17-11.5 28.5T120-600q-17 0-28.5-11.5T80-640v-80Zm80 560q-33 0-56.5-23.5T80-240v-80q0-17 11.5-28.5T120-360q17 0 28.5 11.5T160-320v80h640v-80q0-17 11.5-28.5T840-360q17 0 28.5 11.5T880-320v80q0 33-23.5 56.5T800-160H160Zm240-120q11 0 21-5.5t15-16.5l124-248 44 88q5 11 15 16.5t21 5.5h200q17 0 28.5-11.5T880-480q0-17-11.5-28.5T840-520H665l-69-138q-5-11-15-15.5t-21-4.5q-11 0-21 4.5T524-658L400-410l-44-88q-5-11-15-16.5t-21-5.5H120q-17 0-28.5 11.5T80-480q0 17 11.5 28.5T120-440h175l69 138q5 11 15 16.5t21 5.5Zm80-200Z',
   refresh: 'M480-160q-133 0-226.5-93.5T160-480q0-133 93.5-226.5T480-800q85 0 149 34.5T740-671v-99q0-13 8.5-21.5T770-800q13 0 21.5 8.5T800-770v194q0 13-8.5 21.5T770-546H576q-13 0-21.5-8.5T546-576q0-13 8.5-21.5T576-606h138q-38-60-97-97t-137-37q-109 0-184.5 75.5T220-480q0 109 75.5 184.5T480-220q75 0 140-39.5T717-366q5-11 16.5-16.5t22.5-.5q12 5 16 16.5t-1 23.5q-39 84-117.5 133.5T480-160Z',
   search: 'M378-329q-108.16 0-183.08-75Q120-479 120-585t75-181q75-75 181.5-75t181 75Q632-691 632-584.85 632-542 618-502q-14 40-42 75l242 240q9 8.56 9 21.78T818-143q-9 9-22.22 9-13.22 0-21.78-9L533-384q-30 26-69.96 40.5Q423.08-329 378-329Zm-1-60q81.25 0 138.13-57.5Q572-504 572-585t-56.87-138.5Q458.25-781 377-781q-82.08 0-139.54 57.5Q180-666 180-585t57.46 138.5Q294.92-389 377-389Z',
   stop: 'M240-300v-360q0-24.75 17.63-42.38Q275.25-720 300-720h360q24.75 0 42.38 17.62Q720-684.75 720-660v360q0 24.75-17.62 42.37Q684.75-240 660-240H300q-24.75 0-42.37-17.63Q240-275.25 240-300Zm60 0h360v-360H300v360Zm180-180Z',
+  warning: 'M109-120q-11 0-20-5.5T75-140q-5-9-5.5-19.5T75-180l370-640q6-10 15.5-15t19.5-5q10 0 19.5 5t15.5 15l370 640q6 10 5.5 20.5T885-140q-5 9-14 14.5t-20 5.5H109Zm69-80h604L480-720 178-200Zm302-40q17 0 28.5-11.5T520-280q0-17-11.5-28.5T480-320q-17 0-28.5 11.5T440-280q0 17 11.5 28.5T480-240Zm0-120q17 0 28.5-11.5T520-400v-120q0-17-11.5-28.5T480-560q-17 0-28.5 11.5T440-520v120q0 17 11.5 28.5T480-360Zm0-100Z',
 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -1085,7 +1090,129 @@ function openInPane(target) {
 window.addEventListener('popstate', () => {
   // push:false, or Back would push the entry it just popped and the button
   // would stop making progress.
+  if (location.pathname === '/health') { openHostHealth({ push: false }); return; }
   openKbPath(initialKbPathFromUrl() || '', { push: false });
+});
+
+// --- host health (the Raspberry Pi's drive, power, disks, backups) --------
+//
+// Everything judged here was judged on the server: app/hosthealth.py owns
+// every threshold and hands back a state per card and per row, so this only
+// paints. Every value is host command output - a drive's model string, a
+// container name - and goes in with textContent like everything else here.
+
+const HEALTH_ICON = { ok: 'check_circle', warn: 'warning', bad: 'error', unknown: 'help' };
+const HEALTH_LABEL = { ok: 'OK', warn: 'Warning', bad: 'Problem', unknown: 'Unknown' };
+// The timer writes every five minutes; a minute is often enough to notice it.
+const HEALTH_REFRESH_MS = 60 * 1000;
+let healthTimer = null;
+
+function healthChip(state) {
+  const s = HEALTH_ICON[state] ? state : 'unknown';
+  const chip = el('span', 'health-chip health-' + s);
+  chip.appendChild(icon(HEALTH_ICON[s]));
+  chip.appendChild(el('span', null, HEALTH_LABEL[s]));
+  return chip;
+}
+
+// The header button's badge, so the state is visible from any pane. Hidden
+// entirely on a host that collects nothing (Fly), where it could only ever say
+// "not here".
+function markHealthButton(report) {
+  const btn = document.getElementById('open-health');
+  if (!btn) return;
+  btn.hidden = !report || report.status === 'not_collected';
+  const dot = document.getElementById('host-dot');
+  dot.className = 'dot ' + (report && report.state === 'ok' ? 'ok' : report && report.state === 'warn' ? 'warn' : 'bad');
+  btn.title = 'Host health: ' + (report ? (report.message || HEALTH_LABEL[report.state] || report.state) : 'unknown');
+}
+
+function renderHostHealth(report) {
+  const page = el('div', 'host-health');
+  const head = el('div', 'health-head');
+  head.appendChild(el('h1', null, 'Host health'));
+  head.appendChild(healthChip(report.state));
+  page.appendChild(head);
+  if (report.collected_at) {
+    const age = report.age_seconds;
+    const when = age < 90 ? age + ' s ago' : Math.round(age / 60) + ' min ago';
+    page.appendChild(el('p', 'health-meta',
+      (report.hostname ? report.hostname + ' · ' : '') + 'collected ' + when + ' (' + report.collected_at + ')'));
+  }
+  if (report.message) {
+    const banner = el('div', 'health-banner health-' + (report.status === 'not_collected' ? 'unknown' : report.state));
+    banner.appendChild(icon(report.status === 'not_collected' ? 'help' : 'error'));
+    banner.appendChild(el('span', null, report.message));
+    page.appendChild(banner);
+  }
+  const grid = el('div', 'health-cards');
+  for (const card of report.cards || []) {
+    const box = el('section', 'health-card health-' + card.state);
+    const top = el('div', 'health-card-head');
+    top.appendChild(el('h2', null, card.title));
+    top.appendChild(healthChip(card.state));
+    box.appendChild(top);
+    if (card.error) box.appendChild(el('p', 'health-error', 'Could not collect: ' + card.error));
+    if (card.findings && card.findings.length) {
+      const list = el('ul', 'health-findings');
+      for (const f of card.findings) {
+        const li = el('li', 'health-' + f.state);
+        li.appendChild(icon(HEALTH_ICON[f.state] || 'help'));
+        li.appendChild(el('span', null, f.text));
+        list.appendChild(li);
+      }
+      box.appendChild(list);
+    }
+    const rows = el('dl', 'kbview-fields');
+    for (const r of card.rows || []) {
+      rows.appendChild(el('dt', 'kbview-field-label', r.label));
+      rows.appendChild(el('dd', 'kbview-field-value health-value health-' + r.state, r.value));
+    }
+    box.appendChild(rows);
+    grid.appendChild(box);
+  }
+  page.appendChild(grid);
+  return page;
+}
+
+async function openHostHealth(opts) {
+  const seq = ++paneSeq;
+  currentPane = { kind: 'health', filePath: null };
+  renderViewerContextChip();
+  clearPendingSelection();
+  setActiveTreeLink(null);
+  if (!(opts && opts.push === false) && location.pathname !== '/health') history.pushState({}, '', '/health');
+  if (!(opts && opts.quiet)) content.innerHTML = '<div class="prose"><div class="empty">Loading…</div></div>';
+  let report;
+  try {
+    const res = await fetch('/api/host-health', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    report = await res.json();
+  } catch (e) {
+    if (seq !== paneSeq) return;
+    content.innerHTML = '<div class="prose"><div class="empty">Failed to load.</div></div>';
+    content.firstChild.appendChild(failureDetail('host health: ' + (e && e.message || e)));
+    return;
+  }
+  if (seq !== paneSeq) return;
+  markHealthButton(report);
+  // Straight into #content (itself a .prose), not a second .prose: that
+  // would cap the cards at the 720px reading column all over again.
+  content.innerHTML = '';
+  content.appendChild(renderHostHealth(report));
+  // Keep it current while it is on screen, and only then.
+  clearTimeout(healthTimer);
+  if (report.status !== 'not_collected') {
+    healthTimer = setTimeout(() => {
+      if (currentPane && currentPane.kind === 'health') openHostHealth({ push: false, quiet: true });
+    }, HEALTH_REFRESH_MS);
+  }
+}
+
+document.getElementById('open-health').addEventListener('click', (e) => {
+  e.preventDefault();
+  openHostHealth();
+  goToArticleOnMobile();
 });
 
 // --- linking a KB path mentioned in a reply -----------------------------
@@ -1922,7 +2049,14 @@ async function boot() {
   // know what to show, so the reader gets their page without waiting on the
   // tree. An empty path is the workspace root, which is a directory view.
   loadFiles();
-  openKbPath(initialKbPath || '', { push: false });
+  if (location.pathname === '/health') {
+    openHostHealth({ push: false });
+  } else {
+    openKbPath(initialKbPath || '', { push: false });
+    // Only for the header badge; the page fetches its own when opened.
+    fetch('/api/host-health', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null)).then(markHealthButton).catch(() => {});
+  }
 
   let conversationList = await loadConversations();
   let target = initialConversationIdFromUrl() || (conversationList[0] && conversationList[0].id);
@@ -1942,7 +2076,11 @@ async function boot() {
   // Chat is the pane you came for; land there rather than on the tree, which
   // is what an unscrolled carousel would otherwise show. No smooth-scroll -
   // this is the initial position, not a navigation.
-  if (MOBILE_QUERY.matches) layout.scrollLeft = layout.scrollWidth;
+  // Except at /health, which is an address for the centre pane: a bookmark
+  // to it should open on the page it names.
+  if (MOBILE_QUERY.matches) {
+    layout.scrollLeft = location.pathname === '/health' ? mainPane.offsetLeft : layout.scrollWidth;
+  }
   updateActiveTab();
 }
 
