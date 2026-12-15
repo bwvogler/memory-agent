@@ -23,7 +23,9 @@ import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
+from typing import Any
 
 import asyncpg
 
@@ -860,13 +862,98 @@ async def _register_codecs(conn: asyncpg.Connection) -> None:
     )
 
 
+# A pooled connection can go silent without this process hearing about it: the
+# host suspends the machine with its sockets open, the database's end closes
+# them while it sleeps, and on resume the first query writes into a socket
+# nothing will ever answer. asyncpg has no default timeout, so that query
+# waited for as long as TCP cared to - a browser saw Cloudflare's HTTP 524
+# after 100 seconds, on a page whose query takes milliseconds.
+#
+# Reproduced against a real Postgres behind a proxy that stops forwarding
+# (tests/test_kb_pool.py), which also showed the part that makes it worse than
+# a slow request: *cancelling* the stuck query hangs too, because releasing the
+# connection waits on the same dead socket. So a timeout around the caller is
+# not a fix. The connection has to be given a timeout of its own, and
+# terminated rather than released when it trips.
+#
+# Three numbers, kept apart because they answer different questions:
+#   READ      one listing/read query. They take milliseconds; five seconds is
+#             already "something is wrong". Retried once, so a reader waits at
+#             most this long before the retry answers.
+#   COMMAND   the pool default, for app/search.py's writes and schema, which
+#             legitimately take longer than a read.
+#   CONNECT   opening a connection, which has to cover a hosted database
+#             waking from its own idle suspend.
+KB_READ_TIMEOUT_SECONDS = 5.0
+KB_COMMAND_TIMEOUT_SECONDS = 30.0
+KB_CONNECT_TIMEOUT_SECONDS = 15.0
+
+# After this long with no query, assume the pool's connections may be dead and
+# replace them before use instead of finding out by timing out. Measured on the
+# wall clock on purpose: asyncpg already retires idle connections after 300s,
+# but on event-loop timers, and a suspended machine's loop does not tick. Just
+# under that 300s so that a machine which never suspends pays nothing extra.
+KB_IDLE_EXPIRE_SECONDS = 240.0
+
+# What a dead or dying connection raises. A real SQL error (asyncpg.PostgresError
+# outside the connection class) is not in here and is never retried.
+_CONNECTION_FAULTS = (
+    TimeoutError,
+    OSError,
+    asyncpg.PostgresConnectionError,
+    asyncpg.InterfaceError,
+)
+
+_kb_pool_last_used = 0.0
+
+
 async def _pool() -> asyncpg.Pool:
-    global _kb_pool  # noqa: PLW0603 - one connection pool per process
+    global _kb_pool, _kb_pool_last_used  # noqa: PLW0603 - one pool per process
+    now = time.time()
     if _kb_pool is None:
         _kb_pool = await asyncpg.create_pool(
-            config.kb_database_url, init=_register_codecs
+            config.kb_database_url,
+            init=_register_codecs,
+            command_timeout=KB_COMMAND_TIMEOUT_SECONDS,
+            timeout=KB_CONNECT_TIMEOUT_SECONDS,
         )
+    elif now - _kb_pool_last_used > KB_IDLE_EXPIRE_SECONDS:
+        # Marks every connection for replacement on its next acquire. It
+        # closes nothing in use and waits on no socket.
+        await _kb_pool.expire_connections()
+    _kb_pool_last_used = now
     return _kb_pool
+
+
+async def _read(method: str, sql: str, *args: Any) -> Any:
+    """Run one read-only query, surviving a pool of dead connections.
+
+    `method` is `fetch` or `fetchrow`. On a connection fault the connection is
+    *terminated* - not released, which would wait on the dead socket for a
+    second timeout - every other pooled connection is marked stale, since they
+    went quiet together, and the query runs once more on a fresh one. Reads
+    only: retrying is safe because nothing here writes.
+    """
+    for last_try in (False, True):
+        pool = await _pool()
+        conn = await pool.acquire(timeout=KB_CONNECT_TIMEOUT_SECONDS)
+        try:
+            return await getattr(conn, method)(
+                sql, *args, timeout=KB_READ_TIMEOUT_SECONDS
+            )
+        except _CONNECTION_FAULTS as exc:
+            conn.terminate()
+            await pool.expire_connections()
+            if last_try:
+                raise
+            log.warning(
+                "KB query hit a dead connection (%s); retrying on a fresh one",
+                type(exc).__name__,
+            )
+        finally:
+            await pool.release(conn)
+    msg = "unreachable"
+    raise AssertionError(msg)
 
 
 async def pool() -> asyncpg.Pool:
@@ -897,8 +984,7 @@ async def close_pool() -> None:
 
 async def sql_list_files() -> list[str]:
     """Return all markdown file paths in the workspace (single SQL query)."""
-    pool = await _pool()
-    rows = await pool.fetch(_LIST_SQL)
+    rows = await _read("fetch", _LIST_SQL)
     return [r["path"] for r in rows]
 
 
@@ -908,8 +994,7 @@ async def sql_read_file(path: str) -> str | None:
     Parameterised on path rather than fetching every file's body and
     scanning in Python - see the note on `_PATHS_CTE`.
     """
-    pool = await _pool()
-    row = await pool.fetchrow(_READ_SQL, path)
+    row = await _read("fetchrow", _READ_SQL, path)
     return row["body"] if row else None
 
 
@@ -923,8 +1008,7 @@ async def sql_read_document(path: str) -> dict | None:
     row already being fetched costs nothing; a second lookup would have cost
     every tree click, which is the trade ADR 0016 split `_PATHS_CTE` to avoid.
     """
-    pool = await _pool()
-    row = await pool.fetchrow(_READ_SQL, path)
+    row = await _read("fetchrow", _READ_SQL, path)
     if row is None:
         return None
     headers = row["headers"]
@@ -942,8 +1026,7 @@ async def sql_read_headers(path: str) -> dict | None:
     no frontmatter is a spec that says nothing, while a missing file is a
     directory that never had one.
     """
-    pool = await _pool()
-    row = await pool.fetchrow(_HEADERS_SQL, path)
+    row = await _read("fetchrow", _HEADERS_SQL, path)
     if row is None:
         return None
     headers = row["headers"]
@@ -957,11 +1040,10 @@ async def sql_list_children(dir_path: str) -> list[dict]:
     workspace root. Nothing is interpolated into SQL - see `_CHILDREN_SQL` for
     why this is a `parent_id` join and not a path prefix.
     """
-    pool = await _pool()
     if dir_path in ("", "/"):
-        rows = await pool.fetch(_ROOT_CHILDREN_SQL)
+        rows = await _read("fetch", _ROOT_CHILDREN_SQL)
     else:
-        rows = await pool.fetch(_CHILDREN_SQL, dir_path.strip("/"))
+        rows = await _read("fetch", _CHILDREN_SQL, dir_path.strip("/"))
     return [dict(r) for r in rows]
 
 
@@ -970,8 +1052,7 @@ async def sql_dir_exists(dir_path: str) -> bool:
     path = dir_path.strip("/")
     if not path:
         return True
-    pool = await _pool()
-    return await pool.fetchrow(_DIR_EXISTS_SQL, path) is not None
+    return await _read("fetchrow", _DIR_EXISTS_SQL, path) is not None
 
 
 # ---------------------------------------------------------------------------
