@@ -1,6 +1,9 @@
 .env
 .env.*
 !.env.example
+# The Raspberry Pi stack's two env files (deploy/pi/*.example are the templates).
+# `.env` there is already caught by the rule above; app.env is not.
+deploy/pi/app.env
 __pycache__/
 *.py[cod]
 .venv/

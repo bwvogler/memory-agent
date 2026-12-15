@@ -265,7 +265,7 @@ def test_the_stop_guard_blocks_unfiled_deferral_on_a_live_mount(tmp_path):
     out = hook.handle_stop({"transcript_path": path}, repo)
     assert out["decision"] == "block"
     # Both ledgers, because which one is right depends on the subject.
-    assert "scripts/fly.sh --write bd create" in out["reason"]
+    assert "scripts/prod.sh --write bd create" in out["reason"]
     assert "--labels image" in out["reason"]
 
 
@@ -300,7 +300,7 @@ def test_a_turn_that_filed_a_bead_is_not_blocked(tmp_path):
                     {"type": "text", "text": "That's a follow-up for a later session."},
                     {
                         "type": "tool_use",
-                        "input": {"command": 'scripts/fly.sh --write bd create "x"'},
+                        "input": {"command": 'scripts/prod.sh --write bd create "x"'},
                     },
                 ],
             }

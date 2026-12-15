@@ -30,6 +30,11 @@ __pycache__/
 .env.*
 !.env.example
 
+# The Raspberry Pi stack builds this same image from its own checkout, with its
+# secrets sitting in deploy/pi/.env and deploy/pi/app.env. Nothing under
+# deploy/ is read by the running app, so the whole directory stays out.
+deploy/
+
 .git/
 .github/
 tests/

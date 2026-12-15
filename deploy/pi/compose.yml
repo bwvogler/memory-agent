@@ -1,0 +1,114 @@
+# The Raspberry Pi deployment: the app, its Postgres and a Cloudflare Tunnel.
+#
+# The other supported host is Fly (fly.toml). Exactly one of the two is live at
+# a time, and deploy/target says which - see docs/decisions/0022 and
+# docs/pi-cutover.md, which is the runbook for bringing this stack up.
+#
+# Standalone ON PURPOSE. This is never layered on the repo's docker-compose.yml,
+# because that file is the dev stack and sets DEV_BYPASS_AUTH=1; a production
+# stack that could inherit it by a forgotten `-f` is one flag away from an open
+# knowledge base. tests/test_pi_deploy.py pins that this file never sets it.
+#
+# Two env files, split by who reads them:
+#   .env     - read by COMPOSE for the ${...} below: which optional services
+#              run, the database password, the tunnel token.
+#   app.env  - read by the APP: everything fly.toml's [env] and `fly secrets`
+#              hold on the other host.
+# Both are gitignored; the *.example files beside this one are the templates.
+name: memory-agent
+
+services:
+  app:
+    build:
+      context: ../..
+    image: memory-agent:pi
+    # Fixed, because scripts/pi.sh reaches the ledger with `docker exec` by name.
+    container_name: memory-agent
+    restart: unless-stopped
+    env_file: [app.env]
+    environment:
+      KB_MOUNT: /mnt/kb
+      WORK_DIR: /work
+      PORT: "8080"
+    # Loopback only. The tunnel reaches the app over the compose network, and
+    # deploy.sh and backup.sh ask /healthz from the Pi itself; nothing on the
+    # home LAN should be able to reach the origin, which is the thing a tunnel
+    # buys that Fly's public .fly.dev hostname could not.
+    ports: ["127.0.0.1:8080:8080"]
+    # The same FUSE grants as every other place this image runs
+    # (docs/decisions/0001). apparmor is not enabled on Raspberry Pi OS by
+    # default, where the option does nothing; it is kept for hosts where it is.
+    cap_add: ["SYS_ADMIN"]
+    devices: ["/dev/fuse"]
+    security_opt: ["apparmor:unconfined"]
+    volumes:
+      # The bead ledger, kb.git and per-user scratch - the Fly volume's twin,
+      # and the reason there is one machine (docs/decisions/0009).
+      - work:/work
+    depends_on:
+      db:
+        condition: service_healthy
+        # The database is optional (see its profile), so the dependency is too.
+        required: false
+    healthcheck:
+      # Liveness only: /healthz answers 503 with a body when the KB is not
+      # mounted, and that is deploy.sh's job to read, not Docker's.
+      test: ["CMD", "curl", "-sS", "-o", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+
+  db:
+    # Optional: COMPOSE_PROFILES in .env includes `localdb` by default. Leave it
+    # out and point KB_DATABASE_URL / SESSION_DATABASE_URL in app.env at a
+    # hosted Postgres instead - which works, and makes every wiki file
+    # operation a round trip across the internet from someone's house.
+    profiles: ["localdb"]
+    # Same image and for the same reasons as docker-compose.yml: 18+ for
+    # uuidv7(), pgvector/ for search's dense half. Multi-arch, so arm64 is fine.
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    environment:
+      # Deliberately `:-` and not `:?`. Compose interpolates the whole file
+      # whether or not this service's profile is active, so `:?` would refuse
+      # to start a stack that uses a hosted database and has no password to
+      # give. Unset is still refused where it matters: the image will not
+      # initialise a database with no superuser password.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_DB: kb
+    # No `ports:`. The app reaches it by service name, in the clear
+    # (KB_INSECURE_NO_SSL=1 in app.env), and the only reason that is acceptable
+    # is that the traffic never leaves this compose network.
+    volumes:
+      # /var/lib/postgresql, not .../data: the 18 image moved PGDATA to a
+      # versioned directory under this path, and a volume at the old path
+      # leaves the real data in the container's writable layer.
+      - pgdata:/var/lib/postgresql
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 20
+
+  cloudflared:
+    # Optional: the `tunnel` profile. How requests reach the Pi with no inbound
+    # port on the home router. The image has no cloudflared and entrypoint.sh
+    # will not start one - on Fly a tunnel suspends with the machine and nothing
+    # can wake it. Here nothing suspends, so it runs, as its own container.
+    profiles: ["tunnel"]
+    # Pinned to a version AND its digest, like bd, Node and TigerFS in the
+    # Dockerfile: this is the process that holds the door, and `latest` would
+    # let it change on any `docker compose pull` nobody reviewed.
+    image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      # Given to this container only. It is deliberately absent from app.env:
+      # entrypoint.sh warns when the APP sees a TUNNEL_TOKEN, and that warning
+      # should keep meaning what it says.
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on: [app]
+
+volumes:
+  work:
+  pgdata:

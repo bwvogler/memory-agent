@@ -1,0 +1,10 @@
+[Unit]
+Description=memory-agent: check main for something to deploy
+
+[Timer]
+OnBootSec=3min
+# Measured from when the last run FINISHED, so a long deploy is never overlapped.
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target
