@@ -21,7 +21,11 @@
 # `pytest --container`, which is the only tier that would have caught the mcp
 # break, because it is the only one that boots the thing.
 
-claude-agent-sdk>=0.2.0,<0.3.0
+# Floored at 0.2.160, the first release that keeps stdin open after a prompt
+# iterable ends until the CLI reports `idle` (#1190). agent._after_result
+# relies on it: below it, closing our input mid-run cut off hooks, SDK MCP
+# tools and can_use_tool for the rest of the run.
+claude-agent-sdk>=0.2.160,<0.3.0
 
 # Declared explicitly, not leaned on as a transitive dependency of the agent
 # SDK - claude-agent-sdk wraps the CLI subprocess and does not pull this in.

@@ -1,0 +1,75 @@
+name: pr-review
+
+# Reviews a pull request when it opens, by running the pr-review skill
+# (.claude/skills/pr-review/SKILL.md) headless in claude-code-action.
+#
+# Off until two things are true, and a no-op (not a failure) until then:
+#   - .claude/skills/pr-review/config.json has "ci_enabled": true. That file
+#     is the one switch deciding whether CI or the session that opened the PR
+#     owns the review, so a PR is never reviewed twice.
+#   - the repository has an ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN
+#     secret.
+#
+# Not on `synchronize`: a review per push would bury the first one, and the
+# skill refuses a second review of a head it has already reviewed anyway.
+# Re-run it for a new head with `/pr-review N` in a session.
+#
+# On a pull_request event the action restores .claude/ from the BASE branch
+# before Claude starts, so a PR cannot rewrite the reviewer that reviews it.
+# The cost is that a change to the skill is reviewed by the previous version.
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Is CI the owner of PR reviews here?
+        id: gate
+        env:
+          HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' || secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+        run: |
+          enabled=$(python3 -c 'import json; print(str(json.load(open(".claude/skills/pr-review/config.json")).get("ci_enabled", False)).lower())' 2>/dev/null || echo false)
+          if [ "$enabled" != "true" ]; then
+            echo "::notice::pr-review: ci_enabled is false in config.json, so the session that opened the PR reviews it."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_KEY" != "true" ]; then
+            echo "::warning::pr-review: ci_enabled is true but no ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN secret is set; nothing reviewed this PR."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Review
+        if: steps.gate.outputs.run == 'true'
+        uses: anthropics/claude-code-action@v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt: |
+            Review pull request #${{ github.event.pull_request.number }} in
+            ${{ github.repository }} by following
+            .claude/skills/pr-review/SKILL.md exactly, from step 1. You are
+            running headless in CI: nobody will answer a question, so do not
+            ask one. If that file does not exist, stop and say so.
+          claude_args: |
+            --permission-mode default
+            --allowedTools "Read,Grep,Glob,Write,Agent,Bash(git diff *),Bash(git log *),Bash(git show *),Bash(git blame *),Bash(git remote *),Bash(gh api *),Bash(python3 .claude/skills/pr-review/scripts/*)"

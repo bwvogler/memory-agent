@@ -23,6 +23,9 @@ import json
 import logging
 import os
 import re
+import shutil
+import tempfile
+import time
 from pathlib import Path
 
 import asyncpg
@@ -95,8 +98,23 @@ def probe_control_surface() -> dict[str, bool]:
 # backstop against "forever", not a performance budget.
 SUBPROCESS_TIMEOUT_SECONDS = 120.0
 
-# What _run reports for a command it had to kill, by analogy with timeout(1).
-TIMED_OUT = 124
+# What _run reports for a command it had to kill. Not timeout(1)'s 124, which
+# a child can exit with, and not -1 either: asyncio reports a death by signal
+# as -signum, so -1 is SIGHUP. Exit codes are 0..255 and signals 1..64, so
+# nothing a real process does can produce this.
+TIMED_OUT = -1000
+
+# The git subcommands that take kb.git/index.lock, and so the only ones whose
+# killing can leave it behind. `log` never touches it, and `diff` runs against
+# a private copy of the index (diff_since_savepoint), so killing either must
+# not delete a lock a writer still holds.
+_INDEX_WRITERS = frozenset({"add", "commit", "reset"})
+
+# Kernel file timestamps come from a coarse clock that can trail time.time()
+# by a tick, so a lock taken just after a process started can read as a hair
+# older than the start. Small: anything older by more than this predates the
+# process and is not its lock.
+_LOCK_CLOCK_SLACK_SECONDS = 0.05
 
 # How long to wait for a killed process to exit. Bounded, because a process
 # blocked inside a FUSE request the daemon never answers is in uninterruptible
@@ -120,6 +138,7 @@ async def _run(
     env: dict[str, str] | None = None,
     timeout: float = SUBPROCESS_TIMEOUT_SECONDS,  # noqa: ASYNC109 - the bound IS the feature
 ) -> tuple[int, str, str]:
+    started = time.time()
     proc = await asyncio.create_subprocess_exec(
         *argv,
         stdout=asyncio.subprocess.PIPE,
@@ -132,7 +151,10 @@ async def _run(
             out, err = await proc.communicate()
     except TimeoutError:
         _kill(proc)
-        await _reap(proc, argv)
+        # Held in the background and shielded, not awaited inline: a cancel
+        # (Stop, the turn timeout) landing during the reap wait would
+        # otherwise skip the lock cleanup that wait exists to reach.
+        await asyncio.shield(_spawn_reaper(proc, argv, started))
         log.warning("%s timed out after %.0fs and was killed", argv[0], timeout)
         return TIMED_OUT, "", f"{argv[0]} timed out after {timeout:.0f}s"
     except asyncio.CancelledError:
@@ -142,9 +164,7 @@ async def _run(
         # wait, so the reaping - and the lock cleanup a killed git needs -
         # happens in the background.
         _kill(proc)
-        reaper = asyncio.create_task(_reap(proc, argv))
-        _reapers.add(reaper)
-        reaper.add_done_callback(_reapers.discard)
+        _spawn_reaper(proc, argv, started)
         raise
     return (
         proc.returncode or 0,
@@ -159,24 +179,54 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
             proc.kill()
 
 
-async def _reap(proc: asyncio.subprocess.Process, argv: tuple[str, ...]) -> None:
+def _spawn_reaper(
+    proc: asyncio.subprocess.Process, argv: tuple[str, ...], started: float
+) -> asyncio.Task:
+    reaper = asyncio.create_task(_reap(proc, argv, started))
+    _reapers.add(reaper)
+    reaper.add_done_callback(_reapers.discard)
+    return reaper
+
+
+def _git_subcommand(argv: tuple[str, ...]) -> str | None:
+    """`add` from ("git", "--git-dir=...", "--no-optional-locks", "add", "-A").
+
+    Every global option this module passes is one token (`--x=y`), so the
+    first non-option word is the subcommand.
+    """
+    if not argv or argv[0] != "git":
+        return None
+    return next((a for a in argv[1:] if not a.startswith("-")), None)
+
+
+async def _reap(
+    proc: asyncio.subprocess.Process, argv: tuple[str, ...], started: float
+) -> None:
     """Wait (boundedly) for a killed process, then clean up after a git.
 
     SIGKILL cannot be trapped, so a killed `git add`, `commit` or `reset`
     leaves kb.git/index.lock behind, and every later savepoint and revert then
     fails on "index.lock: File exists" - quietly, since savepoints log and
-    continue. The lock is ours to remove: turns run one at a time, and the git
-    that held it has been killed. Removed even if the process has not exited
-    yet: the kill is pending, so it dies the moment its stuck syscall returns,
-    before it can write anything more.
+    continue. Removed even if the process has not exited yet: the kill is
+    pending, so it dies the moment its stuck syscall returns, before it can
+    write anything more.
+
+    Turns run one at a time, but a revert does not go through Registry.begin,
+    so its git can run beside a turn's. Two checks keep this from deleting a
+    lock a live git still holds: only a subcommand that takes the lock can
+    have left it, and a lock older than the killed process was already held
+    when it started - git takes index.lock at once and fails if it is taken,
+    so that lock is someone else's. What neither check can rule out is a
+    writer killed before reaching its lock while another git took it after it
+    started; that needs a writer stuck before its first syscall on the index.
     """
     try:
         async with asyncio.timeout(REAP_SECONDS):
             await proc.wait()
     except TimeoutError:
         log.warning("%s did not exit %.0fs after SIGKILL", argv[0], REAP_SECONDS)
-    if argv and argv[0] == "git":
-        _clear_index_lock()
+    if _git_subcommand(argv) in _INDEX_WRITERS:
+        _clear_index_lock(not_before=started - _LOCK_CLOCK_SLACK_SECONDS)
 
 
 async def create_savepoint(name: str) -> bool:
@@ -202,8 +252,19 @@ async def create_savepoint(name: str) -> bool:
     return True
 
 
-def _clear_index_lock() -> None:
-    Path(GIT_DIR, "index.lock").unlink(missing_ok=True)
+def _clear_index_lock(not_before: float) -> None:
+    """Remove kb.git/index.lock if it was taken at or after `not_before`."""
+    lock = Path(GIT_DIR, "index.lock")
+    try:
+        taken = lock.stat().st_mtime
+    except FileNotFoundError:
+        return
+    if taken < not_before:
+        log.warning(
+            "left %s alone: it predates the killed git, so a live one holds it", lock
+        )
+        return
+    lock.unlink(missing_ok=True)
 
 
 async def _savepoint_sha(name: str) -> str | None:
@@ -225,8 +286,42 @@ async def diff_since_savepoint(name: str) -> str:
     target = await _savepoint_sha(name)
     if not target:
         return ""
-    rc, out, _ = await _run(*_git_args(), "diff", "--stat", target)
+    # Against a private copy of the index. `git diff` refreshes stat info
+    # under index.lock - measured on git 2.43, and --no-optional-locks does
+    # not stop it - and a revert does not go through Registry.begin, so this
+    # diff can run beside a turn's `git add`: sharing the lock would make one
+    # of them fail on "File exists", and the lock _reap may clear after a
+    # killed git would no longer belong to writers alone.
+    private = _private_index()
+    if private is None:
+        return ""
+    try:
+        env = {**os.environ, "GIT_INDEX_FILE": private}
+        rc, out, _ = await _run(*_git_args(), "diff", "--stat", target, env=env)
+    finally:
+        _drop_private_index(private)
     return out.strip() if rc == 0 else ""
+
+
+def _private_index() -> str | None:
+    """A copy of kb.git/index for one read, or None if there is no index."""
+    try:
+        fd, private = tempfile.mkstemp(prefix="diff-index-", dir=GIT_DIR)
+    except OSError:
+        return None
+    os.close(fd)
+    try:
+        shutil.copyfile(Path(GIT_DIR, "index"), private)
+    except OSError:
+        _drop_private_index(private)
+        return None
+    return private
+
+
+def _drop_private_index(private: str) -> None:
+    # The .lock too: a diff killed mid-refresh leaves one on its own copy.
+    for leftover in (private, f"{private}.lock"):
+        Path(leftover).unlink(missing_ok=True)
 
 
 async def undo_to_savepoint(name: str) -> bool:
