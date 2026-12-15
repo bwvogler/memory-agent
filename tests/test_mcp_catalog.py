@@ -696,21 +696,19 @@ def test_every_tool_is_deliberately_placed():
         assert not (prompts & refused), f"{name}: {sorted(prompts & refused)}"
 
 
-def test_the_household_entries_share_one_oauth_client():
-    """Calendar and Gmail share a client; Drive names its own, because its
-    token is a different Google account and an Internal consent screen refuses
-    a personal one. If this set drifts, scripts/google-auth.sh is printing the
-    wrong `fly secrets set` line."""
+def test_every_google_entry_shares_one_oauth_client():
+    """Four secrets: one client, three tokens, all the household account. If
+    this set drifts, scripts/google-auth.sh is printing the wrong
+    `fly secrets set` line."""
     shared = "MCP_GOOGLE_OAUTH_KEYS"
 
     assert _entry("calendar").files["gcp-oauth.keys.json"] == shared
     assert _entry("gmail").files["gcp-oauth.keys.json"] == shared
-    assert _entry("drive").files["gcp-oauth.keys.json"] == "MCP_GDRIVE_OAUTH_KEYS"
+    assert _entry("drive").files["gcp-oauth.keys.json"] == shared
     assert {v for s in mcp_catalog.CATALOG for v in s.needs()} == {
         shared,
         "MCP_GCAL_TOKEN",
         "MCP_GMAIL_TOKEN",
-        "MCP_GDRIVE_OAUTH_KEYS",
         "MCP_GDRIVE_TOKEN",
     }
 

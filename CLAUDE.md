@@ -650,15 +650,13 @@ warned about once per distinct fault, and reported by `/healthz` under
 `mcp_catalog` — because "the tools are gone" must not look like "the tools never
 existed". See `docs/decisions/0015`.
 
-**Drive is the third entry, read-only, and the first that is one person's own
-account** - still shared with the whole household, by explicit choice. The token
+**Drive is the third entry, read-only, on the same household account**, so what
+it can see is exactly what each person chooses to share with that account. The token
 is `drive.readonly` (the auth script refuses anything broader), all 91 write
 tools are in `deny` rather than left to prompt, and
 `GOOGLE_DRIVE_MCP_DISABLE_HOST_FILES=1` is load-bearing: without it
 `downloadFile`/`uploadFile` read and write paths the model picks, on the disk
-holding every server's credential files. It has its own keys variable because an
-Internal Workspace consent screen refuses a personal account, and its token is
-stored flat rather than in the package's alias-keyed v2 file so `OAuthCheck` can
+holding every server's credential files. Its token is stored flat rather than in the package's alias-keyed v2 file so `OAuthCheck` can
 find it. Its `INVENTORY` was read from source; the container tier measures it.
 See the Drive amendment in `docs/decisions/0015`.
 
@@ -1159,9 +1157,9 @@ waits for a person, and they resolve in opposite directions).
 
 Outbound MCP servers (`app/mcp_catalog.py`) add their own variables, one set per
 entry in `CATALOG`, named by the entry rather than listed in `config.py`. Today
-that is five: `MCP_GOOGLE_OAUTH_KEYS`, `MCP_GCAL_TOKEN` and `MCP_GMAIL_TOKEN` for
-the household account (one OAuth client serves both), and `MCP_GDRIVE_OAUTH_KEYS`
-and `MCP_GDRIVE_TOKEN` for Drive, all produced by `scripts/google-auth.sh`. `/healthz` reports each entry's `state` under
+that is four, because one OAuth client serves all three Google servers:
+`MCP_GOOGLE_OAUTH_KEYS`, `MCP_GCAL_TOKEN`, `MCP_GMAIL_TOKEN` and
+`MCP_GDRIVE_TOKEN`, all produced by `scripts/google-auth.sh`. `/healthz` reports each entry's `state` under
 `mcp_catalog`; unset is the shipped state and leaves every turn exactly as it was.
 `MCP_STATE_DIR` (default `/tmp/mcp-catalog`) is where the credential files are
 written and should stay container-local.

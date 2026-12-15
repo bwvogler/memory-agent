@@ -27,7 +27,6 @@ DO_CAL=1
 DO_GMAIL=1
 DO_DRIVE=1
 KEYS=""
-DRIVE_KEYS=""
 
 log() { printf 'google-auth: %s\n' "$*" >&2; }
 die() { log "FATAL: $*"; exit 1; }
@@ -47,22 +46,17 @@ USAGE
   scripts/google-auth.sh --calendar-only <path>
   scripts/google-auth.sh --gmail-only    <path>
   scripts/google-auth.sh --drive-only    <path>
-  scripts/google-auth.sh --drive-keys <other-client.json> <path>
 
-  Calendar and Gmail are the HOUSEHOLD account. Drive is ONE PERSON'S OWN
-  account, read-only - and everyone in the household can read it through the
-  agent, so connect a Drive you are content to share that way.
-
-  --drive-keys uses a different OAuth client for Drive. You need it only if the
-  household client's consent screen is "Internal" (step 3) and the Drive is a
-  personal @gmail.com account, which an Internal client refuses outright.
-  Without it, Drive uses the same client as the other two.
+  All three are the HOUSEHOLD account. Drive is read-only and sees the
+  household account's own files plus whatever each person shares with it -
+  share a folder with the household account to make it readable, and stop
+  sharing it to take it back.
 
 FIRST, in the Google Cloud console — about ten minutes, once.
 
   Do all of this signed in as the HOUSEHOLD account, not your own. The token
   this produces reaches every calendar shared with that account, and that
-  account's own mailbox. (Drive is the exception - see step 4.)
+  account's own mailbox, and every Drive file shared with it.
 
   1. Create or pick a project.
        https://console.cloud.google.com/projectcreate
@@ -83,8 +77,7 @@ FIRST, in the Google Cloud console — about ten minutes, once.
        https://console.cloud.google.com/apis/credentials/consent
 
   4. LEAVE publishing status on "Testing", and add the household account
-     under "Test users" - and the account whose Drive you are connecting, if it
-     is a different one.
+     under "Test users".
 
      Do NOT press "Publish app". The Gmail scopes below, and drive.readonly, are
      RESTRICTED, not
@@ -130,7 +123,7 @@ THEN run this script with the path to that download, e.g.
   scripts/google-auth.sh ~/Downloads/client_secret_1234-abcd.apps.googleusercontent.com.json
 
 A browser opens three times — Calendar, Gmail, Drive. Consent as the household
-account for the first two, and as the Drive's owner for the third. The script
+account every time. The script
 prints one `fly secrets set` command; nothing is sent anywhere until you run it.
 HELP_END
 }
@@ -140,7 +133,6 @@ while [ $# -gt 0 ]; do
     --calendar-only) DO_GMAIL=0; DO_DRIVE=0 ;;
     --gmail-only)    DO_CAL=0; DO_DRIVE=0 ;;
     --drive-only)    DO_CAL=0; DO_GMAIL=0 ;;
-    --drive-keys)    shift; [ $# -gt 0 ] || die "--drive-keys needs a path"; DRIVE_KEYS="$1" ;;
     -h|--help)       usage; exit 0 ;;
     -*)              usage >&2; die "unknown flag: $1" ;;
     *)               KEYS="$1" ;;
@@ -177,16 +169,12 @@ command -v npx >/dev/null || die "npx not found; install Node"
 # Fail here rather than after two consent flows. A downloaded Desktop-app client
 # has an `installed` key; a Web client has `web` and its redirect URI will not
 # match what either server listens on.
-DRIVE_KEYS="${DRIVE_KEYS:-$KEYS}"
-[ -f "$DRIVE_KEYS" ] || die "no such file: $DRIVE_KEYS"
-for k in "$KEYS" "$DRIVE_KEYS"; do
-python3 - "$k" <<'EOF' || die "$k is not a Desktop-app OAuth client"
+python3 - "$KEYS" <<'EOF' || die "that file is not a Desktop-app OAuth client"
 import json, sys
 with open(sys.argv[1]) as fh:
     data = json.load(fh)
 sys.exit(0 if "installed" in data else 1)
 EOF
-done
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -203,9 +191,7 @@ emit() {  # emit VAR FILE
 }
 
 SECRETS=()
-if [ "$DO_CAL" = 1 ] || [ "$DO_GMAIL" = 1 ]; then
-  SECRETS+=("$(emit MCP_GOOGLE_OAUTH_KEYS "$KEYS")")
-fi
+SECRETS+=("$(emit MCP_GOOGLE_OAUTH_KEYS "$KEYS")")
 
 if [ "$DO_CAL" = 1 ]; then
   log "--- Calendar: a browser will open. Consent as the HOUSEHOLD account. ---"
@@ -234,12 +220,12 @@ if [ "$DO_GMAIL" = 1 ]; then
 fi
 
 if [ "$DO_DRIVE" = 1 ]; then
-  log "--- Drive: consent as the account whose DRIVE you are connecting. Read-only. ---"
+  log "--- Drive: consent as the SAME household account. Read-only. ---"
   # drive.readonly and nothing else: the package defaults to every Drive, Docs,
   # Sheets, Slides AND Calendar write scope when this is unset. Ports 3502-3506,
   # since the package tries five from its starting port and 3500/3501 above
   # are taken by the other two flows.
-  GOOGLE_DRIVE_OAUTH_CREDENTIALS="$DRIVE_KEYS" \
+  GOOGLE_DRIVE_OAUTH_CREDENTIALS="$KEYS" \
   GOOGLE_DRIVE_MCP_TOKEN_PATH="$WORK/drive-tokens.json" \
   GOOGLE_DRIVE_MCP_SCOPES=drive.readonly \
   GOOGLE_DRIVE_MCP_AUTH_PORT=3502 \
@@ -267,7 +253,6 @@ json.dump({
     "token_type": acct.get("tokenType", "Bearer"),
 }, open(sys.argv[2], "w"))
 EOF
-  SECRETS+=("$(emit MCP_GDRIVE_OAUTH_KEYS "$DRIVE_KEYS")")
   SECRETS+=("$(emit MCP_GDRIVE_TOKEN "$WORK/drive-flat.json")")
 fi
 

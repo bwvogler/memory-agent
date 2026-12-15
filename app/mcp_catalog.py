@@ -114,9 +114,8 @@ through a new door. And `/healthz` never awaits Google - it reads a cache and
 schedules a refresh, because it is unauthenticated, it drives the host's suspend
 decision, and its latency is not Google's to set.
 
-CATALOG holds Google Calendar and Gmail, both pointing at one household account,
-and Google Drive, read-only, pointing at one person's own account - shared with
-the household all the same. See docs/decisions/0015 for why the credential is
+CATALOG holds Google Calendar, Gmail and a read-only Google Drive, all pointing
+at one household account. See docs/decisions/0015 for why the credential is
 shared, and `Server` below for what each field controls.
 """
 
@@ -383,12 +382,8 @@ _DRIVE_WRITES: tuple[str, ...] = (
 # mean new TOOLS, which neither `auto_approve` nor `deny` would name - so a
 # version bump is a security review, not a chore. See kb-b82.
 #
-# One OAuth client serves calendar and gmail, so MCP_GOOGLE_OAUTH_KEYS is shared
-# and the two token files differ; both point at the same household account.
-# Drive names its OWN keys variable, though google-auth.sh fills it with the
-# same client by default: its token belongs to a different Google account, and
-# a household consent screen set to "Internal" on a Workspace domain refuses a
-# personal @gmail.com outright - so Drive may need a client of its own.
+# One OAuth client serves all three, so MCP_GOOGLE_OAUTH_KEYS is shared and the
+# token files differ. All three point at the same household Google account.
 CATALOG: tuple[Server, ...] = (
     Server(
         name="calendar",
@@ -498,14 +493,14 @@ CATALOG: tuple[Server, ...] = (
     Server(
         name="drive",
         summary=(
-            "Google Drive, READ-ONLY, for one household member's PERSONAL "
-            "account - their own files, plus whatever is shared with them. "
-            "Everyone in the household can read it through you."
+            "Google Drive for the household account, READ-ONLY: its own files "
+            "and whatever each person has chosen to share with it - not "
+            "anyone's whole personal Drive."
         ),
         command="google-drive-mcp",
         args=("start",),
         files={
-            "gcp-oauth.keys.json": "MCP_GDRIVE_OAUTH_KEYS",
+            "gcp-oauth.keys.json": "MCP_GOOGLE_OAUTH_KEYS",
             "tokens.json": "MCP_GDRIVE_TOKEN",
         },
         env={
@@ -580,7 +575,7 @@ CATALOG: tuple[Server, ...] = (
         # conversion; the server migrates the flat file to v2 on first start,
         # inside its own state directory. An empty path reads the root.
         oauth=OAuthCheck(
-            keys_var="MCP_GDRIVE_OAUTH_KEYS",
+            keys_var="MCP_GOOGLE_OAUTH_KEYS",
             token_var="MCP_GDRIVE_TOKEN",  # noqa: S106 - a variable name; see calendar
             token_path=(),
         ),
@@ -870,9 +865,8 @@ async def _probe(check: OAuthCheck) -> str:
 async def refresh_health() -> None:
     """Re-probe every catalog entry that has a credential to check.
 
-    Sequential rather than gathered: there are a handful of entries, mostly
-    sharing one OAuth client, and nothing here is worth hitting Google in
-    parallel for.
+    Sequential rather than gathered: there are a handful of entries sharing
+    one OAuth client, and nothing here is worth hitting Google in parallel for.
     """
     global _refresh_checked_at  # noqa: PLW0603 - process-wide probe cache
     # Stamped before the work, not after, so a slow round of probes cannot let
@@ -976,10 +970,8 @@ def summaries() -> str:
         "for a service listed above, that is a real defect: say so plainly "
         "rather than concluding the service is unreachable.\n\n"
         "They belong to the household, not to the person you are talking to: "
-        "one shared account per service, usually the household's own and in "
-        "one case a single person's, as its line above says. Treat what you "
-        "read through them as shared and say whose data you are looking at "
-        "when it matters. Some of "
+        "one shared account per service, so treat what you read through them as "
+        "shared and say whose data you are looking at when it matters. Some of "
         "their tools will ask the human for permission before running, which is "
         "deliberate - call the tool and let them decide. A few are refused "
         "outright; do not look for another route to the same effect.\n\n"
