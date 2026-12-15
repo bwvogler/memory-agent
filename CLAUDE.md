@@ -123,6 +123,22 @@ the `'dir'` the TigerFS reference documents (the documented value matches
 nothing and renders as an empty workspace), and the store speaks YAML 1.2 — `no`
 stays `"no"`, `1:30` stays `"1:30"`.
 
+**The KB pool has timeouts, and a read terminates a dead connection rather
+than releasing it.** A browser got Cloudflare's HTTP 524 from `/api/kb/dir`: a
+pooled connection had gone silent (the host suspends with sockets open, the
+database closes its end), asyncpg has no default timeout, and the query waited
+on a socket nothing would answer. Reproduced against a real Postgres behind a
+proxy that stops forwarding, which showed the part a caller-side timeout cannot
+fix: *cancelling* the stuck query hangs too, because release waits on the same
+socket. So `kb._read` gives each read 5s, terminates the connection on a fault,
+expires the rest of the pool (they died together) and retries once - 5s, not
+never, and not the 20s that releasing instead of terminating measured. `_pool()`
+also expires connections after 240s idle **on the wall clock**, since asyncpg's
+own 300s idle timer runs on an event loop a suspended machine does not tick.
+Only reads retry. `tests/test_kb_pool.py` is container-tier, and its first
+assertion is the control: an untimed pool is still waiting. The session-store
+pool has the same gap and is not yet fixed.
+
 `GET /api/kb/dir` costs no extra queries: `GUIDE.md` and `VIEW.md` are children
 like any other file. `GET /api/kb/spec` is the one-row subset so a *file* open
 does not pay for its directory's children. `/api/kb/file` gained `fields` — a
