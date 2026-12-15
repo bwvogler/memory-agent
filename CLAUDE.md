@@ -136,8 +136,20 @@ never, and not the 20s that releasing instead of terminating measured. `_pool()`
 also expires connections after 240s idle **on the wall clock**, since asyncpg's
 own 300s idle timer runs on an event loop a suspended machine does not tick.
 Only reads retry. `tests/test_kb_pool.py` is container-tier, and its first
-assertion is the control: an untimed pool is still waiting. The session-store
-pool has the same gap and is not yet fixed.
+assertion is the control: an untimed pool is still waiting.
+
+The session-store pool (conversations, transcripts) has the same guard, as
+`PostgresSessionStore._conn`, which every method uses in place of
+`pool.acquire()`: 10s per statement, the same wall-clock idle expiry, and
+terminate-not-release on a fault. It differs in one way that matters:
+**only reads are retried** (`@_retry_read`). A write that timed out may still
+have run, `append` and `record_decision` are not idempotent, and the event
+flush is already retried whole by its caller - so a write on a dead connection
+raises once, promptly, and the pool is healthy for the next one. Both pools
+also terminate the connection on **cancel**: releasing one with a statement in
+flight waited out the acquire budget (15s measured on the KB pool), which is
+the wrong thing to do to a turn someone just stopped.
+`tests/test_session_pool.py` shares the proxy with the KB test.
 
 `GET /api/kb/dir` costs no extra queries: `GUIDE.md` and `VIEW.md` are children
 like any other file. `GET /api/kb/spec` is the one-row subset so a *file* open

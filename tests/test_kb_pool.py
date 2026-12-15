@@ -28,19 +28,10 @@ from .conftest import app_exec
 
 pytestmark = pytest.mark.container
 
-# Runs inside the app container, or anywhere `app` imports and
-# KB_DATABASE_URL points at a Postgres.
-KB_POOL_PROBE = r"""
+# The proxy and the stopwatch, shared with tests/test_session_pool.py.
+PROBE_TOOLS = r"""
 import asyncio, json, time
 from urllib.parse import urlsplit, urlunsplit
-
-import asyncpg
-
-from app import kb
-from app.config import config
-
-RESULT = {}
-
 
 class Blackhole:
     def __init__(self, host, port):
@@ -83,21 +74,44 @@ async def timed(coro):
         }
 
 
+
+def proxied_dsn(dsn, hole):
+    real = urlsplit(dsn)
+    auth = real.netloc.rsplit('@', 1)[0] + '@' if '@' in real.netloc else ''
+    # sslmode=disable: the proxy is on loopback, and the handshake is not what
+    # is being measured.
+    return urlunsplit(
+        (real.scheme, f'{auth}127.0.0.1:{hole.port}', real.path, 'sslmode=disable', '')
+    )
+
+
+async def blackhole_for(dsn):
+    real = urlsplit(dsn)
+    hole = Blackhole(real.hostname, real.port or 5432)
+    await hole.start()
+    return hole, proxied_dsn(dsn, hole)
+"""
+
+# Runs inside the app container, or anywhere `app` imports and
+# KB_DATABASE_URL points at a Postgres.
+KB_POOL_PROBE = (
+    PROBE_TOOLS
+    + r"""
+import asyncpg
+
+from app import kb
+from app.config import config
+
+RESULT = {}
+
+
 async def one():
     row = await kb._read('fetchrow', 'SELECT 1 AS one')
     return row['one']
 
 
 async def main():
-    real = urlsplit(config.kb_database_url)
-    hole = Blackhole(real.hostname, real.port or 5432)
-    await hole.start()
-    auth = real.netloc.rsplit('@', 1)[0] + '@' if '@' in real.netloc else ''
-    # sslmode=disable: the proxy is on loopback, and the handshake is not what
-    # is being measured.
-    proxied = urlunsplit(
-        (real.scheme, f'{auth}127.0.0.1:{hole.port}', real.path, 'sslmode=disable', '')
-    )
+    hole, proxied = await blackhole_for(config.kb_database_url)
 
     # Control: the pool as it used to be built. Not cancelled, because
     # cancelling a query stuck on a dead socket hangs too - that is half the
@@ -136,6 +150,17 @@ async def main():
     listing.pop('value', None)
     RESULT['listing_after_freeze'] = listing
 
+    # Cancelling a read stuck on a dead socket has to return promptly.
+    hole.freeze()
+    task = asyncio.ensure_future(one())
+    await asyncio.sleep(1)
+    started = time.monotonic()
+    task.cancel()
+    done, _ = await asyncio.wait([task], timeout=8)
+    RESULT['cancel_returned'] = bool(done)
+    RESULT['cancel_seconds'] = time.monotonic() - started
+    RESULT['read_after_cancel'] = await timed(one())
+
     RESULT['read_timeout'] = kb.KB_READ_TIMEOUT_SECONDS
     naive.terminate()
     (await kb._pool()).terminate()
@@ -144,6 +169,7 @@ async def main():
 asyncio.run(main())
 print(json.dumps(RESULT))
 """
+)
 
 
 @pytest.fixture(scope="module")
@@ -205,3 +231,10 @@ def test_the_directory_listing_itself_recovers(pool_probe):
 
     assert result["ok"], result
     assert result["seconds"] < read_timeout + 3, result
+
+
+def test_cancelling_a_stuck_read_returns_at_once(pool_probe):
+    """Releasing the connection instead waited out the 15s acquire budget."""
+    assert pool_probe["cancel_returned"] is True
+    assert pool_probe["cancel_seconds"] < 2, pool_probe["cancel_seconds"]
+    assert pool_probe["read_after_cancel"]["ok"], pool_probe["read_after_cancel"]

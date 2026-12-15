@@ -23,11 +23,18 @@ deployment needs exactly one Postgres.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import functools
 import json
 import logging
-from typing import Any
+import time
+from typing import TYPE_CHECKING, Any
 
 import asyncpg
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
 log = logging.getLogger(__name__)
 
@@ -152,6 +159,61 @@ CREATE INDEX IF NOT EXISTS conversation_turns_conv_idx
 """
 
 
+# The same hazard app/kb.py documents for the KB pool, on the pool that holds
+# conversations and transcripts: a pooled connection can go silent without
+# this process hearing (the host suspends with its sockets open and the
+# database closes its end), asyncpg has no default timeout, and the next
+# statement then waits on a socket nothing will answer. Here that is the chat
+# pane that never loads, or a turn whose events are never written.
+#
+#   COMMAND   one statement. Everything in this file is a small read or write;
+#             ten seconds is already "something is wrong".
+#   CONNECT   opening a connection, including a hosted database waking up.
+#   SCHEMA    start()'s migration, which creates indexes and may be slow once.
+#   IDLE      after this long without a statement the pool's connections are
+#             replaced before use. Wall clock on purpose - see kb.py.
+SESSION_COMMAND_TIMEOUT_SECONDS = 10.0
+SESSION_CONNECT_TIMEOUT_SECONDS = 15.0
+SESSION_SCHEMA_TIMEOUT_SECONDS = 120.0
+SESSION_IDLE_EXPIRE_SECONDS = 240.0
+
+# What a dead or dying connection raises. A SQL error is not in here.
+_CONNECTION_FAULTS = (
+    TimeoutError,
+    OSError,
+    asyncpg.PostgresConnectionError,
+    asyncpg.InterfaceError,
+)
+
+
+def _retry_read[**P, R](
+    method: Callable[P, Awaitable[R]],
+) -> Callable[P, Awaitable[R]]:
+    """Run a read-only store method once more if its connection was dead.
+
+    Only for methods that write nothing. A write is never retried here: a
+    statement that timed out may still have run, `append` and
+    `record_decision` are not idempotent, and the caller that flushes
+    conversation events already retries a failed flush whole. By the time the
+    retry runs, `_conn` has terminated the dead connection and marked the rest
+    of the pool stale, so it lands on a fresh one.
+    """
+
+    @functools.wraps(method)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return await method(*args, **kwargs)
+        except _CONNECTION_FAULTS as exc:
+            log.warning(
+                "session store read hit a dead connection (%s); "
+                "retrying on a fresh one",
+                type(exc).__name__,
+            )
+            return await method(*args, **kwargs)
+
+    return wrapper
+
+
 class PostgresSessionStore:
     """Minimal SessionStore: append transcript batches, read them back.
 
@@ -163,11 +225,18 @@ class PostgresSessionStore:
     def __init__(self, dsn: str) -> None:
         self._dsn = dsn
         self._pool: asyncpg.Pool | None = None
+        self._last_used = 0.0
 
     async def start(self) -> None:
-        self._pool = await asyncpg.create_pool(self._dsn, min_size=1, max_size=4)
-        async with self._pool.acquire() as conn:
-            await conn.execute(SCHEMA)
+        self._pool = await asyncpg.create_pool(
+            self._dsn,
+            min_size=1,
+            max_size=4,
+            command_timeout=SESSION_COMMAND_TIMEOUT_SECONDS,
+            timeout=SESSION_CONNECT_TIMEOUT_SECONDS,
+        )
+        async with self._conn() as conn:
+            await conn.execute(SCHEMA, timeout=SESSION_SCHEMA_TIMEOUT_SECONDS)
         log.info("session store ready")
 
     async def close(self) -> None:
@@ -192,8 +261,45 @@ class PostgresSessionStore:
             )
         return self._pool
 
+    @contextlib.asynccontextmanager
+    async def _conn(self) -> AsyncIterator[asyncpg.Connection]:
+        """One pooled connection, which is never left waiting on a dead socket.
+
+        Every method goes through here rather than `pool.acquire()`, for three
+        things the pool does not do by itself:
+
+        - connections are replaced before use after a long idle gap;
+        - when the body fails with a connection fault, or is cancelled, the
+          connection is *terminated*. Releasing it instead makes the pool
+          reset it first, which waits on the same socket - measured at more
+          than eight seconds for a cancel, where a stopped turn should stop;
+        - a connection fault also marks every other pooled connection stale,
+          since they went quiet together.
+
+        `conn.transaction()` needs no help: measured, a transaction that dies
+        on a dead socket costs one timeout, the same as a bare statement.
+        """
+        pool = self._ready()
+        now = time.time()
+        if now - self._last_used > SESSION_IDLE_EXPIRE_SECONDS:
+            await pool.expire_connections()
+        self._last_used = now
+
+        conn = await pool.acquire(timeout=SESSION_CONNECT_TIMEOUT_SECONDS)
+        try:
+            yield conn
+        except _CONNECTION_FAULTS:
+            conn.terminate()
+            await pool.expire_connections()
+            raise
+        except asyncio.CancelledError:
+            conn.terminate()
+            raise
+        finally:
+            await pool.release(conn)
+
     async def register(self, session_id: str, user_email: str) -> None:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(
                 """
                 INSERT INTO agent_sessions (session_id, user_email)
@@ -209,7 +315,7 @@ class PostgresSessionStore:
         """Append a batch of JSONL transcript lines."""
         if not lines:
             return
-        async with self._ready().acquire() as conn, conn.transaction():
+        async with self._conn() as conn, conn.transaction():
             await conn.executemany(
                 "INSERT INTO agent_session_lines (session_id, line) "
                 "VALUES ($1, $2::jsonb)",
@@ -220,8 +326,9 @@ class PostgresSessionStore:
                 session_id,
             )
 
+    @_retry_read
     async def read(self, session_id: str) -> list[str]:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(
                 "SELECT line::text FROM agent_session_lines "
                 "WHERE session_id = $1 ORDER BY seq ASC",
@@ -248,7 +355,7 @@ class PostgresSessionStore:
         ResultMessage; a key it does not carry is stored as NULL, not 0.
         """
         usage = usage or {}
-        async with self._ready().acquire() as conn, conn.transaction():
+        async with self._conn() as conn, conn.transaction():
             await conn.execute(
                 """
                 INSERT INTO turn_outcomes
@@ -288,20 +395,21 @@ class PostgresSessionStore:
 
     async def mark_turn_outcome(self, turn_id: str, outcome: str) -> None:
         """Overwrite a finished turn's outcome, e.g. when it is reverted."""
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(
                 "UPDATE turn_outcomes SET outcome = $2 WHERE turn_id = $1",
                 turn_id,
                 outcome,
             )
 
+    @_retry_read
     async def skill_signal_summary(self) -> list[dict]:
         """Per-skill turn counts by outcome - the denominator kb-3sv needs.
 
         `reverted` alone says nothing: a skill loaded on every turn is present
         in every revert. `turns` is what makes the rate meaningful.
         """
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(
                 """
                 SELECT u.skill,
@@ -317,9 +425,10 @@ class PostgresSessionStore:
             )
         return [dict(r) for r in rows]
 
+    @_retry_read
     async def turn_totals(self) -> dict:
         """Overall turn counts by outcome, for context around the per-skill rates."""
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT count(*)                                      AS turns,
@@ -331,6 +440,7 @@ class PostgresSessionStore:
             )
         return dict(row) if row else {}
 
+    @_retry_read
     async def no_skill_totals(self) -> dict:
         """Turn counts by outcome for turns that read no skill at all.
 
@@ -341,7 +451,7 @@ class PostgresSessionStore:
         legitimately use no skill - but a failure concentrated here cannot be
         fixed by editing a skill, which is the distinction reflection needs.
         """
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             row = await conn.fetchrow(
                 """
                 SELECT count(*)                                        AS turns,
@@ -359,6 +469,7 @@ class PostgresSessionStore:
 
     # -- cost ledger ---------------------------------------------------------
 
+    @_retry_read
     async def cost_summary(self) -> list[dict]:
         """Spend by week and kind of turn, newest week first.
 
@@ -368,7 +479,7 @@ class PostgresSessionStore:
         median is beside the total because one long ingest moves a week's sum
         further than fifty ordinary turns do.
         """
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(
                 """
                 SELECT to_char(date_trunc('week', recorded_at), 'YYYY-MM-DD') AS week,
@@ -407,7 +518,7 @@ class PostgresSessionStore:
         acted: bool,
         detail: dict[str, Any],
     ) -> None:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(
                 """
                 INSERT INTO jev_decisions
@@ -429,13 +540,14 @@ class PostgresSessionStore:
     async def set_decision_outcome(
         self, decision_id: str, outcome: dict[str, Any]
     ) -> None:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(
                 "UPDATE jev_decisions SET outcome = $2::jsonb WHERE id = $1",
                 decision_id,
                 json.dumps(outcome),
             )
 
+    @_retry_read
     async def reflect_skips_since_reflection(self) -> int:
         """Reflections Jev's answer skipped since a reflection turn last ran.
 
@@ -444,7 +556,7 @@ class PostgresSessionStore:
         regardless. Counted from the ledger rather than held in memory so a
         deploy does not reset it.
         """
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             return await conn.fetchval(
                 """
                 SELECT count(*)
@@ -457,6 +569,7 @@ class PostgresSessionStore:
                 """
             )
 
+    @_retry_read
     async def decision_summary(self) -> list[dict]:
         """Per purpose: how often Jev was asked, agreed, acted, and was right.
 
@@ -466,7 +579,7 @@ class PostgresSessionStore:
         to observe. `agreed` is verdict = baseline: the share of the time
         Jev would have done what the existing rule did.
         """
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(
                 """
                 SELECT purpose,
@@ -483,8 +596,9 @@ class PostgresSessionStore:
             )
         return [dict(r) for r in rows]
 
+    @_retry_read
     async def sessions_for(self, user_email: str, limit: int = 20) -> list[dict]:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(
                 "SELECT session_id, created_at, updated_at FROM agent_sessions "
                 "WHERE user_email = $1 ORDER BY updated_at DESC LIMIT $2",
@@ -502,7 +616,7 @@ class PostgresSessionStore:
     async def create_conversation(
         self, conversation_id: str, created_by: str, title: str | None = None
     ) -> None:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(
                 "INSERT INTO conversations (id, created_by, title) "
                 "VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING",
@@ -511,9 +625,10 @@ class PostgresSessionStore:
                 title,
             )
 
+    @_retry_read
     async def list_conversations(self, *, limit: int = 100) -> list[dict]:
         """Newest first. `last_actor` is whoever started the most recent turn."""
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(
                 """
                 SELECT c.id, c.title, c.created_by, c.created_at, c.updated_at,
@@ -530,8 +645,9 @@ class PostgresSessionStore:
             )
         return [dict(r) for r in rows]
 
+    @_retry_read
     async def get_conversation(self, conversation_id: str) -> dict | None:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             row = await conn.fetchrow(
                 "SELECT id, title, session_id, created_by, created_at, "
                 "updated_at, archived FROM conversations WHERE id = $1",
@@ -542,7 +658,7 @@ class PostgresSessionStore:
     async def set_conversation_session(
         self, conversation_id: str, session_id: str
     ) -> None:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(
                 "UPDATE conversations SET session_id = $2, updated_at = now() "
                 "WHERE id = $1",
@@ -551,7 +667,7 @@ class PostgresSessionStore:
             )
 
     async def set_conversation_title(self, conversation_id: str, title: str) -> None:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(
                 "UPDATE conversations SET title = $2 WHERE id = $1",
                 conversation_id,
@@ -567,7 +683,7 @@ class PostgresSessionStore:
         caller uses that to decide whether to push a live update, since two
         titling attempts racing (two turns finishing close together) must
         not both announce a change."""
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             result = await conn.execute(
                 "UPDATE conversations SET title = $2 "
                 "WHERE id = $1 AND (title IS NULL OR title = '')",
@@ -579,17 +695,18 @@ class PostgresSessionStore:
     async def set_conversation_archived(
         self, conversation_id: str, *, archived: bool
     ) -> None:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(
                 "UPDATE conversations SET archived = $2 WHERE id = $1",
                 conversation_id,
                 archived,
             )
 
+    @_retry_read
     async def max_conversation_seq(self, conversation_id: str) -> int:
         """The highest seq already durable, or 0. Seeds a Conversation's
         in-process counter after a restart so seq assignment stays monotonic."""
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             value = await conn.fetchval(
                 "SELECT max(seq) FROM conversation_events WHERE conversation_id = $1",
                 conversation_id,
@@ -603,7 +720,7 @@ class PostgresSessionStore:
         because a flush that fails partway is retried whole by the caller."""
         if not events:
             return
-        async with self._ready().acquire() as conn, conn.transaction():
+        async with self._conn() as conn, conn.transaction():
             await conn.executemany(
                 """
                 INSERT INTO conversation_events
@@ -632,10 +749,11 @@ class PostgresSessionStore:
                     conversation_id,
                 )
 
+    @_retry_read
     async def read_conversation_events(
         self, conversation_id: str, after_seq: int = 0
     ) -> list[dict]:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(
                 "SELECT seq, turn_id, kind, data, actor FROM conversation_events "
                 "WHERE conversation_id = $1 AND seq > $2 ORDER BY seq ASC",
@@ -647,7 +765,7 @@ class PostgresSessionStore:
     async def create_conversation_turn(
         self, turn_id: str, conversation_id: str, actor_email: str
     ) -> None:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(
                 "INSERT INTO conversation_turns "
                 "(turn_id, conversation_id, actor_email, state) "
@@ -661,13 +779,14 @@ class PostgresSessionStore:
     async def set_conversation_turn_savepoint(
         self, turn_id: str, savepoint: str
     ) -> None:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(
                 "UPDATE conversation_turns SET savepoint = $2 WHERE turn_id = $1",
                 turn_id,
                 savepoint,
             )
 
+    @_retry_read
     async def unfinished_conversation_turns(self) -> list[tuple[str, str]]:
         """(conversation_id, turn_id) for every turn whose event log has a
         start and no `turn_done`/`turn_failed`.
@@ -676,7 +795,7 @@ class PostgresSessionStore:
         are what a client replays, so they are what has to be closed, and a
         turn that stalled before recording its row has no row to consult.
         """
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(
                 """
                 SELECT DISTINCT s.conversation_id, s.turn_id
@@ -693,7 +812,7 @@ class PostgresSessionStore:
         return [(r["conversation_id"], r["turn_id"]) for r in rows]
 
     async def finish_conversation_turn(self, turn_id: str, state: str) -> None:
-        async with self._ready().acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(
                 "UPDATE conversation_turns SET state = $2, ended_at = now() "
                 "WHERE turn_id = $1",
