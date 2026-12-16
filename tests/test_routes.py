@@ -50,3 +50,12 @@ def test_sharing_a_location_requires_auth():
     assert current_identity in _dependency_callables(
         "/api/turns/{turn_id}/location", "POST"
     )
+
+
+def test_hand_edit_routes_require_auth():
+    """The save and the undo name their actor from the identity."""
+    assert current_identity in _dependency_callables("/api/kb/source", "GET")
+    assert current_identity in _dependency_callables("/api/kb/file", "PUT")
+    assert current_identity in _dependency_callables(
+        "/api/kb/edits/{edit_id}/undo", "POST"
+    )

@@ -9,7 +9,7 @@ the TigerFS workspace.
 - `app/main.py` — FastAPI app, routes, startup lifespan
 - `app/agent.py` — agent construction: system prompt, skill loading, session options
 - `app/kb.py` — TigerFS helpers: mount health, SQL queries, scratch dirs, savepoints,
-  and the beads task ledger
+  hand edits to a page's body, and the beads task ledger
 - `app/kbview.py` — a directory's `VIEW.md` spec: normalising it, and building
   the sorted, grouped entries its index renders (`docs/decisions/0018`)
 - `app/signals.py` — records which skills each turn used and files a bead when
@@ -180,6 +180,32 @@ marked never turns fenced content into a real checkbox either, so a literal
 through `kb.resolve_kb_path`, the same containment posture as
 `resolve_upload_path` - a client-controlled string, checked against
 `workspace_root()` rather than trusted.
+
+**A person can edit the open page by hand, outside the turn system, and the
+diff goes to the chat.** `PUT /api/kb/file` (`kb.write_kb_body`) replaces one
+page's *body*; the frontmatter block is read from the mount and written back
+byte for byte, for the `headers` full-replace reason above, and the editor
+never sees it. It does not call `Registry.begin`, so it works while the agent
+is working, and therefore takes no savepoint either: a savepoint is a
+workspace-wide `git add -A`, so one taken mid-turn would capture the agent's
+half-written files. Two things stand in. `base_sha`, the hash of the body the
+editor started from, turns "the page moved underneath you" into a 409 instead
+of an overwrite - which is why the editor loads from `GET /api/kb/source` (the
+mount) and not `/api/kb/file` (SQL): the hash must be of the bytes the write
+compares against. And undo is per edit: the replaced body is kept in
+`$WORK_DIR/.edits/` and `POST /api/kb/edits/{id}/undo` writes it back only if
+the page still holds what that edit wrote.
+
+The diff is a `kb_edit` conversation event with **no turn id**, drawn by
+`buildEditCard` in `static/app.js` with `textContent` per line. The agent
+hears about it with the next message, new turn or injected:
+`conversations.unseen_edits` derives "edits since the last `user_message`"
+from the event log (so a restart loses nothing, and an undone edit is
+dropped), and `agent.edit_note` prepends them to what the model gets while the
+`user_message` event keeps what was typed. What stays true and is only warned
+about: reverting an agent *turn* is still a workspace-wide reset and takes
+later hand edits with it, so the Revert button confirms and names them. See
+`docs/decisions/0023`.
 
 **Search ranks; it never lists.** `mcp__wiki__search` (`app/search.py`, an
 in-process SDK MCP tool registered in `agent._options` and allowlisted there)
@@ -1172,6 +1198,7 @@ request — the UI mirrors the first of these, and the server is the authority),
 `ASK_TIMEOUT_SECONDS` / `PERMISSION_TIMEOUT_SECONDS` (600 / 300 — how long a turn
 waits for a person, and they resolve in opposite directions).
 `LOCATE_TIMEOUT_SECONDS` (60) is how long `locate_user` waits for a device.
+`MAX_EDIT_BYTES` (1 MB) caps the body a hand edit may save.
 
 Outbound MCP servers (`app/mcp_catalog.py`) add their own variables, one set per
 entry in `CATALOG`, named by the entry rather than listed in `config.py`. Today

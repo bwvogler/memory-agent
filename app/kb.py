@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
+import hashlib
 import json
 import logging
 import os
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -509,6 +512,208 @@ def toggle_checkbox(rel_path: str, index: int, *, checked: bool) -> str | None:
             return new_content
         seen += 1
     return None
+
+
+# ---------------------------------------------------------------------------
+# hand edits - a person rewriting a page's body from the centre pane.
+# See docs/decisions/0023.
+# ---------------------------------------------------------------------------
+
+# A leading `---` block, returned verbatim. `(?:.*?\n)?` rather than `.*?\n`
+# so an empty block (`---\n---\n`) still matches.
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(?:.*?\n)?---[ \t]*(?:\n|\Z)", re.DOTALL)
+
+# Files the application regenerates or writes itself, and the one file that is
+# nothing but frontmatter. A hand edit to the first two is overwritten by the
+# next turn; a body-only edit to the third has no body to edit.
+_APP_WRITTEN = {"backlog.md", "evolution.md"}
+
+EDIT_SAVED = "saved"
+EDIT_UNCHANGED = "unchanged"
+EDIT_CONFLICT = "conflict"
+EDIT_NOT_FOUND = "not_found"
+EDIT_REFUSED = "refused"
+
+MAX_DIFF_CHARS = 20_000
+# How many undo records are kept on the volume. An edit older than this can
+# still be undone by hand; it just loses its button.
+MAX_EDIT_UNDOS = 200
+_EDIT_ID = re.compile(r"\A[0-9a-f]{32}\Z")
+
+
+@dataclass(frozen=True)
+class EditResult:
+    """What `write_kb_body` did. `before`/`after` are bodies, set when saved."""
+
+    status: str
+    before: str = ""
+    after: str = ""
+    reason: str = ""
+
+
+def split_frontmatter(text: str) -> tuple[str, str]:
+    """Split a file into its frontmatter block, verbatim, and its body.
+
+    The block is never parsed: the store's `headers` column is full-replace on
+    every write, so the only safe thing to do with frontmatter this code is
+    not editing is to hand back exactly the bytes it read.
+    """
+    match = _FRONTMATTER_RE.match(text)
+    if not match:
+        return "", text
+    return match.group(0), text[match.end() :]
+
+
+def body_sha(body: str) -> str:
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def edit_refusal(rel_path: str) -> str | None:
+    """Why this path may not be edited by hand, or None if it may."""
+    if rel_path in _APP_WRITTEN:
+        return f"{rel_path} is rewritten by the app, so an edit would not last"
+    if rel_path.rsplit("/", 1)[-1] == "VIEW.md":
+        return "VIEW.md is all frontmatter; ask the agent to change a view"
+    return None
+
+
+def read_kb_source(rel_path: str) -> dict[str, str] | None:
+    """A file's body and its hash, read from the MOUNT rather than by SQL.
+
+    The editor starts from this text and a save is compared against this hash,
+    so both must come from the same reader as the write itself - the SQL
+    `body` column is the same content but is not promised to be the same
+    bytes, and a one-newline difference would make every save a conflict.
+    """
+    target = resolve_kb_path(rel_path)
+    if target is None or not target.is_file():
+        return None
+    try:
+        _, body = split_frontmatter(target.read_text(encoding="utf-8"))
+    except UnicodeDecodeError:
+        return None
+    return {"body": body, "sha": body_sha(body)}
+
+
+def write_kb_body(rel_path: str, new_body: str, base_sha: str) -> EditResult:
+    """Replace a KB file's body, keeping its frontmatter block byte for byte.
+
+    A full read-modify-write, like `toggle_checkbox` and like the agent's own
+    Edit tool - never an append. It takes no savepoint and opens no turn, so
+    it works while the agent is working; `base_sha` is what stands in for
+    both. It is the hash of the body the caller started from, and a file whose
+    body has moved on since (the agent wrote it, or someone else did) is a
+    conflict rather than an overwrite.
+    """
+    refusal = edit_refusal(rel_path)
+    if refusal:
+        return EditResult(EDIT_REFUSED, reason=refusal)
+    target = resolve_kb_path(rel_path)
+    if target is None or not target.is_file():
+        return EditResult(EDIT_NOT_FOUND)
+    if len(new_body.encode("utf-8")) > config.max_edit_bytes:
+        return EditResult(EDIT_REFUSED, reason="that page is too large to save here")
+    try:
+        block, before = split_frontmatter(target.read_text(encoding="utf-8"))
+    except UnicodeDecodeError:
+        return EditResult(EDIT_REFUSED, reason="that file is not text")
+    if body_sha(before) != base_sha:
+        return EditResult(EDIT_CONFLICT)
+    if new_body == before:
+        return EditResult(EDIT_UNCHANGED)
+    if not block and _FRONTMATTER_RE.match(new_body):
+        # The store would parse it as frontmatter: a body-only editor must not
+        # be a way to set fields, least of all by accident with a `---` rule.
+        return EditResult(
+            EDIT_REFUSED,
+            reason="a page cannot start with a --- block here; "
+            "ask the agent to change its fields",
+        )
+    target.write_text(block + new_body, encoding="utf-8")
+    return EditResult(EDIT_SAVED, before=before, after=new_body)
+
+
+def body_diff(before: str, after: str, rel_path: str) -> dict[str, Any]:
+    """A unified diff of two bodies, bounded, with its line counts."""
+    lines = list(
+        difflib.unified_diff(
+            before.splitlines(),
+            after.splitlines(),
+            fromfile=rel_path,
+            tofile=rel_path,
+            lineterm="",
+            n=2,
+        )
+    )
+    changes = lines[2:]
+    added = sum(1 for line in changes if line.startswith("+"))
+    removed = sum(1 for line in changes if line.startswith("-"))
+    text = "\n".join(changes)
+    truncated = len(text) > MAX_DIFF_CHARS
+    if truncated:
+        text = text[:MAX_DIFF_CHARS].rsplit("\n", 1)[0]
+    return {"diff": text, "added": added, "removed": removed, "truncated": truncated}
+
+
+def _edits_dir() -> Path:
+    # On the volume, never in the KB: an undo record is bookkeeping, and a
+    # file under the mount would become a versioned wiki page.
+    return Path(config.work_dir) / ".edits"
+
+
+def save_edit_undo(edit_id: str, rel_path: str, before: str, after: str) -> bool:
+    """Keep the body an edit replaced, so that one edit can be undone.
+
+    Not a savepoint, on purpose. Savepoints are a `git add -A` over the whole
+    workspace, so one taken while the agent is mid-turn would capture its
+    half-written files and reverting to it would roll them back too.
+    Logged and swallowed on failure: the edit is already saved, and an edit
+    with no undo button is better than a save reported as failed.
+    """
+    try:
+        directory = _edits_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        record = {"path": rel_path, "before": before, "after_sha": body_sha(after)}
+        (directory / f"{edit_id}.json").write_text(json.dumps(record), encoding="utf-8")
+        records = sorted(directory.glob("*.json"), key=lambda p: p.stat().st_mtime)
+        for stale in records[:-MAX_EDIT_UNDOS]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        log.exception("could not keep an undo record for edit %s", edit_id)
+        return False
+    return True
+
+
+def load_edit_undo(edit_id: str) -> dict[str, str] | None:
+    """The record `save_edit_undo` wrote, or None. `edit_id` comes from a URL."""
+    if not _EDIT_ID.match(edit_id):
+        return None
+    try:
+        record = json.loads(
+            (_edits_dir() / f"{edit_id}.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    return record
+
+
+def undo_kb_edit(edit_id: str) -> tuple[EditResult, str]:
+    """Put back the body one edit replaced, if the page has not moved since.
+
+    Returns the result and the path. A page changed again after the edit is a
+    conflict: writing the old body over it would silently discard whatever
+    came later, and there is no merge here.
+    """
+    record = load_edit_undo(edit_id)
+    if record is None:
+        return EditResult(EDIT_NOT_FOUND), ""
+    path = str(record.get("path") or "")
+    result = write_kb_body(
+        path, str(record.get("before") or ""), str(record.get("after_sha") or "")
+    )
+    return result, path
 
 
 # ---------------------------------------------------------------------------

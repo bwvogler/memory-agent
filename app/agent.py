@@ -1166,6 +1166,39 @@ def _viewer_context_note(context: dict[str, str], actor_email: str | None) -> st
     return "\n\n".join(parts)
 
 
+# Per edit. The diff is context for the agent, not the record of the change:
+# the file is, and Read costs nothing until the agent decides it matters.
+EDIT_NOTE_DIFF_CHARS = 4000
+
+
+def edit_note(edits: list[dict]) -> str:
+    """Tell the agent which pages a person rewrote by hand since it last heard.
+
+    A hand edit never passes through a turn (`kb.write_kb_body`), so without
+    this the agent's picture of a page it read earlier in the conversation is
+    silently stale. It rides on the next message, like `_viewer_context_note`,
+    rather than interrupting a running turn to announce a typo fix.
+    """
+    parts = []
+    for edit in edits:
+        path = str(edit.get("path") or "")
+        if not path:
+            continue
+        actor = str(edit.get("actor") or "")
+        who = display_name_for(actor) if actor else "Someone"
+        diff = str(edit.get("diff") or "")
+        clipped = len(diff) > EDIT_NOTE_DIFF_CHARS or bool(edit.get("truncated"))
+        if len(diff) > EDIT_NOTE_DIFF_CHARS:
+            diff = diff[:EDIT_NOTE_DIFF_CHARS].rsplit("\n", 1)[0]
+        tail = "\n(diff cut short - Read the file for the rest)" if clipped else ""
+        parts.append(
+            f"{who} edited {path} by hand in the wiki viewer since your last "
+            f"message. Anything you read from it earlier may be out of date:\n"
+            f"```diff\n{diff}\n```{tail}"
+        )
+    return "\n\n".join(parts)
+
+
 def _attachment_note(files: list[Path], actor_email: str | None = None) -> str:
     """Tell the agent where its attachments are, without inlining them.
 

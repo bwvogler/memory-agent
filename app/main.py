@@ -36,7 +36,7 @@ from . import (
 )
 from .auth import Identity, current_identity, display_name_for
 from .config import config
-from .conversations import conversations
+from .conversations import EDIT_KIND, EDIT_UNDONE_KIND, conversations
 from .session_store import PostgresSessionStore
 from .turns import Turn, TurnInProgressError, TurnState, registry, spawn
 
@@ -489,6 +489,13 @@ async def post_message(
     viewer_context = _resolve_viewer_context(body.get("context"))
 
     conv = await conversations.get_or_load(conversation_id)
+    # Read before this message is appended: "unseen" means "after the last
+    # user_message", and this message is about to become that. The note goes
+    # to the model only - the `user_message` event keeps what the person
+    # typed. Above `registry.running()` so no await sits between that check
+    # and what acts on it.
+    note = agent.edit_note(await conversations.unseen_edits(conversation_id))
+    model_prompt = f"{note}\n\n{prompt}" if note and prompt else (note or prompt)
     running = registry.running()
 
     if running is not None and running.conversation_id == conversation_id:
@@ -523,7 +530,7 @@ async def post_message(
             actor=identity.email,
         )
         running.inbox.put_nowait(
-            (prompt, images or None, identity.email, viewer_context)
+            (model_prompt, images or None, identity.email, viewer_context)
         )
         running.injected_by.add(identity.email)
         return JSONResponse(
@@ -594,7 +601,7 @@ async def post_message(
         turn.task = spawn(
             agent.run_turn(
                 turn,
-                prompt=prompt,
+                prompt=model_prompt,
                 user_slug=identity.slug,
                 resume=resume,
                 images=images or None,
@@ -940,6 +947,131 @@ async def kb_checkbox(request: Request) -> dict[str, Any]:
     if content is None:
         raise HTTPException(404, "checkbox not found")
     return {"path": path, "content": content}
+
+
+@app.get("/api/kb/source", dependencies=AUTHENTICATED)
+async def kb_source(path: str) -> dict[str, Any]:
+    """A file's body as the editor should start from it, and that body's hash.
+
+    Separate from `/api/kb/file` because that one reads by SQL and this one
+    reads the mount - see `kb.read_kb_source` for why the editor's text and
+    the save's comparison have to come from the reader the write itself uses.
+    """
+    refusal = kb.edit_refusal(path)
+    if refusal:
+        raise HTTPException(403, refusal)
+    source = await asyncio.to_thread(kb.read_kb_source, path)
+    if source is None:
+        raise HTTPException(404, "not found")
+    return {"path": path, **source}
+
+
+def _edit_error(result: kb.EditResult, conflict: str) -> HTTPException:
+    if result.status == kb.EDIT_CONFLICT:
+        return HTTPException(409, conflict)
+    if result.status == kb.EDIT_REFUSED:
+        return HTTPException(400, result.reason)
+    return HTTPException(404, "not found")
+
+
+async def _log_edit(conversation_id: str, kind: str, **payload: object) -> None:
+    """Append a hand-edit event to the conversation it was made beside.
+
+    Standalone, with no turn id: the edit did not happen in a turn, and the
+    client must not mistake it for part of one. An unknown conversation id is
+    skipped rather than created - the save has already succeeded, and a card
+    in a conversation nobody can open is not worth failing it for.
+    """
+    if not conversation_id or not _TURN_ID.match(conversation_id):
+        return
+    if store is not None and await store.get_conversation(conversation_id) is None:
+        return
+    conv = await conversations.get_or_load(conversation_id)
+    actor = str(payload.get("actor") or "") or None
+    conv.append(kind, interact.json_event(**payload), actor=actor)
+
+
+@app.put("/api/kb/file")
+async def kb_file_save(request: Request, identity: CurrentUser) -> dict[str, Any]:
+    """Save a hand edit to one page's body, and put the diff in the chat.
+
+    Outside the turn system on purpose, like `kb_checkbox`: no
+    `Registry.begin`, so it works while the agent is working, and therefore no
+    savepoint either - one taken mid-turn would capture the agent's
+    half-written files. `base_sha` does the work of both (a page that moved
+    underneath the editor is a 409, not an overwrite), and the undo is per
+    edit (`kb_edit_undo`). See docs/decisions/0023.
+    """
+    body = await request.json()
+    path = str(body.get("path") or "")
+    new_body = body.get("body")
+    if not isinstance(new_body, str):
+        raise HTTPException(400, "body must be a string")
+    result = await asyncio.to_thread(
+        kb.write_kb_body, path, new_body, str(body.get("base_sha") or "")
+    )
+    if result.status == kb.EDIT_UNCHANGED:
+        return {"path": path, "sha": kb.body_sha(new_body), "edit_id": None}
+    if result.status != kb.EDIT_SAVED:
+        raise _edit_error(
+            result,
+            "this page changed while you were editing it - "
+            "copy your text, reload the page, and try again",
+        )
+
+    edit_id = uuid.uuid4().hex
+    undoable = await asyncio.to_thread(
+        kb.save_edit_undo, edit_id, path, result.before, result.after
+    )
+    try:
+        await _log_edit(
+            str(body.get("conversation_id") or ""),
+            EDIT_KIND,
+            edit_id=edit_id,
+            path=path,
+            actor=identity.email,
+            undoable=undoable,
+            **kb.body_diff(result.before, result.after, path),
+        )
+    except Exception:
+        # The page is saved. Losing the card must not report that as a failure.
+        log.exception("could not log hand edit %s to its conversation", edit_id)
+    # A hand edit moves modified_at like any write, so its chunks go invisible
+    # to search until this pass runs - the same reason a revert reindexes.
+    spawn(search.reindex(), name="reindex")
+    return {"path": path, "sha": kb.body_sha(result.after), "edit_id": edit_id}
+
+
+@app.post("/api/kb/edits/{edit_id}/undo")
+async def kb_edit_undo(
+    edit_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Put back the body one hand edit replaced.
+
+    Only that file, and only if it still holds what the edit wrote: a page
+    changed again since is a 409. Files no signal bead - a person undoing
+    their own typo is not evidence about the agent.
+    """
+    result, path = await asyncio.to_thread(kb.undo_kb_edit, edit_id)
+    if result.status == kb.EDIT_UNCHANGED:
+        return {"path": path, "undone": edit_id}
+    if result.status != kb.EDIT_SAVED:
+        raise _edit_error(
+            result, "this page has changed since that edit, so it cannot be undone"
+        )
+    body = await request.json() if await request.body() else {}
+    try:
+        await _log_edit(
+            str(body.get("conversation_id") or ""),
+            EDIT_UNDONE_KIND,
+            edit_id=edit_id,
+            path=path,
+            actor=identity.email,
+        )
+    except Exception:
+        log.exception("could not log the undo of hand edit %s", edit_id)
+    spawn(search.reindex(), name="reindex")
+    return {"path": path, "undone": edit_id}
 
 
 def _spec_payload(
