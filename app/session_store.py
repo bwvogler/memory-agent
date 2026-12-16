@@ -416,7 +416,8 @@ class PostgresSessionStore:
                        count(*)                                        AS turns,
                        count(*) FILTER (WHERE o.outcome = 'reverted')  AS reverted,
                        count(*) FILTER (WHERE o.outcome = 'error')     AS errored,
-                       count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns
+                       count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns,
+                       count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged
                 FROM   turn_skill_uses u
                 JOIN   turn_outcomes o ON o.turn_id = u.turn_id
                 GROUP  BY u.skill
@@ -434,7 +435,8 @@ class PostgresSessionStore:
                 SELECT count(*)                                      AS turns,
                        count(*) FILTER (WHERE outcome = 'reverted')  AS reverted,
                        count(*) FILTER (WHERE outcome = 'error')     AS errored,
-                       count(*) FILTER (WHERE outcome = 'max_turns') AS max_turns
+                       count(*) FILTER (WHERE outcome = 'max_turns') AS max_turns,
+                       count(*) FILTER (WHERE outcome = 'flagged')     AS flagged
                 FROM   turn_outcomes
                 """
             )
@@ -457,7 +459,8 @@ class PostgresSessionStore:
                 SELECT count(*)                                        AS turns,
                        count(*) FILTER (WHERE o.outcome = 'reverted')  AS reverted,
                        count(*) FILTER (WHERE o.outcome = 'error')     AS errored,
-                       count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns
+                       count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns,
+                       count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged
                 FROM   turn_outcomes o
                 WHERE  NOT EXISTS (
                            SELECT 1 FROM turn_skill_uses u

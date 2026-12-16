@@ -822,6 +822,30 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
   background: color-mix(in srgb, var(--md-sys-color-error) 8%, transparent);
 }
 .revert:disabled { color: var(--md-sys-color-on-surface); opacity: .38; cursor: default; }
+/* Revert and Flag sit together; Flag is not destructive, so it never turns
+   error-red on hover the way Revert does. */
+.turn-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.revert.flag:hover:not(:disabled) {
+  color: var(--md-sys-color-primary);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 8%, transparent);
+}
+.flag-form { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; align-self: stretch; }
+.flag-form textarea { width: 100%; box-sizing: border-box; }
+.flag-form textarea {
+  font: var(--md-sys-typescale-body-medium); resize: vertical;
+  padding: 8px 12px; border-radius: var(--md-sys-shape-corner-small);
+  border: 1px solid var(--md-sys-color-outline);
+  background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface);
+}
+.flag-form textarea:focus { outline: 2px solid var(--md-sys-color-primary); outline-offset: -1px; }
+/* What happened after the turn: beads filed, a flag, a reflection. Muted,
+   because it is bookkeeping about the reply rather than part of it. */
+.turn-status { margin: 4px 4px 0; display: flex; flex-direction: column; gap: 2px; }
+.turn-status .status-line {
+  font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
+  overflow-wrap: anywhere;
+}
+.turn-status details.reflection-trace { margin-top: 4px; }
 /* Present for the whole turn, so it has to be quiet: dots plus an elapsed
    clock, which is what separates "slow" from "hung" without guessing. */
 .working { display: flex; gap: 8px; align-items: center; margin: 8px 4px 0; }

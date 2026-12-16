@@ -189,6 +189,15 @@ class Turn:
     # Set on a reflection turn that a Jev decision let through, so the turn
     # can report back whether it changed anything - see agent._reflection_gate.
     gate_decision: str | None = None
+    # A reflection started by a signal from a conversation turn reports back to
+    # that conversation: (conversation_id, turn_id of the turn it is about).
+    # Deliberately NOT conversation_id - that would make post_message treat
+    # the reflection as the conversation's running turn and inject the next
+    # message someone sends into it.
+    origin: tuple[str, str] | None = None
+    # The last label a person put on this turn after it finished - reverted or
+    # flagged - so a flag does not overwrite the stronger revert outcome.
+    human_label: str | None = None
     # Tools OUR OWN hooks refused, as opposed to ones the permission system
     # refused. Without the distinction a guard doing its job files a P1 bead
     # reporting itself as a deployment defect.

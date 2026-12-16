@@ -611,8 +611,20 @@ is evidence; a raw count is a popularity contest.
 """
 
 
-def reflection_prompt(totals: str) -> str:
-    return REFLECTION_PROMPT.format(totals=totals or "(no outcome data recorded yet)")
+def reflection_prompt(totals: str, trigger_detail: str = "") -> str:
+    """The reflection prompt, plus what started this one when it is known.
+
+    `trigger_detail` is appended after formatting, never interpolated, because
+    it quotes a person's note and a reply - either can contain braces.
+    """
+    prompt = REFLECTION_PROMPT.format(totals=totals or "(no outcome data recorded yet)")
+    if not trigger_detail:
+        return prompt
+    return (
+        f"{prompt}\n--- This reflection was started by ---\n\n{trigger_detail}\n\n"
+        "Start from this. It is one labelled example rather than a pattern, so "
+        "still read the other signal beads before deciding a skill is at fault.\n"
+    )
 
 
 # --- keeping ## Learned from growing forever -------------------------------

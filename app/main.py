@@ -629,23 +629,96 @@ async def get_turn(turn_id: str, identity: CurrentUser) -> dict[str, Any]:  # no
     turn = registry.get(turn_id)
     if not turn:
         raise HTTPException(404, "no such turn")
-    if turn.conversation_id is not None:
-        conv = conversations.get(turn.conversation_id)
-        events = (
-            [
-                {"seq": e.seq, "kind": e.kind, "data": e.data}
-                for e in conv.events
-                if e.turn_id == turn_id
-            ]
-            if conv is not None
-            else []
-        )
-    else:
-        events = [{"seq": e.seq, "kind": e.kind, "data": e.data} for e in turn.events]
+    events = [
+        {"seq": e.seq, "kind": e.kind, "data": e.data} for e in _turn_events(turn)
+    ]
     # summary()'s event_count reads turn.events directly, which is empty for
     # a conversation turn (see turns.Turn.append) - overridden here so it
     # does not silently under-report against the `events` list above.
     return {**turn.summary(), "event_count": len(events), "events": events}
+
+
+def _turn_events(turn: Turn) -> list:
+    """A turn's events, wherever they live.
+
+    For a conversation turn they are filtered out of the conversation's own
+    buffer by `turn_id`; `turn.events` itself stays empty in that case (see
+    turns.Turn.append), so reading it directly would silently under-report.
+    """
+    if turn.conversation_id is None:
+        return list(turn.events)
+    conv = conversations.get(turn.conversation_id)
+    if conv is None:
+        return []
+    return [e for e in conv.events if e.turn_id == turn.id]
+
+
+def _reply_text(turn: Turn) -> str:
+    """What the agent said on `turn`, as the person read it.
+
+    Deltas when there are any - `text` is the non-streaming fallback and
+    repeats them - and only the main agent's words: subagent output goes out
+    as `agent_text` and never joined the reply.
+    """
+    events = _turn_events(turn)
+    deltas = [e.data for e in events if e.kind == "text_delta"]
+    if deltas:
+        return "".join(deltas)
+    return "\n\n".join(e.data for e in events if e.kind == "text")
+
+
+@app.post("/api/turns/{turn_id}/flag")
+async def flag_turn(
+    turn_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Say "that reply was wrong" without reverting anything.
+
+    The commonest wrong turn writes no file - a wrong answer, a link that
+    opens nothing - so Revert has nothing to roll back and, until this, no
+    signal was filed at all. A flag files one, with the person's note, and
+    starts a reflection that is handed that note directly, so it never has to
+    be said again in the thread. Household-shared like every turn route.
+    """
+    turn = registry.get(turn_id)
+    if not turn:
+        raise HTTPException(404, "no such turn")
+    if not turn.finished:
+        raise HTTPException(409, "this turn is still running")
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    note = str((body or {}).get("note") or "").strip()
+    if len(note) > signals.MAX_NOTE_CHARS:
+        raise HTTPException(
+            413, f"a note is at most {signals.MAX_NOTE_CHARS} characters"
+        )
+
+    reply = _reply_text(turn)
+    who = display_name_for(identity.email)
+    bead_id = await signals.on_flag(turn, identity.slug, note, reply, flagged_by=who)
+    if turn.conversation_id:
+        # Shown on the turn for everyone, on every later visit. The note is
+        # visible to the household like any other part of the thread.
+        await agent.announce(
+            turn.conversation_id,
+            "flag",
+            turn_id=turn.id,
+            by=who,
+            note=note,
+            bead=bead_id or "",
+        )
+    if bead_id:
+        spawn(
+            agent.reflect_on(
+                turn,
+                identity.slug,
+                [bead_id],
+                trigger_detail=signals.flag_brief(turn, note, reply, who),
+            ),
+            name=f"flag-reflect-{turn.id}",
+        )
+    return {"signal_bead": bead_id}
 
 
 @app.post("/api/turns/{turn_id}/stop")
