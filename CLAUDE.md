@@ -652,12 +652,16 @@ existed". See `docs/decisions/0015`.
 
 **Drive is the third entry, read-only, on the same household account**, so what
 it can see is exactly what each person chooses to share with that account. The token
-is `drive.readonly` (the auth script refuses anything broader), all 91 write
+is `drive.readonly` (`scripts/drive_token.py` refuses any write scope), all 91 write
 tools are in `deny` rather than left to prompt, and
 `GOOGLE_DRIVE_MCP_DISABLE_HOST_FILES=1` is load-bearing: without it
 `downloadFile`/`uploadFile` read and write paths the model picks, on the disk
 holding every server's credential files. Its token is stored flat rather than in the package's alias-keyed v2 file so `OAuthCheck` can
 find it. Its `INVENTORY` was read from source; the container tier measures it.
+The cost to watch is RAM, not image size: every turn starts every live server,
+so a Drive token adds a third `googleapis`-loading Node process (~110 MB) to each
+turn on a VM `fly.toml` says is already at its 2 GB ceiling. Measure a turn's
+peak RSS before setting `MCP_GDRIVE_TOKEN`.
 See the Drive amendment in `docs/decisions/0015`.
 
 **Present is not alive, and `/healthz` says which.** `missing()` answers a

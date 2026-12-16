@@ -122,7 +122,7 @@ THEN run this script with the path to that download, e.g.
 
   scripts/google-auth.sh ~/Downloads/client_secret_1234-abcd.apps.googleusercontent.com.json
 
-A browser opens three times — Calendar, Gmail, Drive. Consent as the household
+A browser opens three times — Drive, Calendar, Gmail. Consent as the household
 account every time. The script
 prints one `fly secrets set` command; nothing is sent anywhere until you run it.
 HELP_END
@@ -165,6 +165,7 @@ if [ ! -f "$KEYS" ]; then
   esac
 fi
 command -v npx >/dev/null || die "npx not found; install Node"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Fail here rather than after two consent flows. A downloaded Desktop-app client
 # has an `installed` key; a Web client has `web` and its redirect URI will not
@@ -193,6 +194,30 @@ emit() {  # emit VAR FILE
 SECRETS=()
 SECRETS+=("$(emit MCP_GOOGLE_OAUTH_KEYS "$KEYS")")
 
+if [ "$DO_DRIVE" = 1 ]; then
+  log "--- Drive: consent as the SAME household account. Read-only. ---"
+  # Drive runs FIRST: its token check is the only step here that can refuse a
+  # consent Google granted, and a refusal after the other two would discard
+  # their tokens with $WORK.
+  # drive.readonly and nothing else: the package defaults to every Drive, Docs,
+  # Sheets, Slides AND Calendar write scope when this is unset. Ports 3502-3506,
+  # since the package tries five from its starting port and 3500/3501 are
+  # taken by the other two flows.
+  GOOGLE_DRIVE_OAUTH_CREDENTIALS="$KEYS" \
+  GOOGLE_DRIVE_MCP_TOKEN_PATH="$WORK/drive-tokens.json" \
+  GOOGLE_DRIVE_MCP_SCOPES=drive.readonly \
+  GOOGLE_DRIVE_MCP_AUTH_PORT=3502 \
+    npx -y "@piotr-agier/google-drive-mcp@${GD_VERSION}" auth
+  [ -s "$WORK/drive-tokens.json" ] || die "drive auth produced no token file"
+  # scripts/drive_token.py stores the flat credential rather than the
+  # package's alias-keyed v2 file, and refuses a grant that could write. It
+  # does NOT refuse the Gmail and Calendar scopes this same client already
+  # holds, which Google may report alongside drive.readonly.
+  python3 "$SCRIPT_DIR/drive_token.py" "$WORK/drive-tokens.json" "$WORK/drive-flat.json" \
+    || die "the drive token was refused (reason above). Nothing else was consented yet."
+  SECRETS+=("$(emit MCP_GDRIVE_TOKEN "$WORK/drive-flat.json")")
+fi
+
 if [ "$DO_CAL" = 1 ]; then
   log "--- Calendar: a browser will open. Consent as the HOUSEHOLD account. ---"
   GOOGLE_OAUTH_CREDENTIALS="$KEYS" \
@@ -219,42 +244,6 @@ if [ "$DO_GMAIL" = 1 ]; then
   SECRETS+=("$(emit MCP_GMAIL_TOKEN "$WORK/gmail-credentials.json")")
 fi
 
-if [ "$DO_DRIVE" = 1 ]; then
-  log "--- Drive: consent as the SAME household account. Read-only. ---"
-  # drive.readonly and nothing else: the package defaults to every Drive, Docs,
-  # Sheets, Slides AND Calendar write scope when this is unset. Ports 3502-3506,
-  # since the package tries five from its starting port and 3500/3501 above
-  # are taken by the other two flows.
-  GOOGLE_DRIVE_OAUTH_CREDENTIALS="$KEYS" \
-  GOOGLE_DRIVE_MCP_TOKEN_PATH="$WORK/drive-tokens.json" \
-  GOOGLE_DRIVE_MCP_SCOPES=drive.readonly \
-  GOOGLE_DRIVE_MCP_AUTH_PORT=3502 \
-    npx -y "@piotr-agier/google-drive-mcp@${GD_VERSION}" auth
-  [ -s "$WORK/drive-tokens.json" ] || die "drive auth produced no token file"
-  # The package writes a multi-account v2 file that keys the token by an alias
-  # picked at consent time. Store the plain Google credential instead - the
-  # package reads it as its legacy v1 shape and migrates it in the container -
-  # so app/mcp_catalog.py can find the refresh token and expiry at fixed keys.
-  # Refuses rather than guesses if Google granted anything broader.
-  python3 - "$WORK/drive-tokens.json" "$WORK/drive-flat.json" <<'EOF' \
-    || die "could not read the drive token, or it holds more than drive.readonly"
-import json, sys
-v2 = json.load(open(sys.argv[1]))
-acct = v2["accounts"][v2.get("defaultAccount") or next(iter(v2["accounts"]))]
-scopes = set(acct.get("scope", "").split())
-extra = {s for s in scopes if "/auth/" in s and not s.endswith(("/drive.readonly", "/userinfo.email"))}
-if not acct.get("refreshToken") or extra:
-    sys.exit(1)
-json.dump({
-    "access_token": acct.get("accessToken", ""),
-    "refresh_token": acct["refreshToken"],
-    "expiry_date": acct.get("expiryDate", 0),
-    "scope": acct.get("scope", ""),
-    "token_type": acct.get("tokenType", "Bearer"),
-}, open(sys.argv[2], "w"))
-EOF
-  SECRETS+=("$(emit MCP_GDRIVE_TOKEN "$WORK/drive-flat.json")")
-fi
 
 cat >&2 <<'EOF'
 

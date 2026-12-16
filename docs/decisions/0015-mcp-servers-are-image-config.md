@@ -424,6 +424,26 @@ rather than measured, because booting a third-party server was not available
 where this was written. The container tier measures it -
 `test_the_drive_inventory_is_what_the_pinned_server_registers` boots the
 pinned binary and compares `tools/list` against `INVENTORY["drive"]` - and it
-passed in CI on the first run. The image size has not been measured: this
-adds a third `googleapis` copy, against the 2GB suspend
-ceiling.
+passed in CI on the first run.
+
+Memory has not been measured, and it is the open risk. The 2GB ceiling in
+`fly.toml` is the VM's RAM, and it says we are already at it. Every turn hands
+the SDK every live stdio server, so once `MCP_GDRIVE_TOKEN` is set each turn
+starts a third Node process whether it uses Drive or not, and that process
+imports `googleapis` at module load. A bare import of the version it depends on
+takes a fresh Node process from 36MB to 148MB RSS, so roughly 110MB a turn
+before it serves anything. Whether that crosses the ceiling depends on a turn's
+current peak, which nobody has measured either. Measure peak RSS during a turn
+with Calendar and Gmail live, on Fly or a local stack, before setting the Drive
+secret; if it is too close, the choices are a larger VM (losing sub-second
+resume) or starting Drive only on turns that need it, which the SDK does not
+offer today.
+
+The scope check in `scripts/drive_token.py` refuses only write scopes in the
+Drive, Docs, Sheets and Slides families, not everything except
+`drive.readonly`. On one shared client Google may report the scopes the account
+already granted for Gmail and Calendar, and a stricter check would refuse every
+run. Whether Google does that without `include_granted_scopes` was not
+confirmed. Drive's consent also runs first in `google-auth.sh`, because a
+refusal deletes the working directory and, run last, took the other two tokens
+with it.

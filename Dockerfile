@@ -97,8 +97,11 @@ RUN set -eux; \
 # Node tarball above replaced Debian's nodejs+npm, which cost more than this.
 #
 # The Drive server brings a third googleapis copy (it pins a newer major, so npm
-# cannot dedupe it against the other two). Its size against the suspend ceiling
-# was not measured when it was added - check `docker image ls` on the next build.
+# cannot dedupe it against the other two). Disk is not what to watch: fly.toml's
+# 2GB ceiling is RAM. Once MCP_GDRIVE_TOKEN is set, every turn starts a third
+# Node process that imports googleapis at load - about 110MB RSS each, measured
+# on a bare import - whether or not the turn touches Drive. Peak RSS of a turn
+# with all three live was not measured; do that before setting the secret.
 ENV GCAL_MCP_VERSION=2.6.2 \
     GMAIL_MCP_VERSION=1.3.3 \
     GDRIVE_MCP_VERSION=2.15.0

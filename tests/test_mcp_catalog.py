@@ -717,7 +717,7 @@ def test_drive_is_read_only_at_every_layer_we_control():
     """Three separate things make Drive read-only, and each is cheap to lose in
     an edit that looks unrelated: the scope the server requests, every write
     tool in `deny`, and nothing write-shaped silently approved. The token's own
-    scope is the fourth, and lives in scripts/google-auth.sh."""
+    scope is the fourth, and lives in scripts/drive_token.py."""
     drive = _entry("drive")
 
     assert drive.env["GOOGLE_DRIVE_MCP_SCOPES"] == "drive.readonly"
