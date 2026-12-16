@@ -368,3 +368,82 @@ that is the whole delivery mechanism — there is no scheduler in `app/`, which 
 the Conception gap ADR 0011 names. Somebody has to open the page or query the
 endpoint. Re-authorising is a laptop-and-browser job either way, so the ceiling on
 this is a reminder, not automation.
+
+## Amendment: Drive, read-only, on the household account
+
+The third entry is Google Drive (`@piotr-agier/google-drive-mcp`, pinned), on
+the same household account as Calendar and Gmail - the household-hub model this
+ADR already uses. What the agent can read is the household account's own files
+plus whatever each person shares with it, so sharing a folder is the grant and
+unsharing it is the revocation, at Google, with no deploy.
+
+A person's own Drive was the first design and was dropped before merge. Its
+token reaches everything that person owns or is shared with, with no way to
+narrow it, and every household member's turns could read all of it. It also
+needed a second consent as a different person in the weekly re-auth, which a
+review found would either block the household refresh or quietly connect the
+wrong account. A per-person gate in `can_use_tool` was considered and declined:
+the household reads Drive through the agent like everything else.
+
+### Read-only is enforced three times, and the token is the one that matters
+
+The token carries `drive.readonly` and nothing else; `google-auth.sh` refuses
+to store a grant that came back broader. Docs, Sheets and Slides are still
+readable, because those APIs accept `drive.readonly` for a read. In front of
+that, every tool the package marks as a write - 91 of them - is in `deny`, not
+left to ask: each would fail at Google after a person clicked Allow, and a
+prompt that can only end in an error teaches people to click without reading.
+It also means a future re-consent with a wider scope does not, by itself, make
+Drive writable; that takes a reviewed change to `_DRIVE_WRITES`.
+
+### This package needs a switch the other two did not
+
+Without `GOOGLE_DRIVE_MCP_DISABLE_HOST_FILES`, `downloadFile` writes to a path
+the model picks and `uploadFile` reads one - on the disk that holds every other
+server's credential files in `MCP_STATE_DIR`. The package exists for a
+laptop owner calling their own server; this is the opposite, and the flag is
+its own answer to that. It removes four tools from `tools/list` entirely.
+
+The package also carries a Calendar client. Its three calendar reads are
+denied as well, so "calendar" in a prompt means the `calendar` server and only
+that.
+
+### The token is stored flat, not as the package writes it
+
+The package's `auth` writes a multi-account v2 file keyed by an alias picked at
+consent time, so there is no fixed path at which `OAuthCheck` can find the
+refresh token. The script stores the plain Google credential instead, which
+the package reads as its legacy v1 shape and migrates inside the container on
+first start. The health check reads that flat value from the environment, as
+it does for the other two.
+
+### What was not measured
+
+The tool inventory for this entry was read off the package's `TOOL_META` table
+rather than measured, because booting a third-party server was not available
+where this was written. The container tier measures it -
+`test_the_drive_inventory_is_what_the_pinned_server_registers` boots the
+pinned binary and compares `tools/list` against `INVENTORY["drive"]` - and it
+passed in CI on the first run.
+
+Memory has not been measured, and it is the open risk. The 2GB ceiling in
+`fly.toml` is the VM's RAM, and it says we are already at it. Every turn hands
+the SDK every live stdio server, so once `MCP_GDRIVE_TOKEN` is set each turn
+starts a third Node process whether it uses Drive or not, and that process
+imports `googleapis` at module load. A bare import of the version it depends on
+takes a fresh Node process from 36MB to 148MB RSS, so roughly 110MB a turn
+before it serves anything. Whether that crosses the ceiling depends on a turn's
+current peak, which nobody has measured either. Measure peak RSS during a turn
+with Calendar and Gmail live, on Fly or a local stack, before setting the Drive
+secret; if it is too close, the choices are a larger VM (losing sub-second
+resume) or starting Drive only on turns that need it, which the SDK does not
+offer today.
+
+The scope check in `scripts/drive_token.py` refuses only write scopes in the
+Drive, Docs, Sheets and Slides families, not everything except
+`drive.readonly`. On one shared client Google may report the scopes the account
+already granted for Gmail and Calendar, and a stricter check would refuse every
+run. Whether Google does that without `include_granted_scopes` was not
+confirmed. Drive's consent also runs first in `google-auth.sh`, because a
+refusal deletes the working directory and, run last, took the other two tokens
+with it.
