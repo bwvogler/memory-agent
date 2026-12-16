@@ -412,6 +412,33 @@ def test_a_failure_with_a_skill_loaded_is_not(monkeypatch):
     assert signals.NO_SKILL_LABEL not in _labels_of(monkeypatch, turn)
 
 
+def test_a_broken_ledger_does_not_swallow_the_revert_bead(monkeypatch):
+    """The same defect as the test above, left behind in `on_revert`.
+
+    A Revert click is the most valuable signal there is, and its bead shared a
+    `try` with the ledger write that precedes it. Harmless while a dead
+    connection hung forever; once the store's pool had a timeout, a revert
+    that was the first write on one returned no bead and filed nothing.
+    """
+    created = []
+
+    async def fake_create_bead(user_slug, title, **kwargs):
+        created.append((title, kwargs.get("description", "")))
+        return "kb-7"
+
+    monkeypatch.setattr(signals.kb, "create_bead", fake_create_bead)
+    monkeypatch.setattr(signals.kb, "list_beads", _empty_list)
+    signals.attach_store(_BrokenStore())
+    try:
+        turn = _turn(state=TurnState.DONE, prompt="tidy the recipes index")
+        filed = asyncio.run(signals.on_revert(turn, "dev_localhost", " 2 files"))
+    finally:
+        signals.attach_store(None)
+
+    assert filed == "kb-7"
+    assert created[0][0].startswith("Revert: tidy the recipes index")
+
+
 class _CountingStore(_BrokenStore):
     """Only the no-skill query answers; everything else is still down."""
 

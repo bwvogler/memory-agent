@@ -36,7 +36,7 @@ from . import (
 )
 from .auth import Identity, current_identity, display_name_for
 from .config import config
-from .conversations import conversations
+from .conversations import ConversationUnavailableError, conversations
 from .session_store import PostgresSessionStore
 from .turns import Turn, TurnInProgressError, TurnState, registry, spawn
 
@@ -176,6 +176,20 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 # refused to follow a same-origin scheme downgrade. Fixed in entrypoint.sh;
 # this Mount's default redirect behavior is correct and should stay.
 app = FastAPI(title="memory-agent", lifespan=lifespan)
+
+
+@app.exception_handler(ConversationUnavailableError)
+async def _conversation_unavailable(
+    request: Request,  # noqa: ARG001 - the handler signature is FastAPI's
+    exc: ConversationUnavailableError,
+) -> JSONResponse:
+    """503, with a `detail` the composer shows as-is.
+
+    One handler rather than a `try` at each `get_or_load`: every route that
+    loads a conversation wants the same answer, and one that forgot would turn
+    a refusal back into a 500.
+    """
+    return JSONResponse({"detail": str(exc)}, status_code=503)
 
 
 @app.get("/healthz")

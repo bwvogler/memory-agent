@@ -186,6 +186,19 @@ _CONNECTION_FAULTS = (
 )
 
 
+def _discard(conn: asyncpg.Connection) -> None:
+    """Terminate a connection that is not worth returning to the pool.
+
+    `terminate()` raises `InterfaceError` when asyncpg has already closed the
+    connection, which is what the server ending it mid-statement looks like.
+    Unsuppressed, that replaced the real error - including a `CancelledError`,
+    so a stopped task ended as a failed one - and left the rest of the pool
+    unmarked. See the twin in kb.py.
+    """
+    with contextlib.suppress(asyncpg.InterfaceError):
+        conn.terminate()
+
+
 def _retry_read[**P, R](
     method: Callable[P, Awaitable[R]],
 ) -> Callable[P, Awaitable[R]]:
@@ -289,11 +302,11 @@ class PostgresSessionStore:
         try:
             yield conn
         except _CONNECTION_FAULTS:
-            conn.terminate()
+            _discard(conn)
             await pool.expire_connections()
             raise
         except asyncio.CancelledError:
-            conn.terminate()
+            _discard(conn)
             raise
         finally:
             await pool.release(conn)

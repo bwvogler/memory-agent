@@ -25,11 +25,14 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
 from .config import config
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 log = logging.getLogger(__name__)
 
@@ -877,9 +880,11 @@ async def _register_codecs(conn: asyncpg.Connection) -> None:
 # terminated rather than released when it trips.
 #
 # Three numbers, kept apart because they answer different questions:
-#   READ      one listing/read query. They take milliseconds; five seconds is
-#             already "something is wrong". Retried once, so a reader waits at
-#             most this long before the retry answers.
+#   READ      the FIRST try of one listing/read query. They take
+#             milliseconds; five seconds is already "something is wrong", and
+#             the usual something is a dead connection. The one retry runs on
+#             a fresh connection under COMMAND instead, so a read that is
+#             merely slow still answers rather than being failed as dead.
 #   COMMAND   the pool default, for app/search.py's writes and schema, which
 #             legitimately take longer than a read.
 #   CONNECT   opening a connection, which has to cover a hosted database
@@ -905,6 +910,18 @@ _CONNECTION_FAULTS = (
 )
 
 _kb_pool_last_used = 0.0
+
+
+def _discard(conn: asyncpg.Connection) -> None:
+    """Terminate a connection that is not worth returning to the pool.
+
+    `terminate()` itself raises `InterfaceError` when asyncpg has already
+    closed the connection - the server ended it mid-statement, which is what a
+    database restart looks like. Unsuppressed, that replaced the real error
+    and skipped everything after it, including the retry.
+    """
+    with contextlib.suppress(asyncpg.InterfaceError):
+        conn.terminate()
 
 
 async def _pool() -> asyncpg.Pool:
@@ -933,34 +950,72 @@ async def _read(method: str, sql: str, *args: Any) -> Any:
     second timeout - every other pooled connection is marked stale, since they
     went quiet together, and the query runs once more on a fresh one. Reads
     only: retrying is safe because nothing here writes.
+
+    The retry gets the longer COMMAND limit. A timeout cannot tell a dead
+    connection from a slow query, so the first try assumes dead, which is the
+    common case and the cheap one to be wrong about; the second, on a
+    connection known to be fresh, gives a slow query room to finish.
     """
-    for last_try in (False, True):
+    for limit in (KB_READ_TIMEOUT_SECONDS, KB_COMMAND_TIMEOUT_SECONDS):
+        last_try = limit == KB_COMMAND_TIMEOUT_SECONDS
         pool = await _pool()
         conn = await pool.acquire(timeout=KB_CONNECT_TIMEOUT_SECONDS)
         try:
-            return await getattr(conn, method)(
-                sql, *args, timeout=KB_READ_TIMEOUT_SECONDS
-            )
+            return await getattr(conn, method)(sql, *args, timeout=limit)
         except _CONNECTION_FAULTS as exc:
-            conn.terminate()
+            _discard(conn)
             await pool.expire_connections()
             if last_try:
                 raise
             log.warning(
-                "KB query hit a dead connection (%s); retrying on a fresh one",
+                "KB query got no answer in %.0fs or lost its connection (%s); "
+                "retrying on a fresh one with a %.0fs limit",
+                KB_READ_TIMEOUT_SECONDS,
                 type(exc).__name__,
+                KB_COMMAND_TIMEOUT_SECONDS,
             )
         except asyncio.CancelledError:
             # Releasing a connection with a statement in flight waits for the
             # cancellation to be acknowledged, which a dead socket never does:
             # measured at the full 15s acquire budget. Nothing is worth
             # salvaging from a connection in that state.
-            conn.terminate()
+            _discard(conn)
             raise
         finally:
             await pool.release(conn)
     msg = "unreachable"
     raise AssertionError(msg)
+
+
+async def read(method: str, sql: str, *args: Any) -> Any:
+    """`_read` for app/search.py's fusion query: one read, retried once."""
+    return await _read(method, sql, *args)
+
+
+@contextlib.asynccontextmanager
+async def connection() -> AsyncIterator[asyncpg.Connection]:
+    """One KB connection for app/search.py's writes and schema.
+
+    The same three things `_read` does, minus the retry, because the body may
+    write: a statement that timed out may still have run. A connection fault
+    or a cancel terminates the connection rather than releasing it - release
+    resets it first, which waits on the same dead socket for a second timeout,
+    measured at 60s end to end through a bare `pool.acquire()` - and a fault
+    marks the rest of the pool stale, so the next caller lands on a fresh one.
+    """
+    pool = await _pool()
+    conn = await pool.acquire(timeout=KB_CONNECT_TIMEOUT_SECONDS)
+    try:
+        yield conn
+    except _CONNECTION_FAULTS:
+        _discard(conn)
+        await pool.expire_connections()
+        raise
+    except asyncio.CancelledError:
+        _discard(conn)
+        raise
+    finally:
+        await pool.release(conn)
 
 
 async def pool() -> asyncpg.Pool:

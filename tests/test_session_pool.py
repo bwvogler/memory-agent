@@ -41,7 +41,8 @@ def event(seq):
 
 
 async def main():
-    hole, proxied = await blackhole_for(config.session_database_url)
+    real_dsn = config.session_database_url
+    hole, proxied = await blackhole_for(real_dsn)
     store = PostgresSessionStore(proxied)
     await store.start()
     await store.create_conversation(CONV, 'probe@example.com', 'probe')
@@ -92,6 +93,31 @@ async def main():
     RESULT['cancel_returned'] = bool(done)
     RESULT['cancel_seconds'] = time.monotonic() - started
     RESULT['read_after_cancel'] = await timed(store.max_conversation_seq(CONV))
+
+    # The server ends every connection while a statement is in flight. A
+    # read is retried; a cancelled one still ends as cancelled.
+    async def slow_read():
+        async with store._conn() as conn:
+            return await conn.fetchval('SELECT 1 FROM pg_sleep(2)')
+
+    retried = session_store._retry_read(slow_read)
+    task = asyncio.ensure_future(timed(retried()))
+    await asyncio.sleep(0.5)
+    RESULT['backends_ended'] = await end_probe_backends(real_dsn)
+    RESULT['server_closed_read'] = await task
+
+    task = asyncio.ensure_future(slow_read())
+    await asyncio.sleep(0.5)
+    await end_probe_backends(real_dsn)
+    await asyncio.sleep(0.2)
+    task.cancel()
+    done, _ = await asyncio.wait([task], timeout=8)
+    RESULT['server_closed_write_error'] = (
+        type(task.exception()).__name__ if done and not task.cancelled() else None
+    )
+    RESULT['write_after_server_closed'] = await timed(
+        store.set_conversation_title(CONV, 'after idle')
+    )
 
     # An ordinary error inside a transaction still rolls it back.
     try:
@@ -194,4 +220,27 @@ def test_a_sql_error_is_raised_at_once(probe):
 
     assert not result["ok"]
     assert result["error"] == "ForeignKeyViolationError"
+    assert result["seconds"] < 1, result
+
+
+def test_a_read_survives_the_server_ending_its_connection(probe):
+    """A database restart mid-read. See the twin in tests/test_kb_pool.py."""
+    assert probe["backends_ended"] >= 1, "nothing was ended, so nothing shown"
+    result = probe["server_closed_read"]
+
+    assert result["ok"], result
+    assert result["value"] == 1
+    assert result["seconds"] < probe["command_timeout"], result
+
+
+def test_the_server_ending_a_connection_reports_the_real_error(probe):
+    """Not `terminate()`'s complaint about a connection already released.
+
+    Unguarded, the caller saw a bare `InterfaceError` saying the connection
+    had been released back to the pool, in place of what actually happened.
+    """
+    assert probe["server_closed_write_error"] == "ConnectionDoesNotExistError"
+    result = probe["write_after_server_closed"]
+
+    assert result["ok"], result
     assert result["seconds"] < 1, result

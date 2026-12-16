@@ -117,8 +117,7 @@ async def start() -> None:
     """
     global _state  # noqa: PLW0603 - one search state per process, like _kb_pool
     try:
-        conn_pool = await kb.pool()
-        async with conn_pool.acquire() as conn:
+        async with kb.connection() as conn:
             await conn.execute(SCHEMA_LEXICAL)
     except Exception:
         log.exception(
@@ -135,8 +134,7 @@ async def start() -> None:
         )
         return
     try:
-        conn_pool = await kb.pool()
-        async with conn_pool.acquire() as conn:
+        async with kb.connection() as conn:
             await conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
             await conn.execute(SCHEMA_DENSE)
     except Exception:
@@ -420,8 +418,7 @@ async def reindex() -> int:
 async def _reindex() -> int:
     if _state == "unavailable":
         return 0
-    conn_pool = await kb.pool()
-    async with conn_pool.acquire() as conn:
+    async with kb.connection() as conn:
         await conn.execute(_ORPHAN_SWEEP_SQL)
         rows = await conn.fetch(_DIFF_SQL)
 
@@ -437,7 +434,7 @@ async def _reindex() -> int:
         existing = await _existing_sha(file_id)
         if existing == body_sha:
             # A no-op rewrite - agents do this constantly. No Voyage call.
-            async with conn_pool.acquire() as conn:
+            async with kb.connection() as conn:
                 await conn.execute(_TOUCH_SQL, file_id, row["modified_at"])
             indexed += 1
             continue
@@ -445,7 +442,7 @@ async def _reindex() -> int:
         chunks = chunk_document(
             path, row["title"], row["headers"] or {}, row["body"] or ""
         )
-        async with conn_pool.acquire() as conn:
+        async with kb.connection() as conn:
             await conn.execute(_DELETE_CHUNKS_SQL, file_id)
         if not chunks:
             indexed += 1
@@ -455,7 +452,7 @@ async def _reindex() -> int:
         if dense:
             vectors = await embed.embed_documents([c.content for c in chunks])
 
-        async with conn_pool.acquire() as conn, conn.transaction():
+        async with kb.connection() as conn, conn.transaction():
             for i, chunk in enumerate(chunks):
                 if vectors is not None:
                     await conn.execute(
@@ -492,17 +489,15 @@ _EXISTING_SHA_SQL = "SELECT body_sha FROM kb_chunks WHERE file_id = $1 LIMIT 1"
 
 
 async def _existing_sha(file_id: Any) -> str | None:
-    conn_pool = await kb.pool()
-    row = await conn_pool.fetchrow(_EXISTING_SHA_SQL, file_id)
+    row = await kb.read("fetchrow", _EXISTING_SHA_SQL, file_id)
     return row["body_sha"] if row else None
 
 
 async def _refresh_counts() -> None:
-    conn_pool = await kb.pool()
-    total = await conn_pool.fetchval("SELECT count(*) FROM kb_chunks")
+    total = await kb.read("fetchval", "SELECT count(*) FROM kb_chunks")
     embedded = (
-        await conn_pool.fetchval(
-            "SELECT count(*) FROM kb_chunks WHERE embedding IS NOT NULL"
+        await kb.read(
+            "fetchval", "SELECT count(*) FROM kb_chunks WHERE embedding IS NOT NULL"
         )
         if _state == "hybrid"
         else 0
@@ -660,22 +655,24 @@ async def search(
     over = limit * OVERFETCH
     returned = max(limit, fetch or 0)
     try:
-        conn_pool = await kb.pool()
         vector = await embed.embed_query(query_text) if _state == "hybrid" else None
-        async with conn_pool.acquire() as conn:
-            if vector is not None:
-                rows = await conn.fetch(
-                    _FUSION_HYBRID_SQL,
-                    embed.to_pgvector(vector),
-                    query_text,
-                    over,
-                    RRF_K,
-                    returned,
-                )
-            else:
-                rows = await conn.fetch(
-                    _FUSION_LEXICAL_SQL, query_text, over, RRF_K, returned
-                )
+        # kb.read, not a bare connection: a search is a read, so it gets the
+        # read path's short first limit and its one retry on a fresh
+        # connection. Through `pool.acquire()` a dead connection cost 60s.
+        if vector is not None:
+            rows = await kb.read(
+                "fetch",
+                _FUSION_HYBRID_SQL,
+                embed.to_pgvector(vector),
+                query_text,
+                over,
+                RRF_K,
+                returned,
+            )
+        else:
+            rows = await kb.read(
+                "fetch", _FUSION_LEXICAL_SQL, query_text, over, RRF_K, returned
+            )
     except Exception:
         log.exception("search query failed")
         return []

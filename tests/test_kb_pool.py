@@ -30,8 +30,12 @@ pytestmark = pytest.mark.container
 
 # The proxy and the stopwatch, shared with tests/test_session_pool.py.
 PROBE_TOOLS = r"""
-import asyncio, json, time
+import asyncio, json, os, time
 from urllib.parse import urlsplit, urlunsplit
+
+import asyncpg
+
+PROBE_APP = f'pool-probe-{os.getpid()}'
 
 class Blackhole:
     def __init__(self, host, port):
@@ -57,6 +61,10 @@ class Blackhole:
                         await dst.drain()
             except (ConnectionError, asyncio.CancelledError):
                 pass
+            # A close is passed on unless frozen: a frozen connection stays
+            # silent AND open, and one the server ended has to look ended.
+            if born == self.generation:
+                dst.close()
 
         await asyncio.gather(pump(reader, up_writer), pump(up_reader, writer))
 
@@ -80,8 +88,10 @@ def proxied_dsn(dsn, hole):
     auth = real.netloc.rsplit('@', 1)[0] + '@' if '@' in real.netloc else ''
     # sslmode=disable: the proxy is on loopback, and the handshake is not what
     # is being measured.
+    # application_name: lets a probe end exactly its own backends.
+    query = 'sslmode=disable&application_name=' + PROBE_APP
     return urlunsplit(
-        (real.scheme, f'{auth}127.0.0.1:{hole.port}', real.path, 'sslmode=disable', '')
+        (real.scheme, f'{auth}127.0.0.1:{hole.port}', real.path, query, '')
     )
 
 
@@ -90,19 +100,30 @@ async def blackhole_for(dsn):
     hole = Blackhole(real.hostname, real.port or 5432)
     await hole.start()
     return hole, proxied_dsn(dsn, hole)
+
+
+async def end_probe_backends(dsn):
+    # What a database restart or failover looks like from the client: the
+    # server ends the connection, mid-statement if one is running. Sent over
+    # a direct connection, and only at this probe's own backends.
+    direct = await asyncpg.connect(dsn, timeout=15)
+    try:
+        return await direct.fetchval(
+            'SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity '
+            'WHERE application_name = $1', PROBE_APP
+        )
+    finally:
+        await direct.close()
 """
 
 # Runs inside the app container, or anywhere `app` imports and
 # KB_DATABASE_URL points at a Postgres.
-KB_POOL_PROBE = (
-    PROBE_TOOLS
-    + r"""
-import asyncpg
-
+_KB_PROBE_BODY = r"""
 from app import kb
 from app.config import config
 
 RESULT = {}
+SLOW_SECONDS = 7.0
 
 
 async def one():
@@ -111,7 +132,8 @@ async def one():
 
 
 async def main():
-    hole, proxied = await blackhole_for(config.kb_database_url)
+    real_dsn = config.kb_database_url
+    hole, proxied = await blackhole_for(real_dsn)
 
     # Control: the pool as it used to be built. Not cancelled, because
     # cancelling a query stuck on a dead socket hangs too - that is half the
@@ -161,6 +183,45 @@ async def main():
     RESULT['cancel_seconds'] = time.monotonic() - started
     RESULT['read_after_cancel'] = await timed(one())
 
+    # The server ends every connection while a read is in flight. asyncpg
+    # closes the connection itself here, so terminate() on it raises - which
+    # used to replace the real error and skip the retry.
+    task = asyncio.ensure_future(
+        timed(kb._read('fetchval', 'SELECT 1 FROM pg_sleep(2)'))
+    )
+    await asyncio.sleep(0.5)
+    RESULT['backends_ended'] = await end_probe_backends(real_dsn)
+    RESULT['server_closed'] = await task
+    RESULT['read_after_server_closed'] = await timed(one())
+
+    # A read that is slow, not dead: longer than the first limit.
+    RESULT['slow_read'] = await timed(
+        kb._read('fetchval', 'SELECT 1 FROM pg_sleep($1)', SLOW_SECONDS)
+    )
+    RESULT['slow_seconds'] = SLOW_SECONDS
+
+    # app/search.py's path for writes. A dead connection costs the statement's
+    # own limit and nothing more, and the next caller gets a fresh one.
+    async def through_connection(limit):
+        async with kb.connection() as conn:
+            return await conn.fetchval('SELECT 1', timeout=limit)
+
+    hole.freeze()
+    RESULT['connection_after_freeze'] = await timed(through_connection(3))
+    RESULT['connection_next'] = await timed(through_connection(3))
+
+    hole.freeze()
+    task = asyncio.ensure_future(through_connection(None))
+    await asyncio.sleep(1)
+    started = time.monotonic()
+    task.cancel()
+    done, _ = await asyncio.wait([task], timeout=8)
+    RESULT['connection_cancel_returned'] = bool(done)
+    RESULT['connection_cancel_seconds'] = time.monotonic() - started
+    (await kb._pool()).terminate()
+    kb._kb_pool = None
+    RESULT['connection_after_cancel'] = await timed(through_connection(3))
+
     RESULT['read_timeout'] = kb.KB_READ_TIMEOUT_SECONDS
     naive.terminate()
     (await kb._pool()).terminate()
@@ -169,7 +230,8 @@ async def main():
 asyncio.run(main())
 print(json.dumps(RESULT))
 """
-)
+
+KB_POOL_PROBE = f"{PROBE_TOOLS}\n{_KB_PROBE_BODY}"
 
 
 @pytest.fixture(scope="module")
@@ -238,3 +300,58 @@ def test_cancelling_a_stuck_read_returns_at_once(pool_probe):
     assert pool_probe["cancel_returned"] is True
     assert pool_probe["cancel_seconds"] < 2, pool_probe["cancel_seconds"]
     assert pool_probe["read_after_cancel"]["ok"], pool_probe["read_after_cancel"]
+
+
+def test_a_read_survives_the_server_ending_its_connection(pool_probe):
+    """A database restart mid-read: retried on a fresh connection.
+
+    asyncpg closes the connection itself in this case, and `terminate()` on
+    a closed one raises, which used to replace the real error and skip the
+    retry. No timeout is involved, so this is fast - the bound is what tells
+    a retry from a read that waited out its limit.
+    """
+    assert pool_probe["backends_ended"] >= 1, "nothing was ended, so nothing shown"
+    result = pool_probe["server_closed"]
+
+    assert result["ok"], result
+    assert result["value"] == 1
+    assert result["seconds"] < pool_probe["read_timeout"], result
+    assert pool_probe["read_after_server_closed"]["ok"]
+    assert pool_probe["read_after_server_closed"]["seconds"] < 1
+
+
+def test_a_read_that_is_slow_rather_than_dead_still_answers(pool_probe):
+    """The first limit assumes dead; the retry gives a slow query room.
+
+    Both tries ran under the short limit once, so a healthy read slower than
+    it failed twice and was logged as a dead connection.
+    """
+    result = pool_probe["slow_read"]
+    slow = pool_probe["slow_seconds"]
+
+    assert slow > pool_probe["read_timeout"], "not slow enough to show anything"
+    assert result["ok"], result
+    assert result["value"] == 1
+    assert result["seconds"] < pool_probe["read_timeout"] + slow + 3, result
+
+
+def test_search_s_connection_costs_one_limit_on_a_dead_socket(pool_probe):
+    """`kb.connection()`, which app/search.py writes through.
+
+    Through a bare `pool.acquire()` the release reset the connection first and
+    waited out the pool's 30s limit on the same socket, on top of the
+    statement's own. Not retried, because the body may write.
+    """
+    result = pool_probe["connection_after_freeze"]
+
+    assert not result["ok"]
+    assert result["error"] == "TimeoutError"
+    assert result["seconds"] < 6, result
+    assert pool_probe["connection_next"]["ok"], pool_probe["connection_next"]
+    assert pool_probe["connection_next"]["seconds"] < 1
+
+
+def test_cancelling_through_search_s_connection_returns_at_once(pool_probe):
+    assert pool_probe["connection_cancel_returned"] is True
+    assert pool_probe["connection_cancel_seconds"] < 2
+    assert pool_probe["connection_after_cancel"]["ok"]
