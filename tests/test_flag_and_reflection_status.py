@@ -576,6 +576,43 @@ def test_nothing_is_reverted_under_a_running_turn(route, git):
     assert git["undone"] == []
 
 
+def test_a_revert_holds_the_instance_until_the_reset_finishes(monkeypatch, route, git):
+    """A check before the reset is not enough: the reset is the slow part, and
+    a turn admitted during it savepoints a half-reset tree."""
+    reg, _ = route
+    seen: dict = {}
+
+    async def slow_undo(name):
+        seen["running"] = reg.running()
+        with pytest.raises(main.TurnInProgressError):
+            reg.begin(user_email="laura@e.com")
+        git["undone"].append(name)
+        return True
+
+    monkeypatch.setattr(main.kb, "undo_to_savepoint", slow_undo)
+    _revert("old", {})
+    assert git["undone"] == ["turn-old"]
+    assert seen["running"] is not None
+    assert reg.running() is None  # released once it is done
+
+
+def test_a_revert_that_asks_or_fails_releases_the_instance(monkeypatch, route, git):
+    reg, _ = route
+    git["later"] = ["turn-new"]
+    _revert("old", {})  # 409 asking for confirmation
+    assert reg.running() is None
+
+    async def broken_undo(name):
+        return False
+
+    monkeypatch.setattr(main.kb, "undo_to_savepoint", broken_undo)
+    git["later"] = []
+    with pytest.raises(main.HTTPException) as err:
+        _revert("old", {})
+    assert err.value.status_code == 500
+    assert reg.running() is None
+
+
 def test_savepoints_after_reads_heads_history(monkeypatch):
     log = (
         "savepoint:turn-c\n"

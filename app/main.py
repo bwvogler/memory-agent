@@ -861,12 +861,30 @@ async def revert_turn(
         raise HTTPException(404, "no such turn")
     if not turn.savepoint:
         raise HTTPException(409, "this turn has no savepoint to revert to")
-    if (running := registry.running()) is not None and running.id != turn.id:
-        # A reset under a running turn reverts the files it is mid-way
-        # through writing, and its own savepoint then records the wreckage.
-        raise HTTPException(409, "a turn is running; revert once it finishes")
+    # The revert holds the instance for as long as it runs, through the same
+    # door every turn uses. A check-then-proceed is not enough: the reset is
+    # the slow part (up to kb.RESET_TIMEOUT_SECONDS over FUSE), and a turn
+    # admitted during it would savepoint a half-reset tree, or have its files
+    # rewritten under it - and its own savepoint then records the wreckage.
+    # Holding it also makes a message sent meanwhile get the usual 409, a
+    # flag's waiting reflection keep waiting, and a deploy wait (/healthz busy).
+    try:
+        hold = registry.begin(
+            user_email=identity.email, interactive=False, actor_email=identity.email
+        )
+    except TurnInProgressError as exc:
+        raise HTTPException(409, "a turn is running; revert once it finishes") from exc
+    try:
+        return await _revert_holding(turn, turn.savepoint, request, identity)
+    finally:
+        hold.finish(TurnState.DONE)
 
-    later = await kb.savepoints_after(turn.savepoint)
+
+async def _revert_holding(
+    turn: Turn, savepoint: str, request: Request, identity: CurrentUser
+) -> dict[str, Any] | JSONResponse:
+    """The body of revert_turn, run while it holds the instance."""
+    later = await kb.savepoints_after(savepoint)
     if later is None:
         raise HTTPException(
             409,
@@ -889,9 +907,9 @@ async def revert_turn(
 
     # Capture what is about to be rolled back before rolling it back: once the
     # reset lands, the working tree matches the savepoint and the diff is empty.
-    diff_stat = await kb.diff_since_savepoint(turn.savepoint)
+    diff_stat = await kb.diff_since_savepoint(savepoint)
 
-    ok = await kb.undo_to_savepoint(turn.savepoint)
+    ok = await kb.undo_to_savepoint(savepoint)
     if not ok:
         raise HTTPException(500, "undo failed; check the server log")
 
@@ -911,7 +929,7 @@ async def revert_turn(
     # If this was a reflection turn, the revert is also a rejection of the
     # self-edit it made. Recorded so the loop cannot re-propose it forever.
     await signals.note_rejected_proposals(turn, identity.slug)
-    return {"reverted_to": turn.savepoint, "signal_bead": bead_id}
+    return {"reverted_to": savepoint, "signal_bead": bead_id}
 
 
 def _pending_turn(turn_id: str, identity: CurrentUser) -> Turn:  # noqa: ARG001

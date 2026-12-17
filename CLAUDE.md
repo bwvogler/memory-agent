@@ -855,6 +855,11 @@ else - and changes nothing. The revert happens only when `confirm` names
 exactly that list, so a turn that started between the question and the click
 is asked about rather than swept in. A revert is also refused while another
 turn runs, and for a savepoint an earlier revert already rolled back past.
+And it **holds the instance** for its whole length, taking a turn through
+`Registry.begin` like everything else: a check before the reset was not
+enough, since the reset is the slow part, and a turn admitted during it would
+savepoint a half-reset tree. While it holds, a message gets the usual 409, a
+flag's waiting reflection keeps waiting, and a deploy waits.
 
 **What happens after `turn_done` is told to the conversation.** Signals are
 recorded, and reflection starts, after the turn has already streamed `done` -
