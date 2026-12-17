@@ -172,6 +172,10 @@ class Config:
     max_upload_total_bytes: int = int(
         os.environ.get("MAX_UPLOAD_TOTAL_BYTES", str(25 * 1024**2))
     )
+    # A hand edit from the centre pane replaces one page's body. A wiki page is
+    # prose; a megabyte is far past any real one and well short of a request
+    # that could hold the event loop.
+    max_edit_bytes: int = int(os.environ.get("MAX_EDIT_BYTES", str(1024**2)))
 
     @property
     def certs_url(self) -> str:

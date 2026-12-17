@@ -1518,3 +1518,71 @@ def test_healthz_reports_the_decision_model_as_off_without_a_key(stack):
         "enforcing": [],
         "last_call": None,
     }
+
+
+EDIT_PROBE_SCRIPT = """
+from pathlib import Path
+
+root = Path('/mnt/kb/memory/edit-probe')
+root.mkdir(parents=True, exist_ok=True)
+(root / 'page.md').write_text(
+    '---\\ntitle: Ragu\\ncuisine: italian\\nholder: [brian, laura]\\n---\\n'
+    '# Ragu\\n\\nSlow.\\n'
+)
+print('written')
+"""
+
+
+def test_a_hand_edit_keeps_the_frontmatter_on_the_real_store(stack):
+    """The one thing the fast tier cannot show about `kb.write_kb_body`.
+
+    `headers` is full-replace on every write, and the store re-renders
+    frontmatter on the way out (sorted keys, `title` in its own column). A
+    body edit hands back the block exactly as the mount served it, and this
+    asserts the store agrees that is the same fields - against a real mount,
+    because the fast tier's double is an ordinary directory that would keep
+    any bytes at all. Then the undo, through the same write.
+    """
+    app_exec("python", "-c", EDIT_PROBE_SCRIPT)
+    path = "edit-probe/page.md"
+
+    def fields():
+        res = httpx.get(f"{stack}/api/kb/file", params={"path": path}, timeout=10)
+        return res.json()
+
+    before = fields()
+    source = httpx.get(f"{stack}/api/kb/source", params={"path": path}, timeout=10)
+    assert source.status_code == 200, source.text
+    assert "cuisine" not in source.json()["body"], "frontmatter reached the editor"
+
+    saved = httpx.put(
+        f"{stack}/api/kb/file",
+        json={
+            "path": path,
+            "body": source.json()["body"].replace("Slow.", "Slower."),
+            "base_sha": source.json()["sha"],
+        },
+        timeout=20,
+    )
+    assert saved.status_code == 200, saved.text
+
+    after = fields()
+    assert "Slower." in after["content"]
+    assert after["fields"] == before["fields"]
+    assert after["fields"]["holder"] == ["brian", "laura"]
+
+    stale = httpx.put(
+        f"{stack}/api/kb/file",
+        json={"path": path, "body": "mine\n", "base_sha": source.json()["sha"]},
+        timeout=20,
+    )
+    assert stale.status_code == 409
+
+    undone = httpx.post(
+        f"{stack}/api/kb/edits/{saved.json()['edit_id']}/undo", json={}, timeout=20
+    )
+    assert undone.status_code == 200, undone.text
+    restored = fields()
+    assert "Slow." in restored["content"]
+    assert "Slower." not in restored["content"]
+    assert restored["fields"] == before["fields"]

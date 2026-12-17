@@ -785,6 +785,9 @@ function renderViewerContextChip() {
     viewerContextBox.appendChild(fileChipEl);
   }
   updateViewerContextBoxVisibility();
+  // Every pane change comes through here, and "which file is on screen" is
+  // exactly what decides whether there is something to edit.
+  updateEditButton();
 }
 
 // A highlight in the article pane, captured the moment it's made (see the
@@ -853,6 +856,242 @@ function handleSelectionChange() {
   renderSelectionChip();
 }
 document.addEventListener('selectionchange', handleSelectionChange);
+
+// --- editing the open page by hand ---------------------------------------
+//
+// A plain textarea over the page's markdown BODY; frontmatter never reaches
+// the browser and the server puts it back byte for byte (kb.write_kb_body).
+// Saving does not start a turn and is not refused while one runs: `sha` is
+// the hash of the body this editor started from, and the server answers 409
+// if the page has moved on since, instead of overwriting whatever the agent
+// or someone else wrote. The diff then arrives in the chat as a `kb_edit`
+// event like everything else. See docs/decisions/0023.
+
+const editBtn = document.getElementById('edit-page');
+// {path, returnTo, sha, original, area, status, save, saving}
+let editing = null;
+
+// Mirrors kb.edit_refusal. The server is the authority; this only keeps the
+// button from offering something that would be refused.
+const NOT_HAND_EDITABLE = new Set(['backlog.md', 'evolution.md']);
+function canEditPath(path) {
+  return !!path && !NOT_HAND_EDITABLE.has(path) && path.split('/').pop() !== 'VIEW.md';
+}
+
+function editorDirty() {
+  return !!editing && editing.area.value !== editing.original;
+}
+
+function updateEditButton() {
+  editBtn.hidden = !!editing || !(currentPane && canEditPath(currentPane.filePath));
+}
+
+// Called before anything replaces the centre pane. False means "stay": the
+// person has typed something and chose not to throw it away.
+function leaveEditor() {
+  if (!editing) return true;
+  if (editorDirty() && !confirm('Discard your unsaved changes to ' + editing.path + '?')) return false;
+  editing = null;
+  return true;
+}
+
+function editorStatus(text, isError) {
+  if (!editing) return;
+  editing.status.textContent = text;
+  editing.status.classList.toggle('err', !!isError);
+}
+
+async function responseDetail(res, fallback) {
+  try { return (await res.json()).detail || fallback; } catch { return fallback; }
+}
+
+async function startEdit() {
+  const path = currentPane && currentPane.filePath;
+  if (editing || !canEditPath(path)) return;
+  const returnTo = currentPane.path;
+  // Takes the pane token, so a render still in flight cannot paint over the
+  // editor once it is up.
+  const seq = ++paneSeq;
+  editBtn.disabled = true;
+  let source;
+  try {
+    const res = await fetch('/api/kb/source?path=' + encodeURIComponent(path), { cache: 'no-store' });
+    if (!res.ok) throw new Error(await responseDetail(res, 'could not open this page for editing'));
+    source = await res.json();
+  } catch (e) {
+    if (seq === paneSeq) content.prepend(el('div', 'edit-error', e.message));
+    return;
+  } finally {
+    editBtn.disabled = false;
+  }
+  if (seq !== paneSeq) return;
+
+  const box = el('div', 'editor');
+  const bar = el('div', 'editor-bar');
+  bar.appendChild(el('span', 'editor-path', path));
+  const status = el('span', 'editor-status', '');
+  status.setAttribute('role', 'status');
+  bar.appendChild(status);
+  const cancel = el('button', 'text-btn', 'Cancel');
+  cancel.type = 'button';
+  const save = el('button', 'filled-btn', 'Save');
+  save.type = 'button';
+  bar.appendChild(cancel);
+  bar.appendChild(save);
+  const area = el('textarea', 'editor-area');
+  area.value = source.body;
+  area.spellcheck = true;
+  area.setAttribute('aria-label', 'Markdown for ' + path);
+  box.appendChild(bar);
+  box.appendChild(area);
+
+  editing = { path, returnTo, sha: source.sha, original: area.value, area, status, save, saving: false };
+  cancel.onclick = cancelEdit;
+  save.onclick = saveEdit;
+  area.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveEdit(); }
+    else if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
+  });
+  content.innerHTML = '';
+  content.appendChild(box);
+  updateEditButton();
+  area.focus();
+}
+
+function cancelEdit() {
+  const ed = editing;
+  if (!ed || !leaveEditor()) return;
+  openKbPath(ed.returnTo, { push: false });
+}
+
+async function saveEdit() {
+  const ed = editing;
+  if (!ed || ed.saving) return;
+  ed.saving = true;
+  ed.save.disabled = true;
+  editorStatus('Saving…', false);
+  try {
+    const res = await fetch('/api/kb/file', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path: ed.path, body: ed.area.value, base_sha: ed.sha,
+        conversation_id: activeConversationId,
+      }),
+    });
+    if (!res.ok) throw new Error(await responseDetail(res, 'save failed: ' + res.status));
+  } catch (e) {
+    // The text stays exactly where it is: a refused save must never cost
+    // someone what they typed.
+    ed.saving = false;
+    ed.save.disabled = false;
+    if (editing === ed) editorStatus(e.message, true);
+    return;
+  }
+  if (editing !== ed) return;
+  editing = null;
+  openKbPath(ed.returnTo, { push: false });
+}
+
+editBtn.addEventListener('click', startEdit);
+window.addEventListener('beforeunload', (e) => { if (editorDirty()) e.preventDefault(); });
+
+// --- hand edits in the chat ----------------------------------------------
+
+// edit_id -> its card, so `kb_edit_undone` can find it. Reset per conversation.
+let editCards = new Map();
+
+function buildEditCard(d) {
+  const card = el('div', 'edit-card');
+  const head = el('div', 'edit-head');
+  head.appendChild(document.createTextNode(
+    (d.actor === myEmail ? 'You' : displayNameFor(d.actor)) + ' edited '));
+  const link = el('a', '', d.path);
+  link.href = '#';
+  link.onclick = (e) => { e.preventDefault(); openKbPath(d.path); goToArticleOnMobile(); };
+  head.appendChild(link);
+  head.appendChild(el('span', 'edit-counts', '+' + (d.added || 0) + ' −' + (d.removed || 0)));
+  card.appendChild(head);
+
+  // textContent per line, never innerHTML: a diff is page content, and page
+  // content is untrusted here for the reasons the sanitiser above gives.
+  const details = el('details', 'edit-diff');
+  details.appendChild(el('summary', '', 'Show changes'));
+  const pre = el('pre');
+  for (const line of String(d.diff || '').split('\n')) {
+    const cls = line.startsWith('@@') ? 'hunk'
+      : line.startsWith('+') ? 'add'
+      : line.startsWith('-') ? 'del' : 'ctx';
+    pre.appendChild(el('span', cls, line + '\n'));
+  }
+  details.appendChild(pre);
+  if (d.truncated) details.appendChild(el('div', 'verdict', 'Diff cut short - open the page for the rest.'));
+  card.appendChild(details);
+
+  if (d.undoable) {
+    const btn = el('button', 'revert', 'Undo this edit');
+    btn.type = 'button';
+    btn.onclick = async () => {
+      btn.disabled = true;
+      btn.textContent = 'Undoing…';
+      let res = null;
+      try {
+        res = await fetch('/api/kb/edits/' + d.edit_id + '/undo', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ conversation_id: activeConversationId }),
+        });
+      } catch { /* reported below */ }
+      if (res && res.ok) {
+        markEditUndone(d.edit_id);
+        // The page on screen is now stale - but never yank an open editor.
+        if (!editing && currentPane && currentPane.filePath === d.path) {
+          openKbPath(currentPane.path, { push: false });
+        }
+        return;
+      }
+      btn.textContent = 'Undo this edit';
+      btn.disabled = false;
+      card.querySelector('.undo-error')?.remove();
+      card.appendChild(el('div', 'verdict undo-error',
+        res ? await responseDetail(res, 'undo failed') : 'undo failed'));
+    };
+    card.appendChild(btn);
+  }
+  return card;
+}
+
+function markEditUndone(editId, actor) {
+  const card = editCards.get(editId);
+  if (!card || card.classList.contains('undone')) return;
+  card.classList.add('undone');
+  const btn = card.querySelector('button.revert');
+  if (btn) btn.remove();
+  card.querySelector('.undo-error')?.remove();
+  let note = 'Undone';
+  if (actor && actor !== myEmail) note += ' (by ' + displayNameFor(actor) + ')';
+  card.appendChild(el('div', 'verdict', note));
+}
+
+// Hand edits a revert of this turn would also roll back, from the server:
+// the edit may have been logged beside another conversation, which this chat
+// never sees. A revert is a workspace-wide reset, so the person clicking it
+// should hear that before it happens rather than find out afterwards.
+async function confirmRevert(turnId) {
+  let edits;
+  try {
+    const res = await fetch('/api/turns/' + turnId + '/revert-preview', { cache: 'no-store' });
+    if (!res.ok) throw new Error(String(res.status));
+    edits = (await res.json()).edits || [];
+  } catch {
+    return confirm('Could not check whether reverting this turn would also roll back '
+      + 'hand edits to the wiki. Revert anyway?');
+  }
+  if (!edits.length) return true;
+  const lines = edits.map((e) => e.path + ' (' + (e.actor === myEmail ? 'you' : displayNameFor(e.actor)) + ')');
+  return confirm('Reverting this turn also rolls back hand edits made since it started:\n\n'
+    + Array.from(new Set(lines)).join('\n') + '\n\nRevert anyway?');
+}
 
 function pathToKbUrl(path) {
   return '/kb/' + path.split('/').map(encodeURIComponent).join('/');
@@ -923,6 +1162,7 @@ async function specForDir(dir) {
 
 async function openKbFile(path, opts) {
   if (!path) return;
+  if (!leaveEditor()) return;
   const seq = ++paneSeq;
   currentPane = { kind: 'kb', path, filePath: path };
   renderViewerContextChip();
@@ -964,6 +1204,7 @@ async function openKbFile(path, opts) {
 }
 
 async function openKbDir(path, opts) {
+  if (!leaveEditor()) return;
   const dir = (path || '').replace(/^\/+|\/+$/g, '');
   const seq = ++paneSeq;
   currentPane = { kind: 'kbdir', path: dir, filePath: null };
@@ -1022,6 +1263,7 @@ function extOf(name) {
 // round-trip needed) or the /api/uploads/... route (a reload has only the
 // event, not the bytes).
 async function openUpload({ url, name }) {
+  if (!leaveEditor()) return;
   currentPane = { kind: 'upload', url, name, filePath: null };
   renderViewerContextChip();
   clearPendingSelection();
@@ -1067,6 +1309,14 @@ function openInPane(target) {
   // On mobile the centre pane is a swipe away rather than always visible, so
   // a write that navigates it needs a signal that survives being off-screen.
   markArticleDot();
+  // An agent write follows itself into the pane - but not over text someone
+  // is in the middle of typing, and not behind a confirm() they did not ask
+  // for. The editor says so instead, and a save will be refused if it was
+  // this very page that changed.
+  if (editorDirty()) {
+    if (target.kind === 'kb') editorStatus('The agent just changed ' + target.path, false);
+    return;
+  }
   if (target.kind === 'kb') {
     // Open first, refresh the tree second, and only when the tree has never
     // heard of this path - an agent write that created a file needs a new
@@ -1085,6 +1335,14 @@ function openInPane(target) {
 window.addEventListener('popstate', () => {
   // push:false, or Back would push the entry it just popped and the button
   // would stop making progress.
+  if (editorDirty()) {
+    const staying = editing.returnTo;
+    if (!leaveEditor()) {
+      // Back was refused, but the URL has already moved: put it back.
+      history.pushState({}, '', pathToKbUrl(staying));
+      return;
+    }
+  }
   openKbPath(initialKbPathFromUrl() || '', { push: false });
 });
 
@@ -1503,6 +1761,7 @@ function finishTurn(d, failed) {
   const btn = el('button', 'revert', 'Revert this turn');
   btn.onclick = async () => {
     btn.disabled = true;
+    if (!(await confirmRevert(d.turn_id))) { btn.disabled = false; return; }
     btn.textContent = 'Reverting…';
     const r = await fetch('/api/turns/' + d.turn_id + '/revert', { method: 'POST' });
     btn.textContent = r.ok ? 'Reverted' : 'Revert failed';
@@ -1904,6 +2163,20 @@ function wireStreamHandlers(stream) {
   stream.addEventListener('permission_resolved', (e) =>
     closeForm(e, 'not approved in time; denied', (d) => d.decision === 'allow' ? 'allowed' : 'denied'));
 
+  // A hand edit (PUT /api/kb/file). Not part of any turn, so it never touches
+  // turnUI's state - but if a turn is running it is placed inside that turn's
+  // bubble, in order, since that is when it happened.
+  stream.addEventListener('kb_edit', (e) => {
+    const d = parse(e); if (!d || !d.edit_id || editCards.has(d.edit_id)) return;
+    const card = buildEditCard(d);
+    editCards.set(d.edit_id, card);
+    if (turnUI && !turnUI.finished && turnUI.msg) insertTop(card);
+    else { chatLog.appendChild(card); scroll(); }
+  });
+  stream.addEventListener('kb_edit_undone', (e) => {
+    const d = parse(e); if (d) markEditUndone(d.edit_id, d.actor);
+  });
+
   stream.addEventListener('turn_done', (e) => finishTurn(parse(e), false));
   stream.addEventListener('turn_failed', (e) => finishTurn(parse(e), true));
 
@@ -1973,6 +2246,7 @@ function openConversation(id) {
   activeConversationId = id;
   turnUI = null;
   lastYouBubble = null;
+  editCards = new Map();
   chatLog.innerHTML = '';
   stopBtn.hidden = true;
   setConversationUrlParam(id);
