@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import json
 import logging
 import os
 import re
@@ -629,23 +630,155 @@ async def get_turn(turn_id: str, identity: CurrentUser) -> dict[str, Any]:  # no
     turn = registry.get(turn_id)
     if not turn:
         raise HTTPException(404, "no such turn")
-    if turn.conversation_id is not None:
-        conv = conversations.get(turn.conversation_id)
-        events = (
-            [
-                {"seq": e.seq, "kind": e.kind, "data": e.data}
-                for e in conv.events
-                if e.turn_id == turn_id
-            ]
-            if conv is not None
-            else []
-        )
-    else:
-        events = [{"seq": e.seq, "kind": e.kind, "data": e.data} for e in turn.events]
+    events = [
+        {"seq": e.seq, "kind": e.kind, "data": e.data} for e in _turn_events(turn)
+    ]
     # summary()'s event_count reads turn.events directly, which is empty for
     # a conversation turn (see turns.Turn.append) - overridden here so it
     # does not silently under-report against the `events` list above.
     return {**turn.summary(), "event_count": len(events), "events": events}
+
+
+def _turn_events(turn: Turn) -> list:
+    """A turn's events, wherever they live.
+
+    For a conversation turn they are filtered out of the conversation's own
+    buffer by `turn_id`; `turn.events` itself stays empty in that case (see
+    turns.Turn.append), so reading it directly would silently under-report.
+    """
+    if turn.conversation_id is None:
+        return list(turn.events)
+    conv = conversations.get(turn.conversation_id)
+    if conv is None:
+        return []
+    return [e for e in conv.events if e.turn_id == turn.id]
+
+
+async def _reply_text(turn: Turn) -> str:
+    """What the agent said on `turn`, as the person read it.
+
+    Deltas when there are any - `text` is the non-streaming fallback and
+    repeats them - and only the main agent's words: subagent output goes out
+    as `agent_text` and never joined the reply.
+
+    A conversation turn is read from Postgres, not the in-memory tail: after a
+    restart the tail holds none of an old turn's events, and a flag quoting an
+    empty reply would hand reflection nothing to judge.
+    """
+    if turn.conversation_id is None:
+        events = [(e.kind, e.data) for e in turn.events]
+    else:
+        events = [
+            (e["kind"], e["data"])
+            for e in await conversations.turn_events(turn.conversation_id, turn.id)
+        ]
+    deltas = [data for kind, data in events if kind == "text_delta"]
+    if deltas:
+        return "".join(deltas)
+    return "\n\n".join(data for kind, data in events if kind == "text")
+
+
+def _message_text(data: str | None) -> str:
+    """The text of a `user_message` event's JSON payload, or ''."""
+    try:
+        return str(json.loads(data or "{}").get("text") or "")
+    except (TypeError, ValueError, AttributeError):
+        return ""
+
+
+async def _load_turn(turn_id: str) -> Turn | None:
+    """The turn, from memory if this process still has it, else rebuilt.
+
+    The registry is a dict in this process, so every deploy empties it - while
+    the conversation, its buttons included, replays from Postgres. Rebuilt
+    from what is durable: enough for a Flag (prompt, skills, conversation) and
+    a Revert (savepoint). Never put back into the registry: it is a record of
+    a finished turn, not a turn, and the registry's job is the running one.
+    Reflection and /mcp turns have no durable record and stay 404 once gone.
+    """
+    turn = registry.get(turn_id)
+    if turn is not None:
+        return turn
+    facts = await conversations.turn_facts(turn_id)
+    if facts is None:
+        return None
+    turn = Turn(
+        id=turn_id,
+        user_email=facts["actor_email"],
+        conversation_id=facts["conversation_id"],
+    )
+    turn.actor_email = facts["actor_email"]
+    turn.savepoint = facts["savepoint"]
+    turn.skills = set(facts.get("skills") or [])
+    if facts.get("outcome") in (signals.OUTCOME_REVERTED, signals.OUTCOME_FLAGGED):
+        turn.human_label = facts["outcome"]
+    first = next(
+        (
+            e
+            for e in await conversations.turn_events(facts["conversation_id"], turn_id)
+            if e["kind"] == "user_message"
+        ),
+        None,
+    )
+    turn.prompt = _message_text(first["data"]) if first else ""
+    # Finished either way: a row still reading `running` after a restart is a
+    # turn the restart cut off, and startup has already closed it in the log.
+    turn.state = TurnState.ERROR if facts["state"] == "error" else TurnState.DONE
+    return turn
+
+
+@app.post("/api/turns/{turn_id}/flag")
+async def flag_turn(
+    turn_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Say "that reply was wrong" without reverting anything.
+
+    The commonest wrong turn writes no file - a wrong answer, a link that
+    opens nothing - so Revert has nothing to roll back and, until this, no
+    signal was filed at all. A flag files one, with the person's note, and
+    starts a reflection that is handed that note directly, so it never has to
+    be said again in the thread. Household-shared like every turn route.
+    """
+    turn = await _load_turn(turn_id)
+    if not turn:
+        raise HTTPException(404, "no such turn")
+    if not turn.finished:
+        raise HTTPException(409, "this turn is still running")
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    note = str((body or {}).get("note") or "").strip()
+    if len(note) > signals.MAX_NOTE_CHARS:
+        raise HTTPException(
+            413, f"a note is at most {signals.MAX_NOTE_CHARS} characters"
+        )
+
+    reply = await _reply_text(turn)
+    who = display_name_for(identity.email)
+    bead_id = await signals.on_flag(turn, identity.slug, note, reply, flagged_by=who)
+    if turn.conversation_id:
+        # Shown on the turn for everyone, on every later visit. The note is
+        # visible to the household like any other part of the thread.
+        await agent.announce(
+            turn.conversation_id,
+            "flag",
+            turn_id=turn.id,
+            by=who,
+            note=note,
+            bead=bead_id or "",
+        )
+    if bead_id:
+        spawn(
+            agent.reflect_on_flag(
+                turn,
+                identity.slug,
+                bead_id,
+                trigger_detail=signals.flag_brief(turn, note, reply, who),
+            ),
+            name=f"flag-reflect-{turn.id}",
+        )
+    return {"signal_bead": bead_id}
 
 
 @app.post("/api/turns/{turn_id}/stop")
@@ -668,25 +801,115 @@ async def stop_turn(turn_id: str, identity: CurrentUser) -> dict[str, Any]:  # n
     return {"stopping": turn_id}
 
 
-@app.post("/api/turns/{turn_id}/revert")
-async def revert_turn(turn_id: str, identity: CurrentUser) -> dict[str, Any]:
+_SAVEPOINT_KINDS = (
+    ("turn-", "turn"),
+    ("reflect-", "reflection"),
+    ("laptop-", "laptop"),
+)
+
+
+async def _describe_savepoints(names: list[str]) -> list[dict[str, Any]]:
+    """What each later savepoint was, for the person about to undo it.
+
+    A conversation turn is named by who asked, when, where and what; anything
+    else by its kind, since reflection, /mcp and laptop sessions have no
+    conversation row to read.
+    """
+    turn_ids = [n.removeprefix("turn-") for n in names if n.startswith("turn-")]
+    rows = {r["turn_id"]: r for r in await conversations.turns_by_id(turn_ids)}
+    out: list[dict[str, Any]] = []
+    for name in names:
+        kind = next(
+            (k for prefix, k in _SAVEPOINT_KINDS if name.startswith(prefix)), ""
+        )
+        entry: dict[str, Any] = {"savepoint": name, "kind": kind or "other"}
+        row = rows.get(name.removeprefix("turn-")) if kind == "turn" else None
+        if row:
+            entry.update(
+                who=display_name_for(row["actor_email"]),
+                when=row["started_at"].isoformat() if row["started_at"] else "",
+                conversation=row["title"] or "",
+                text=_message_text(row["first_message"])[:120],
+            )
+        elif kind == "turn":
+            entry["kind"] = "mcp"
+        out.append(entry)
+    return out
+
+
+@app.post("/api/turns/{turn_id}/revert", response_model=None)
+async def revert_turn(
+    turn_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any] | JSONResponse:
     """Roll the knowledge base back to this turn's savepoint.
 
     Safe to expose in the UI: TigerFS undo is itself reversible. No ownership
     check: any allowlisted household member may revert any turn - see
     docs/decisions/0017's household-thread consequence.
+
+    A savepoint is the whole workspace at the moment a turn started, so
+    reverting to it also undoes every turn that started afterwards, anyone's.
+    That used to be bounded only by the in-memory registry, which a deploy
+    empties; now that a turn survives a restart, the bound is explicit. When
+    later savepoints exist the first call answers 409 with `later` - who and
+    what each one was - and nothing changes; the revert happens only when
+    `confirm` names exactly that list. Exactly, so a turn that started
+    between the question and the click is asked about rather than swept in.
     """
-    turn = registry.get(turn_id)
+    turn = await _load_turn(turn_id)
     if not turn:
         raise HTTPException(404, "no such turn")
     if not turn.savepoint:
         raise HTTPException(409, "this turn has no savepoint to revert to")
+    # The revert holds the instance for as long as it runs, through the same
+    # door every turn uses. A check-then-proceed is not enough: the reset is
+    # the slow part (up to kb.RESET_TIMEOUT_SECONDS over FUSE), and a turn
+    # admitted during it would savepoint a half-reset tree, or have its files
+    # rewritten under it - and its own savepoint then records the wreckage.
+    # Holding it also makes a message sent meanwhile get the usual 409, a
+    # flag's waiting reflection keep waiting, and a deploy wait (/healthz busy).
+    try:
+        hold = registry.begin(
+            user_email=identity.email, interactive=False, actor_email=identity.email
+        )
+    except TurnInProgressError as exc:
+        raise HTTPException(409, "a turn is running; revert once it finishes") from exc
+    try:
+        return await _revert_holding(turn, turn.savepoint, request, identity)
+    finally:
+        hold.finish(TurnState.DONE)
+
+
+async def _revert_holding(
+    turn: Turn, savepoint: str, request: Request, identity: CurrentUser
+) -> dict[str, Any] | JSONResponse:
+    """The body of revert_turn, run while it holds the instance."""
+    later = await kb.savepoints_after(savepoint)
+    if later is None:
+        raise HTTPException(
+            409,
+            "this turn's savepoint is no longer in the history - an earlier "
+            "revert already rolled back past it",
+        )
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    confirmed = (body or {}).get("confirm") or []
+    if later and sorted(map(str, confirmed)) != sorted(later):
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": "reverting this turn also undoes later turns",
+                "later": await _describe_savepoints(later),
+            },
+        )
 
     # Capture what is about to be rolled back before rolling it back: once the
     # reset lands, the working tree matches the savepoint and the diff is empty.
-    diff_stat = await kb.diff_since_savepoint(turn.savepoint)
+    diff_stat = await kb.diff_since_savepoint(savepoint)
 
-    ok = await kb.undo_to_savepoint(turn.savepoint)
+    ok = await kb.undo_to_savepoint(savepoint)
     if not ok:
         raise HTTPException(500, "undo failed; check the server log")
 
@@ -706,7 +929,7 @@ async def revert_turn(turn_id: str, identity: CurrentUser) -> dict[str, Any]:
     # If this was a reflection turn, the revert is also a rejection of the
     # self-edit it made. Recorded so the loop cannot re-propose it forever.
     await signals.note_rejected_proposals(turn, identity.slug)
-    return {"reverted_to": turn.savepoint, "signal_bead": bead_id}
+    return {"reverted_to": savepoint, "signal_bead": bead_id}
 
 
 def _pending_turn(turn_id: str, identity: CurrentUser) -> Turn:  # noqa: ARG001

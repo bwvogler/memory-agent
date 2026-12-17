@@ -284,7 +284,7 @@ recorded because each is a way the design above can be quietly wrong again.
 three purposes did; `reflect` awaited its answer, for up to five seconds, in
 the gap between a turn finishing and `Registry.begin` — so a message arriving
 in that gap took the instance and the reflection that would have run was
-dropped. Observing changed the thing observed. `agent._reflect_on` now starts
+dropped. Observing changed the thing observed. `agent.reflect_on` now starts
 the reflection first, with no `await` in between, and asks afterwards; the
 decision is handed to the running reflection so it can still report what it
 bought, and a reflection that could not start is labelled `not_run`.

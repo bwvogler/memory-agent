@@ -1518,3 +1518,106 @@ def test_healthz_reports_the_decision_model_as_off_without_a_key(stack):
         "enforcing": [],
         "last_call": None,
     }
+
+
+RESTART_REBUILD_SCRIPT = """
+import asyncio
+import json
+import uuid
+
+from app import main
+from app.config import config
+from app.conversations import conversations
+from app.session_store import PostgresSessionStore
+
+ids = {k: uuid.uuid4().hex for k in ('conv', 'old', 'later', 'bare')}
+print('IDS=' + json.dumps(ids))
+
+
+def msg(text, turn_id):
+    return json.dumps({'text': text, 'turn_id': turn_id})
+
+
+def ev(seq, turn_id, kind, data):
+    return {'seq': seq, 'turn_id': turn_id, 'kind': kind, 'data': data,
+            'actor': 'dev@localhost'}
+
+
+async def main_():
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+    conv, old, later, bare = ids['conv'], ids['old'], ids['later'], ids['bare']
+    await s.create_conversation(conv, 'dev@localhost', 'Recipes')
+    for turn in (old, later):
+        await s.create_conversation_turn(turn, conv, 'dev@localhost')
+    await s.set_conversation_turn_savepoint(old, 'turn-' + old)
+    await s.append_conversation_events(conv, [
+        ev(1, old, 'user_message', msg('where is the soup', old)),
+        ev(2, old, 'text_delta', 'It is in '),
+        ev(3, old, 'text_delta', 'wiki/soup.md'),
+        ev(4, old, 'text', 'It is in wiki/soup.md'),
+        ev(5, old, 'agent_text', 'subagent words'),
+        ev(6, None, 'signal', json.dumps({'turn_id': old, 'beads': ['kb-1']})),
+        ev(7, later, 'user_message', msg('and the bread?', later)),
+    ])
+    await s.record_turn_outcome(old, 'dev@localhost', 'ok', None,
+                                ['kb-curator', 'ingest'], kind='chat', usage={})
+    await s.mark_turn_outcome(old, 'flagged')
+
+    # The three queries, as the store answers them.
+    facts = await s.conversation_turn_facts(old)
+    assert facts['conversation_id'] == conv, facts
+    assert facts['title'] == 'Recipes', facts
+    assert facts['savepoint'] == 'turn-' + old, facts
+    assert facts['outcome'] == 'flagged', facts
+    assert facts['skills'] == ['ingest', 'kb-curator'], facts
+    assert facts['state'] == 'running', facts
+    # A turn with no outcome row and no skills still reads back, with [].
+    await s.create_conversation_turn(bare, conv, 'dev@localhost')
+    facts = await s.conversation_turn_facts(bare)
+    assert facts['skills'] == [] and facts['outcome'] is None, facts
+    assert await s.conversation_turn_facts('no-such-turn') is None
+
+    rows = {r['turn_id']: r for r in await s.conversation_turns_by_id([later, old])}
+    assert set(rows) == {later, old}, rows
+    assert json.loads(rows[later]['first_message'])['text'] == 'and the bread?', rows
+    assert rows[old]['title'] == 'Recipes' and rows[old]['started_at'], rows
+    assert await s.conversation_turns_by_id([]) == []
+
+    events = await s.read_turn_events(conv, old)
+    assert [e['seq'] for e in events] == [1, 2, 3, 4, 5], events
+
+    # And the path a restart takes: nothing in the registry, all from Postgres.
+    conversations.attach_store(s)
+    turn = await main._load_turn(old)
+    assert turn is not None and main.registry.get(old) is None
+    assert turn.prompt == 'where is the soup', turn.prompt
+    assert turn.savepoint == 'turn-' + old and turn.human_label == 'flagged'
+    assert await main._reply_text(turn) == 'It is in wiki/soup.md'
+    described = await main._describe_savepoints(['turn-' + later, 'reflect-x'])
+    assert described[0]['text'] == 'and the bread?', described
+    assert described[0]['conversation'] == 'Recipes', described
+    assert described[1]['kind'] == 'reflection', described
+    await s.close()
+
+asyncio.run(main_())
+"""
+
+
+def test_flag_and_revert_rebuild_a_turn_from_real_postgres(stack):
+    """The restart path's SQL, run for real: the fast tier only fakes it.
+
+    Rows are written from a separate process, so the serving app has never
+    held these turns in memory - which is exactly what a deploy leaves.
+    """
+    out = app_exec("python", "-c", RESTART_REBUILD_SCRIPT)
+    line = next(x for x in out.stdout.splitlines() if x.startswith("IDS="))
+    ids = json.loads(line.removeprefix("IDS="))
+
+    # Through the running server: it rebuilds the turn from Postgres, finds a
+    # savepoint git has never seen, and refuses rather than resetting anything.
+    response = httpx.post(f"{stack}/api/turns/{ids['old']}/revert", json={}, timeout=30)
+    assert response.status_code == 409, response.text
+    assert "no longer in the history" in response.json()["detail"]
+    missing = httpx.post(f"{stack}/api/turns/no-such-turn/revert", json={}, timeout=30)
+    assert missing.status_code == 404, missing.text

@@ -416,7 +416,8 @@ class PostgresSessionStore:
                        count(*)                                        AS turns,
                        count(*) FILTER (WHERE o.outcome = 'reverted')  AS reverted,
                        count(*) FILTER (WHERE o.outcome = 'error')     AS errored,
-                       count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns
+                       count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns,
+                       count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged
                 FROM   turn_skill_uses u
                 JOIN   turn_outcomes o ON o.turn_id = u.turn_id
                 GROUP  BY u.skill
@@ -434,7 +435,8 @@ class PostgresSessionStore:
                 SELECT count(*)                                      AS turns,
                        count(*) FILTER (WHERE outcome = 'reverted')  AS reverted,
                        count(*) FILTER (WHERE outcome = 'error')     AS errored,
-                       count(*) FILTER (WHERE outcome = 'max_turns') AS max_turns
+                       count(*) FILTER (WHERE outcome = 'max_turns') AS max_turns,
+                       count(*) FILTER (WHERE outcome = 'flagged')     AS flagged
                 FROM   turn_outcomes
                 """
             )
@@ -457,7 +459,8 @@ class PostgresSessionStore:
                 SELECT count(*)                                        AS turns,
                        count(*) FILTER (WHERE o.outcome = 'reverted')  AS reverted,
                        count(*) FILTER (WHERE o.outcome = 'error')     AS errored,
-                       count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns
+                       count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns,
+                       count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged
                 FROM   turn_outcomes o
                 WHERE  NOT EXISTS (
                            SELECT 1 FROM turn_skill_uses u
@@ -775,6 +778,68 @@ class PostgresSessionStore:
                 conversation_id,
                 actor_email,
             )
+
+    @_retry_read
+    async def conversation_turn_facts(self, turn_id: str) -> dict | None:
+        """What is durable about one conversation turn, or None if none is.
+
+        Everything a Flag or a Revert needs once the in-memory Turn is gone -
+        which is every turn from before the last restart, i.e. the last
+        deploy: who asked, where, its savepoint and state, the outcome a
+        person last labelled it with, and the skills it read. One round trip.
+        """
+        async with self._conn() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT t.turn_id, t.conversation_id, t.actor_email, t.savepoint,
+                       t.state, t.started_at, c.title, o.outcome,
+                       COALESCE(
+                           (SELECT array_agg(u.skill ORDER BY u.skill)
+                            FROM turn_skill_uses u WHERE u.turn_id = t.turn_id),
+                           '{}'
+                       ) AS skills
+                FROM   conversation_turns t
+                JOIN   conversations c ON c.id = t.conversation_id
+                LEFT JOIN turn_outcomes o ON o.turn_id = t.turn_id
+                WHERE  t.turn_id = $1
+                """,
+                turn_id,
+            )
+        return dict(row) if row else None
+
+    @_retry_read
+    async def conversation_turns_by_id(self, turn_ids: list[str]) -> list[dict]:
+        """Who asked what, for the turns a revert would also undo."""
+        if not turn_ids:
+            return []
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT t.turn_id, t.actor_email, t.started_at, c.title,
+                       (SELECT e.data FROM conversation_events e
+                        WHERE  e.conversation_id = t.conversation_id
+                          AND  e.turn_id = t.turn_id
+                          AND  e.kind = 'user_message'
+                        ORDER  BY e.seq LIMIT 1) AS first_message
+                FROM   conversation_turns t
+                JOIN   conversations c ON c.id = t.conversation_id
+                WHERE  t.turn_id = ANY($1::text[])
+                """,
+                turn_ids,
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
+    async def read_turn_events(self, conversation_id: str, turn_id: str) -> list[dict]:
+        """One turn's events, in order, from the durable log."""
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                "SELECT seq, kind, data FROM conversation_events "
+                "WHERE conversation_id = $1 AND turn_id = $2 ORDER BY seq ASC",
+                conversation_id,
+                turn_id,
+            )
+        return [dict(r) for r in rows]
 
     async def set_conversation_turn_savepoint(
         self, turn_id: str, savepoint: str

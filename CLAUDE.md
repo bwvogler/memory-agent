@@ -755,7 +755,7 @@ anything (`guards._false_alarm`). Three rules hold for all of them:
   That holds for all three now and did not at first: the reflection gate
   awaited its answer between a turn finishing and `Registry.begin`, so a
   message arriving in that gap took the reflection's place.
-  `agent._reflect_on` starts the reflection first and asks afterwards; only
+  `agent.reflect_on` starts the reflection first and asks afterwards; only
   an *enforcing* gate is waited for.
 
 The price is not the argument - the whole Jev bill here is cents a year. The
@@ -811,6 +811,76 @@ Two rules the code depends on: signal beads are `deferred` so evidence never
 reaches `bd ready`, and *every* turn is recorded, not just failing ones —
 `kb-curator` loads on every turn, so without the denominator it appears in
 every revert by construction. See the amendment in `docs/decisions/0006`.
+
+**A Flag is a revert with nothing to roll back, and unlike a revert it
+reflects.** The commonest wrong turn writes no file - a wrong answer, a link
+that opens nothing - so Revert had nothing to undo and no signal was filed at
+all: a turn that completes is `ok` however wrong it was. `POST
+/api/turns/{id}/flag` (`signals.on_flag`) files a deferred `flagged` bead
+quoting the prompt, the reply and the person's note, marks the outcome
+`flagged` (never over a `reverted`, the stronger label, via `Turn.human_label`),
+and starts a reflection through `agent.reflect_on_flag`. The note is handed to
+that reflection *directly* (`evolve.reflection_prompt`'s `trigger_detail`,
+appended rather than `.format()`ted since it quotes a person and a reply), so
+it is the first thing reflection reads rather than one bead among two dozen,
+and nobody has to repeat it in the thread.
+
+`reflect_on_flag` differs from the signal path twice, both found in review.
+It skips the Jev gate: `signals.describe` reads the commonest flagged turn as
+a clean `ok`, and a cheap model guessing from that must not overrule a person
+saying "that was wrong". And it **waits** for a busy instance (polling, up to
+`FLAG_REFLECT_WAIT_SECONDS`, announcing `waiting`) rather than skipping, since
+a flag usually arrives while someone's turn, or the flagged turn's own
+reflection, still holds it - and a skip would lose the note from the prompt.
+A restart during the wait loses the wait, not the bead.
+
+**Flag and Revert work on turns from before a restart.** The `Registry` is a
+dict in this process, so every deploy emptied it while the conversation -
+buttons and all - replayed from Postgres, and both buttons answered 404.
+`main._load_turn` now rebuilds a finished conversation turn from
+`conversation_turns`, its events, `turn_outcomes` and `turn_skill_uses`
+(`store.conversation_turn_facts`, one query) and never puts it back in the
+registry. The reply a flag quotes is read from Postgres too, never the
+in-memory tail, which holds nothing of an old turn after a restart and drops
+the start of one after 5,000 events. Reflection and `/mcp` turns have no
+durable record and still 404 once gone.
+
+That made Revert's reach explicit, because the registry had been its only
+bound. **Reverting a turn undoes every turn that started after it**, anyone's:
+a savepoint is the whole workspace at that moment and the undo is
+`git reset --hard`. So `kb.savepoints_after` lists the savepoints after the
+turn's own in HEAD's history, and the first call answers 409 with `later` -
+who, when, where and what for a conversation turn, the kind for anything
+else - and changes nothing. The revert happens only when `confirm` names
+exactly that list, so a turn that started between the question and the click
+is asked about rather than swept in. A revert is also refused while another
+turn runs, and for a savepoint an earlier revert already rolled back past.
+And it **holds the instance** for its whole length, taking a turn through
+`Registry.begin` like everything else: a check before the reset was not
+enough, since the reset is the slow part, and a turn admitted during it would
+savepoint a half-reset tree. While it holds, a message gets the usual 409, a
+flag's waiting reflection keeps waiting, and a deploy waits.
+
+**What happens after `turn_done` is told to the conversation.** Signals are
+recorded, and reflection starts, after the turn has already streamed `done` -
+so until this nothing on screen said a bead was filed or a reflection ran.
+`agent.announce` appends `signal`, `flag` and `reflection`
+(`started`/`skipped`/`done`/`failed`) events to the durable log and flushes,
+the same move auto-titling makes; the client draws them as a muted status
+line under the turn, found by `data-turn-id` rather than through `turnUI`,
+since they can arrive long after another turn has started. A reflection's
+`done` event carries `agent.reflection_trace` - its tool calls with
+success/failure and what it said, capped at `TRACE_MAX_CHARS` and saying so
+when cut - because the reflection turn's own events live in a private buffer
+the registry evicts, and this copy is the one a later visit replays.
+
+The reflection knows its conversation as `Turn.origin`, **never as
+`conversation_id`**: that field would make `post_message` treat the
+reflection as the conversation's running turn and inject the next message
+someone sends into it. `origin` is set only for a reflection a conversation
+turn's signal started; manual and `/mcp` reflections announce nothing. The
+"started" announcement waits until after `Registry.begin` and `spawn`, for the
+no-await-before-begin reason in `reflect_on`.
 
 **A turn that read no skill is its own bucket, and it used to be invisible.**
 Attribution counts a skill only when the turn actually *read* it — the SDK
@@ -950,6 +1020,20 @@ now renders uploaded documents too, not just agent-written wiki pages — see
 docs/decisions/0016, including the reload-resume bug that first cut of this
 shipped with (`onerror` clearing the same localStorage marker a page reload
 needs intact) and the fix (clear only on an authoritative `done`/`failed`).
+
+**A chat link is normalised before it is followed, because the agent's paths
+drift.** The prompt once told it to use "the exact path you used in your tool
+call" (absolute) with "no leading slash", and it split the difference as
+`memory/wiki/x.md` - which resolves against a workspace root that already *is*
+`memory/`, and opens nothing. The prompt now gives an example built from
+`kb.workspace_root()`, and `normaliseKbPath` in `static/app.js` strips a
+leading `/`, `mnt/kb/`, `memory/` and `kb/` in turn, only while the path as
+written names nothing the tree knows, so a real `kb/` directory is never
+stripped. It runs at click time, because chat re-renders on every streamed
+chunk, possibly before the tree has loaded; article links are left alone.
+`linkifyKbPaths` also links a `<code>` span whose whole text is a known file
+(the agent's favourite way to name one, which the text walker rightly skips),
+and re-runs once the tree loads, so a replayed conversation is linked too.
 
 **The three panes now collapse, swipe, and land in true chronological
 order — see the amendments in `docs/decisions/0016`.** The flex-row layout had

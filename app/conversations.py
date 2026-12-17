@@ -244,6 +244,45 @@ class ConversationRegistry:
         except Exception:
             log.exception("could not record the savepoint for turn %s", turn_id)
 
+    # -- reading a finished turn back, for Flag and Revert after a restart --
+    #
+    # These return None / [] on any failure, like the writers above: a route
+    # that cannot reach the store answers 404 or quotes no reply, which is the
+    # behaviour before these existed, never a 500.
+
+    async def turn_facts(self, turn_id: str) -> dict | None:
+        if self._store is None:
+            return None
+        try:
+            return await self._store.conversation_turn_facts(turn_id)
+        except Exception:
+            log.exception("could not read turn %s back from the store", turn_id)
+            return None
+
+    async def turns_by_id(self, turn_ids: list[str]) -> list[dict]:
+        if self._store is None or not turn_ids:
+            return []
+        try:
+            return await self._store.conversation_turns_by_id(turn_ids)
+        except Exception:
+            log.exception("could not read %d turn(s) from the store", len(turn_ids))
+            return []
+
+    async def turn_events(self, conversation_id: str, turn_id: str) -> list[dict]:
+        """One turn's events from Postgres, after flushing what is pending.
+
+        The in-memory tail holds only what this process appended, so after a
+        restart it has none of an old turn's events; the store has all of them.
+        """
+        if self._store is None:
+            return []
+        await self.flush_one(conversation_id)
+        try:
+            return await self._store.read_turn_events(conversation_id, turn_id)
+        except Exception:
+            log.exception("could not read events for turn %s", turn_id)
+            return []
+
     async def record_turn_end(self, turn_id: str, state: str) -> None:
         if self._store is None:
             return

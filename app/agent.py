@@ -661,10 +661,18 @@ def _system_prompt_append(bd_context: str = "", *, shared: bool = False) -> str:
         "around it reliably: `cat > /absolute/kb/path <<'EOF'` with the full "
         "file content and a closing `EOF`, never `>>` or any append form. Do "
         "this once, then re-read the file to confirm.",
+        # The old wording said "the exact path you used in your tool call" and
+        # then "no leading slash" - two rules that cannot both hold for an
+        # absolute path, and the agent split the difference as `memory/wiki/..`,
+        # which resolves to memory/memory/.. and opens nothing. An example built
+        # from the real root leaves nothing to reconcile.
         "When mentioning a KB file or directory you just wrote, or one you want "
-        "the user to open, link to it with `[label](workspace/relative/path)` — "
-        "the exact path you used in your tool call, no leading slash and no "
-        "`/kb/` prefix. That opens it directly in the wiki viewer.",
+        "the user to open, link to it with a markdown link whose target is the "
+        f"path RELATIVE to `{kb.workspace_root()}`: for "
+        f"`{kb.workspace_root()}/wiki/recipes/soup.md` write "
+        "`[soup](wiki/recipes/soup.md)`. Never start the target with `/`, "
+        f"`{kb.workspace_root().name}/` or `/kb/`. That opens it directly in "
+        "the wiki viewer; a bare path in backticks does not reliably.",
     ]
     parts.append(_SEARCHING)
     parts.append(_ASKING)
@@ -938,7 +946,9 @@ def _reflection_options(
     )
 
 
-async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
+async def run_reflection(
+    turn: Turn, user_slug: str, trigger: str, trigger_detail: str = ""
+) -> None:
     """Let the agent improve one of its own skills, within the evolve.py remit.
 
     Savepointed like any other turn, so the whole thing is one Revert away -
@@ -968,7 +978,9 @@ async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
             no_skill_failures = await signals.no_skill_failures()
 
             async for message in query(
-                prompt=evolve.reflection_prompt(await signals.evidence_summary()),
+                prompt=evolve.reflection_prompt(
+                    await signals.evidence_summary(), trigger_detail
+                ),
                 options=_reflection_options(
                     user_slug, turn, bd_context, no_skill_failures
                 ),
@@ -1005,6 +1017,71 @@ async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
             turn.finish(TurnState.ERROR, error="reflection ended unexpectedly")
         await signals.record_turn(turn, user_slug)
         await _settle_reflection(turn)
+        if turn.origin:
+            await announce(
+                turn.origin[0],
+                "reflection",
+                turn_id=turn.origin[1],
+                reflection_id=turn.id,
+                state="done" if turn.state is TurnState.DONE else "failed",
+                error=turn.error or "",
+                summary=[c.summary() for c in evolve.merge(turn.evolved)],
+                guide_gap=turn.guide_gap_filed,
+                trace=reflection_trace(turn),
+            )
+
+
+# Enough to read back what a reflection did, not a transcript of it: the
+# conversation log is household-shared and replayed in full on every visit.
+TRACE_MAX_CHARS = 8000
+
+
+def reflection_trace(turn: Turn) -> dict:
+    """What a reflection turn did, compact enough to keep in the conversation.
+
+    Built from the turn's own private event buffer, which the registry evicts -
+    this is the copy that survives. Steps are tool calls with whether each
+    succeeded; `text` is what the agent said, which for a reflection is its
+    reasoning about the evidence. Over budget, the oldest steps go first and
+    `truncated` says so rather than leaving a silently shorter list.
+    """
+    steps: dict[str, dict] = {}
+    deltas: list[str] = []
+    whole: list[str] = []
+    for event in turn.events:
+        if event.kind == "text_delta":
+            deltas.append(event.data)
+            continue
+        if event.kind == "text":
+            whole.append(event.data)
+            continue
+        if event.kind not in ("tool_use", "tool_result"):
+            continue
+        try:
+            data = json.loads(event.data)
+        except (TypeError, ValueError):
+            continue
+        tool_id = data.get("id") or f"anon-{len(steps)}"
+        step = steps.setdefault(tool_id, {"name": "", "detail": "", "ok": None})
+        if event.kind == "tool_use":
+            step["name"] = data.get("name") or step["name"]
+            step["detail"] = data.get("detail") or step["detail"]
+        else:
+            step["ok"] = bool(data.get("ok"))
+            if not step["ok"]:
+                step["error"] = data.get("detail") or ""
+    # `text` repeats what the deltas already streamed, so it is only the
+    # fallback for a run that produced no deltas at all.
+    said = ("".join(deltas) if deltas else "\n\n".join(whole)).strip()
+    ordered = [s for s in steps.values() if s["name"]]
+    truncated = False
+    if len(said) > TRACE_MAX_CHARS // 2:
+        said = said[-(TRACE_MAX_CHARS // 2) :]
+        truncated = True
+    while ordered and len(json.dumps(ordered)) + len(said) > TRACE_MAX_CHARS:
+        ordered.pop(0)
+        truncated = True
+    return {"steps": ordered, "text": said, "truncated": truncated}
 
 
 async def _settle_reflection(turn: Turn) -> None:
@@ -1465,10 +1542,96 @@ async def _run_turn(
         filed = await signals.record_turn(turn, user_slug)
 
     if filed:
-        await _reflect_on(turn, user_slug, filed)
+        if turn.conversation_id:
+            await announce(turn.conversation_id, "signal", turn_id=turn.id, beads=filed)
+        await reflect_on(turn, user_slug, filed)
 
 
-async def _reflect_on(turn: Turn, user_slug: str, filed: list[str]) -> None:
+# How long a flag's reflection waits for a busy instance before giving up:
+# long enough for a running turn and the reflection it may have started to
+# both reach their own timeouts. The bead is filed either way.
+FLAG_REFLECT_WAIT_SECONDS = 2 * config.turn_timeout_seconds + 60
+FLAG_REFLECT_POLL_SECONDS = 2.0
+
+
+async def reflect_on_flag(
+    turn: Turn, user_slug: str, bead_id: str, trigger_detail: str
+) -> None:
+    """Start the reflection a person's flag asked for, waiting if need be.
+
+    Not `reflect_on`, for two reasons. The Jev gate is not consulted: it is
+    given `signals.describe(turn)`, which for the commonest flag - a wrong
+    answer that wrote nothing - reads as a clean `ok` turn, and a cheap
+    model's guess must not overrule a person saying "that was wrong". And it
+    waits rather than skips: a flag arrives while someone else's turn is
+    running, or while the flagged turn's own signal is still being reflected
+    on, often enough that "skipped" would usually mean the note never reached
+    a prompt. Polls rather than queues - the instance has no queue, and this
+    is one detached task per flag, bounded by FLAG_REFLECT_WAIT_SECONDS.
+    """
+    origin = (turn.conversation_id, turn.id) if turn.conversation_id else None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + FLAG_REFLECT_WAIT_SECONDS
+    said_waiting = False
+    while True:
+        # No await between this check and maybe_reflect's begin(), so a free
+        # instance cannot be taken in between.
+        if registry.running() is None and not _reflecting.locked():
+            started = await maybe_reflect(
+                user_slug,
+                trigger=f"flag {bead_id}",
+                origin=origin,
+                trigger_detail=trigger_detail,
+            )
+            if started:
+                return
+        if loop.time() >= deadline:
+            if origin:
+                await announce(
+                    origin[0],
+                    "reflection",
+                    turn_id=origin[1],
+                    state="skipped",
+                    reason="the instance stayed busy; the flag is filed for "
+                    "the next reflection",
+                )
+            return
+        if origin and not said_waiting:
+            said_waiting = True
+            await announce(
+                origin[0],
+                "reflection",
+                turn_id=origin[1],
+                state="waiting",
+                reason="waiting for the running turn to finish",
+            )
+        await asyncio.sleep(FLAG_REFLECT_POLL_SECONDS)
+
+
+async def announce(conversation_id: str, kind: str, **payload: object) -> None:
+    """Append one event to a conversation from outside any running turn.
+
+    For what happens after `turn_done` has already streamed - a signal bead
+    filed, a reflection started or finished - which the client would otherwise
+    only learn by reloading, and for a reflection never at all. Flushed, so a
+    later visit replays it from Postgres. Never raises: an announcement is a
+    courtesy, and the bead or reflection it reports has already happened.
+    """
+    try:
+        # get_or_load, not get: after a restart nothing has loaded this
+        # conversation yet, and a flag on an old turn would be announced to
+        # nobody. Loading seeds the seq counter from Postgres, so the event
+        # lands after the replayed history rather than colliding with it.
+        conv = await conversations.get_or_load(conversation_id)
+        conv.append(kind, interact.json_event(**payload))
+        await conversations.flush_one(conversation_id)
+    except Exception:
+        log.exception("could not announce %s to %s", kind, conversation_id)
+
+
+async def reflect_on(
+    turn: Turn, user_slug: str, filed: list[str], trigger_detail: str = ""
+) -> None:
     """Start the reflection the signals `turn` filed call for, if any.
 
     Only an enforcing gate is waited for, because only then does its answer
@@ -1480,13 +1643,30 @@ async def _reflect_on(turn: Turn, user_slug: str, filed: list[str]) -> None:
     that would have run was dropped.
     """
     trigger = f"signal {', '.join(filed)}"
+    origin = (turn.conversation_id, turn.id) if turn.conversation_id else None
     gate = decide.mode("reflect")
     if gate == "enforce":
         reflect, decision = await _reflection_gate(turn, filed)
         if reflect:
-            await maybe_reflect(user_slug, trigger=trigger, decision=decision)
+            await maybe_reflect(
+                user_slug,
+                trigger=trigger,
+                decision=decision,
+                origin=origin,
+                trigger_detail=trigger_detail,
+            )
+        elif origin:
+            await announce(
+                origin[0],
+                "reflection",
+                turn_id=origin[1],
+                state="skipped",
+                reason="judged not fixable by a skill change",
+            )
         return
-    started = await maybe_reflect(user_slug, trigger=trigger)
+    started = await maybe_reflect(
+        user_slug, trigger=trigger, origin=origin, trigger_detail=trigger_detail
+    )
     if gate == "shadow":
         spawn(_shadow_gate(turn, filed, started), name=f"reflect-gate-{turn.id}")
 
@@ -1637,7 +1817,12 @@ _reflecting = asyncio.Lock()
 
 
 async def maybe_reflect(
-    user_slug: str, trigger: str, decision: str | None = None
+    user_slug: str,
+    trigger: str,
+    decision: str | None = None,
+    *,
+    origin: tuple[str, str] | None = None,
+    trigger_detail: str = "",
 ) -> str | None:
     """Start a reflection turn if it is safe to, otherwise skip it quietly.
 
@@ -1647,6 +1832,14 @@ async def maybe_reflect(
     """
     if _reflecting.locked():
         log.info("reflection already running; not starting another (%s)", trigger)
+        if origin:
+            await announce(
+                origin[0],
+                "reflection",
+                turn_id=origin[1],
+                state="skipped",
+                reason="another reflection is already running",
+            )
         return None
 
     # Non-interactive: a signal triggered this, not a person, so there is nobody
@@ -1661,15 +1854,34 @@ async def maybe_reflect(
         turn = registry.begin(user_email=f"reflection@{user_slug}", interactive=False)
     except TurnInProgressError:
         log.info("a turn is running; skipping reflection (%s)", trigger)
+        if origin:
+            await announce(
+                origin[0],
+                "reflection",
+                turn_id=origin[1],
+                state="skipped",
+                reason="the instance was busy with another turn",
+            )
         return None
     turn.reflection = True
     turn.gate_decision = decision
+    turn.origin = origin
 
     async def _run() -> None:
         async with _reflecting:
-            await run_reflection(turn, user_slug, trigger)
+            await run_reflection(turn, user_slug, trigger, trigger_detail)
 
     spawn(_run(), name=f"reflection-{turn.id}")
+    # After begin() and spawn(), never before: nothing may await between a
+    # turn finishing and the reflection taking the instance (see reflect_on).
+    if origin:
+        await announce(
+            origin[0],
+            "reflection",
+            turn_id=origin[1],
+            state="started",
+            reflection_id=turn.id,
+        )
     return turn.id
 
 

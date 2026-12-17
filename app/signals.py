@@ -64,6 +64,15 @@ OUTCOME_OK = "ok"
 OUTCOME_ERROR = "error"
 OUTCOME_MAX_TURNS = "max_turns"
 OUTCOME_REVERTED = "reverted"
+# A person pressed Flag: "that reply was wrong" without rolling anything back,
+# usually because there was nothing to roll back - a wrong answer or a broken
+# link writes no file. Like a revert it is a human label bound to one turn;
+# unlike a revert it starts a reflection, because a person who flags is
+# asking for the behaviour to change.
+OUTCOME_FLAGGED = "flagged"
+FLAG_LABEL = "flagged"
+MAX_REPLY_CHARS = 1500
+MAX_NOTE_CHARS = 2000
 # A person pressing Stop is not a deployment defect - the same reasoning as
 # human_denials below, applied to a whole turn rather than one tool call. See
 # docs/decisions/0017 and app/agent.py's CancelledError handling.
@@ -550,6 +559,7 @@ async def on_revert(
     try:
         if _store:
             await _store.mark_turn_outcome(turn.id, OUTCOME_REVERTED)
+        turn.human_label = OUTCOME_REVERTED
 
         by_line = (
             f"Reverted by: {reverted_by}\n"
@@ -588,6 +598,61 @@ async def on_revert(
         return None
 
 
+def flag_brief(turn: Turn, note: str, reply: str, flagged_by: str | None = None) -> str:
+    """What a Flag says, written once for both of its readers.
+
+    The same text is the bead body and the block the reflection it starts is
+    handed directly (evolve.reflection_prompt), so the note the person wrote
+    is the first thing that reflection reads rather than one bead among many.
+    """
+    who = flagged_by or turn.actor_email or "someone"
+    note = _clip(note.strip(), MAX_NOTE_CHARS)
+    return (
+        f"Flagged by {who}: {note or '(no note given)'}\n\n"
+        f"Turn: {turn.id}\n"
+        f"Skills that turn used: {_skill_list(turn)}\n\n"
+        f"Prompt:\n> {_clip(turn.prompt, MAX_PROMPT_CHARS)}\n\n"
+        f"Reply:\n> {_clip(reply.strip(), MAX_REPLY_CHARS) or '(no reply text)'}"
+    )
+
+
+async def on_flag(
+    turn: Turn,
+    user_slug: str,
+    note: str,
+    reply: str,
+    flagged_by: str | None = None,
+) -> str | None:
+    """Record a Flag click and return the bead id, or None if bd is unreachable.
+
+    Never deduped: each flag is a distinct judgement and the count is the data.
+    The outcome is not overwritten for a turn already reverted - a revert is
+    the stronger label, and what it rolled back is evidence a flag has not got.
+    """
+    try:
+        # Both inside the check: setting the label regardless erased the
+        # record of the revert, and a second flag then overwrote it.
+        if turn.human_label != OUTCOME_REVERTED:
+            if _store:
+                await _store.mark_turn_outcome(turn.id, OUTCOME_FLAGGED)
+            turn.human_label = OUTCOME_FLAGGED
+        return await _file_signal(
+            user_slug,
+            f"Flagged: {_clip(note.strip(), 60) or _clip(turn.prompt, 60) or turn.id}",
+            flag_brief(turn, note, reply, flagged_by)
+            + "\n\nA person said this reply was wrong. Nothing was rolled back. "
+            "The note is their own words about what; weigh it above your own "
+            "reading of the reply.",
+            priority=2,
+            labels=(FLAG_LABEL,),
+            turn=turn,
+            dedupe=False,
+        )
+    except Exception:  # a failed recording must not fail the request
+        log.exception("failed to record flag signal for turn %s", turn.id)
+        return None
+
+
 def _error_key(turn: Turn) -> str:
     """A stable-ish title fragment, so repeats of one error dedupe."""
     return _first_line(turn.error, 80)
@@ -621,11 +686,13 @@ async def evidence_summary() -> str:
         f"Turns recorded: {totals.get('turns', 0)} "
         f"(reverted {totals.get('reverted', 0)}, "
         f"errored {totals.get('errored', 0)}, "
-        f"max_turns {totals.get('max_turns', 0)})"
+        f"max_turns {totals.get('max_turns', 0)}, "
+        f"flagged {totals.get('flagged', 0)})"
     ]
     lines.extend(
         f"  {row.get('skill')}: used on {row.get('turns')} turn(s), "
-        f"reverted {row.get('reverted')}, errored {row.get('errored')}"
+        f"reverted {row.get('reverted')}, errored {row.get('errored')}, "
+        f"flagged {row.get('flagged', 0)}"
         for row in rows
     )
     # Named separately because it appears in none of the per-skill rows above:
@@ -636,7 +703,8 @@ async def evidence_summary() -> str:
         f"  (no skill read): {no_skill.get('turns', 0)} turn(s), "
         f"reverted {no_skill.get('reverted', 0)}, "
         f"errored {no_skill.get('errored', 0)}, "
-        f"max_turns {no_skill.get('max_turns', 0)}"
+        f"max_turns {no_skill.get('max_turns', 0)}, "
+        f"flagged {no_skill.get('flagged', 0)}"
     )
     return "\n".join(lines)
 
@@ -657,4 +725,7 @@ async def no_skill_failures() -> int:
     except Exception:
         log.exception("could not count no-skill failures")
         return 0
-    return sum(int(row.get(key) or 0) for key in ("reverted", "errored", "max_turns"))
+    return sum(
+        int(row.get(key) or 0)
+        for key in ("reverted", "errored", "max_turns", "flagged")
+    )
