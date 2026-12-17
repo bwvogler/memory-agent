@@ -1552,24 +1552,89 @@ function finishTurn(d, failed) {
   linkifyKbPaths(turnUI.msg.wrap);
   // Every turn is wrapped in a TigerFS savepoint, so reverting is atomic —
   // and the undo is itself reversible.
-  const btn = el('button', 'revert', 'Revert this turn');
-  btn.onclick = async () => {
-    btn.disabled = true;
-    btn.textContent = 'Reverting…';
-    const r = await fetch('/api/turns/' + d.turn_id + '/revert', { method: 'POST' });
-    btn.textContent = r.ok ? 'Reverted' : 'Revert failed';
-    if (r.ok) {
-      let bead = '';
-      try { bead = (await r.json()).signal_bead || ''; } catch {}
-      if (bead) statusLine(d.turn_id, 'revert', 'Revert filed ' + bead);
-    }
-  };
+  const btn = revertButton(d.turn_id);
   const actions = el('div', 'turn-actions');
   actions.appendChild(btn);
   actions.appendChild(flagButton(d.turn_id));
   turnUI.msg.wrap.appendChild(actions);
   updateStopButton();
   scroll();
+}
+
+// --- reverting, which can reach further than the turn it is on ---------
+//
+// A savepoint is the whole wiki at the moment a turn started, so reverting
+// an older turn also undoes every turn after it - anyone's. The server
+// refuses (409 with `later`) until the request names exactly those turns,
+// and this is where a person sees them first.
+
+function laterTurnLabel(t) {
+  if (t.kind === 'reflection') return 'A reflection (the agent editing its own skills)';
+  if (t.kind === 'laptop') return 'A Claude Code session editing the wiki directly';
+  if (t.kind === 'mcp') return 'A turn from a connected app (MCP)';
+  if (t.kind !== 'turn') return 'Savepoint ' + t.savepoint;
+  const when = t.when ? new Date(t.when).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+  const where = t.conversation ? ' in “' + t.conversation + '”' : '';
+  return (t.who || 'Someone') + (when ? ', ' + when : '') + where + (t.text ? ': “' + t.text + '”' : '');
+}
+
+async function postRevert(turnId, confirm) {
+  const r = await fetch('/api/turns/' + turnId + '/revert', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(confirm ? { confirm } : {}),
+  });
+  let body = {};
+  try { body = await r.json(); } catch {}
+  return { r, body };
+}
+
+function revertButton(turnId) {
+  const btn = el('button', 'revert', 'Revert this turn');
+  const done = (r, body) => {
+    btn.textContent = r.ok ? 'Reverted' : 'Revert failed';
+    if (r.ok && body.signal_bead) statusLine(turnId, 'revert', 'Revert filed ' + body.signal_bead);
+    if (!r.ok) {
+      btn.disabled = false;
+      if (r.status === 404) statusLine(turnId, 'revert', 'Could not revert: this turn is no longer on record');
+      else if (body.detail) statusLine(turnId, 'revert', 'Could not revert: ' + body.detail);
+    }
+  };
+  btn.onclick = async () => {
+    btn.disabled = true;
+    btn.textContent = 'Reverting…';
+    const { r, body } = await postRevert(turnId);
+    if (r.status !== 409 || !Array.isArray(body.later)) { done(r, body); return; }
+
+    // Nothing has changed yet. Show what else would go, and ask.
+    btn.textContent = 'Revert this turn';
+    const box = el('div', 'revert-confirm');
+    box.appendChild(el('div', 'verdict',
+      'Reverting this turn puts the whole wiki back to how it was when this turn started, ' +
+      'so it also undoes ' + (body.later.length === 1 ? 'this later turn:' : 'these ' + body.later.length + ' later turns:')));
+    const list = el('ul');
+    for (const t of body.later) list.appendChild(el('li', '', laterTurnLabel(t)));
+    box.appendChild(list);
+    const go = el('button', 'revert danger', body.later.length === 1 ? 'Revert both' : 'Revert all of these');
+    const cancel = el('button', 'revert', 'Cancel');
+    const row = el('div', 'turn-actions');
+    row.append(go, cancel);
+    box.appendChild(row);
+    cancel.onclick = () => { box.remove(); btn.disabled = false; };
+    go.onclick = async () => {
+      go.disabled = true; cancel.disabled = true;
+      btn.textContent = 'Reverting…';
+      const again = await postRevert(turnId, body.later.map((t) => t.savepoint));
+      box.remove();
+      // A turn that started since the list was drawn changes the list; the
+      // server refuses rather than sweep it in, so ask again.
+      if (again.r.status === 409 && Array.isArray(again.body.later)) { btn.disabled = false; btn.click(); return; }
+      done(again.r, again.body);
+    };
+    (btn.closest('.turn-actions') || btn).after(box);
+    scroll();
+  };
+  return btn;
 }
 
 // --- after the turn: flag, signal beads, reflection -------------------
@@ -1651,6 +1716,7 @@ function flagButton(turnId) {
 function reflectionText(d) {
   switch (d.state) {
     case 'started': return 'Reflecting on this turn…';
+    case 'waiting': return 'Reflection waiting' + (d.reason ? ': ' + d.reason : '…');
     case 'skipped': return 'Reflection skipped' + (d.reason ? ': ' + d.reason : '');
     case 'failed': return 'Reflection failed' + (d.error ? ': ' + d.error : '');
     case 'done':

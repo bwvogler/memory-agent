@@ -310,10 +310,10 @@ def route(monkeypatch, beads, announced):
     monkeypatch.setattr(main, "registry", reg)
     reflected: list[tuple] = []
 
-    async def fake_reflect_on(turn, user_slug, filed, trigger_detail=""):
-        reflected.append((turn.id, filed, trigger_detail))
+    async def fake_reflect_on_flag(turn, user_slug, bead_id, trigger_detail):
+        reflected.append((turn.id, [bead_id], trigger_detail))
 
-    monkeypatch.setattr(main.agent, "reflect_on", fake_reflect_on)
+    monkeypatch.setattr(main.agent, "reflect_on_flag", fake_reflect_on_flag)
     return reg, reflected
 
 
@@ -385,3 +385,292 @@ def test_an_overlong_note_is_refused_before_anything_is_filed(route, beads):
     assert err.value.status_code == 413
     assert filed == []
     assert reflected == []
+
+
+def test_a_second_flag_on_a_reverted_turn_leaves_the_revert_standing(beads):
+    """Setting the label regardless of the check erased the revert, and the
+    next flag then overwrote it in the ledger."""
+    _, store = beads
+    turn = _turn(human_label=signals.OUTCOME_REVERTED)
+    asyncio.run(signals.on_flag(turn, "brian", "one", "", "Brian"))
+    asyncio.run(signals.on_flag(turn, "laura", "two", "", "Laura"))
+    assert store.marked == []
+    assert turn.human_label == signals.OUTCOME_REVERTED
+
+
+# --- after a restart: the turn is rebuilt from what is durable -------------------
+
+
+def _facts(**overrides):
+    facts = {
+        "turn_id": "old",
+        "conversation_id": "c1",
+        "actor_email": "laura@e.com",
+        "savepoint": "turn-old",
+        "state": "done",
+        "started_at": None,
+        "title": "Summer",
+        "outcome": "ok",
+        "skills": ["kb-curator"],
+    }
+    facts.update(overrides)
+    return facts
+
+
+_OLD_EVENTS = [
+    {
+        "seq": 4,
+        "kind": "user_message",
+        "data": json.dumps({"text": "Is there a file?"}),
+    },
+    {"seq": 5, "kind": "text_delta", "data": "It's at "},
+    {"seq": 6, "kind": "text_delta", "data": "wiki/x.md"},
+]
+
+
+@pytest.fixture
+def durable(monkeypatch):
+    """The store as a restart leaves it: the registry knows nothing."""
+    facts: dict[str, dict] = {"old": _facts()}
+
+    async def turn_facts(turn_id):
+        return facts.get(turn_id)
+
+    async def turn_events(conversation_id, turn_id):
+        return _OLD_EVENTS if (conversation_id, turn_id) == ("c1", "old") else []
+
+    monkeypatch.setattr(main.conversations, "turn_facts", turn_facts)
+    monkeypatch.setattr(main.conversations, "turn_events", turn_events)
+    return facts
+
+
+def test_a_turn_from_before_a_restart_can_still_be_flagged(route, durable, beads):
+    _, reflected = route
+    filed, store = beads
+
+    assert _flag("old", {"note": "wrong file"}) == {"signal_bead": "kb-1"}
+
+    (bead,) = filed
+    assert "Is there a file?" in bead["description"]
+    assert "It's at wiki/x.md" in bead["description"]
+    assert "kb-curator" in bead["description"]  # skills came back too
+    assert store.marked == [("old", signals.OUTCOME_FLAGGED)]
+    ((tid, _, detail),) = reflected
+    assert tid == "old"
+    assert "wrong file" in detail
+
+
+def test_a_restored_revert_label_still_wins(route, durable, beads):
+    durable["old"] = _facts(outcome=signals.OUTCOME_REVERTED)
+    _, store = beads
+    _flag("old", {"note": "also wrong"})
+    assert store.marked == []
+
+
+def test_a_turn_with_no_durable_record_is_still_404(route, durable):
+    with pytest.raises(main.HTTPException) as err:
+        _flag("never-existed", {})
+    assert err.value.status_code == 404
+
+
+# --- reverting asks before reaching past later turns --------------------------
+
+
+@pytest.fixture
+def git(monkeypatch, durable):
+    state = {"later": [], "undone": [], "reverted_signal": []}
+
+    async def savepoints_after(name):
+        return state["later"]
+
+    async def diff(name):
+        return " wiki/x.md | 2 +-"
+
+    async def undo(name):
+        state["undone"].append(name)
+        return True
+
+    async def on_revert(turn, slug, diff_stat, reverted_by=None):
+        state["reverted_signal"].append(turn.id)
+        return "kb-r"
+
+    async def nothing(*_a, **_k):
+        return None
+
+    async def turns_by_id(ids):
+        return [
+            {
+                "turn_id": i,
+                "actor_email": "brian@e.com",
+                "started_at": None,
+                "title": "Recipes",
+                "first_message": json.dumps({"text": f"msg {i}"}),
+            }
+            for i in ids
+        ]
+
+    monkeypatch.setattr(main.kb, "savepoints_after", savepoints_after)
+    monkeypatch.setattr(main.kb, "diff_since_savepoint", diff)
+    monkeypatch.setattr(main.kb, "undo_to_savepoint", undo)
+    monkeypatch.setattr(main.signals, "on_revert", on_revert)
+    monkeypatch.setattr(main.signals, "note_rejected_proposals", nothing)
+    monkeypatch.setattr(main.search, "reindex", nothing)
+    monkeypatch.setattr(main.conversations, "turns_by_id", turns_by_id)
+    return state
+
+
+def _revert(turn_id, body):
+    async def go():
+        return await main.revert_turn(turn_id, _Request(body), ME)  # ty: ignore[invalid-argument-type]
+
+    return asyncio.run(go())
+
+
+def test_the_latest_turn_reverts_without_asking(route, git):
+    assert _revert("old", {}) == {"reverted_to": "turn-old", "signal_bead": "kb-r"}
+    assert git["undone"] == ["turn-old"]
+    assert git["reverted_signal"] == ["old"]  # rebuilt after a restart
+
+
+def test_reverting_past_later_turns_names_them_and_changes_nothing(route, git):
+    git["later"] = ["turn-new", "reflect-r1", "laptop-s1"]
+    answer = _revert("old", {})
+    assert isinstance(answer, main.JSONResponse)
+    assert answer.status_code == 409
+    later = json.loads(bytes(answer.body))["later"]
+    assert [t["kind"] for t in later] == ["turn", "reflection", "laptop"]
+    assert later[0]["text"] == "msg new"
+    assert later[0]["conversation"] == "Recipes"
+    assert git["undone"] == []
+
+
+def test_a_confirmed_revert_goes_ahead(route, git):
+    git["later"] = ["turn-new", "reflect-r1"]
+    _revert("old", {"confirm": ["reflect-r1", "turn-new"]})
+    assert git["undone"] == ["turn-old"]
+
+
+def test_a_turn_that_started_after_the_question_is_asked_about(route, git):
+    """Confirming yesterday's list must not sweep in a turn nobody was shown."""
+    git["later"] = ["turn-newer", "turn-new"]
+    answer = _revert("old", {"confirm": ["turn-new"]})
+    assert isinstance(answer, main.JSONResponse)
+    assert answer.status_code == 409
+    assert git["undone"] == []
+
+
+def test_a_savepoint_already_reverted_past_is_refused(route, git):
+    git["later"] = None
+    with pytest.raises(main.HTTPException) as err:
+        _revert("old", {})
+    assert err.value.status_code == 409
+    assert git["undone"] == []
+
+
+def test_nothing_is_reverted_under_a_running_turn(route, git):
+    reg, _ = route
+    reg.begin(user_email="laura@e.com")
+    with pytest.raises(main.HTTPException) as err:
+        _revert("old", {})
+    assert err.value.status_code == 409
+    assert git["undone"] == []
+
+
+def test_savepoints_after_reads_heads_history(monkeypatch):
+    log = (
+        "savepoint:turn-c\n"
+        "savepoint:reflect-b\n"
+        "something else\n"
+        "savepoint:turn-a\n"
+        "savepoint:turn-0"
+    )
+
+    async def fake_run(*_args, **_kwargs):
+        return 0, log, ""
+
+    monkeypatch.setattr(agent.kb, "_run", fake_run)
+    assert asyncio.run(agent.kb.savepoints_after("turn-a")) == ["turn-c", "reflect-b"]
+    assert asyncio.run(agent.kb.savepoints_after("turn-c")) == []
+    assert asyncio.run(agent.kb.savepoints_after("turn-gone")) is None
+
+
+# --- a flag's reflection waits for a busy instance, and skips no gate ---------
+
+
+def test_a_flag_waits_for_the_running_turn_then_reflects(monkeypatch, announced):
+    reg = Registry()
+    monkeypatch.setattr(agent, "registry", reg)
+    monkeypatch.setattr(agent, "FLAG_REFLECT_POLL_SECONDS", 0.01)
+    busy = reg.begin(user_email="laura@e.com")
+    started: list[dict] = []
+
+    async def fake_maybe_reflect(user_slug, trigger, decision=None, **kw):
+        started.append({"trigger": trigger, **kw})
+        return "r1"
+
+    async def gate_must_not_be_asked(*_a, **_k):
+        msg = "a person's flag is not second-guessed by the gate"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(agent, "maybe_reflect", fake_maybe_reflect)
+    monkeypatch.setattr(agent, "_reflection_gate", gate_must_not_be_asked)
+
+    async def go():
+        task = asyncio.create_task(
+            agent.reflect_on_flag(
+                _turn(conversation_id="c1"), "brian", "kb-1", "Flagged by Brian: x"
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert started == []  # still waiting
+        busy.finish(TurnState.DONE)
+        await asyncio.wait_for(task, timeout=2)
+
+    asyncio.run(go())
+    (only,) = started
+    assert only["trigger"] == "flag kb-1"
+    assert only["trigger_detail"] == "Flagged by Brian: x"
+    assert only["origin"] == ("c1", "t1")
+    assert [p["state"] for _, _, p in announced] == ["waiting"]
+
+
+def test_a_flag_gives_up_waiting_and_says_so(monkeypatch, announced):
+    reg = Registry()
+    reg.begin(user_email="laura@e.com")
+    monkeypatch.setattr(agent, "registry", reg)
+    monkeypatch.setattr(agent, "FLAG_REFLECT_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(agent, "FLAG_REFLECT_WAIT_SECONDS", 0.05)
+    asyncio.run(
+        asyncio.wait_for(
+            agent.reflect_on_flag(_turn(conversation_id="c1"), "brian", "kb-1", "x"),
+            timeout=2,
+        )
+    )
+    assert [p["state"] for _, _, p in announced] == ["waiting", "skipped"]
+
+
+def test_the_per_skill_evidence_line_counts_flags():
+    class Store:
+        async def turn_totals(self):
+            return {"turns": 3, "flagged": 1}
+
+        async def skill_signal_summary(self):
+            return [
+                {
+                    "skill": "ingest",
+                    "turns": 3,
+                    "reverted": 0,
+                    "errored": 0,
+                    "flagged": 2,
+                }
+            ]
+
+        async def no_skill_totals(self):
+            return {}
+
+    signals.attach_store(Store())  # ty: ignore[invalid-argument-type]
+    try:
+        text = asyncio.run(signals.evidence_summary())
+    finally:
+        signals.attach_store(None)
+    assert "ingest: used on 3 turn(s), reverted 0, errored 0, flagged 2" in text

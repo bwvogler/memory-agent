@@ -1547,6 +1547,67 @@ async def _run_turn(
         await reflect_on(turn, user_slug, filed)
 
 
+# How long a flag's reflection waits for a busy instance before giving up:
+# long enough for a running turn and the reflection it may have started to
+# both reach their own timeouts. The bead is filed either way.
+FLAG_REFLECT_WAIT_SECONDS = 2 * config.turn_timeout_seconds + 60
+FLAG_REFLECT_POLL_SECONDS = 2.0
+
+
+async def reflect_on_flag(
+    turn: Turn, user_slug: str, bead_id: str, trigger_detail: str
+) -> None:
+    """Start the reflection a person's flag asked for, waiting if need be.
+
+    Not `reflect_on`, for two reasons. The Jev gate is not consulted: it is
+    given `signals.describe(turn)`, which for the commonest flag - a wrong
+    answer that wrote nothing - reads as a clean `ok` turn, and a cheap
+    model's guess must not overrule a person saying "that was wrong". And it
+    waits rather than skips: a flag arrives while someone else's turn is
+    running, or while the flagged turn's own signal is still being reflected
+    on, often enough that "skipped" would usually mean the note never reached
+    a prompt. Polls rather than queues - the instance has no queue, and this
+    is one detached task per flag, bounded by FLAG_REFLECT_WAIT_SECONDS.
+    """
+    origin = (turn.conversation_id, turn.id) if turn.conversation_id else None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + FLAG_REFLECT_WAIT_SECONDS
+    said_waiting = False
+    while True:
+        # No await between this check and maybe_reflect's begin(), so a free
+        # instance cannot be taken in between.
+        if registry.running() is None and not _reflecting.locked():
+            started = await maybe_reflect(
+                user_slug,
+                trigger=f"flag {bead_id}",
+                origin=origin,
+                trigger_detail=trigger_detail,
+            )
+            if started:
+                return
+        if loop.time() >= deadline:
+            if origin:
+                await announce(
+                    origin[0],
+                    "reflection",
+                    turn_id=origin[1],
+                    state="skipped",
+                    reason="the instance stayed busy; the flag is filed for "
+                    "the next reflection",
+                )
+            return
+        if origin and not said_waiting:
+            said_waiting = True
+            await announce(
+                origin[0],
+                "reflection",
+                turn_id=origin[1],
+                state="waiting",
+                reason="waiting for the running turn to finish",
+            )
+        await asyncio.sleep(FLAG_REFLECT_POLL_SECONDS)
+
+
 async def announce(conversation_id: str, kind: str, **payload: object) -> None:
     """Append one event to a conversation from outside any running turn.
 
@@ -1557,9 +1618,11 @@ async def announce(conversation_id: str, kind: str, **payload: object) -> None:
     courtesy, and the bead or reflection it reports has already happened.
     """
     try:
-        conv = conversations.get(conversation_id)
-        if conv is None:
-            return
+        # get_or_load, not get: after a restart nothing has loaded this
+        # conversation yet, and a flag on an old turn would be announced to
+        # nobody. Loading seeds the seq counter from Postgres, so the event
+        # lands after the replayed history rather than colliding with it.
+        conv = await conversations.get_or_load(conversation_id)
         conv.append(kind, interact.json_event(**payload))
         await conversations.flush_one(conversation_id)
     except Exception:

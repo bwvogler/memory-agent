@@ -819,11 +819,42 @@ all: a turn that completes is `ok` however wrong it was. `POST
 /api/turns/{id}/flag` (`signals.on_flag`) files a deferred `flagged` bead
 quoting the prompt, the reply and the person's note, marks the outcome
 `flagged` (never over a `reverted`, the stronger label, via `Turn.human_label`),
-and starts a reflection through `agent.reflect_on` like any other signal. The
-note is handed to that reflection *directly* (`evolve.reflection_prompt`'s
-`trigger_detail`, appended rather than `.format()`ted since it quotes a person
-and a reply), so it is the first thing reflection reads rather than one bead
-among two dozen, and nobody has to repeat it in the thread.
+and starts a reflection through `agent.reflect_on_flag`. The note is handed to
+that reflection *directly* (`evolve.reflection_prompt`'s `trigger_detail`,
+appended rather than `.format()`ted since it quotes a person and a reply), so
+it is the first thing reflection reads rather than one bead among two dozen,
+and nobody has to repeat it in the thread.
+
+`reflect_on_flag` differs from the signal path twice, both found in review.
+It skips the Jev gate: `signals.describe` reads the commonest flagged turn as
+a clean `ok`, and a cheap model guessing from that must not overrule a person
+saying "that was wrong". And it **waits** for a busy instance (polling, up to
+`FLAG_REFLECT_WAIT_SECONDS`, announcing `waiting`) rather than skipping, since
+a flag usually arrives while someone's turn, or the flagged turn's own
+reflection, still holds it - and a skip would lose the note from the prompt.
+A restart during the wait loses the wait, not the bead.
+
+**Flag and Revert work on turns from before a restart.** The `Registry` is a
+dict in this process, so every deploy emptied it while the conversation -
+buttons and all - replayed from Postgres, and both buttons answered 404.
+`main._load_turn` now rebuilds a finished conversation turn from
+`conversation_turns`, its events, `turn_outcomes` and `turn_skill_uses`
+(`store.conversation_turn_facts`, one query) and never puts it back in the
+registry. The reply a flag quotes is read from Postgres too, never the
+in-memory tail, which holds nothing of an old turn after a restart and drops
+the start of one after 5,000 events. Reflection and `/mcp` turns have no
+durable record and still 404 once gone.
+
+That made Revert's reach explicit, because the registry had been its only
+bound. **Reverting a turn undoes every turn that started after it**, anyone's:
+a savepoint is the whole workspace at that moment and the undo is
+`git reset --hard`. So `kb.savepoints_after` lists the savepoints after the
+turn's own in HEAD's history, and the first call answers 409 with `later` -
+who, when, where and what for a conversation turn, the kind for anything
+else - and changes nothing. The revert happens only when `confirm` names
+exactly that list, so a turn that started between the question and the click
+is asked about rather than swept in. A revert is also refused while another
+turn runs, and for a savepoint an earlier revert already rolled back past.
 
 **What happens after `turn_done` is told to the conversation.** Signals are
 recorded, and reflection starts, after the turn has already streamed `done` -

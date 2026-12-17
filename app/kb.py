@@ -217,6 +217,31 @@ async def _savepoint_sha(name: str) -> str | None:
     return None
 
 
+async def savepoints_after(name: str) -> list[str] | None:
+    """Savepoints taken after `name`, newest first; None if `name` is gone.
+
+    Reverting to a savepoint is `git reset --hard`, and savepoints cover the
+    whole workspace, so it undoes every turn that started afterwards too -
+    anyone's. This is the list a person has to see before that happens.
+
+    Read from HEAD's history, which is what a reset actually moves: a turn
+    already rolled back by an earlier revert is not in it, and neither is the
+    savepoint itself once something reverted past it (hence None, not []).
+    """
+    rc, out, _ = await _run(*_git_args(), "log", "--format=%s")
+    if rc != 0:
+        return None
+    later: list[str] = []
+    for subject in out.splitlines():
+        if not subject.startswith("savepoint:"):
+            continue
+        found = subject.removeprefix("savepoint:")
+        if found == name:
+            return later
+        later.append(found)
+    return None
+
+
 async def diff_since_savepoint(name: str) -> str:
     """Summarise what changed since a savepoint, as `git diff --stat`.
 

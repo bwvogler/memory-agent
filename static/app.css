@@ -838,6 +838,13 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
   background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface);
 }
 .flag-form textarea:focus { outline: 2px solid var(--md-sys-color-primary); outline-offset: -1px; }
+.revert-confirm {
+  margin-top: 4px; padding: 8px 12px; border-radius: var(--md-sys-shape-corner-small);
+  border: 1px solid var(--md-sys-color-error);
+  background: color-mix(in srgb, var(--md-sys-color-error) 6%, transparent);
+}
+.revert-confirm ul { margin: 4px 0; padding-left: 20px; font: var(--md-sys-typescale-body-medium); }
+.revert.danger { color: var(--md-sys-color-error); }
 /* What happened after the turn: beads filed, a flag, a reflection. Muted,
    because it is bookkeeping about the reply rather than part of it. */
 .turn-status { margin: 4px 4px 0; display: flex; flex-direction: column; gap: 2px; }

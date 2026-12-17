@@ -630,9 +630,12 @@ async def on_flag(
     the stronger label, and what it rolled back is evidence a flag has not got.
     """
     try:
-        if _store and turn.human_label != OUTCOME_REVERTED:
-            await _store.mark_turn_outcome(turn.id, OUTCOME_FLAGGED)
-        turn.human_label = OUTCOME_FLAGGED
+        # Both inside the check: setting the label regardless erased the
+        # record of the revert, and a second flag then overwrote it.
+        if turn.human_label != OUTCOME_REVERTED:
+            if _store:
+                await _store.mark_turn_outcome(turn.id, OUTCOME_FLAGGED)
+            turn.human_label = OUTCOME_FLAGGED
         return await _file_signal(
             user_slug,
             f"Flagged: {_clip(note.strip(), 60) or _clip(turn.prompt, 60) or turn.id}",
@@ -688,7 +691,8 @@ async def evidence_summary() -> str:
     ]
     lines.extend(
         f"  {row.get('skill')}: used on {row.get('turns')} turn(s), "
-        f"reverted {row.get('reverted')}, errored {row.get('errored')}"
+        f"reverted {row.get('reverted')}, errored {row.get('errored')}, "
+        f"flagged {row.get('flagged', 0)}"
         for row in rows
     )
     # Named separately because it appears in none of the per-skill rows above:
