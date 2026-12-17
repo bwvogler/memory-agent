@@ -59,3 +59,6 @@ def test_hand_edit_routes_require_auth():
     assert current_identity in _dependency_callables(
         "/api/kb/edits/{edit_id}/undo", "POST"
     )
+    assert current_identity in _dependency_callables(
+        "/api/turns/{turn_id}/revert-preview", "GET"
+    )

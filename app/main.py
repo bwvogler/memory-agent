@@ -495,7 +495,6 @@ async def post_message(
     # typed. Above `registry.running()` so no await sits between that check
     # and what acts on it.
     note = agent.edit_note(await conversations.unseen_edits(conversation_id))
-    model_prompt = f"{note}\n\n{prompt}" if note and prompt else (note or prompt)
     running = registry.running()
 
     if running is not None and running.conversation_id == conversation_id:
@@ -529,8 +528,12 @@ async def post_message(
             turn_id=running.id,
             actor=identity.email,
         )
+        # Injected text never becomes `turn.prompt`, so the note can lead here;
+        # a new turn passes it separately below to keep it off the front of
+        # what a revert bead and the title quote.
+        injected = f"{note}\n\n{prompt}" if note and prompt else (note or prompt)
         running.inbox.put_nowait(
-            (model_prompt, images or None, identity.email, viewer_context)
+            (injected, images or None, identity.email, viewer_context)
         )
         running.injected_by.add(identity.email)
         return JSONResponse(
@@ -601,12 +604,13 @@ async def post_message(
         turn.task = spawn(
             agent.run_turn(
                 turn,
-                prompt=model_prompt,
+                prompt=prompt,
                 user_slug=identity.slug,
                 resume=resume,
                 images=images or None,
                 files=staged or None,
                 viewer_context=viewer_context,
+                edit_note=note,
             ),
             name=f"turn-{turn.id}",
         )
@@ -673,6 +677,21 @@ async def stop_turn(turn_id: str, identity: CurrentUser) -> dict[str, Any]:  # n
         raise HTTPException(409, "this turn cannot be stopped")
     turn.task.cancel()
     return {"stopping": turn_id}
+
+
+@app.get("/api/turns/{turn_id}/revert-preview")
+async def revert_preview(turn_id: str, identity: CurrentUser) -> dict[str, Any]:  # noqa: ARG001
+    """Hand edits a revert of this turn would also roll back.
+
+    Asked by the Revert button before it reverts. It has to be the server's
+    answer: an edit is logged in whichever conversation its editor had open,
+    so the chat a person is reverting from cannot see the others. See
+    docs/decisions/0023.
+    """
+    turn = registry.get(turn_id)
+    if not turn:
+        raise HTTPException(404, "no such turn")
+    return {"edits": await asyncio.to_thread(kb.edits_since, turn.started_at)}
 
 
 @app.post("/api/turns/{turn_id}/revert")
@@ -1021,7 +1040,7 @@ async def kb_file_save(request: Request, identity: CurrentUser) -> dict[str, Any
 
     edit_id = uuid.uuid4().hex
     undoable = await asyncio.to_thread(
-        kb.save_edit_undo, edit_id, path, result.before, result.after
+        kb.save_edit_undo, edit_id, path, result.before, result.after, identity.email
     )
     try:
         await _log_edit(

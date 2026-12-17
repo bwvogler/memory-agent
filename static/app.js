@@ -1003,7 +1003,6 @@ let editCards = new Map();
 
 function buildEditCard(d) {
   const card = el('div', 'edit-card');
-  card.dataset.path = d.path;
   const head = el('div', 'edit-head');
   head.appendChild(document.createTextNode(
     (d.actor === myEmail ? 'You' : displayNameFor(d.actor)) + ' edited '));
@@ -1074,16 +1073,24 @@ function markEditUndone(editId, actor) {
   card.appendChild(el('div', 'verdict', note));
 }
 
-// Hand edits still standing at or after one turn's bubble. Reverting a turn
-// is a workspace-wide reset, so it takes these with it - the person clicking
-// Revert should hear that before it happens rather than find out afterwards.
-function editsSweptByRevert(wrap) {
-  const paths = new Set();
-  chatLog.querySelectorAll('.edit-card:not(.undone)').forEach((card) => {
-    const after = wrap.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING;
-    if (wrap.contains(card) || after) paths.add(card.dataset.path);
-  });
-  return Array.from(paths);
+// Hand edits a revert of this turn would also roll back, from the server:
+// the edit may have been logged beside another conversation, which this chat
+// never sees. A revert is a workspace-wide reset, so the person clicking it
+// should hear that before it happens rather than find out afterwards.
+async function confirmRevert(turnId) {
+  let edits;
+  try {
+    const res = await fetch('/api/turns/' + turnId + '/revert-preview', { cache: 'no-store' });
+    if (!res.ok) throw new Error(String(res.status));
+    edits = (await res.json()).edits || [];
+  } catch {
+    return confirm('Could not check whether reverting this turn would also roll back '
+      + 'hand edits to the wiki. Revert anyway?');
+  }
+  if (!edits.length) return true;
+  const lines = edits.map((e) => e.path + ' (' + (e.actor === myEmail ? 'you' : displayNameFor(e.actor)) + ')');
+  return confirm('Reverting this turn also rolls back hand edits made since it started:\n\n'
+    + Array.from(new Set(lines)).join('\n') + '\n\nRevert anyway?');
 }
 
 function pathToKbUrl(path) {
@@ -1752,13 +1759,9 @@ function finishTurn(d, failed) {
   // Every turn is wrapped in a TigerFS savepoint, so reverting is atomic —
   // and the undo is itself reversible.
   const btn = el('button', 'revert', 'Revert this turn');
-  const turnWrap = turnUI.msg.wrap;
   btn.onclick = async () => {
-    const swept = editsSweptByRevert(turnWrap);
-    if (swept.length && !confirm(
-      'Reverting this turn also rolls back hand edits made since it started:\n\n'
-      + swept.join('\n') + '\n\nRevert anyway?')) return;
     btn.disabled = true;
+    if (!(await confirmRevert(d.turn_id))) { btn.disabled = false; return; }
     btn.textContent = 'Reverting…';
     const r = await fetch('/api/turns/' + d.turn_id + '/revert', { method: 'POST' });
     btn.textContent = r.ok ? 'Reverted' : 'Revert failed';

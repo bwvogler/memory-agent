@@ -48,12 +48,25 @@ beside.**
   injected: `conversations.unseen_edits` reads the edits after the last
   `user_message` out of the event log, and `agent.edit_note` prepends them to
   what the model receives. The `user_message` event keeps what was typed.
+  An undo of an edit the agent was already told about is reported the same
+  way; an edit undone before the next message is never mentioned at all.
+- The note leads what the model is sent but trails what `turn.prompt`
+  records (`agent.with_edit_note`). A revert bead quotes the first 600
+  characters of that record and a conversation title its first 2000; one
+  diff can fill either, and the record of a turn must stay the request.
+- Before reverting a turn, the Revert button asks the server which hand edits
+  the revert would also take (`GET /api/turns/{id}/revert-preview`, from the
+  undo records, saved after the turn started and not undone) and names them
+  in a confirmation. The server, not the chat, because an edit is logged
+  beside whichever conversation its editor had open.
 
 ## Consequences
 
 - **Reverting an agent turn still rolls back hand edits made during or after
   it.** A turn's revert is a workspace-wide reset. The UI asks for
-  confirmation and names the pages; it does not prevent it.
+  confirmation and names the pages, from every conversation; it does not
+  prevent it. The list errs wide: an edit saved in the moment between the
+  turn starting and its savepoint is named though the savepoint holds it.
 - A hand edit never appears on its own in `kb log`. It is swept into the next
   turn's savepoint.
 - Undo has no merge. Once a page changes again, the button refuses.
@@ -74,17 +87,23 @@ beside.**
 ## Note on verification
 
 Measured: the fast tier covers the frontmatter round trip, conflict,
-containment, the undo, and that a save succeeds with a turn running
-(`tests/test_kb_edit.py`). The editor, the card, the dirty guards and the undo
+containment, the undo, the revert preview across conversations, the undo
+note, and that a save succeeds with a turn running (`tests/test_kb_edit.py`).
+The editor, the card, the dirty guards, the undo and the Revert confirmation
 were driven in headless Chromium at desktop and phone sizes, against the real
 `static/` files with the API mocked.
 
-Not measured when this was written: the frontmatter round trip against the
-real store. `test_a_hand_edit_keeps_the_frontmatter_on_the_real_store` in the
-container tier asserts it, and was written without a Docker daemon to run it
-on. The store re-renders frontmatter on the way out (sorted keys, `title` in
-its own column), so "write back what the mount served" is reasoned to be
-safe, since it is what the agent's Edit tool already does, but that test is
-the proof and CI is its first run.
+The frontmatter round trip against the real store is the one claim the fast
+tier cannot make, since its double is an ordinary directory. The store
+re-renders frontmatter on the way out (sorted keys, `title` in its own
+column), so "write back what the mount served" was only reasoned to be safe
+when this was first written. `test_a_hand_edit_keeps_the_frontmatter_on_the_real_store`
+has since run in CI's container tier and passed: the fields read back
+identical after a save and after its undo.
+
+The three gaps the PR's review found - a Revert warning that saw only its own
+conversation, an undo the agent was never told about, and an edit note that
+pushed the request out of revert beads - were fixed before merge, each with a
+test that fails without the fix.
 
 ## Amendments

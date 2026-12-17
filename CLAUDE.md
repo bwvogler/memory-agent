@@ -200,12 +200,15 @@ The diff is a `kb_edit` conversation event with **no turn id**, drawn by
 `buildEditCard` in `static/app.js` with `textContent` per line. The agent
 hears about it with the next message, new turn or injected:
 `conversations.unseen_edits` derives "edits since the last `user_message`"
-from the event log (so a restart loses nothing, and an undone edit is
-dropped), and `agent.edit_note` prepends them to what the model gets while the
-`user_message` event keeps what was typed. What stays true and is only warned
-about: reverting an agent *turn* is still a workspace-wide reset and takes
-later hand edits with it, so the Revert button confirms and names them. See
-`docs/decisions/0023`.
+from the event log (so a restart loses nothing; an edit undone before the
+message is dropped, and an undo of one already told about is reported), and
+`agent.edit_note` puts them in front of what the model gets - but *behind* the
+request in `turn.prompt` (`agent.with_edit_note`), since a revert bead quotes
+that record's first 600 characters. What stays true and is only warned about:
+reverting an agent *turn* is still a workspace-wide reset and takes later hand
+edits with it, so the Revert button asks `GET /api/turns/{id}/revert-preview`
+- the server, because an edit is logged in whichever conversation its editor
+had open - and names them. See `docs/decisions/0023`.
 
 **Search ranks; it never lists.** `mcp__wiki__search` (`app/search.py`, an
 in-process SDK MCP tool registered in `agent._options` and allowlisted there)

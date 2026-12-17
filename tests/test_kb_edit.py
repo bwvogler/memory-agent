@@ -213,6 +213,24 @@ def test_an_edit_id_from_a_url_cannot_name_another_file(workspace, edit_id):
     assert kb.undo_kb_edit(edit_id)[0].status == kb.EDIT_NOT_FOUND
 
 
+def test_edits_since_lists_what_a_revert_would_take(workspace, monkeypatch):
+    """Only edits after the turn started, and never one already undone."""
+    clock = iter([100.0, 200.0, 300.0, 400.0])
+    monkeypatch.setattr(kb.time, "time", lambda: next(clock))
+    write(workspace, "a.md", "a\n")
+    kb.save_edit_undo("a" * 32, "old.md", "x", "y", "laura@e.com")  # at 100
+    kb.save_edit_undo("b" * 32, "a.md", "a\n", "b\n", "brian@e.com")  # at 200
+    kb.save_edit_undo("c" * 32, "c.md", "x", "y", "brian@e.com")  # at 300
+    (workspace / "a.md").write_text("b\n", encoding="utf-8")
+
+    assert [e["path"] for e in kb.edits_since(150.0)] == ["a.md", "c.md"]
+    assert kb.edits_since(150.0)[0]["actor"] == "brian@e.com"
+
+    result, _ = kb.undo_kb_edit("b" * 32)  # marked undone at 400
+    assert result.status == kb.EDIT_SAVED
+    assert [e["path"] for e in kb.edits_since(150.0)] == ["c.md"]
+
+
 def test_undo_records_live_on_the_volume_and_are_pruned(workspace, monkeypatch):
     monkeypatch.setattr(kb, "MAX_EDIT_UNDOS", 2)
     for i in range(4):
@@ -246,6 +264,49 @@ def test_an_undone_edit_is_not_reported():
         _event("kb_edit_undone", edit_id="one"),
     ]
     assert [e["edit_id"] for e in conversations.pending_edits(events)] == ["two"]
+
+
+def test_an_undo_of_an_edit_already_told_about_is_reported():
+    """The agent heard about the edit with the last message, so taking it
+    back is news of its own - dropping it would leave the agent relying on
+    text the page no longer holds."""
+    events = [
+        _event("kb_edit", edit_id="one", path="a.md"),
+        _event("user_message", text="see my fix"),
+        _event("kb_edit_undone", edit_id="one", path="a.md", actor="brian@e.com"),
+    ]
+    (pending,) = conversations.pending_edits(events)
+    assert pending["undone"] is True
+    assert pending["path"] == "a.md"
+    note = agent.edit_note([pending])
+    assert "undid" in note
+    assert "a.md" in note
+    assert "```diff" not in note
+
+
+def test_edits_and_undos_keep_their_order():
+    events = [
+        _event("kb_edit", edit_id="one", path="a.md"),
+        _event("user_message", text="hi"),
+        _event("kb_edit", edit_id="two", path="b.md"),
+        _event("kb_edit_undone", edit_id="one", path="a.md"),
+    ]
+    pending = conversations.pending_edits(events)
+    assert [(e["path"], bool(e.get("undone"))) for e in pending] == [
+        ("b.md", False),
+        ("a.md", True),
+    ]
+
+
+def test_the_note_leads_for_the_model_and_trails_in_the_record():
+    """A revert bead quotes 600 characters and a title 2000 from the front
+    of `turn.prompt`; a long diff there would leave no trace of the request."""
+    note = "x" * 5000
+    model, recorded = agent.with_edit_note("What should I cook tonight?", note)
+    assert model.startswith(note)
+    assert recorded.startswith("What should I cook tonight?")
+    assert agent.with_edit_note("hi", "") == ("hi", "hi")
+    assert agent.with_edit_note("", note) == (note, note)
 
 
 def test_the_note_names_the_page_and_carries_the_diff():
@@ -402,9 +463,10 @@ def test_the_next_message_tells_the_agent_and_the_log_keeps_what_was_typed(
     monkeypatch.setattr(main.agent, "run_turn", fake_run_turn)
     asyncio.run(main.post_message(CONV, _request({"message": "thanks"}), BRIAN))
 
-    assert seen["prompt"].endswith("thanks")
-    assert "edited soup.md by hand" in seen["prompt"]
-    assert "+Simmer." in seen["prompt"]
+    # Passed separately, so run_turn can record the request first.
+    assert seen["prompt"] == "thanks"
+    assert "edited soup.md by hand" in seen["edit_note"]
+    assert "+Simmer." in seen["edit_note"]
     conv = app_state.conversations.get(CONV)
     typed = [json.loads(e.data) for e in conv.events if e.kind == "user_message"]
     assert typed[0]["text"] == "thanks"
@@ -424,3 +486,22 @@ def test_an_edit_made_mid_turn_rides_on_the_injected_message(app_state):
     text, *_ = running.inbox.get_nowait()
     assert "edited soup.md by hand" in text
     assert text.endswith("see that?")
+
+
+def test_the_revert_preview_names_edits_logged_in_any_conversation(app_state):
+    """The Revert button's warning cannot come from the chat it is clicked in:
+    an edit is logged beside whichever conversation its editor had open, and
+    the workspace-wide reset takes it regardless."""
+    write(app_state.root, "soup.md", PAGE)
+    turn = app_state.registry.begin(user_email="someone@e.com", conversation_id=CONV)
+    _save("new\n", sha_of(app_state.root, "soup.md"), conversation_id="d" * 32)
+
+    preview = asyncio.run(main.revert_preview(turn.id, BRIAN))
+
+    assert preview == {"edits": [{"path": "soup.md", "actor": "brian@e.com"}]}
+
+
+def test_the_revert_preview_for_an_unknown_turn_is_a_404(app_state):
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(main.revert_preview("f" * 32, BRIAN))
+    assert caught.value.status_code == 404

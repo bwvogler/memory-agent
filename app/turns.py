@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -96,6 +97,11 @@ class Event:
 class Turn:
     id: str
     user_email: str
+    # Wall clock, for `kb.edits_since`: a hand edit saved after this is one a
+    # revert of this turn rolls back. Just before the savepoint, so the window
+    # errs towards naming an edit the savepoint already holds, never towards
+    # missing one it does not.
+    started_at: float = field(default_factory=time.time)
     # Set only for a turn started from the browser (app/main.py). When set,
     # this turn's events live on the shared app/conversations.Conversation
     # instead of the local `events` list below, so a reload and a second

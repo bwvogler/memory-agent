@@ -170,13 +170,16 @@ EDIT_UNDONE_KIND = "kb_edit_undone"
 
 
 def pending_edits(events: Iterable[tuple[str, str]]) -> list[dict]:
-    """Hand edits the agent has not been told about, from (kind, data) pairs.
+    """Hand edits and undos the agent has not been told about, in order.
 
-    "Not told" is defined by the log itself: every edit after the last
+    "Not told" is defined by the log itself: everything after the last
     `user_message`, because the note about them rides on the next message
-    (`agent._edit_note`). An edit that was undone in the meantime is dropped -
-    telling the agent about a change that is no longer in the file would be
-    worse than saying nothing.
+    (`agent.edit_note`). An edit undone before that message is dropped
+    outright - telling the agent about a change that is no longer in the file
+    would be worse than saying nothing. An undo whose edit is NOT pending is
+    the opposite case: the agent was already told about that edit, so the
+    undo is reported as one of its own (`"undone": True`), or the agent keeps
+    believing in text the page no longer holds.
     """
     edits: dict[str, dict] = {}
     for kind, data in events:
@@ -194,8 +197,8 @@ def pending_edits(events: Iterable[tuple[str, str]]) -> list[dict]:
         edit_id = str(payload.get("edit_id") or "")
         if kind == EDIT_KIND:
             edits[edit_id] = payload
-        else:
-            edits.pop(edit_id, None)
+        elif edits.pop(edit_id, None) is None:
+            edits["undo:" + edit_id] = {**payload, "undone": True}
     return list(edits.values())
 
 

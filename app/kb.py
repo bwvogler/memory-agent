@@ -661,7 +661,9 @@ def _edits_dir() -> Path:
     return Path(config.work_dir) / ".edits"
 
 
-def save_edit_undo(edit_id: str, rel_path: str, before: str, after: str) -> bool:
+def save_edit_undo(
+    edit_id: str, rel_path: str, before: str, after: str, actor: str = ""
+) -> bool:
     """Keep the body an edit replaced, so that one edit can be undone.
 
     Not a savepoint, on purpose. Savepoints are a `git add -A` over the whole
@@ -673,7 +675,13 @@ def save_edit_undo(edit_id: str, rel_path: str, before: str, after: str) -> bool
     try:
         directory = _edits_dir()
         directory.mkdir(parents=True, exist_ok=True)
-        record = {"path": rel_path, "before": before, "after_sha": body_sha(after)}
+        record = {
+            "path": rel_path,
+            "before": before,
+            "after_sha": body_sha(after),
+            "actor": actor,
+            "saved_at": time.time(),
+        }
         (directory / f"{edit_id}.json").write_text(json.dumps(record), encoding="utf-8")
         records = sorted(directory.glob("*.json"), key=lambda p: p.stat().st_mtime)
         for stale in records[:-MAX_EDIT_UNDOS]:
@@ -684,7 +692,7 @@ def save_edit_undo(edit_id: str, rel_path: str, before: str, after: str) -> bool
     return True
 
 
-def load_edit_undo(edit_id: str) -> dict[str, str] | None:
+def load_edit_undo(edit_id: str) -> dict[str, Any] | None:
     """The record `save_edit_undo` wrote, or None. `edit_id` comes from a URL."""
     if not _EDIT_ID.match(edit_id):
         return None
@@ -713,7 +721,52 @@ def undo_kb_edit(edit_id: str) -> tuple[EditResult, str]:
     result = write_kb_body(
         path, str(record.get("before") or ""), str(record.get("after_sha") or "")
     )
+    if result.status == EDIT_SAVED:
+        # So `edits_since` stops naming it: a revert can no longer take away
+        # an edit that is already gone.
+        record["undone_at"] = time.time()
+        try:
+            (_edits_dir() / f"{edit_id}.json").write_text(
+                json.dumps(record), encoding="utf-8"
+            )
+        except OSError:
+            log.exception("could not mark hand edit %s undone", edit_id)
     return result, path
+
+
+def edits_since(started_at: float) -> list[dict[str, str]]:
+    """Hand edits saved after `started_at` and not undone, oldest first.
+
+    What a revert of a turn that started then would also roll back: the
+    savepoint is workspace-wide, and a hand edit takes no savepoint of its own
+    (see `save_edit_undo`). Read from the undo records rather than from any one
+    conversation's log, because an edit is logged beside whichever
+    conversation its editor had open, and the revert takes it either way.
+    """
+    found: list[tuple[float, dict[str, str]]] = []
+    try:
+        records = list(_edits_dir().glob("*.json"))
+    except OSError:
+        return []
+    for path in records:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            saved_at = float(record.get("saved_at") or path.stat().st_mtime)
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if saved_at < started_at or record.get("undone_at"):
+            continue
+        found.append(
+            (
+                saved_at,
+                {
+                    "path": str(record.get("path") or ""),
+                    "actor": str(record.get("actor") or ""),
+                },
+            )
+        )
+    found.sort(key=lambda pair: pair[0])
+    return [edit for _, edit in found]
 
 
 # ---------------------------------------------------------------------------
