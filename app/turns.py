@@ -148,7 +148,7 @@ class Turn:
     skills: set[str] = field(default_factory=set)
     terminal_reason: str | None = None
     permission_denials: list[str] = field(default_factory=list)
-    # What the turn cost, read off its last ResultMessage by signals.usage_of.
+    # What the turn cost, built from each ResultMessage by signals.add_usage.
     # Empty for a turn that ended before a result arrived, which is recorded
     # as "no figure" rather than as zero.
     usage: dict[str, Any] = field(default_factory=dict)

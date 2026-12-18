@@ -731,9 +731,19 @@ and `GET /api/costs` reports them by week and kind. The CLI's own figure
 rather than a price table of ours: it already covers subagents and whichever
 model actually served the turn. A missing figure is `NULL`, never zero, and
 `costed` sits beside `turns` so a week from before the columns existed does
-not read as free. The titling call is deliberately **not** recorded: those
+not read as free. The titling call is deliberately **not** a row there: those
 rows are the denominator for per-skill failure rates, and a title is not a
-turn.
+turn. It goes to `side_calls` instead, in tokens, since a direct Messages call
+reports no cost.
+
+A turn's total is built by `signals.add_usage`, not read off its last result,
+because a turn with an injected message has several and the CLI counts them
+two ways - measured, not assumed: `usage` and `num_turns` restart with each
+run and are summed, `total_cost_usd` and `model_usage` are running totals and
+the latest is kept. Summing the second pair would charge the first run twice.
+`model_usage` is stored whole (`turn_outcomes.model_usage`) and `/api/costs`
+reports it as `models`: the same money as `weeks` divided by model, which is
+what tells a subagent's spend from the main model's.
 
 **A cheap model may advise; it may not act until the ledger says it was
 right.** `app/decide.py` asks TypeSafe's Jev - a model that returns a
@@ -769,7 +779,11 @@ For `search` the label is a function of the two ranks and nothing else
 (`search.outcome_label`), because the agent only ever sees one ordering and
 the table must not measure which. A file either ordering put first, or that
 either would not have shown, is `set_aside`; swapping the orderings swaps the
-label and does no more, and a test asserts exactly that.
+label and does no more, and a test asserts exactly that. "Would not have
+shown" includes what an enforcing rerank trims, not only what falls past
+`limit`: that is `jev_shows`, read off `rerank()`'s own result so the label
+cannot drift from the trim it models, and rows settled before it existed are
+corrected at startup (`mark_trimmed_search_reads`).
 The thresholds are TypeSafe's starting points, not values fitted here; that
 table is how they get fitted, and a purpose goes into `JEV_ENFORCE` only after
 it.

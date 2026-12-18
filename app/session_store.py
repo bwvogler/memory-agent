@@ -94,6 +94,25 @@ ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS cache_read_tokens BIGINT;
 ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS cache_write_tokens BIGINT;
 ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION;
 ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS model_rounds INTEGER;
+-- The CLI's own split of the turn by model: {model: {input_tokens, ...,
+-- cost_usd}}. It is how a subagent's spend is told from the main model's.
+-- NULL for a turn recorded before this existed, like the columns above.
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS model_usage JSONB;
+
+-- Model calls that are not turns. Today that is one: the conversation title
+-- (agent._maybe_title_conversation). They are kept out of turn_outcomes
+-- because those rows are the denominator for per-skill failure rates, and a
+-- title is not a turn - but a call nothing records is a cost nobody can see.
+-- Tokens and the model, not dollars: a direct Messages call reports no cost,
+-- and this app keeps no price table (see signals.usage_of).
+CREATE TABLE IF NOT EXISTS side_calls (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    called_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    purpose TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens BIGINT,
+    output_tokens BIGINT
+);
 
 -- Every question app/decide.py put to Jev, beside what the existing rule did
 -- (`baseline`), what the answer said to do (`verdict`), whether that changed
@@ -351,18 +370,20 @@ class PostgresSessionStore:
     ) -> None:
         """Record one finished turn, the skills it used and what it cost.
 
-        `usage` is whatever signals.usage_of read off the turn's last
-        ResultMessage; a key it does not carry is stored as NULL, not 0.
+        `usage` is the turn's total as signals.add_usage built it; a key it
+        does not carry is stored as NULL, not 0.
         """
         usage = usage or {}
+        models = usage.get("models")
         async with self._conn() as conn, conn.transaction():
             await conn.execute(
                 """
                 INSERT INTO turn_outcomes
                     (turn_id, user_email, outcome, terminal_reason, kind,
                      input_tokens, output_tokens, cache_read_tokens,
-                     cache_write_tokens, cost_usd, model_rounds)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                     cache_write_tokens, cost_usd, model_rounds, model_usage)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                        $12::jsonb)
                 ON CONFLICT (turn_id) DO UPDATE
                     SET outcome = EXCLUDED.outcome,
                         terminal_reason = EXCLUDED.terminal_reason,
@@ -372,7 +393,8 @@ class PostgresSessionStore:
                         cache_read_tokens = EXCLUDED.cache_read_tokens,
                         cache_write_tokens = EXCLUDED.cache_write_tokens,
                         cost_usd = EXCLUDED.cost_usd,
-                        model_rounds = EXCLUDED.model_rounds
+                        model_rounds = EXCLUDED.model_rounds,
+                        model_usage = EXCLUDED.model_usage
                 """,
                 turn_id,
                 user_email,
@@ -385,6 +407,7 @@ class PostgresSessionStore:
                 usage.get("cache_write_tokens"),
                 usage.get("cost_usd"),
                 usage.get("model_rounds"),
+                json.dumps(models) if models else None,
             )
             if skills:
                 await conn.executemany(
@@ -506,6 +529,77 @@ class PostgresSessionStore:
             )
         return [dict(r) for r in rows]
 
+    @_retry_read
+    async def cost_by_model(self) -> list[dict]:
+        """Spend by week, kind of turn and model, newest week first.
+
+        From the CLI's own per-model split of each turn. `turns` is how many
+        turns in that week and kind used the model at all, so a subagent's
+        model shows up beside the main one with a smaller count.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT to_char(date_trunc('week', o.recorded_at), 'YYYY-MM-DD') AS week,
+                       COALESCE(o.kind, 'unknown')                AS kind,
+                       m.key                                      AS model,
+                       count(*)                                   AS turns,
+                       COALESCE(sum((m.value->>'cost_usd')::float8), 0)::float8
+                                                                  AS cost_usd,
+                       COALESCE(sum((m.value->>'input_tokens')::bigint), 0)::bigint
+                                                                  AS input_tokens,
+                       COALESCE(sum((m.value->>'cache_read_tokens')::bigint), 0)::bigint
+                                                                  AS cache_read_tokens,
+                       COALESCE(sum((m.value->>'cache_write_tokens')::bigint), 0
+                               )::bigint
+                                                                  AS cache_write_tokens,
+                       COALESCE(sum((m.value->>'output_tokens')::bigint), 0)::bigint
+                                                                  AS output_tokens
+                FROM   turn_outcomes o,
+                       jsonb_each(o.model_usage) AS m
+                WHERE  jsonb_typeof(o.model_usage) = 'object'
+                GROUP  BY 1, 2, 3
+                ORDER  BY 1 DESC, 2, 3
+                """
+            )
+        return [dict(r) for r in rows]
+
+    async def record_side_call(
+        self,
+        purpose: str,
+        model: str,
+        input_tokens: int | None,
+        output_tokens: int | None,
+    ) -> None:
+        async with self._conn() as conn:
+            await conn.execute(
+                "INSERT INTO side_calls (purpose, model, input_tokens, output_tokens) "
+                "VALUES ($1, $2, $3, $4)",
+                purpose,
+                model,
+                input_tokens,
+                output_tokens,
+            )
+
+    @_retry_read
+    async def side_call_summary(self) -> list[dict]:
+        """Model calls that are not turns, by week, purpose and model."""
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT to_char(date_trunc('week', called_at), 'YYYY-MM-DD') AS week,
+                       purpose,
+                       model,
+                       count(*)                                   AS calls,
+                       COALESCE(sum(input_tokens), 0)::bigint     AS input_tokens,
+                       COALESCE(sum(output_tokens), 0)::bigint    AS output_tokens
+                FROM   side_calls
+                GROUP  BY 1, 2, 3
+                ORDER  BY 1 DESC, 2, 3
+                """
+            )
+        return [dict(r) for r in rows]
+
     # -- Jev decision log (app/decide.py) ------------------------------------
 
     async def record_decision(
@@ -549,6 +643,59 @@ class PostgresSessionStore:
                 decision_id,
                 json.dumps(outcome),
             )
+
+    async def mark_trimmed_search_reads(self, keep: int, drop_below: float) -> int:
+        """Relabel search reads settled before the label knew about the trim.
+
+        A `search` outcome written before img-mx6 compared any read inside
+        `limit`, including one of a passage an enforcing rerank would have
+        dropped for scoring under `drop_below` (past the `keep` it always
+        keeps). Those rows carry no `jev_shows` key, and everything needed to
+        add one is already in the row: the read's Jev rank, and every
+        candidate's score. The score at Jev rank r is the r-th largest.
+
+        Returns how many rows changed from a comparison to `set_aside`.
+        Idempotent - a row is touched once, because touching it adds the key
+        this looks for - so it runs at every startup and normally does
+        nothing. A write, so it is not retried; see _retry_read.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                WITH old AS (
+                    SELECT d.id,
+                           (d.outcome->>'jev_rank')::int <= $1
+                           OR COALESCE((
+                               SELECT (c->>'relevance')::float8
+                               FROM   jsonb_array_elements(d.detail->'candidates') c
+                               ORDER  BY 1 DESC
+                               OFFSET (d.outcome->>'jev_rank')::int - 1
+                               LIMIT  1
+                           ), 0) >= $2 AS shows
+                    FROM   jev_decisions d
+                    WHERE  d.purpose = 'search'
+                      AND  d.outcome ? 'jev_rank'
+                      AND  NOT d.outcome ? 'jev_shows'
+                )
+                UPDATE jev_decisions d
+                SET    outcome = d.outcome
+                           || jsonb_build_object('jev_shows', old.shows)
+                           || CASE
+                                WHEN old.shows
+                                  OR d.outcome->>'result' = 'set_aside'
+                                THEN '{}'::jsonb
+                                ELSE jsonb_build_object(
+                                    'result', 'set_aside',
+                                    'relabelled_from', d.outcome->>'result')
+                              END
+                FROM   old
+                WHERE  d.id = old.id
+                RETURNING d.outcome ? 'relabelled_from' AS changed
+                """,
+                keep,
+                drop_below,
+            )
+        return sum(1 for r in rows if r["changed"])
 
     @_retry_read
     async def reflect_skips_since_reflection(self) -> int:

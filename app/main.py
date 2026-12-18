@@ -103,6 +103,25 @@ async def _start_session_store() -> PostgresSessionStore | None:
     return None
 
 
+async def _relabel_search_reads() -> None:
+    """Bring search outcomes logged before img-mx6 up to the current label.
+
+    Never raises: this corrects evidence, and a boot must not wait on or fail
+    for it. See PostgresSessionStore.mark_trimmed_search_reads.
+    """
+    if not store:
+        return
+    try:
+        changed = await store.mark_trimmed_search_reads(
+            search.RERANK_KEEP_AT_LEAST, search.RERANK_DROP_BELOW
+        )
+    except Exception:
+        log.exception("could not relabel earlier search outcomes")
+        return
+    if changed:
+        log.info("set aside %d search read(s) Jev would have trimmed", changed)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     problems = config.validate()
@@ -147,6 +166,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     signals.attach_store(store)
     decide.attach_store(store)
     conversations.attach_store(store)
+    await _relabel_search_reads()
     # Before the first request, while no turn can be running.
     if closed := await conversations.close_orphaned_turns():
         log.warning("closed %d turn(s) orphaned by a restart: %s", len(closed), closed)
@@ -1082,10 +1102,27 @@ async def cost_summary() -> dict[str, Any]:
     - rows written before the columns existed have none, and a turn that died
     before the CLI reported a result never will - so a median is over `costed`
     turns, not `turns`.
+
+    `weeks` is the whole of what turns cost. `models` is that same money
+    divided another way and must not be added to it; `side_calls` is extra,
+    and is in tokens because nothing reports its price.
     """
     if not store:
-        return {"weeks": [], "note": "no session store configured"}
-    return {"weeks": await store.cost_summary()}
+        return {
+            "weeks": [],
+            "models": [],
+            "side_calls": [],
+            "note": "no session store configured",
+        }
+    return {
+        "weeks": await store.cost_summary(),
+        # The same spend split by model, from the CLI's own per-model figures:
+        # a subagent on a different model is a row of its own.
+        "models": await store.cost_by_model(),
+        # Model calls that are not turns (conversation titles). Tokens only -
+        # a direct API call reports no cost and no price table is kept here.
+        "side_calls": await store.side_call_summary(),
+    }
 
 
 @app.get("/api/decisions", dependencies=AUTHENTICATED)

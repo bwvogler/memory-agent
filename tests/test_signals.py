@@ -8,8 +8,10 @@ ledger without erroring anywhere. These tests pin the shapes we rely on.
 from __future__ import annotations
 
 import asyncio
+import types
 from typing import Any
 
+import pytest
 from claude_agent_sdk.types import ResultMessage
 
 from app import signals
@@ -120,6 +122,9 @@ class _BrokenStore:
         raise RuntimeError("session store is down")
 
     async def no_skill_totals(self, *args, **kwargs) -> dict:
+        raise RuntimeError("session store is down")
+
+    async def record_side_call(self, *args, **kwargs) -> None:
         raise RuntimeError("session store is down")
 
 
@@ -488,7 +493,151 @@ def test_usage_and_cost_are_read_off_the_result():
         "cache_write_tokens": 1500,
         "cost_usd": 0.0421,
         "model_rounds": 4,
+        "models": None,
     }
+
+
+# What the CLI (0.2.193) reported for two messages sent into one run, reduced
+# to the fields read here. The two results do not count the same way: `usage`
+# and `num_turns` restart for the second run, while `total_cost_usd` and
+# `model_usage` carry on from the first.
+_FIRST_RUN = {
+    "num_turns": 1,
+    "total_cost_usd": 0.0039116,
+    "usage": {
+        "input_tokens": 2,
+        "output_tokens": 3,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 18910,
+    },
+    "model_usage": {
+        "claude-haiku-5-5": {
+            "inputTokens": 1211,
+            "outputTokens": 17,
+            "cacheReadInputTokens": 0,
+            "cacheCreationInputTokens": 18910,
+            "costUSD": 0.0039116,
+            "contextWindow": 1000000,
+        }
+    },
+}
+_SECOND_RUN = {
+    "num_turns": 1,
+    "total_cost_usd": 0.00414059,
+    "usage": {
+        "input_tokens": 2,
+        "output_tokens": 61,
+        "cache_read_input_tokens": 18909,
+        "cache_creation_input_tokens": 46,
+    },
+    "model_usage": {
+        "claude-haiku-5-5": {
+            "inputTokens": 1213,
+            "outputTokens": 78,
+            "cacheReadInputTokens": 18909,
+            "cacheCreationInputTokens": 18956,
+            "costUSD": 0.00414059,
+            "contextWindow": 1000000,
+        }
+    },
+}
+
+
+def test_an_injected_message_adds_its_tokens_and_does_not_double_the_cost():
+    """A message injected into a running turn gives the turn a second result.
+    Keeping only the last one lost the first run's tokens; summing everything
+    would have charged the first run's cost twice."""
+    turn = _turn()
+    signals.observe_message(turn, _result(**_FIRST_RUN))
+    signals.observe_message(turn, _result(**_SECOND_RUN))
+
+    assert turn.usage["input_tokens"] == 4
+    assert turn.usage["output_tokens"] == 64
+    assert turn.usage["cache_read_tokens"] == 18909
+    assert turn.usage["cache_write_tokens"] == 18956
+    assert turn.usage["model_rounds"] == 2
+    assert turn.usage["cost_usd"] == 0.00414059  # the running total, once
+    assert turn.usage["models"]["claude-haiku-5-5"]["cost_usd"] == 0.00414059
+
+
+def test_a_second_result_with_no_cost_does_not_erase_the_first():
+    turn = _turn()
+    signals.observe_message(turn, _result(**_FIRST_RUN))
+    signals.observe_message(turn, _result(usage=None, total_cost_usd=None))
+
+    assert turn.usage["cost_usd"] == 0.0039116
+    assert turn.usage["cache_write_tokens"] == 18910
+    assert turn.usage["models"] is not None
+
+
+def test_a_count_neither_result_reported_stays_none():
+    total = signals.add_usage({}, signals.usage_of(_result(usage=None)))
+
+    assert total["input_tokens"] is None
+    assert total["model_rounds"] == 4
+
+
+def test_the_per_model_split_keeps_counts_and_cost_only():
+    usage = signals.usage_of(_result(**_FIRST_RUN))
+
+    assert usage["models"] == {
+        "claude-haiku-5-5": {
+            "input_tokens": 1211,
+            "output_tokens": 17,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 18910,
+            "cost_usd": 0.0039116,
+        }
+    }
+
+
+@pytest.mark.parametrize("odd", [None, {}, "claude", {"m": "not a dict"}])
+def test_a_model_split_of_the_wrong_shape_is_no_split(odd):
+    assert signals.usage_of(_result(model_usage=odd))["models"] is None
+
+
+class _SideCallStore(_BrokenStore):
+    def __init__(self):
+        self.calls = []
+
+    async def record_side_call(self, *args, **_kwargs) -> None:
+        self.calls.append(args)
+
+
+def test_a_side_call_is_recorded_in_tokens(monkeypatch):
+    store = _SideCallStore()
+    signals.attach_store(store)
+    try:
+        usage = types.SimpleNamespace(input_tokens=57, output_tokens=6)
+        asyncio.run(signals.record_side_call("title", "some-model", usage))
+    finally:
+        signals.attach_store(None)
+
+    assert store.calls == [("title", "some-model", 57, 6)]
+
+
+def test_a_side_call_with_no_readable_usage_is_recorded_without_figures():
+    store = _SideCallStore()
+    signals.attach_store(store)
+    try:
+        asyncio.run(signals.record_side_call("title", "some-model", object()))
+    finally:
+        signals.attach_store(None)
+
+    assert store.calls == [("title", "some-model", None, None)]
+
+
+def test_a_broken_store_cannot_break_the_call_that_was_being_recorded():
+    signals.attach_store(_BrokenStore())
+    try:
+        asyncio.run(signals.record_side_call("title", "some-model", object()))
+    finally:
+        signals.attach_store(None)
+
+
+def test_with_no_store_a_side_call_is_simply_not_recorded():
+    signals.attach_store(None)
+    asyncio.run(signals.record_side_call("title", "some-model", object()))
 
 
 def test_a_figure_the_cli_did_not_report_is_none_not_zero():
