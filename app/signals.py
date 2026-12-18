@@ -108,6 +108,14 @@ class TurnOutcomeStore(Protocol):
 
     async def no_skill_totals(self) -> dict: ...
 
+    async def record_side_call(
+        self,
+        purpose: str,
+        model: str,
+        input_tokens: int | None,
+        output_tokens: int | None,
+    ) -> None: ...
+
 
 _store: TurnOutcomeStore | None = None
 
@@ -180,11 +188,9 @@ def usage_of(message: ResultMessage) -> dict[str, Any]:
     already covers subagents and whichever model actually served the turn,
     and a table here would be wrong the day a price or a default model moved.
 
-    One caveat, stated because no test tier can see it. A turn that had a
-    message injected into it produces more than one ResultMessage, and the
-    last one wins here. That is right if the CLI reports running totals and
-    an undercount if it reports each run separately; which it does was not
-    measured. Such turns are rare, and the figure is a floor either way.
+    This is ONE result's figures. A turn that had a message injected into it
+    produces more than one, and they do not all count the same way - see
+    add_usage, which is what a turn's total is built with.
     """
     usage = message.usage if isinstance(message.usage, dict) else {}
     cost = message.total_cost_usd
@@ -195,7 +201,99 @@ def usage_of(message: ResultMessage) -> dict[str, Any]:
         "cache_write_tokens": _count(usage.get("cache_creation_input_tokens")),
         "cost_usd": float(cost) if isinstance(cost, int | float) else None,
         "model_rounds": _count(message.num_turns),
+        "models": _models(message.model_usage),
     }
+
+
+# model_usage's camelCase keys, and the names this ledger already uses.
+_MODEL_FIELDS = {
+    "inputTokens": "input_tokens",
+    "outputTokens": "output_tokens",
+    "cacheReadInputTokens": "cache_read_tokens",
+    "cacheCreationInputTokens": "cache_write_tokens",
+}
+
+
+def _models(model_usage: object) -> dict[str, dict[str, Any]] | None:
+    """The CLI's per-model split of a turn, or None if it reported none.
+
+    This is what tells the main model's spend from a subagent's, and so what
+    would show whether moving one of them to a smaller model did anything.
+    Only the counts and the cost are kept; the rest of each entry describes
+    the model (context window, provider), not the turn.
+    """
+    if not isinstance(model_usage, dict) or not model_usage:
+        return None
+    models: dict[str, dict[str, Any]] = {}
+    for name, entry in model_usage.items():
+        if not isinstance(entry, dict):
+            continue
+        cost = entry.get("costUSD")
+        models[str(name)] = {
+            **{
+                ours: _count(entry.get(theirs))
+                for theirs, ours in _MODEL_FIELDS.items()
+            },
+            "cost_usd": float(cost) if isinstance(cost, int | float) else None,
+        }
+    return models or None
+
+
+_SUMMED = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "model_rounds",
+)
+
+
+def add_usage(total: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """Fold one more result's figures into a turn's running total.
+
+    A turn has one result unless a message was injected into it, and then it
+    has one per run. The CLI does not count those the same way, which was
+    measured (two messages into one run, CLI 0.2.193) rather than assumed:
+
+    - `usage` and `num_turns` are PER RUN. The second result reported 46
+      cache-write tokens where the first had 18,910. These are summed.
+    - `total_cost_usd` and `model_usage` are RUNNING TOTALS for the process:
+      0.00391 then 0.00414, and a per-model cache-write count of 18,910 then
+      18,956. The latest is kept; summing would count the first run twice.
+
+    Keeping the last result of each, as this did at first, was right for the
+    cost and an undercount of every token column. A figure neither side
+    carries stays None - "not reported" is not zero.
+    """
+    merged = dict(total)
+    for key in _SUMMED:
+        counts = [n for n in (total.get(key), result.get(key)) if n is not None]
+        merged[key] = sum(counts) if counts else None
+    for key in ("cost_usd", "models"):
+        latest = result.get(key)
+        merged[key] = latest if latest is not None else total.get(key)
+    return merged
+
+
+async def record_side_call(purpose: str, model: str, usage: object) -> None:
+    """Note a model call that is not a turn, e.g. a title. Never raises.
+
+    `usage` is the Messages API's own usage object. Kept apart from
+    turn_outcomes on purpose - those rows are the denominator for per-skill
+    failure rates - and recorded in tokens, since a direct call reports no
+    cost. With no store there is nowhere to write and nothing happens.
+    """
+    if not _store:
+        return
+    try:
+        await _store.record_side_call(
+            purpose,
+            model,
+            _count(getattr(usage, "input_tokens", None)),
+            _count(getattr(usage, "output_tokens", None)),
+        )
+    except Exception:
+        log.exception("could not record a %s call", purpose)
 
 
 def observe_message(turn: Turn, message: object) -> None:
@@ -214,7 +312,7 @@ def observe_message(turn: Turn, message: object) -> None:
             turn.permission_denials = [
                 _denied_tool(d) for d in (message.permission_denials or [])
             ]
-            turn.usage = usage_of(message)
+            turn.usage = add_usage(turn.usage, usage_of(message))
     except Exception:  # observation must never break a turn
         log.exception("failed to observe message for turn %s", turn.id)
 

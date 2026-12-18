@@ -186,6 +186,43 @@ def test_happy_path_sets_title_and_pushes_a_live_event(
     mock_conversations.flush_one.assert_awaited_once_with("c1")
 
 
+def test_the_call_is_recorded_as_a_side_call_not_a_turn(
+    mock_conversations, mock_anthropic, monkeypatch
+):
+    recorded = AsyncMock()
+    monkeypatch.setattr(agent.signals, "record_side_call", recorded)
+    response = _text_response("A Great Title")
+    mock_anthropic.messages.create.return_value = response
+
+    run(agent._maybe_title_conversation("c1", "hello there"))
+
+    recorded.assert_awaited_once_with("title", agent._TITLE_MODEL, response.usage)
+
+
+def test_a_title_that_lost_the_race_was_still_paid_for(
+    mock_conversations, mock_anthropic, monkeypatch
+):
+    recorded = AsyncMock()
+    monkeypatch.setattr(agent.signals, "record_side_call", recorded)
+    mock_conversations.set_title_if_unset.return_value = False
+
+    run(agent._maybe_title_conversation("c1", "hello there"))
+
+    recorded.assert_awaited_once()
+
+
+def test_a_call_that_failed_is_not_recorded(
+    mock_conversations, mock_anthropic, monkeypatch
+):
+    recorded = AsyncMock()
+    monkeypatch.setattr(agent.signals, "record_side_call", recorded)
+    mock_anthropic.messages.create.side_effect = RuntimeError("boom")
+
+    run(agent._maybe_title_conversation("c1", "hello there"))
+
+    recorded.assert_not_awaited()
+
+
 def test_losing_the_race_does_not_push_a_live_event(mock_conversations, mock_anthropic):
     mock_conversations.set_title_if_unset.return_value = False
 
