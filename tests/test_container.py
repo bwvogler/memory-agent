@@ -1512,7 +1512,9 @@ async def main():
                             'rrf_rank': 4, 'jev_rank': 3, 'jev_shows': True}, got
     assert got['aside']['result'] == 'set_aside', got
     assert 'relabelled_from' not in got['aside'], got
-    assert got['aside']['jev_shows'] is False, got
+    # Already set aside: its read may have been past `limit`, which old rows
+    # do not record, so whether Jev would show it is unknown.
+    assert got['aside']['jev_shows'] is None, got
     assert got['top3'] is None, got                         # never settled
     assert got['new'] == {'result': 'tie', 'read': 'wiki/d.md', 'rrf_rank': 4,
                           'jev_rank': 4, 'jev_shows': True}, got

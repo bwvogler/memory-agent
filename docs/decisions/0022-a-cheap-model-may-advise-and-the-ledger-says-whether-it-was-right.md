@@ -401,8 +401,11 @@ Rows settled before this are corrected, not discarded. Everything needed was
 already in each row - the read's Jev rank and every candidate's score - so
 `PostgresSessionStore.mark_trimmed_search_reads` adds `jev_shows` to them at
 startup and moves a comparison Jev would have trimmed to `set_aside`, keeping
-the old label as `relabelled_from`. It touches a row once and normally does
-nothing. The SQL was run against a local Postgres 16, twice; how many
+the old label as `relabelled_from`. A row that was already `set_aside` gets
+`jev_shows: null`: its read may have been past `limit`, which old rows do not
+record, and the live path would have said `false` there - a guess of `true`
+would make the field mean different things by date (found by review). It
+touches a row once and normally does nothing. The SQL was run against a local Postgres 16, twice; how many
 production rows it changes is not known from here.
 
 ## Amendment: the three gaps in the cost ledger (`img-mba`)

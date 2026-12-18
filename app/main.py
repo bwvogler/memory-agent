@@ -106,8 +106,9 @@ async def _start_session_store() -> PostgresSessionStore | None:
 async def _relabel_search_reads() -> None:
     """Bring search outcomes logged before img-mx6 up to the current label.
 
-    Never raises: this corrects evidence, and a boot must not wait on or fail
-    for it. See PostgresSessionStore.mark_trimmed_search_reads.
+    Never raises: this corrects evidence, and a boot must not fail for it. It
+    is awaited, before the first request, so it is bounded by the session
+    store's statement timeout. See PostgresSessionStore.mark_trimmed_search_reads.
     """
     if not store:
         return

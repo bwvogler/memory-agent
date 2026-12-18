@@ -650,9 +650,16 @@ class PostgresSessionStore:
         A `search` outcome written before img-mx6 compared any read inside
         `limit`, including one of a passage an enforcing rerank would have
         dropped for scoring under `drop_below` (past the `keep` it always
-        keeps). Those rows carry no `jev_shows` key, and everything needed to
-        add one is already in the row: the read's Jev rank, and every
-        candidate's score. The score at Jev rank r is the r-th largest.
+        keeps). Those rows carry no `jev_shows` key, and what is needed to add
+        one is in the row: the read's Jev rank, and every candidate's score.
+        The score at Jev rank r is the r-th largest.
+
+        Except `limit`, which old rows do not record. A read Jev ranked past
+        it was already `set_aside` by the old label, so such a row gets
+        `jev_shows: null` - unknown - rather than a guess that would mean
+        something different from the live path's `false`. A row compared by
+        the old label was inside `limit` by definition, so for it the score
+        alone decides.
 
         Returns how many rows changed from a comparison to `set_aside`.
         Idempotent - a row is touched once, because touching it adds the key
@@ -679,7 +686,14 @@ class PostgresSessionStore:
                 )
                 UPDATE jev_decisions d
                 SET    outcome = d.outcome
-                           || jsonb_build_object('jev_shows', old.shows)
+                           -- A row already set aside keeps null: its read may
+                           -- have been past `limit`, which old rows do not
+                           -- record, so "would Jev show it" is unknowable.
+                           -- Null rather than no key, so it is touched once.
+                           || jsonb_build_object(
+                                  'jev_shows',
+                                  CASE WHEN d.outcome->>'result' = 'set_aside'
+                                       THEN NULL ELSE old.shows END)
                            || CASE
                                 WHEN old.shows
                                   OR d.outcome->>'result' = 'set_aside'
