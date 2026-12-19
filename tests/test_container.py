@@ -1431,6 +1431,7 @@ def test_healthz_reports_search(stack):
 
 COST_AND_DECISION_SCRIPT = """
 import asyncio
+import json
 import uuid
 from app.config import config
 from app.session_store import PostgresSessionStore
@@ -1458,6 +1459,65 @@ async def main():
     assert chat['cost_usd'] >= 0.08 - 1e-9, chat
     assert isinstance(chat['median_cost_usd'], float), chat
     assert chat['cache_read_tokens'] >= 300, chat
+
+    # The per-model split round-trips, and a subagent's model is its own row.
+    split = {'main-model': {'input_tokens': 5, 'output_tokens': 7,
+                            'cache_read_tokens': 100, 'cache_write_tokens': 9,
+                            'cost_usd': 0.05},
+             'small-model': {'input_tokens': 2, 'output_tokens': 3,
+                             'cache_read_tokens': None, 'cache_write_tokens': None,
+                             'cost_usd': 0.01}}
+    await s.record_turn_outcome('cost-4', 'dev@localhost', 'ok', None, [],
+                                kind='chat', usage={'cost_usd': 0.06, 'models': split})
+    by_model = {r['model']: r for r in await s.cost_by_model() if r['kind'] == 'chat'}
+    assert by_model['small-model']['turns'] >= 1, by_model
+    assert by_model['small-model']['cost_usd'] >= 0.01 - 1e-9, by_model
+    assert by_model['main-model']['cache_read_tokens'] >= 100, by_model
+
+    await s.record_side_call('title', 'title-model', 57, 6)
+    await s.record_side_call('title', 'title-model', None, None)
+    titles = [r for r in await s.side_call_summary() if r['model'] == 'title-model'][0]
+    assert titles['calls'] >= 2 and titles['input_tokens'] >= 57, titles
+
+    # Search reads settled before the label knew about the trim (img-mx6).
+    # Six candidates; Jev's fourth scored 0.1, its third 0.7.
+    cands = [{'path': f'wiki/{n}.md', 'heading': '', 'rrf_rank': i + 1,
+              'relevance': p}
+             for i, (n, p) in enumerate(zip('abcdef', [.9, .8, .7, .1, .05, .05]))]
+    ids = {k: uuid.uuid4().hex for k in ('trimmed', 'shown', 'top3', 'aside', 'new')}
+    for d in ids.values():
+        await s.record_decision(d, 'search', None, 'jev-1.14.0', 10, 'rrf',
+                                'rrf', acted=False,
+                                detail={'candidates': cands, 'omitted': 3})
+    await s.set_decision_outcome(ids['trimmed'], {
+        'result': 'tie', 'read': 'wiki/d.md', 'rrf_rank': 4, 'jev_rank': 4})
+    await s.set_decision_outcome(ids['shown'], {
+        'result': 'jev_better', 'read': 'wiki/c.md', 'rrf_rank': 4, 'jev_rank': 3})
+    await s.set_decision_outcome(ids['aside'], {
+        'result': 'set_aside', 'read': 'wiki/e.md', 'rrf_rank': 1, 'jev_rank': 5})
+    await s.set_decision_outcome(ids['new'], {
+        'result': 'tie', 'read': 'wiki/d.md', 'rrf_rank': 4, 'jev_rank': 4,
+        'jev_shows': True})
+    assert await s.mark_trimmed_search_reads(3, 0.3) == 1
+    assert await s.mark_trimmed_search_reads(3, 0.3) == 0   # once only
+    async with s._conn() as conn:
+        raw = {k: await conn.fetchval(
+            'SELECT outcome FROM jev_decisions WHERE id = $1', d)
+            for k, d in ids.items()}
+    got = {k: json.loads(v) if v else None for k, v in raw.items()}
+    assert got['trimmed']['result'] == 'set_aside', got
+    assert got['trimmed']['relabelled_from'] == 'tie', got
+    assert got['trimmed']['jev_shows'] is False, got
+    assert got['shown'] == {'result': 'jev_better', 'read': 'wiki/c.md',
+                            'rrf_rank': 4, 'jev_rank': 3, 'jev_shows': True}, got
+    assert got['aside']['result'] == 'set_aside', got
+    assert 'relabelled_from' not in got['aside'], got
+    # Already set aside: its read may have been past `limit`, which old rows
+    # do not record, so whether Jev would show it is unknown.
+    assert got['aside']['jev_shows'] is None, got
+    assert got['top3'] is None, got                         # never settled
+    assert got['new'] == {'result': 'tie', 'read': 'wiki/d.md', 'rrf_rank': 4,
+                          'jev_rank': 4, 'jev_shows': True}, got
 
     # Skips are counted since the last reflection turn, so one has to exist
     # first and the skips have to come after it.
@@ -1498,6 +1558,8 @@ def test_the_cost_ledger_and_decision_log_work_against_real_postgres(stack):
 
     costs = httpx.get(f"{stack}/api/costs", timeout=10).json()
     assert any(w["kind"] == "chat" and w["costed"] >= 2 for w in costs["weeks"])
+    assert any(m["model"] == "small-model" for m in costs["models"])
+    assert any(c["purpose"] == "title" for c in costs["side_calls"])
 
     decisions = httpx.get(f"{stack}/api/decisions", timeout=10).json()
     assert any(row["purpose"] == "reflect" for row in decisions["decisions"])

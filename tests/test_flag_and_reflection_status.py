@@ -64,6 +64,9 @@ class _Store:
     async def no_skill_totals(self) -> dict:
         return {}
 
+    async def record_side_call(self, *args, **kwargs) -> None:
+        pass
+
 
 @pytest.fixture
 def beads(monkeypatch):

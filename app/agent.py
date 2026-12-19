@@ -1321,6 +1321,9 @@ async def _maybe_title_conversation(conversation_id: str, prompt: str) -> None:
     except Exception:
         log.exception("could not generate a title for conversation %s", conversation_id)
         return
+    # Paid for whether or not the title is used, so recorded before either
+    # early return below. Not a turn: see signals.record_side_call.
+    await signals.record_side_call("title", _TITLE_MODEL, response.usage)
     if not title:
         return
     title = title[:_TITLE_MAX_CHARS]

@@ -770,14 +770,25 @@ def rerank(
     return kept, len(ordered) - len(kept)
 
 
-# The most recent rerank whose effect is not yet known: its decision id, for
-# each candidate path the position RRF gave it and the position Jev gave it,
-# the position each path had in the list the agent was actually shown, and
-# how long that list was allowed to be.
-# One slot is enough because one turn runs at a time (Registry.begin).
-_pending_rerank: tuple[str, dict[str, tuple[int, int]], dict[str, int], int] | None = (
-    None
-)
+@dataclass(frozen=True)
+class _Pending:
+    """A rerank whose effect is not yet known."""
+
+    decision: str
+    # For each candidate path, the position RRF gave it and the one Jev did.
+    ranks: dict[str, tuple[int, int]]
+    # The position each path had in the list the agent was actually shown.
+    shown: dict[str, int]
+    # The paths an ENFORCING rerank would have returned: reordered, cut to
+    # `limit` and trimmed. Taken from rerank()'s own result, so this cannot
+    # drift from what enforcement does.
+    jev_shows: frozenset[str]
+    limit: int
+
+
+# The most recent one. One slot is enough because one turn runs at a time
+# (Registry.begin).
+_pending_rerank: _Pending | None = None
 # Which turn the slot belongs to. A shadow rerank runs detached and Jev may
 # answer after the turn that searched has ended; without this its result
 # would land in the next turn's slot and credit that turn's first Read to a
@@ -865,15 +876,17 @@ async def _reranked(
                     for i, hit in enumerate(pool)
                 ],
                 "omitted": omitted,
+                "limit": limit,
             },
         )
         if decision and epoch == _rerank_epoch:
             shown = hits if enforce else pool[:limit]
-            _pending_rerank = (
-                decision,
-                _path_ranks(pool, relevance),
-                _shown_ranks(shown),
-                limit,
+            _pending_rerank = _Pending(
+                decision=decision,
+                ranks=_path_ranks(pool, relevance),
+                shown=_shown_ranks(shown),
+                jev_shows=frozenset(hit.path for hit in hits),
+                limit=limit,
             )
     except Exception:
         log.exception("search rerank failed; keeping the fused order")
@@ -904,7 +917,7 @@ def _shown_ranks(shown: list[Hit]) -> dict[str, int]:
     return ranks
 
 
-def outcome_label(rrf: int, jev: int, limit: int) -> str:
+def outcome_label(rrf: int, jev: int, limit: int, *, jev_shows: bool = True) -> str:
     """Which ordering a read speaks for, from the two ranks alone.
 
     The agent only ever sees ONE ordering - RRF's in shadow, Jev's once
@@ -924,8 +937,16 @@ def outcome_label(rrf: int, jev: int, limit: int) -> str:
     What is left still leans toward the shown ordering, since an agent favours
     whatever is higher on the list in front of it. `shown_rank` is recorded
     beside every label so that can be seen instead of assumed.
+
+    `jev_shows` is the one input that is not a rank, and it is the second
+    rule again rather than a third. An enforcing rerank does two things: it
+    reorders, and it drops what scored under RERANK_DROP_BELOW. A file Jev
+    ranked inside `limit` and then trimmed is one Jev would NOT have shown,
+    so it is set aside exactly as a file past `limit` is. RRF has no trim, so
+    the swap symmetry holds only among files Jev would show - which is every
+    file while this is left at its default.
     """
-    if min(rrf, jev) == 1 or max(rrf, jev) > limit:
+    if min(rrf, jev) == 1 or max(rrf, jev) > limit or not jev_shows:
         return "set_aside"
     if jev < rrf:
         return "jev_better"
@@ -947,7 +968,8 @@ def observe_message(message: object) -> None:
     try:
         if _pending_rerank is None or not isinstance(message, AssistantMessage):
             return
-        decision, ranks, shown, limit = _pending_rerank
+        pending = _pending_rerank
+        ranks = pending.ranks
         root = kb.workspace_root()
         for block in message.content:
             if not isinstance(block, ToolUseBlock) or block.name != "Read":
@@ -960,20 +982,21 @@ def observe_message(message: object) -> None:
             if path is None:
                 continue
             rrf, jev = ranks[path]
-            shown_rank = shown.get(path)
+            jev_shows = path in pending.jev_shows
             _pending_rerank = None
-            result = outcome_label(rrf, jev, limit)
+            result = outcome_label(rrf, jev, pending.limit, jev_shows=jev_shows)
             # Detached: this is called from the turn's own message loop, and
             # a label is not worth holding a turn on a stalled database for.
             spawn(
                 decide.settle(
-                    decision,
+                    pending.decision,
                     {
                         "result": result,
                         "read": path,
                         "rrf_rank": rrf,
                         "jev_rank": jev,
-                        "shown_rank": shown_rank,
+                        "jev_shows": jev_shows,
+                        "shown_rank": pending.shown.get(path),
                     },
                 ),
                 name="rerank-outcome",
