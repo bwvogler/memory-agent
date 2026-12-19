@@ -1419,6 +1419,43 @@ function startAgentBubble() {
   updateStopButton();
 }
 
+// An injected message lands mid-turn, and the server's seq order is the truth
+// of when it arrived: everything the agent says after it was said after it -
+// often in answer to it. So the turn carries on in a NEW agent bubble below
+// the message rather than back-filling the one above it, which used to leave
+// the person's message at the very bottom, under the reply to it.
+//
+// The bubbles share one turnUI (one turn, one savepoint, one Stop), and each
+// carries data-turn-id so turnWrap can find the turn's LAST one for the
+// Revert/Flag actions and status lines. A bubble that had said nothing yet is
+// moved below the message instead of being left behind as an empty shell.
+function continueAgentBubble(userWrap) {
+  if (!turnUI || !turnUI.msg || turnUI.finished) return;
+  const prev = turnUI.msg.wrap;
+  const said = [...prev.children].some((c) =>
+    !c.classList.contains('role') && c !== turnUI.working
+    && !(c.classList.contains('body') && !c.textContent.trim() && !c.children.length));
+  if (!said) {
+    chatLog.insertBefore(prev, userWrap.nextSibling);
+    turnUI.currentActivity = null;
+    turnUI.newParaNext = true;
+    scroll();
+    return;
+  }
+  linkifyKbPaths(prev);
+  const msg = addMessage('agent', '');
+  msg.wrap.dataset.turnId = turnUI.turnId;
+  if (turnUI.working) msg.wrap.appendChild(turnUI.working); // moves it
+  turnUI.msg = msg;
+  turnUI.currentBody = msg.body;
+  turnUI.currentActivity = null;
+  turnUI.currentRaw = '';
+  turnUI.newParaNext = false;
+  turnUI.thought = null;
+  turnUI.todos = null;
+  scroll();
+}
+
 function appendText(raw) {
   if (!turnUI || !turnUI.msg) return;
   if (!turnUI.currentBody) {
@@ -1643,8 +1680,11 @@ function revertButton(turnId) {
 // replay - so it finds its turn by id rather than through turnUI, which by
 // then belongs to some other turn.
 
+// The LAST bubble of the turn: one with an injected message has several
+// (continueAgentBubble), and its actions and status lines go under the end.
 function turnWrap(turnId) {
-  return chatLog.querySelector(`.msg[data-turn-id="${CSS.escape(turnId)}"]`);
+  const all = chatLog.querySelectorAll(`.msg[data-turn-id="${CSS.escape(turnId)}"]`);
+  return all.length ? all[all.length - 1] : null;
 }
 
 function turnStatusBox(turnId) {
@@ -1965,7 +2005,7 @@ function wireStreamHandlers(stream) {
     if (isNewTurn && turnUI && !turnUI.finished) retireTurn(turnUI);
     ensureTurnUI(d.turn_id);
     if (isNewTurn) startAgentBubble();
-    else turnUI.newParaNext = true; // an injected message is a paragraph break too
+    else continueAgentBubble(wrap);
   });
 
   stream.addEventListener('attachment', (e) => {
