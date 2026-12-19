@@ -71,7 +71,7 @@ this work.
    and concludes it never happened.
 
 6. **File deferred work by subject.** Wiki content goes to prod's volume
-   ledger (`scripts/fly.sh --write bd create`), where the household agent can
+   ledger (`scripts/prod.sh --write bd create`), where the household agent can
    act on it. App or image work goes to this repo's `.beads/` with
    `--labels image`. The `Stop` hook will stop you if you forget, but only
    while a mount is live.
@@ -175,7 +175,7 @@ anything, and never undo another user's changes. Details in
   and drafting here, then hand the finished material to `mcp__kb-prod__ingest`
   so the write itself happens inside a real turn.
 - `prod-ops` owns the rules for reaching the deployed machine and its volume,
-  including `scripts/fly.sh`'s `--write` verb allowlist. This skill does not
+  including `scripts/prod.sh`'s `--write` verb allowlist. This skill does not
   restate them.
 - The hooks are in `.claude/settings.json` and implemented in
   `scripts/kb_guard_hook.py`; they are laptop-only by construction, because

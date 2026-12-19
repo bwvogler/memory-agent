@@ -37,12 +37,21 @@ RUN set -eux; \
 
 # TigerFS. The installer may drop the binary in a non-standard location
 # (e.g. ~/.local/bin), so we find it and copy to /usr/local/bin explicitly.
-RUN curl -fsSL https://install.tigerfs.io | sh \
+#
+# Pinned through the installer's own VERSION variable, for the reason Node and
+# bd are: unset, it installs whatever latest.txt says that day. That was the
+# one binary in this image a rebuild could change unreviewed, and with two
+# hosts building the image at different times (fly.toml, deploy/pi) it would
+# also have let them run different filesystems against the same kind of
+# database. The installer checks the archive against its published sha256 and
+# picks the architecture itself; the arm64 build is what the Pi runs.
+ENV TIGERFS_VERSION=0.7.0
+RUN curl -fsSL https://install.tigerfs.io | VERSION="${TIGERFS_VERSION}" sh \
     && TIGERFS=$(find / -name tigerfs -type f -perm /111 2>/dev/null | head -1) \
     && [ -n "$TIGERFS" ] || { echo "ERROR: tigerfs binary not found after install"; exit 1; } \
     && echo "Found tigerfs at: $TIGERFS" \
     && install -m 755 "$TIGERFS" /usr/local/bin/tigerfs \
-    && /usr/local/bin/tigerfs version
+    && /usr/local/bin/tigerfs version | grep -F "TigerFS ${TIGERFS_VERSION}"
 
 # No cloudflared. It was here to run a tunnel in-process, which cannot work
 # under this fly.toml - the tunnel suspends with the machine and only the Fly
@@ -50,6 +59,9 @@ RUN curl -fsSL https://install.tigerfs.io | sh \
 # UNPINNED binary (it tracked releases/latest, so every rebuild could ship a
 # different one) and its weight, which matters against the 2GB suspend ceiling.
 # See entrypoint.sh, "Why there is no tunnel here" in the README, and img-753.
+#
+# The Raspberry Pi deployment does run a tunnel, and still not from this image:
+# deploy/pi/compose.yml runs a pinned cloudflared as its own container.
 
 # bd (beads), the task ledger. Pinned: bd refuses to open a database written by
 # a newer schema, so an unpinned agent would break the graph on redeploy.

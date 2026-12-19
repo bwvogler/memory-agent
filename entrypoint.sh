@@ -33,14 +33,16 @@ if [[ ! -e /dev/fuse ]]; then
   exit 1
 fi
 
-# TigerFS requires TLS to remote databases. The local dev Postgres in
-# docker-compose serves none, so `docker compose up` cannot mount without this
-# opt-in. Deliberately an explicit env var rather than a hostname sniff: the
-# only safe time to send credentials in the clear is when you have said so.
+# TigerFS requires TLS to remote databases. A Postgres in the same compose
+# stack serves none - the dev stack's, and the Raspberry Pi deployment's
+# (deploy/pi/compose.yml) - so neither can mount without this opt-in.
+# Deliberately an explicit env var rather than a hostname sniff: the only safe
+# time to send credentials in the clear is when you have said so.
 MOUNT_FLAGS=()
 if [[ "${KB_INSECURE_NO_SSL:-0}" == "1" ]]; then
   log "WARNING: KB_INSECURE_NO_SSL=1, connecting to Postgres without TLS."
-  log "         Local development only - never set this against a real database."
+  log "         Only for a Postgres on this same Docker network - never set"
+  log "         this for a database reached over any real network."
   MOUNT_FLAGS+=(--insecure-no-ssl)
 fi
 
@@ -115,7 +117,12 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# There is no tunnel. This used to start cloudflared in-process whenever
+# There is no tunnel IN THIS CONTAINER. On the Raspberry Pi one runs beside it,
+# as its own service in deploy/pi/compose.yml, and is given its token there -
+# so the warning below is still right on that host: this process should never
+# see a TUNNEL_TOKEN.
+#
+# This used to start cloudflared in-process whenever
 # TUNNEL_TOKEN was set, on the theory that the origin would then need no public
 # IP. That cannot work under this fly.toml: the tunnel runs INSIDE the machine,
 # auto_stop_machines="suspend" with min_machines_running=0 suspends it along
@@ -143,6 +150,8 @@ log "starting API on :$PORT"
 # that scheme - observed directly as a Location: http://... on a 307 that broke
 # the /mcp OAuth connector. '*' rather than a fixed IP because only Fly's proxy
 # can reach this machine at all (see "Why there is no tunnel here" above), so
-# there is no untrusted peer for a forwarded header to lie to.
+# there is no untrusted peer for a forwarded header to lie to. The same holds on
+# the Raspberry Pi: the port is published on loopback only, and the one peer on
+# the compose network is the tunnel, which also terminates TLS and forwards http.
 exec uvicorn app.main:app --host 0.0.0.0 --port "$PORT" --timeout-keep-alive 75 \
   --proxy-headers --forwarded-allow-ips='*'

@@ -23,6 +23,11 @@ Workload assumed: bursty, idle most of the time, wakes on an HTTP request,
 
 ## Recommendation
 
+*A machine you already own is not in this table: it compares hosts you rent. A
+Raspberry Pi at home is the second supported host, with different trade-offs
+(no idle bill and no suspend, but your own backups) - see
+`docs/decisions/0022`.*
+
 **Fly.io** for most people. The only option with unrestricted FUSE *and* a
 persistent rootfs *and* sub-second HTTP-triggered wake *and* no idle billing. The
 absence of a free tier is irrelevant at these volumes.

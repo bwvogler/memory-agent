@@ -68,8 +68,8 @@ prod, and **the second one is the one that matters** — a hand `bd close`
 writes no note, so without it there is no audit trail at all:
 
 ```sh
-scripts/fly.sh --write bd close <id> --reason "shipped by hand"
-scripts/fly.sh --write bd note <id> "<manifest summary> (commit <sha>)"
+scripts/prod.sh --write bd close <id> --reason "shipped by hand"
+scripts/prod.sh --write bd note <id> "<manifest summary> (commit <sha>)"
 ```
 
 ## Notes

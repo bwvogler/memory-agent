@@ -18,20 +18,25 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-for tool in flyctl jq bd; do
+for tool in jq bd; do
     command -v "$tool" >/dev/null || { echo "need $tool on PATH" >&2; exit 1; }
 done
 
-# Waking the suspended machine, discovering which /work directory holds the
-# ledger, and getting a quoted command past `flyctl ssh -C` all live in
-# scripts/fly.sh. They were inline here first; a second caller is exactly when
-# that stops being fine, and the slug in particular was a default that happened
-# to be right rather than something anybody had checked.
-export FLY_USER_SLUG="${1:-}"
+# Reaching the machine is not this script's business. Waking a suspended Fly
+# machine, discovering which /work directory holds the ledger, and getting a
+# quoted command past `flyctl ssh -C` live in scripts/fly.sh; the Pi's
+# equivalents live in scripts/pi.sh; and scripts/prod.sh picks between them
+# from deploy/target. They were inline here first; a second caller is exactly
+# when that stops being fine, and the slug in particular was a default that
+# happened to be right rather than something anybody had checked.
+user=()
+[[ -n "${1:-}" ]] && user=(--user "$1")
 
 # `bd export` has no --label filter, so filter here. Anything that is not JSON
 # is not ours.
-raw="$(scripts/fly.sh bd export)"
+# The ${user[@]+...} form is for macOS, whose bash 3.2 treats an empty array as
+# unset under `set -u`.
+raw="$(scripts/prod.sh ${user[@]+"${user[@]}"} bd export)"
 
 image="$(printf '%s\n' "$raw" \
     | grep '^{' \

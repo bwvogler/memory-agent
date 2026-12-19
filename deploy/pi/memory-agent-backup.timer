@@ -1,0 +1,10 @@
+[Unit]
+Description=memory-agent: nightly backup
+
+[Timer]
+OnCalendar=*-*-* 03:40:00
+# Run at next boot if the Pi was off at 03:40.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
