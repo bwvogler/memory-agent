@@ -693,6 +693,14 @@ details.subagent .agent-text h3:first-child { margin-top: 0; }
 }
 .msg-images-note .icon { width: 16px; height: 16px; }
 
+/* An injected message the agent has not read yet (markQueued in app.js), and
+   one whose turn ended before it did. Muted, not hidden: it did arrive. */
+.msg.queued > .body, .msg.unanswered > .body { opacity: .6; }
+.msg .queued-note {
+  font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-on-surface-variant);
+  margin: 4px 4px 0;
+}
+
 /* --- transcript: chronological blocks, collapsed activity runs --------- */
 
 /* A turn can produce several prose bodies (one per stretch of text between

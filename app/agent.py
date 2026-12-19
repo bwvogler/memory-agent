@@ -66,6 +66,7 @@ from claude_agent_sdk.types import (
     TextBlock,
     ThinkingBlock,
     ToolUseBlock,
+    UserMessage,
 )
 
 from . import decide, evolve, guards, interact, kb, mcp_catalog, search, signals
@@ -842,6 +843,10 @@ def _options(
         },
         # Stream tokens as they arrive so the UI can show them in real time.
         include_partial_messages=True,
+        # The CLI echoes each stdin message when it takes it in - not when it
+        # arrives - which is the only signal that catches a message folded
+        # into a tool result mid-run. See _mark_read.
+        extra_args={"replay-user-messages": None} if turn and turn.inbox else {},
         env={
             **os.environ,
             # Auto memory loads into the system prompt regardless of
@@ -1113,9 +1118,16 @@ def _speaker_prefix(actor_email: str | None) -> str:
 
 
 def _content_message(
-    text: str, images: list[dict] | None, actor_email: str | None
+    text: str,
+    images: list[dict] | None,
+    actor_email: str | None,
+    message_uuid: str | None = None,
 ) -> dict:
-    """One user message in the SDK's streaming-input form."""
+    """One user message in the SDK's streaming-input form.
+
+    `message_uuid` is set for an injected message: the CLI echoes it back
+    when it takes the message in, which is how _mark_read knows when.
+    """
     content: list[dict] = [
         {
             "type": "image",
@@ -1130,12 +1142,15 @@ def _content_message(
     if text:
         prefixed = f"{_speaker_prefix(actor_email)}{text}"
         content.append({"type": "text", "text": prefixed})
-    return {
+    message = {
         "type": "user",
         "message": {"role": "user", "content": content},
         "parent_tool_use_id": None,
         "session_id": None,
     }
+    if message_uuid:
+        message["uuid"] = message_uuid
+    return message
 
 
 async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None):
@@ -1162,13 +1177,13 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
         item = await turn.inbox.get()
         if item is None:
             return
-        next_text, next_images, next_actor, next_context = item
+        next_text, next_images, next_actor, next_context, next_uuid = item
         if next_context:
             note = _viewer_context_note(next_context, next_actor)
             if note:
                 next_text = f"{note}\n\n{next_text}" if next_text else note
         turn.prompts_sent += 1
-        yield _content_message(next_text, next_images, next_actor)
+        yield _content_message(next_text, next_images, next_actor, next_uuid)
 
 
 # How long a run may sit silent after a result before its input stream is
@@ -1470,6 +1485,9 @@ async def _run_turn(
                 prompt=_input_stream(turn, prompt, images),
                 options=_options(user_slug, resume, bd_context, turn),
             ):
+                # Before _render: this frame is the first thing said after
+                # the message was read, so the marker must precede it.
+                _mark_read(turn, message)
                 for kind, data in _render(message):
                     turn.append(kind, data)
                 signals.observe_message(turn, message)
@@ -1886,6 +1904,58 @@ async def maybe_reflect(
             reflection_id=turn.id,
         )
     return turn.id
+
+
+def _read_uuids(message: object) -> set[str]:
+    """uuids of the user messages this SDK message shows the CLI has taken in.
+
+    Two signals, because neither covers every case - both measured against
+    the pinned CLI with a stub Messages API, not assumed:
+
+    * The `--replay-user-messages` echo: a UserMessage carrying our uuid,
+      emitted when the CLI takes the message in, NOT when stdin receives it.
+      This is the one that catches a message picked up at a tool boundary
+      mid-run, where the CLI folds it into the tool result and no reply frame
+      names it.
+    * `user_message_uuid(s)` on reply frames and the result: what the SDK
+      itself uses to match results to prompts. The backstop if the echo is
+      ever missing - on a result it lands late, but it still lands.
+
+    A subagent's frames are ignored: injected messages go to the main thread.
+    """
+    if getattr(message, "parent_tool_use_id", None):
+        return set()
+    if isinstance(message, UserMessage):
+        echoed = getattr(message, "uuid", None)
+        return {echoed} if echoed else set()
+    if isinstance(message, (StreamEvent, AssistantMessage, ResultMessage)):
+        found = set(getattr(message, "user_message_uuids", None) or [])
+        single = getattr(message, "user_message_uuid", None)
+        if single:
+            found.add(single)
+        return found
+    return set()
+
+
+def _mark_read(turn: Turn, message: object) -> None:
+    """Append `user_message_read` the first time the CLI takes in an injected message.
+
+    A message sent mid-turn waits in the CLI until the current step ends -
+    which can be a whole model reply - so the moment it ARRIVED says nothing
+    about which of the agent's words answer it. This marker sits in the event
+    log exactly between what was said before the agent read the message and
+    what was said after, and the client places the message there.
+    """
+    if not turn.awaiting_read:
+        return
+    seen = _read_uuids(message)
+    read = [u for u in turn.awaiting_read if u in seen]
+    if not read:
+        return
+    turn.awaiting_read = [u for u in turn.awaiting_read if u not in seen]
+    turn.append(
+        "user_message_read", interact.json_event(turn_id=turn.id, message_uuids=read)
+    )
 
 
 def _extract_session_id(message: object) -> str | None:

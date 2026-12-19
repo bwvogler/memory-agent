@@ -111,6 +111,11 @@ class Turn:
     # `interact._locate` reads it: once a second person has spoken, "whose
     # location did the agent just ask for" has no safe automatic answer.
     injected_by: set[str] = field(default_factory=set, repr=False)
+    # uuids of injected messages the CLI has not started reading yet, oldest
+    # first. agent._mark_read empties it as the CLI reports taking each one in,
+    # appending `user_message_read` so the client can place the message where
+    # the agent actually saw it rather than where it arrived.
+    awaiting_read: list[str] = field(default_factory=list, repr=False)
     session_id: str | None = None
     savepoint: str | None = None
     state: TurnState = TurnState.RUNNING

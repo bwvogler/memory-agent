@@ -329,6 +329,20 @@ turn at a time" — it is still exactly one turn, one savepoint — it is a
 second person's message joining the turn already in flight rather than
 starting a competing one.
 
+**An injected message is placed where the agent read it, not where it
+arrived.** The CLI holds a message sent mid-turn until the current step ends -
+a whole model reply can stream in between - so placing it at arrival put text
+written before the agent saw it underneath it, as if answering it. Each
+injected message now carries a uuid to the CLI (`_content_message`), and
+`agent._mark_read` appends `user_message_read` the moment the CLI reports
+taking it in; until then the client draws it as queued at the bottom, and a
+turn that ends first marks it "not answered". Measured against the pinned CLI
+with a stub Messages API, not assumed: the `--replay-user-messages` echo fires
+on pickup, not receipt, and is the only signal for a message picked up at a
+tool boundary, which the CLI folds into the tool result and no reply frame
+names. `user_message_uuid(s)` on frames and the result is the backstop.
+See `tests/test_injected_message_order.py`.
+
 It also makes `run_turn` reaching a terminal state load-bearing. An unfinished
 turn is never evicted, so a turn that raised before `finish()` would wedge
 every later turn — which is why the savepoint and beads priming now sit inside

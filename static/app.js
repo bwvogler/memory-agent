@@ -1362,6 +1362,8 @@ function freshTurnUI(turnId) {
     currentRaw: '',          // raw markdown source accumulated for currentBody
     newParaNext: true,      // insert a paragraph break before the next chunk
     hasTextDelta: false,    // true once the CLI streams at least one token
+    queued: new Map(),      // message_uuid -> bubble of an injected message the
+                            // agent has not read yet - see markQueued
   };
 }
 
@@ -1419,9 +1421,40 @@ function startAgentBubble() {
   updateStopButton();
 }
 
-// An injected message lands mid-turn, and the server's seq order is the truth
-// of when it arrived: everything the agent says after it was said after it -
-// often in answer to it. So the turn carries on in a NEW agent bubble below
+// A message sent mid-turn waits in the CLI until the agent's current step
+// ends, which can be a whole reply. Until `user_message_read` says the agent
+// has taken it in, it is drawn as queued at the bottom of the log - true, and
+// it keeps the reply still streaming above it from reading as an answer to it.
+function markQueued(wrap, messageUuid) {
+  wrap.classList.add('queued');
+  wrap.appendChild(el('div', 'queued-note', 'Queued: the agent will read this when it finishes its current step'));
+  turnUI.queued.set(messageUuid, wrap);
+  keepQueuedLast();
+}
+
+// Queued messages stay below everything else, including an agent bubble a
+// read message just opened.
+function keepQueuedLast() {
+  for (const wrap of turnUI.queued.values()) chatLog.appendChild(wrap);
+  scroll();
+}
+
+// A turn that ended without reading a queued message never answered it -
+// stopped, timed out, or failed - and the bubble says so rather than
+// sitting there looking like it is still on its way.
+function settleQueued(ui) {
+  for (const wrap of ui.queued.values()) {
+    wrap.classList.remove('queued');
+    wrap.classList.add('unanswered');
+    const note = wrap.querySelector(':scope > .queued-note');
+    if (note) note.textContent = 'Not answered: the turn ended before the agent read this';
+  }
+  ui.queued.clear();
+}
+
+// Once a message is placed where the agent read it (or where it arrived, for
+// a conversation logged before message_uuid existed), everything the agent
+// says next was said after it - often in answer to it. So the turn carries on in a NEW agent bubble below
 // the message rather than back-filling the one above it, which used to leave
 // the person's message at the very bottom, under the reply to it.
 //
@@ -1569,6 +1602,7 @@ function displayNameFor(email) {
 // stops the clock and says the turn ended.
 function retireTurn(ui) {
   ui.finished = true;
+  settleQueued(ui);
   clearInterval(ui.tick);
   if (ui.working) ui.working.remove();
   if (ui.msg) ui.msg.wrap.appendChild(el('div', 'body err', 'this turn was interrupted'));
@@ -1581,6 +1615,7 @@ function finishTurn(d, failed) {
   // the WRONG bubble.
   if (!d || !turnUI || turnUI.turnId !== d.turn_id || turnUI.finished) return;
   turnUI.finished = true;
+  settleQueued(turnUI);
   clearInterval(turnUI.tick);
   if (turnUI.working) turnUI.working.remove();
   if (failed) {
@@ -2005,7 +2040,27 @@ function wireStreamHandlers(stream) {
     if (isNewTurn && turnUI && !turnUI.finished) retireTurn(turnUI);
     ensureTurnUI(d.turn_id);
     if (isNewTurn) startAgentBubble();
-    else continueAgentBubble(wrap);
+    else if (d.message_uuid && !turnUI.finished) markQueued(wrap, d.message_uuid);
+    else continueAgentBubble(wrap); // from before message_uuid existed
+  });
+
+  // The CLI has started reading an injected message - see agent._mark_read.
+  // Everything after this event was said after the agent saw it, so the
+  // message moves here and the reply continues below it.
+  stream.addEventListener('user_message_read', (e) => {
+    const d = parse(e);
+    if (!d || !turnUI || turnUI.turnId !== d.turn_id) return;
+    for (const id of d.message_uuids || []) {
+      const wrap = turnUI.queued.get(id);
+      if (!wrap) continue;
+      turnUI.queued.delete(id);
+      wrap.classList.remove('queued');
+      const note = wrap.querySelector(':scope > .queued-note');
+      if (note) note.remove();
+      chatLog.appendChild(wrap);
+      continueAgentBubble(wrap);
+    }
+    keepQueuedLast();
   });
 
   stream.addEventListener('attachment', (e) => {
