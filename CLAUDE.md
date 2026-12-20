@@ -1027,6 +1027,17 @@ per app, since `plan deploy`'s base is per environment, and a per-deployment
 bead prefix, since every volume ledger uses `kb` and ids are the join key for
 `beads-pull.sh` and `docs/shipped-beads.jsonl`.
 
+**Proposed, not built: the work ledger becomes a table.** ADR 0024 would move
+the deployed ledger from `bd` on the volume to `tasks` tables in the KB
+database, reached through an in-process `mcp__tasks__*` server, and drop
+`Bash(bd:*)` - the agent's only pre-approved shell. One graph per household
+replaces ADR 0012's fix, and existing `kb-` ids are preserved. The KB database
+rather than the session one, because the session store is optional and signal
+evidence must not depend on it. This repo's own `img` ledger stays on `bd`.
+The consequence most likely to be missed: seeded skills in each wiki carry
+`bd` commands in prose, and the seeder will not replace one that reflection
+has already edited.
+
 **One page, three panes: tree, renderer, chat.** `/`, `/kb` and
 `/kb/{path:path}` now serve the same `static/index.html`; the old
 `static/kb.html` navigated away from the chat entirely, which lost the
