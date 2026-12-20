@@ -588,8 +588,8 @@ def toggle_checkbox(rel_path: str, index: int, *, checked: bool) -> str | None:
 # ---------------------------------------------------------------------------
 
 # Bead IDs read as kb-a3f2dd rather than inheriting the per-user directory
-# name, which bd would otherwise use and which is an email slug here.
-BEADS_PREFIX = "kb"
+# name, which bd would otherwise use and which is an email slug here. One
+# prefix per deployment (config.beads_prefix, docs/decisions/0023).
 
 BACKLOG_FILE = "backlog.md"
 
@@ -616,7 +616,7 @@ async def ensure_beads(user_slug: str) -> bool:
         "--init-if-missing",
         "--non-interactive",
         "--prefix",
-        BEADS_PREFIX,
+        config.beads_prefix,
         cwd=scratch,
         env=_bd_env(),
     )

@@ -92,13 +92,14 @@ jobs:
     needs: [lint, types, test, container]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    # No environment here, so no secret: this job only reads git and the
-    # production environment's deployment history.
+    # No environment here, so no secret: this job only reads git and each
+    # household's environment's deployment history.
     permissions:
       contents: read
       deployments: read
     outputs:
       deploy: ${{ steps.plan.outputs.deploy }}
+      any: ${{ steps.plan.outputs.any }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,11 +107,14 @@ jobs:
 
       # A deploy is a real outage for the household, so a merge that cannot
       # change the image does not get one. The list is the set the Dockerfile
-      # COPYs or `fly deploy` reads - the same list the `land` skill uses.
+      # COPYs or `fly deploy` reads - the same list the `land` skill uses, in
+      # scripts/deploy_plan.py.
       #
-      # The base of the diff is the last commit that was actually deployed:
-      # the newest successful deployment to the `production` environment,
-      # which GitHub records only when the `deploy` job below runs and passes.
+      # The base of the diff is the last commit that was actually deployed,
+      # per household: the newest successful deployment to that household's
+      # environment (deploy/households.json), which GitHub records only when
+      # the `deploy` job below runs and passes for it. One shared base would
+      # let one household's deploy move it past a commit another never got.
       # Diffing against the previous push instead is wrong twice over - a
       # pending run replaced by a newer one (see `concurrency` above) or a run
       # that failed would leave its app change merged and never deployed, and
@@ -120,43 +124,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          skip() { echo "::notice::$1"; echo "deploy=false" >> "$GITHUB_OUTPUT"; exit 0; }
-          ship() { echo "$1"; echo "deploy=true" >> "$GITHUB_OUTPUT"; exit 0; }
-
-          # A run that main has moved past is covered by the newer run's diff,
-          # since that diffs against the last deploy too. (If the newer run never
-          # happens - `[skip ci]`, cancelled by hand - the next push to main
-          # picks this commit up the same way.) The `deploy` job repeats this
-          # check, because a partial re-run reuses this job's old output.
           git fetch -q origin main
-          head=$(git rev-parse origin/main)
-          [ "$head" = "$GITHUB_SHA" ] || skip "main has moved on to $head; that run deploys this commit too."
-
-          base=""
-          for id in $(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=production&per_page=30" --jq '.[].id'); do
-            state=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses?per_page=1" --jq '.[0].state // ""')
-            if [ "$state" = "success" ]; then
-              base=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id" --jq .sha)
-              break
-            fi
-          done
-          [ -n "$base" ] || ship "No successful production deployment on record; deploying."
-          git cat-file -e "$base^{commit}" 2>/dev/null || ship "Last deployed commit $base is not in history; deploying."
-          [ "$base" != "$GITHUB_SHA" ] || skip "$GITHUB_SHA is already deployed."
-
-          changed=$(git diff --name-only "$base" "$GITHUB_SHA")
-          echo "Changed since last deploy ($base):"
-          echo "$changed"
-          if grep -qE '^(app/|static/|skills/|bootstrap/|scripts/|entrypoint\.sh$|Dockerfile$|fly\.toml$|requirements\.txt$|docs/shipped-beads\.jsonl$)' <<<"$changed"; then
-            ship "Image-relevant changes since the last deploy; deploying."
-          fi
-          skip "Nothing image-relevant changed since the last deploy; skipping."
+          python3 scripts/deploy_plan.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$GITHUB_SHA" \
+            --main-head "$(git rev-parse origin/main)"
 
   deploy:
     name: fly deploy
     # Merging to main is shipping. No approval step: the merge is the decision.
     needs: [deploy-plan]
-    if: needs.deploy-plan.outputs.deploy == 'true'
+    if: needs.deploy-plan.outputs.any == 'true'
+    # One job per household that has something to ship
+    # (deploy/households.json, docs/decisions/0023). fail-fast off: one
+    # household's failed deploy must not cancel another's.
+    strategy:
+      fail-fast: false
+      matrix:
+        household: ${{ fromJSON(needs.deploy-plan.outputs.deploy) }}
     runs-on: ubuntu-latest
     # FLY_API_TOKEN lives on this environment, not on the repo, so no other job
     # in this file can read it. The environment has no required reviewers on
@@ -164,18 +149,21 @@ jobs:
     # history is also what deploy-plan diffs against, which is why this job
     # only runs when there is something to deploy - a skipped deploy recorded
     # as a successful deployment would move the base past undeployed code.
-    environment: production
+    environment: ${{ matrix.household.environment }}
     permissions:
       contents: read
     # One machine, updated in place (docs/decisions/0009). Redundant with the
     # workflow-level group today; kept so changing that one cannot race two
     # deploys.
     concurrency:
-      group: deploy-production
+      group: deploy-${{ matrix.household.fly_app }}
       cancel-in-progress: false
     timeout-minutes: 60
     env:
-      APP_URL: https://memory-agent-proud-island-3747.fly.dev
+      APP_URL: ${{ matrix.household.url }}
+      FLY_APP: ${{ matrix.household.fly_app }}
+      ENVIRONMENT: ${{ matrix.household.environment }}
+      BEADS_PREFIX: ${{ matrix.household.bead_prefix }}
     steps:
       - uses: actions/checkout@v4
 
@@ -198,7 +186,7 @@ jobs:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
           if [ -z "$FLY_API_TOKEN" ]; then
-            echo "::error::FLY_API_TOKEN is not set on the 'production' environment. Create it with: fly tokens create deploy -a memory-agent-proud-island-3747"
+            echo "::error::FLY_API_TOKEN is not set on the '$ENVIRONMENT' environment. Create it with: fly tokens create deploy -a $FLY_APP"
             exit 1
           fi
 
@@ -267,11 +255,11 @@ jobs:
           TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
         run: |
           if [ -z "$TYPESAFE_API_KEY" ]; then
-            echo "TYPESAFE_API_KEY is not set on the 'production' environment; nothing to stage."
+            echo "TYPESAFE_API_KEY is not set on the '$ENVIRONMENT' environment; nothing to stage."
             exit 0
           fi
-          if ! printf 'TYPESAFE_API_KEY=%s\n' "$TYPESAFE_API_KEY" | flyctl secrets import --stage; then
-            echo "::error::Could not stage TYPESAFE_API_KEY on Fly. If the deploy token may not set secrets, either set it by hand (fly secrets set TYPESAFE_API_KEY=... -a memory-agent-proud-island-3747) and remove it from this environment, or replace FLY_API_TOKEN with a token that can."
+          if ! printf 'TYPESAFE_API_KEY=%s\n' "$TYPESAFE_API_KEY" | flyctl secrets import --stage -a "$FLY_APP"; then
+            echo "::error::Could not stage TYPESAFE_API_KEY on Fly. If the deploy token may not set secrets, either set it by hand (fly secrets set TYPESAFE_API_KEY=... -a $FLY_APP) and remove it from this environment, or replace FLY_API_TOKEN with a token that can."
             exit 1
           fi
           echo "Staged TYPESAFE_API_KEY; the deploy below applies it."
@@ -279,7 +267,9 @@ jobs:
       - name: Deploy
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-        run: flyctl deploy --remote-only
+        # BEADS_PREFIX comes from the registry rather than a Fly secret, so
+        # the file that refuses a duplicate is also the one that sets it.
+        run: flyctl deploy --remote-only -a "$FLY_APP" --env "BEADS_PREFIX=$BEADS_PREFIX"
 
       # `fly deploy` already waits on Fly's own health check, which only asks
       # whether /healthz answers. The two fields that say the app is actually
@@ -291,7 +281,12 @@ jobs:
           for i in $(seq 1 20); do
             body=$(curl -sS --max-time 30 "$APP_URL/healthz" || true)
             if jq -e '.kb_mounted == true and .transcripts == "ready"' <<<"$body" >/dev/null 2>&1; then
-              jq '{kb_mounted, transcripts, busy, search: .search.state}' <<<"$body"
+              jq '{kb_mounted, transcripts, busy, beads_prefix, search: .search.state}' <<<"$body"
+              got=$(jq -r '.beads_prefix' <<<"$body")
+              if [ "$got" != "$BEADS_PREFIX" ]; then
+                echo "::error::$FLY_APP reports bead prefix '$got', but deploy/households.json says '$BEADS_PREFIX'."
+                exit 1
+              fi
               exit 0
             fi
             echo "Not ready yet (attempt $i): $body"

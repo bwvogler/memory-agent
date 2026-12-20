@@ -242,6 +242,10 @@ async def healthz() -> JSONResponse:
             # `ok` - a restart changes nothing - but it must not be invisible.
             "mount_exposes": kb.exposed_tables(),
             "busy": registry.any_running(),
+            # Which household's ledger this is. The deploy job checks it
+            # against deploy/households.json, since a mismatch would make ids
+            # from two households collide (docs/decisions/0023).
+            "beads_prefix": config.beads_prefix,
             # Not part of `ok` either. The surface is always mounted and always
             # verified; this says whether a machine caller could get past that
             # verification, which is the difference between "MCP is off" and

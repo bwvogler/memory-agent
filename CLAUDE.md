@@ -1015,17 +1015,27 @@ explicitly one household rather than many tenants.
 
 Neither is implemented. Both are `**Status:** proposed`.
 
-**Proposed, not built: a second household is a second deployment.** ADR 0023
-answers "could someone else have their own wiki" with a whole second copy of
-this deployment - Fly app, volume, both databases, secrets, Access application
-- rather than a tenant inside the process. The tenant key is the hostname and
-that deployment's own `ALLOWED_EMAILS`, not a login email, because the unit
-here is the household. The reason is isolation: in one process two wikis are
-two directories in one filesystem namespace, kept apart only by permissions and
-hooks. Two things must land before a second app exists: a GitHub environment
-per app, since `plan deploy`'s base is per environment, and a per-deployment
-bead prefix, since every volume ledger uses `kb` and ids are the join key for
-`beads-pull.sh` and `docs/shipped-beads.jsonl`.
+**A second household is a second deployment, and the pipeline now knows
+there can be several.** ADR 0023 answers "could someone else have their own
+wiki" with a whole second copy of this deployment - Fly app, volume, both
+databases, secrets, Access application - rather than a tenant inside the
+process. The tenant key is the hostname and that deployment's own
+`ALLOWED_EMAILS`, not a login email, because the unit here is the household.
+The reason is isolation: in one process two wikis are two directories in one
+filesystem namespace, kept apart only by permissions and hooks.
+
+Its two prerequisites have landed (the amendment in ADR 0023), and no second
+household exists yet. `deploy/households.json` is the registry, one entry per
+deployment with its app, GitHub environment, URL, host and bead prefix.
+`scripts/deploy_plan.py` replaces the inline `plan deploy` step and diffs each
+household against the last commit *its own* environment deployed; `fly deploy`
+is a matrix over the households it selects. `BEADS_PREFIX` (default `kb`) is
+validated by `config.validate()` against the same rule the registry uses,
+passed by the deploy with `--env`, reported by `/healthz` and checked after
+the deploy. The order is the owner's: several households on Fly first, then
+any one of them able to graduate to a home host. That is why each registry
+entry names its own `host` rather than one `deploy/target` for the repository,
+as the unmerged Pi branch has it.
 
 **Proposed, not built: the work ledger becomes a table.** ADR 0024 would move
 the deployed ledger from `bd` on the volume to `tasks` tables in the KB
@@ -1391,8 +1401,9 @@ wedged and a restart is the cure), runs `flyctl deploy --remote-only`, and fails
 unless `/healthz` then reports `kb_mounted` and `transcripts: ready`.
 
 The part to preserve is what `plan deploy` diffs against: **the last commit
-actually deployed**, read from the `production` environment's deployment
-history, never the previous push. Main's runs are not cancelled once started,
+actually deployed**, read from each household's own environment's deployment
+history (`deploy/households.json`; today one household, on `production`),
+never the previous push. Main's runs are not cancelled once started,
 but GitHub keeps only one *pending* run per concurrency group and a newer one
 replaces it - so an app change whose run was replaced, or whose run failed,
 would otherwise be merged, skipped by the next docs-only merge with a green
@@ -1404,8 +1415,9 @@ re-checks that its commit is still main's head - failing, not passing, if not
 - because "Re-run failed jobs" reuses the plan's old answer. Re-running an old
 main run is therefore harmless rather than a rollback.
 
-The token lives on the `production` environment rather than the repo, so no
-other job can read it. It is a deploy token scoped to this one app:
+The token lives on the household's environment (`production` for today's
+one) rather than the repo, so no other job can read it. It is a deploy token
+scoped to that one app:
 
 ```sh
 fly tokens create deploy -a memory-agent-proud-island-3747

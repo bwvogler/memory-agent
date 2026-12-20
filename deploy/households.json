@@ -1,0 +1,12 @@
+{
+  "households": [
+    {
+      "name": "first",
+      "host": "fly",
+      "fly_app": "memory-agent-proud-island-3747",
+      "environment": "production",
+      "url": "https://memory-agent-proud-island-3747.fly.dev",
+      "bead_prefix": "kb"
+    }
+  ]
+}
