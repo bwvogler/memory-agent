@@ -185,7 +185,7 @@ def test_an_injected_message_carries_viewer_context(clean_registry):
     asyncio.run(main.post_message("conv1", _request(body), identity))
 
     item = running.inbox.get_nowait()
-    assert item == (
+    assert item[:4] == (
         "hello",
         None,
         "brian@e.com",

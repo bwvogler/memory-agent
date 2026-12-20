@@ -538,6 +538,9 @@ async def post_message(
                 409,
                 "the agent is just finishing its reply - send that again in a moment",
             )
+        # Sent to the CLI with the message and echoed back when it reads it,
+        # which is when agent._mark_read appends `user_message_read`.
+        message_uuid = str(uuid.uuid4())
         # turn_id/actor are duplicated into the JSON payload as well as the
         # column: the SSE frame only forwards (seq, kind, data), and the
         # client needs both to detect a turn boundary and attribute the
@@ -549,12 +552,14 @@ async def post_message(
                 images=bool(images),
                 turn_id=running.id,
                 actor=identity.email,
+                message_uuid=message_uuid,
             ),
             turn_id=running.id,
             actor=identity.email,
         )
+        running.awaiting_read.append(message_uuid)
         running.inbox.put_nowait(
-            (prompt, images or None, identity.email, viewer_context)
+            (prompt, images or None, identity.email, viewer_context, message_uuid)
         )
         running.injected_by.add(identity.email)
         return JSONResponse(
