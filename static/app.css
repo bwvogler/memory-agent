@@ -783,6 +783,25 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 .ask input[type=text]:focus {
   outline: 2px solid var(--md-sys-color-primary); outline-offset: -2px; border-color: transparent;
 }
+.perm .args {
+  margin-top: 12px; max-height: 40vh; overflow: auto;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-small);
+}
+.perm .arg { padding: 8px 12px; }
+.perm .arg + .arg { border-top: 1px solid var(--md-sys-color-outline-variant); }
+.perm .arg-name {
+  font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-on-surface-variant);
+}
+.perm .arg-value {
+  font: var(--md-sys-typescale-body-medium);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.perm .arg-cut {
+  font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-error); margin-top: 4px;
+}
 .ask .actions, .perm .actions { display: flex; gap: 8px; margin-top: 16px; justify-content: flex-end; }
 /* Outlined by default; the affirmative one is filled. */
 .ask button, .perm button {

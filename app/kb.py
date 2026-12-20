@@ -78,6 +78,47 @@ def is_mounted() -> bool:
         return False
 
 
+# What the mounting role can see at the mount root besides the wiki. None
+# until checked. See exposed_tables().
+_exposed: list[str] | None = None
+
+
+def exposed_tables(*, refresh: bool = False) -> list[str] | None:
+    """Name the database tables the mount shows beside the workspace.
+
+    TigerFS presents every table its role can see as a directory at the mount
+    root, and a file write there edits, inserts, deletes or drops (measured on
+    0.7.0; the amendment in docs/decisions/0024). `kb_chunks` is one. The fix
+    is a mount role that cannot see them - KB_MOUNT_DATABASE_URL - and this is
+    how a deployment tells whether it has that: an empty list means the mount
+    shows only the wiki.
+
+    Read once at startup and cached, because it is one directory listing
+    against the database and /healthz is polled. `None` means not checked or
+    the listing failed, which is not the same as "nothing exposed".
+    """
+    global _exposed  # noqa: PLW0603 - a startup-time cache, like the pools
+    if _exposed is not None and not refresh:
+        return _exposed
+    try:
+        names = sorted(
+            entry.name
+            for entry in mount_root().iterdir()
+            if not entry.name.startswith(".") and entry.name != WORKSPACE_NAME
+        )
+    except OSError:
+        return _exposed
+    _exposed = names
+    if names:
+        log.warning(
+            "the KB mount exposes database tables beside the workspace (%s); "
+            "file writes can change or drop them. Mount with a role that "
+            "cannot see them: set KB_MOUNT_DATABASE_URL.",
+            ", ".join(names),
+        )
+    return _exposed
+
+
 def probe_control_surface() -> dict[str, bool]:
     """Report mount and savepoint health."""
     found: dict[str, bool] = {}

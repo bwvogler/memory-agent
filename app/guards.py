@@ -45,8 +45,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from . import kb
@@ -198,6 +199,103 @@ async def _pre_tool_use(
     except Exception:  # a broken guard must not break the turn
         log.exception("KB write guard failed; allowing the command through")
         return {}
+
+
+# --- the workspace guard ---------------------------------------------------
+#
+# The mount is the whole database, not just the wiki. TigerFS shows every
+# table the mounting role can see as a directory at the mount root - a row is
+# a directory of column files, `<table>/<pk>.json` inserts one, and
+# `<table>/.delete/sql` then `.commit` drops the table. Measured on TigerFS
+# 0.7.0; see the amendment in docs/decisions/0024. `add_dirs` is the whole
+# mount (the control directories live at its root) and `acceptEdits` approves
+# file edits, so without this a `Write` aimed at `/mnt/kb/kb_chunks/...`
+# edits the search index, outside every savepoint.
+#
+# A path check, so it is the stopgap and not the fix: the fix is mounting with
+# a database role that cannot see those tables (`KB_MOUNT_DATABASE_URL` in
+# entrypoint.sh). It covers the file-editing tools only. Bash is not
+# pre-approved for anything but `bd`, so a shell write there already reaches a
+# person or is denied.
+
+_FILE_WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+
+_OUTSIDE_WORKSPACE = (
+    "Refused: {path} is inside the knowledge-base mount but outside the wiki "
+    "workspace. Everything at the mount root other than `{workspace}/` is the "
+    "database behind the wiki - its tables and control directories - and a "
+    "write there changes or destroys data that no savepoint covers and Revert "
+    "cannot restore.\n\n"
+    "Wiki pages belong under `{workspace}/`. The control directories "
+    "(.history/, .log/, .savepoint/, .undo/) are for reading. If you believe "
+    "something outside the workspace needs changing, tell the person what and "
+    "why instead of writing it."
+)
+
+
+def outside_workspace(path: str) -> str | None:
+    """Return the normalised path if it is in the mount but not the workspace.
+
+    Pure and string-only: no filesystem call, because a `stat` on a stalled
+    mount blocks, and this runs before every file edit. `..` is collapsed
+    lexically. A relative path is resolved as if from a scratch directory,
+    which is where the agent's cwd always is.
+    """
+    if not path:
+        return None
+    candidate = PurePosixPath(path)
+    if not candidate.is_absolute():
+        candidate = PurePosixPath(config.work_dir) / "_" / candidate
+    norm = os.path.normpath(candidate)
+    mount = os.path.normpath(config.kb_mount)
+    workspace = _workspace()
+    if norm != mount and not norm.startswith(mount + os.sep):
+        return None
+    if norm == workspace or norm.startswith(workspace + os.sep):
+        return None
+    return norm
+
+
+def _workspace() -> str:
+    """The wiki workspace as a normalised string, with no filesystem call."""
+    return str(PurePosixPath(os.path.normpath(config.kb_mount)) / kb.WORKSPACE_NAME)
+
+
+def workspace_guard_for(turn: Any = None) -> Any:
+    """Build the PreToolUse hook that keeps file edits inside the workspace."""
+
+    async def guard(
+        input_data: Mapping[str, Any],
+        _tool_use_id: str | None,
+        _context: Any,
+    ) -> SyncHookJSONOutput:
+        try:
+            tool = input_data.get("tool_name")
+            if tool not in _FILE_WRITE_TOOLS:
+                return {}
+            tool_input = input_data.get("tool_input") or {}
+            target = tool_input.get("file_path") or tool_input.get("notebook_path")
+            path = outside_workspace(str(target or ""))
+            if not path:
+                return {}
+            if turn is not None:
+                turn.guard_denials.append(str(tool))
+            log.warning("blocked a %s outside the KB workspace: %s", tool, path)
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": _OUTSIDE_WORKSPACE.format(
+                        path=path,
+                        workspace=_workspace(),
+                    ),
+                }
+            }
+        except Exception:  # a broken guard must not break the turn
+            log.exception("workspace guard failed; allowing the edit through")
+            return {}
+
+    return guard
 
 
 # --- the deferred-work guard ----------------------------------------------

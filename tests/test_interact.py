@@ -847,3 +847,71 @@ def test_input_json_deltas_are_not_forwarded():
         },
     )
     assert agent._render(event) == []
+
+
+# --- what a permission card shows ------------------------------------------
+#
+# The one-line detail is right for a tool line and wrong for a decision: for
+# an email draft it showed 200 characters of the body and nothing else.
+
+
+def test_a_permission_request_carries_every_argument_not_just_the_first():
+    args = interact.describe_tool_arguments(
+        {"to": "a@example.com", "subject": "Hello", "body": "line one\nline two"}
+    )
+    assert [a["name"] for a in args] == ["to", "subject", "body"]
+    assert args[2]["value"] == "line one\nline two"
+    assert all("omitted" not in a for a in args)
+
+
+def test_a_long_argument_is_shown_well_past_the_one_line_clip():
+    body = "x" * (interact.MAX_DETAIL_CHARS * 10)
+    (arg,) = interact.describe_tool_arguments({"body": body})
+    assert arg["value"] == body
+
+
+def test_a_cut_argument_says_how_much_is_missing():
+    body = "x" * (interact.MAX_ARGUMENT_CHARS + 123)
+    (arg,) = interact.describe_tool_arguments({"body": body})
+    assert len(arg["value"]) == interact.MAX_ARGUMENT_CHARS
+    assert arg["omitted"] == 123
+
+
+def test_a_single_short_argument_is_not_repeated():
+    assert interact.describe_tool_arguments({"command": "ls"}) == []
+    assert interact.describe_tool_arguments(None) == []
+
+
+def test_structured_and_empty_arguments():
+    args = interact.describe_tool_arguments(
+        {"attendees": ["a@example.com", "b@example.com"], "notes": "", "all_day": True}
+    )
+    assert [a["name"] for a in args] == ["attendees", "all_day"]
+    assert "b@example.com" in args[0]["value"]
+
+
+def test_more_arguments_than_the_cap_is_stated():
+    args = interact.describe_tool_arguments(
+        {f"k{i}": "v" for i in range(interact.MAX_ARGUMENTS + 3)}
+    )
+    assert args[-1] == {"name": "...", "value": "3 more arguments"}
+
+
+def test_the_permission_event_carries_the_arguments(monkeypatch):
+    _impatient(monkeypatch, permission_timeout_seconds=0.01)
+
+    async def scenario() -> Turn:
+        turn = _turn()
+        callback = interact.can_use_tool_for(turn)
+        await callback(
+            "mcp__gmail__draft_email",
+            {"to": "a@example.com", "subject": "Hi", "body": "b" * 900},
+            _Context(),
+        )
+        return turn
+
+    turn = asyncio.run(scenario())
+    payload = json.loads(turn.events[0].data)
+    assert [a["name"] for a in payload["arguments"]] == ["to", "subject", "body"]
+    assert payload["arguments"][2]["value"] == "b" * 900
+    assert "\n" not in turn.events[0].data

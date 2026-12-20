@@ -225,3 +225,36 @@ What was not measured: the deployed TigerFS version (the Dockerfile installs
 whatever the installer serves, unpinned), a real agent turn making these
 writes, and whether a restricted role can still serve the `memory` workspace
 — the workspace did not build on Postgres 16 here, so that half is untested.
+
+## Amendment: what was done about the exposed tables, and what is still open
+
+Production runs TigerFS 0.7.0, built 2026-06-02 — the same build the probe
+above used, so those measurements describe the deployed mount. Four changes
+followed, none of which needs this ADR accepted:
+
+- **TigerFS is pinned** to 0.7.0 in the Dockerfile through the installer's
+  `VERSION`, and the build fails if the installed binary reports anything
+  else. What the mount exposes is that binary's behaviour.
+- **`guards.workspace_guard_for`** refuses `Write`, `Edit`, `MultiEdit` and
+  `NotebookEdit` aimed inside the mount but outside `memory/`, on ordinary and
+  reflection turns. It is candidate 3 from the list above and carries the
+  objection made there: a lexical path check that fails open. It does not
+  cover Bash, which is not pre-approved for anything but `bd`.
+- **`KB_MOUNT_DATABASE_URL`** lets `entrypoint.sh` mount with a different role
+  from the one `kb._pool` uses. Unset falls back to `KB_DATABASE_URL`, so
+  nothing changes until someone creates the role.
+- **`/healthz` reports `mount_exposes`**: the names at the mount root besides
+  `memory/`, read once at startup. An empty list is the goal.
+
+**The role itself is not created, and the half that matters is unproven.**
+Hiding a table from a role with no rights on it was measured. Whether such a
+role can still *serve the wiki* was not: the workspace needs rights in the
+`tigerfs` schema that nobody has enumerated, and TigerFS's own migrations may
+need more than a read-write role has. The container tier is where to find
+out, by mounting as a second role in `docker-compose.yml` and asserting
+`mount_exposes == []` with the existing tests still green. Until then the
+guard is the only thing between `Write` and `kb_chunks`.
+
+One hosting detail to check before creating it: a role made through a
+provider's console may be granted broad membership by default, which would
+defeat the point. Create it with plain SQL and confirm what it can see.

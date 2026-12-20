@@ -44,8 +44,24 @@ if [[ "${KB_INSECURE_NO_SSL:-0}" == "1" ]]; then
   MOUNT_FLAGS+=(--insecure-no-ssl)
 fi
 
+# The mount may use its own database role, and should. TigerFS shows every
+# table its role can see as a directory at the mount root, where plain file
+# writes edit, delete and DROP them - so mounting as the role that owns
+# kb_chunks puts the search index within reach of the agent's Write tool.
+# KB_MOUNT_DATABASE_URL names a role with rights on the `tigerfs` schema only;
+# the app's own pool keeps KB_DATABASE_URL. Unset falls back to the old
+# behaviour exactly, and /healthz reports what the mount exposes either way.
+# See the amendment in docs/decisions/0024.
+MOUNT_URL="${KB_MOUNT_DATABASE_URL:-$KB_DATABASE_URL}"
+if [[ -n "${KB_MOUNT_DATABASE_URL:-}" ]]; then
+  log "mounting with the dedicated role from KB_MOUNT_DATABASE_URL"
+else
+  log "WARNING: KB_MOUNT_DATABASE_URL is not set; mounting as the app's own"
+  log "         database role, which exposes app tables on the mount."
+fi
+
 log "mounting TigerFS at $KB_MOUNT"
-tigerfs mount "${MOUNT_FLAGS[@]}" "$KB_DATABASE_URL" "$KB_MOUNT" &
+tigerfs mount "${MOUNT_FLAGS[@]}" "$MOUNT_URL" "$KB_MOUNT" &
 MOUNT_PID=$!
 
 # Wait for the mount-level .info directory, which TigerFS synthesises at the

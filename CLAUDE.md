@@ -1038,15 +1038,34 @@ The consequence most likely to be missed: seeded skills in each wiki carry
 `bd` commands in prose, and the seeder will not replace one that reflection
 has already edited.
 
-The same ADR carries a measured amendment that is a defect **today**: TigerFS
-shows every table in `public` at the mount root, each row as a directory of
-column files, and plain file writes update, insert and delete rows - and drop
-the table, through `<table>/.delete/sql` then `.commit`. `add_dirs` is the
-whole mount under `acceptEdits` and savepoints cover only `memory/`, so
-`kb_chunks` is reachable by `Write` now. A second schema does not hide a
-table; a mount role without rights on it does. Measured on TigerFS 0.7.0 and
-a local Postgres 16, not on production and not through an agent turn. No bead
-yet.
+**The mount is the whole database, and only `memory/` is the wiki.** TigerFS
+shows every table its role can see as a directory at the mount root, each row
+a directory of column files, and plain file writes update, insert and delete
+rows - and drop the table, through `<table>/.delete/sql` then `.commit`. A
+second schema does not hide a table; a mount role without rights on it does.
+`add_dirs` is the whole mount under `acceptEdits` and savepoints cover only
+`memory/`, so `kb_chunks` was reachable by `Write`. Measured on TigerFS 0.7.0,
+which is what production runs, against a local Postgres 16; never through a
+real agent turn. See the two amendments in `docs/decisions/0024`.
+
+Three things stand in front of it. TigerFS is **pinned** in the Dockerfile,
+because what the mount exposes is that binary's behaviour. `guards.
+workspace_guard_for` refuses a file-editing tool aimed inside the mount but
+outside `memory/` - a lexical path check that fails open, so a stopgap. And
+`KB_MOUNT_DATABASE_URL` lets `entrypoint.sh` mount as a different database
+role from the app's pool, which is the actual fix and is **not done**: the
+role does not exist, and whether a restricted role can still serve the wiki
+is untested. `/healthz` reports `mount_exposes` - the names beside `memory/`
+at the mount root - so `[]` is how you know it worked.
+
+**A permission card shows the whole call.** `describe_tool_input` is one
+argument clipped to 200 characters, which is right for a tool line and was
+all a person saw when approving - for an email draft, the start of the body
+and neither recipient nor subject. The `permission` event now also carries
+`arguments` (`interact.describe_tool_arguments`): every argument, each up to
+`MAX_ARGUMENT_CHARS`, with `omitted` counting any cut so a truncation is
+never silent. The card draws them with `textContent`. Not yet looked at in a
+browser.
 
 **Proposed, not built: image ideas filed as GitHub issues.** ADR 0025 would
 replace the pull for new image ideas with one single-purpose in-process tool,
@@ -1328,6 +1347,11 @@ tokens allowed in, and the household member every machine call acts as. Leaving
 `MCP_CLIENT_IDS` empty (the default) refuses every machine caller exactly as
 before. `/healthz` reports `mcp` so "off" is distinguishable from "on and
 refusing everything".
+
+`KB_MOUNT_DATABASE_URL` is the connection string TigerFS mounts with, when it
+should differ from the app's own: a role with rights on the `tigerfs` schema
+only, so app tables such as `kb_chunks` do not appear on the mount. Unset
+mounts with `KB_DATABASE_URL`, as before, and logs a warning.
 
 `MCP_OAUTH_EMAILS` enables the same surface for a second, non-collapsing path:
 real per-person OAuth login via Cloudflare Access's Managed OAuth, gated
