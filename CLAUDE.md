@@ -1015,6 +1015,77 @@ explicitly one household rather than many tenants.
 
 Neither is implemented. Both are `**Status:** proposed`.
 
+**Proposed, not built: a second household is a second deployment.** ADR 0023
+answers "could someone else have their own wiki" with a whole second copy of
+this deployment - Fly app, volume, both databases, secrets, Access application
+- rather than a tenant inside the process. The tenant key is the hostname and
+that deployment's own `ALLOWED_EMAILS`, not a login email, because the unit
+here is the household. The reason is isolation: in one process two wikis are
+two directories in one filesystem namespace, kept apart only by permissions and
+hooks. Two things must land before a second app exists: a GitHub environment
+per app, since `plan deploy`'s base is per environment, and a per-deployment
+bead prefix, since every volume ledger uses `kb` and ids are the join key for
+`beads-pull.sh` and `docs/shipped-beads.jsonl`.
+
+**Proposed, not built: the work ledger becomes a table.** ADR 0024 would move
+the deployed ledger from `bd` on the volume to `tasks` tables in the KB
+database, reached through an in-process `mcp__tasks__*` server, and drop
+`Bash(bd:*)` - the agent's only pre-approved shell. One graph per household
+replaces ADR 0012's fix, and existing `kb-` ids are preserved. The KB database
+rather than the session one, because the session store is optional and signal
+evidence must not depend on it. This repo's own `img` ledger stays on `bd`.
+The consequence most likely to be missed: seeded skills in each wiki carry
+`bd` commands in prose, and the seeder will not replace one that reflection
+has already edited.
+
+**The mount is the whole database, and only `memory/` is the wiki.** TigerFS
+shows every table its role can see as a directory at the mount root, each row
+a directory of column files, and plain file writes update, insert and delete
+rows - and drop the table, through `<table>/.delete/sql` then `.commit`. A
+second schema does not hide a table; a mount role without rights on it does.
+`add_dirs` is the whole mount under `acceptEdits` and savepoints cover only
+`memory/`, so `kb_chunks` was reachable by `Write`. Measured on TigerFS 0.7.0,
+which is what production runs, against a local Postgres 16; never through a
+real agent turn. See the two amendments in `docs/decisions/0024`.
+
+Three things stand in front of it. TigerFS is **pinned** in the Dockerfile,
+because what the mount exposes is that binary's behaviour. `guards.
+workspace_guard_for` refuses a file-editing tool aimed inside the mount but
+outside `memory/`, or at `memory/.delete/`, which drops the wiki's own table the
+same way - a lexical path check that fails open, so a stopgap. Until the role
+below is live, a write through any spelling it misses still reaches the
+database as the owner. And
+`KB_MOUNT_DATABASE_URL` lets `entrypoint.sh` mount as a different database
+role from the app's pool, which is the actual fix. `scripts/kb-mount-role.sql`
+is the five grants that role needs, and `tests/test_mount_role.py` runs that
+file in the container tier: mounted a second time as the role, the wiki reads,
+writes, renames and deletes, the root shows only `memory`, and DROP and
+workspace creation are refused by the database. One grant names
+`public.memory`, because a workspace is a `tigerfs` table presented through a
+view in `public` - "rights on the `tigerfs` schema only" does not mount a
+wiki. What is not yet done is production: the role does not exist there, and
+the app has never *booted* on a restricted mount, only been probed beside one.
+`/healthz` reports `mount_exposes` - the names beside `memory/` at the mount
+root - so `[]` is how you know it worked.
+
+**A permission card shows the whole call.** `describe_tool_input` is one
+argument clipped to 200 characters, which is right for a tool line and was
+all a person saw when approving - for an email draft, the start of the body
+and neither recipient nor subject. The `permission` event now also carries
+`arguments` (`interact.describe_tool_arguments`): every argument, each up to
+`MAX_ARGUMENT_CHARS`, with `omitted` counting any cut so a truncation is
+never silent. The card draws them with `textContent`. Not yet looked at in a
+browser.
+
+**Proposed, not built: image ideas filed as GitHub issues.** ADR 0025 would
+replace the pull for new image ideas with one single-purpose in-process tool,
+`mcp__ideas__file`, that is never auto-approved: a person reads the exact text
+on the permission card first, and a turn with nobody present only writes a
+draft. The target must be private - this repository is public - and the app
+checks. Deterministic leak checks and Jev run before the card and can only
+hold a draft back, never clear one, because the text they read is what an
+injection would shape.
+
 **One page, three panes: tree, renderer, chat.** `/`, `/kb` and
 `/kb/{path:path}` now serve the same `static/index.html`; the old
 `static/kb.html` navigated away from the chat entirely, which lost the
@@ -1286,6 +1357,12 @@ tokens allowed in, and the household member every machine call acts as. Leaving
 `MCP_CLIENT_IDS` empty (the default) refuses every machine caller exactly as
 before. `/healthz` reports `mcp` so "off" is distinguishable from "on and
 refusing everything".
+
+`KB_MOUNT_DATABASE_URL` is the connection string TigerFS mounts with, when it
+should differ from the app's own: a role granted by
+`scripts/kb-mount-role.sql`, so app tables such as `kb_chunks` do not appear
+on the mount. Unset
+mounts with `KB_DATABASE_URL`, as before, and logs a warning.
 
 `MCP_OAUTH_EMAILS` enables the same surface for a second, non-collapsing path:
 real per-person OAuth login via Cloudflare Access's Managed OAuth, gated

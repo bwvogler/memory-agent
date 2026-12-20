@@ -2118,6 +2118,25 @@ function wireStreamHandlers(stream) {
     const sub = [d.description, d.detail, d.blocked_path, d.reason].filter(Boolean).join(' — ');
     if (sub) box.appendChild(el('div', 'sub', sub));
 
+    // Everything the call would send, not the one-line summary: this card is
+    // where someone decides whether a draft or an event leaves. textContent
+    // only, and a cut is stated with its size rather than left to look whole.
+    if (Array.isArray(d.arguments) && d.arguments.length) {
+      const args = el('div', 'args');
+      for (const a of d.arguments) {
+        if (!a || typeof a.value !== 'string') continue;
+        const row = el('div', 'arg');
+        row.appendChild(el('div', 'arg-name', String(a.name || '')));
+        row.appendChild(el('div', 'arg-value', a.value));
+        if (a.omitted) {
+          row.appendChild(el('div', 'arg-cut',
+            a.omitted + ' more characters are not shown here.'));
+        }
+        args.appendChild(row);
+      }
+      if (args.childNodes.length) box.appendChild(args);
+    }
+
     const actions = el('div', 'actions');
     const allow = el('button', 'allow', 'Allow');
     const deny = el('button', 'deny', 'Deny');

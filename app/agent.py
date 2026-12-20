@@ -833,7 +833,11 @@ def _options(
         # this one, because it is not in its writable cwd. See app/guards.py.
         hooks={
             "PreToolUse": [
-                HookMatcher(matcher="Bash", hooks=[guards.kb_write_guard_for(turn)])
+                HookMatcher(matcher="Bash", hooks=[guards.kb_write_guard_for(turn)]),
+                # The mount is the whole database; only `memory/` is the wiki.
+                # No matcher, like evolve's guard below: the hook filters by
+                # tool name itself, so a renamed edit tool cannot slip a regex.
+                HookMatcher(hooks=[guards.workspace_guard_for(turn)]),
             ],
             # Catches the turn that names future work and then drops it. The
             # instruction below was not enough on its own; see app/guards.py.
@@ -920,6 +924,7 @@ def _reflection_options(
         hooks={
             "PreToolUse": [
                 HookMatcher(matcher="Bash", hooks=[guards.kb_write_guard_for(turn)]),
+                HookMatcher(hooks=[guards.workspace_guard_for(turn)]),
                 HookMatcher(hooks=[evolve.write_guard_for(turn, user_slug)]),
             ],
             # Not the ordinary deferred-work Stop guard: reflection has no

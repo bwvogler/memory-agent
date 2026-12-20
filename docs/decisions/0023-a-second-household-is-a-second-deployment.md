@@ -1,0 +1,151 @@
+# 0023 — A second household is a second deployment, not a second tenant
+
+**Status:** proposed
+
+## Context
+
+Someone outside this household wanting their own wiki is the obvious next
+request, and the obvious shape for it is the wrong one: key a database by login
+email and route each request to it inside the one running process.
+
+That shape does not fit what the application has become. ADR 0012 and ADR 0017
+moved it deliberately from "users" to "a household": conversations are a shared
+log, any allowlisted member may answer, stop or revert any turn, and the Google
+credentials behind the catalog are one household's (ADR 0015). Keying by email
+would put two people who live together into two wikis. The unit that needs
+replicating is the household, and inside one process almost nothing is keyed by
+it.
+
+**Nearly everything that matters is instance-wide, and each item is a place a
+tenant boundary would have to be invented.** Read off the code:
+
+- `entrypoint.sh` runs one `tigerfs mount "$KB_DATABASE_URL" "$KB_MOUNT"`, and
+  `kb.workspace_root()` is derived from that one path.
+- `kb._pool` is one pool on one database; `kb_chunks` lives beside the wiki in
+  it (ADR 0020).
+- `GIT_DIR` is one `$WORK_DIR/kb.git`, so a savepoint is the whole workspace
+  (ADR 0003, ADR 0009).
+- `turns.Registry.begin` admits one turn for the whole instance.
+- No table in `session_store.SCHEMA` carries a tenant column, and the ownership
+  checks that would have served as one were removed on purpose (ADR 0017).
+- `ALLOWED_EMAILS`, `HOUSEHOLD_NAMES`, `MCP_IDENTITY_EMAIL`, `MCP_OAUTH_EMAILS`
+  and the three `MCP_G*` credentials are each one value, read once into a
+  frozen `Config` at import.
+- Seeding, `kb.reconcile_shipped_all`, `conversations.close_orphaned_turns` and
+  `/healthz`, `/api/costs`, `/api/signals` all describe "the" instance.
+
+ADR 0009 already named this case. Its third driver for a second machine was
+"real multi-tenancy... per-tenant machines with per-tenant volumes is the
+natural shape — this is the one case where the split stops being a bug and
+becomes the design." This ADR takes that sentence and decides it.
+
+## Decision
+
+**Each household gets its own deployment of the same image: its own Fly app,
+volume, KB database, session database, secrets and Cloudflare Access
+application. The process stays single-household, and no tenant concept is
+added to `app/`.**
+
+Three reasons, ranked. The first is decisive on its own.
+
+1. **Isolation by construction rather than by check.** In a shared process two
+   households' wikis are two directories in one filesystem namespace, and the
+   only things between household A's agent and household B's pages are tool
+   permissions and the hooks in `app/guards.py` — which exist because prompts
+   and permissions have each already failed here once (ADR 0007). A separate
+   machine has no path to the other database at all, and no credential for it.
+   The same holds for the calendar and mailbox behind the catalog.
+2. **It is the design ADR 0009 defends, run twice.** One machine owns one
+   ledger, one `kb.git` and one workspace; "one turn at a time" stays a
+   per-household limit instead of becoming a queue strangers share. Nothing in
+   ADRs 0003, 0006, 0009, 0012 or 0017 has to be reopened.
+3. **The hardware ceiling is per household too.** 2 GB is the suspend ceiling
+   (ADR 0002) and the machine sits on it. A second mount and a second CLI
+   subprocess in the same VM spend sub-second resume for everyone.
+
+**The tenant key is the hostname, not the email.** A household is a URL; who
+may use it is that deployment's own `ALLOWED_EMAILS` (ADR 0005). There is no
+email-to-household map to maintain, and a person who belongs to two households
+has two URLs, which is the honest picture of what they have.
+
+**What is replicated per household:**
+
+| Thing | Notes |
+|---|---|
+| Fly app and its `/work` volume | `fly.toml` is reused with `-a <app>`; the volume name can repeat, since volumes are per app |
+| KB database | TigerFS workspace, `kb_chunks`, bootstrap seeded at first start |
+| Session database | Conversations, outcomes, costs, Jev ledger |
+| Secrets | Database URLs, the allowlist and names, MCP identity, optional Voyage / TypeSafe keys |
+| Anthropic key | Per household if the bill should be; `/api/costs` is per deployment either way |
+| Google OAuth tokens | One `scripts/google-auth.sh` run per household account |
+| Cloudflare Access application | Its own `CF_ACCESS_AUD` and policy |
+
+**What stays single:** this repository, the image, the `img` ledger in
+`.beads/`, and one merge deploying every household.
+
+### Rejected
+
+**A tenant inside the process, keyed by email or by a household id.** Every
+bullet in Context becomes a migration, and the result is weaker on the one
+property a stranger's wiki needs. It also re-adds the access checks ADR 0017
+removed, as tenant checks, on every route.
+
+**One Fly app, one machine per household.** Shares the app's secrets across
+households, which defeats reason 1, and `fly.toml`'s single `[mounts]` block
+and ADR 0009's "do not `fly scale count`" both assume one machine per app.
+
+## Consequences
+
+**Cost is linear in households and mostly not compute.** A suspended machine
+bills storage only (ADR 0002 put one household at roughly $0.50–1.50 a month).
+The fixed cost that matters is two Postgres databases per household at whatever
+their host charges, and model tokens dominate both.
+
+**Operations are linear too, and that is what would change the calculus.** A
+handful of households is a handful of apps. At the point where provisioning one
+is a chore someone repeats weekly, or where a feature has to cross households,
+this decision should be revisited rather than stretched.
+
+**The deploy pipeline has to learn there is more than one app, and its base
+must stay per app.** `.github/workflows/ci.yml` hard-codes the app URL and one
+`production` environment. `plan deploy` diffs against the last commit *that
+environment* deployed, so two apps sharing one environment would let app A's
+success move the base past a commit app B never received — the skipped-deploy
+failure that job exists to prevent, through a new door. Each household needs
+its own GitHub environment, its own app-scoped `FLY_API_TOKEN`, and its own
+busy-wait and health check. `scripts/fly.sh` and `scripts/google-auth.sh`
+already honour `FLY_APP`.
+
+**Every volume ledger uses the prefix `kb`, and ids are a join key.**
+`kb.ensure_beads` passes one `BEADS_PREFIX`, `scripts/beads-pull.sh` preserves
+ids into this repo, and a line in `docs/shipped-beads.jsonl` closes that id in
+every ledger on whichever volume reads it. With two households, two unrelated
+beads can carry the same id: a pull would merge them and a manifest line would
+close both. The id space is small enough that this is a matter of time, not
+bad luck. A per-deployment prefix has to land before a second household's
+first image bead is pulled.
+
+**The wikis diverge, and so do the agents.** Each household's reflection
+rewrites its own skill descriptions and overlays (ADR 0008), and each edits its
+own `AGENT_GUIDE.md`. Two deployments of one image will behave differently
+within weeks. That is the feature working, but a bug report from household B
+may not reproduce on household A's skills.
+
+**A merge restarts every household.** The busy-wait keeps a deploy from
+cutting off a running turn, per app; nothing yet keeps one household's wedged
+turn from delaying only its own deploy rather than the run as a whole.
+
+**Laptop access needs the app named.** `scripts/mount-kb.sh` already names the
+database it mounts and the guard hook repeats it (ADR 0019); with several
+databases that naming stops being a courtesy.
+
+## Note on verification
+
+Nothing here was run. The instance-wide list is read off `entrypoint.sh`,
+`app/kb.py`, `app/config.py`, `app/session_store.py`, `fly.toml` and
+`.github/workflows/ci.yml`; nobody has stood up a second app from this
+repository, so "reuse `fly.toml` with `-a`" and the per-environment deploy base
+are reasoned from how those files and Fly are documented to behave. The bead-id
+collision is an argument from the shared prefix and the manifest's close-by-id,
+not an observed collision. The storage figure is ADR 0002's, not a new
+measurement, and no database host's price was checked.

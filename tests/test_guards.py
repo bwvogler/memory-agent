@@ -792,3 +792,94 @@ def test_a_broken_reflection_guard_lets_the_turn_end():
     guard = guards.reflection_stop_guard(_ReflectionTurn(), 6)
     out = asyncio.run(guard({"transcript_path": object()}, None, None))
     assert out == {}
+
+
+# --- the workspace guard ---------------------------------------------------
+#
+# The mount is the whole database. These pin the one rule: a file edit may
+# land in `memory/` or outside the mount, and nowhere else under it.
+
+
+def _edit(tool: str, path: str, turn=None) -> dict:
+    hook = guards.workspace_guard_for(turn)
+    key = "notebook_path" if tool == "NotebookEdit" else "file_path"
+    payload = {"tool_name": tool, "tool_input": {key: path}}
+    return asyncio.run(hook(payload, None, None))
+
+
+def _refused(result: dict) -> bool:
+    return result.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"{KB}/kb_chunks/00000000-0000-0000-0000-000000000001,0/content.txt",
+        f"{KB}/tasks/kb-new.json",
+        f"{KB}/kb_chunks/.delete/sql",
+        f"{KB}/kb_chunks/.delete/.commit",
+        f"{KB}/.schemas/app/tasks/t1/title.txt",
+        f"{KB}/.build/other",
+        f"{KB}/memory/../kb_chunks/.delete/sql",
+        f"{KB}/memoryx/page.md",
+        f"{KB}",
+        f"/{KB}/kb_chunks/.delete/sql",
+        f"{KB}/memory/.delete/sql",
+        f"{KB}/memory/.delete/.commit",
+        f"{KB}/memory/wiki/../.delete/sql",
+    ],
+)
+def test_an_edit_in_the_mount_but_outside_the_workspace_is_refused(path):
+    assert _refused(_edit("Write", path))
+
+
+@pytest.mark.parametrize("tool", ["Write", "Edit", "MultiEdit", "NotebookEdit"])
+def test_every_file_editing_tool_is_covered(tool):
+    assert _refused(_edit(tool, f"{KB}/kb_chunks/.delete/sql"))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        f"{KB}/memory/wiki/page.md",
+        f"{KB}/memory/AGENT_GUIDE.md",
+        f"{KB}/memory",
+        f"{KB}/memory/wiki/.delete-notes.md",
+        f"{KB}/memory/wiki/.delete/page.md",
+        f"{config.work_dir}/someone/notes.md",
+        "notes.md",
+        "uploads/t1/file.csv",
+        "/srv/elsewhere/x",
+        "",
+    ],
+)
+def test_the_workspace_and_everything_outside_the_mount_are_allowed(path):
+    assert _edit("Write", path) == {}
+
+
+def test_a_relative_path_that_climbs_into_the_mount_is_refused():
+    depth = len([p for p in config.work_dir.split("/") if p]) + 1
+    climb = "../" * depth + KB.lstrip("/") + "/kb_chunks/.delete/sql"
+    assert _refused(_edit("Write", climb))
+
+
+def test_reads_are_never_this_guards_business():
+    assert _edit("Read", f"{KB}/kb_chunks/.delete/sql") == {}
+    assert _edit("Bash", f"{KB}/kb_chunks/.delete/sql") == {}
+
+
+def test_a_workspace_refusal_is_recorded_as_a_guard_denial_and_names_the_path():
+    turn = types.SimpleNamespace(guard_denials=[])
+    result = _edit("Edit", f"{KB}/tasks/kb-abc/status.txt", turn)
+    assert turn.guard_denials == ["Edit"]
+    reason = result["hookSpecificOutput"]["permissionDecisionReason"]
+    assert f"{KB}/tasks/kb-abc/status.txt" in reason
+    assert f"{KB}/memory/" in reason
+
+
+def test_a_broken_workspace_guard_fails_open(monkeypatch):
+    def boom(_path):
+        raise RuntimeError
+
+    monkeypatch.setattr(guards, "outside_workspace", boom)
+    assert _edit("Write", f"{KB}/tasks/x.json") == {}

@@ -152,6 +152,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # search.start(); a boot backfill failure is reported at /healthz, not
     # thrown here.
     await search.start()
+    # After search.start(), so kb_chunks exists to be seen. In a thread: it is
+    # a directory listing on the FUSE mount, which blocks.
+    await asyncio.to_thread(kb.exposed_tables, refresh=True)
     spawn(search.reindex(), name="search-backfill")
 
     # Independent of the mount: the ledgers live on the volume, and a deploy
@@ -232,6 +235,12 @@ async def healthz() -> JSONResponse:
             "kb_mounted": mounted,
             "transcripts": transcripts,
             "control_surface": kb.probe_control_surface(),
+            # Database tables the mount shows beside the wiki: each is
+            # writable and droppable through plain file writes, outside every
+            # savepoint. `[]` is the goal (a mount role that cannot see them,
+            # KB_MOUNT_DATABASE_URL); `null` means not checked. Not part of
+            # `ok` - a restart changes nothing - but it must not be invisible.
+            "mount_exposes": kb.exposed_tables(),
             "busy": registry.any_running(),
             # Not part of `ok` either. The surface is always mounted and always
             # verified; this says whether a machine caller could get past that
