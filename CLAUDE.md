@@ -1015,6 +1015,18 @@ explicitly one household rather than many tenants.
 
 Neither is implemented. Both are `**Status:** proposed`.
 
+**Proposed, not built: a second household is a second deployment.** ADR 0023
+answers "could someone else have their own wiki" with a whole second copy of
+this deployment - Fly app, volume, both databases, secrets, Access application
+- rather than a tenant inside the process. The tenant key is the hostname and
+that deployment's own `ALLOWED_EMAILS`, not a login email, because the unit
+here is the household. The reason is isolation: in one process two wikis are
+two directories in one filesystem namespace, kept apart only by permissions and
+hooks. Two things must land before a second app exists: a GitHub environment
+per app, since `plan deploy`'s base is per environment, and a per-deployment
+bead prefix, since every volume ledger uses `kb` and ids are the join key for
+`beads-pull.sh` and `docs/shipped-beads.jsonl`.
+
 **One page, three panes: tree, renderer, chat.** `/`, `/kb` and
 `/kb/{path:path}` now serve the same `static/index.html`; the old
 `static/kb.html` navigated away from the chat entirely, which lost the
