@@ -1053,10 +1053,17 @@ because what the mount exposes is that binary's behaviour. `guards.
 workspace_guard_for` refuses a file-editing tool aimed inside the mount but
 outside `memory/` - a lexical path check that fails open, so a stopgap. And
 `KB_MOUNT_DATABASE_URL` lets `entrypoint.sh` mount as a different database
-role from the app's pool, which is the actual fix and is **not done**: the
-role does not exist, and whether a restricted role can still serve the wiki
-is untested. `/healthz` reports `mount_exposes` - the names beside `memory/`
-at the mount root - so `[]` is how you know it worked.
+role from the app's pool, which is the actual fix. `scripts/kb-mount-role.sql`
+is the five grants that role needs, and `tests/test_mount_role.py` runs that
+file in the container tier: mounted a second time as the role, the wiki reads,
+writes, renames and deletes, the root shows only `memory`, and DROP and
+workspace creation are refused by the database. One grant names
+`public.memory`, because a workspace is a `tigerfs` table presented through a
+view in `public` - "rights on the `tigerfs` schema only" does not mount a
+wiki. What is not yet done is production: the role does not exist there, and
+the app has never *booted* on a restricted mount, only been probed beside one.
+`/healthz` reports `mount_exposes` - the names beside `memory/` at the mount
+root - so `[]` is how you know it worked.
 
 **A permission card shows the whole call.** `describe_tool_input` is one
 argument clipped to 200 characters, which is right for a tool line and was
@@ -1349,8 +1356,9 @@ before. `/healthz` reports `mcp` so "off" is distinguishable from "on and
 refusing everything".
 
 `KB_MOUNT_DATABASE_URL` is the connection string TigerFS mounts with, when it
-should differ from the app's own: a role with rights on the `tigerfs` schema
-only, so app tables such as `kb_chunks` do not appear on the mount. Unset
+should differ from the app's own: a role granted by
+`scripts/kb-mount-role.sql`, so app tables such as `kb_chunks` do not appear
+on the mount. Unset
 mounts with `KB_DATABASE_URL`, as before, and logs a warning.
 
 `MCP_OAUTH_EMAILS` enables the same surface for a second, non-collapsing path:

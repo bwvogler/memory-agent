@@ -165,3 +165,12 @@ question, so its usefulness for one is unknown. The 200-character clip and
 the non-interactive refusal were read in `app/interact.py`; whether the
 permission card itself renders that clipped string was not traced into
 `static/app.js`.
+
+## Amendment: the target is a separate private repository
+
+Of the two ways to satisfy "the target must be private", the owner chose the
+second: this repository stays public and `GITHUB_ISSUES_REPO` names a small
+private repository that holds only agent-filed ideas. Nothing the agent writes
+is published, and a pull request here closes one with the full reference form,
+`Fixes owner/repo#12`. The repository does not exist yet; nothing in this ADR
+is built.

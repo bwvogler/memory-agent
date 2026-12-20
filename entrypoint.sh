@@ -48,7 +48,7 @@ fi
 # table its role can see as a directory at the mount root, where plain file
 # writes edit, delete and DROP them - so mounting as the role that owns
 # kb_chunks puts the search index within reach of the agent's Write tool.
-# KB_MOUNT_DATABASE_URL names a role with rights on the `tigerfs` schema only;
+# KB_MOUNT_DATABASE_URL names a role granted by scripts/kb-mount-role.sql;
 # the app's own pool keeps KB_DATABASE_URL. Unset falls back to the old
 # behaviour exactly, and /healthz reports what the mount exposes either way.
 # See the amendment in docs/decisions/0024.

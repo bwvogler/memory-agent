@@ -258,3 +258,32 @@ guard is the only thing between `Write` and `kb_chunks`.
 One hosting detail to check before creating it: a role made through a
 provider's console may be granted broad membership by default, which would
 defeat the point. Create it with plain SQL and confirm what it can see.
+
+## Amendment: a restricted mount role serves the wiki, measured
+
+The half the previous amendment called unproven is now measured, first
+locally and then by `tests/test_mount_role.py` in the container tier against
+Postgres 18. The earlier claim that the role needs "rights on the `tigerfs`
+schema and nothing else" was wrong in one detail that would have cost a failed
+deploy: **a workspace is a table in `tigerfs` presented through a view of the
+same name in `public`**, so the role also needs rights on `public.memory`.
+
+`scripts/kb-mount-role.sql` is the five grants, and the test runs that file
+rather than a copy of it. With them, a role created after the owning role has
+built the workspace — the shape production will take — can read, write,
+overwrite, `mkdir`, rename and delete pages, each confirmed from the ordinary
+mount. Its mount root shows `memory` and nothing else, `kb_chunks` is
+unreachable, and dropping the workspace or building a new one is refused by
+the database ("must be owner of table memory"). The test's first assertion is
+the control: the ordinary mount in the same stack does expose `kb_chunks`.
+
+Still not exercised: the application *booting* on the restricted mount. The
+probe is a second mount beside the real one, so startup seeding and savepoints
+have only ever run as the owning role, and nothing here has touched Neon.
+`entrypoint.sh` builds the workspace only when `memory/` is missing, so on an
+existing deployment it should have nothing to create. The first production
+start with `KB_MOUNT_DATABASE_URL` set is the test of that, and `/healthz`
+reporting `kb_mounted: true` with `mount_exposes: []` is how it passes.
+
+The owner's decision on this ADR's main proposal: build the tasks table, but
+only after that role is live in production.
