@@ -1038,6 +1038,25 @@ The consequence most likely to be missed: seeded skills in each wiki carry
 `bd` commands in prose, and the seeder will not replace one that reflection
 has already edited.
 
+The same ADR carries a measured amendment that is a defect **today**: TigerFS
+shows every table in `public` at the mount root, each row as a directory of
+column files, and plain file writes update, insert and delete rows - and drop
+the table, through `<table>/.delete/sql` then `.commit`. `add_dirs` is the
+whole mount under `acceptEdits` and savepoints cover only `memory/`, so
+`kb_chunks` is reachable by `Write` now. A second schema does not hide a
+table; a mount role without rights on it does. Measured on TigerFS 0.7.0 and
+a local Postgres 16, not on production and not through an agent turn. No bead
+yet.
+
+**Proposed, not built: image ideas filed as GitHub issues.** ADR 0025 would
+replace the pull for new image ideas with one single-purpose in-process tool,
+`mcp__ideas__file`, that is never auto-approved: a person reads the exact text
+on the permission card first, and a turn with nobody present only writes a
+draft. The target must be private - this repository is public - and the app
+checks. Deterministic leak checks and Jev run before the card and can only
+hold a draft back, never clear one, because the text they read is what an
+injection would shape.
+
 **One page, three panes: tree, renderer, chat.** `/`, `/kb` and
 `/kb/{path:path}` now serve the same `static/index.html`; the old
 `static/kb.html` navigated away from the chat entirely, which lost the

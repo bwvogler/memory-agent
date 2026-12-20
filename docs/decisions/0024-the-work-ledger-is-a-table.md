@@ -169,3 +169,59 @@ Unverified and worth settling before this is accepted: how TigerFS presents
 an app-owned table in the KB database on the mount, and whether the agent's
 file tools can reach `tasks` rows that way. `kb_chunks` has the same exposure
 today and nobody has looked.
+
+## Amendment: an app-owned table in the KB database is a directory the agent can write
+
+The verification note left one thing unsettled, and settling it changes the
+Decision. Measured with TigerFS 0.7.0 against a local Postgres 16, mounted the
+way `entrypoint.sh` does, with a `kb_chunks` and a `tasks` table created by a
+separate connection:
+
+- **Every table in `public` appears at the mount root**, beside where
+  `memory/` lives: `/mnt/kb/tasks/`, `/mnt/kb/kb_chunks/`.
+- **Each row is a directory of column files** (`tasks/kb-abc/status.txt`,
+  plus `.json`, `.yaml`, `.csv`). Writing `closed` to `status.txt` updated the
+  row. Writing `tasks/kb-new.json` inserted a row. Removing a row's directory
+  deleted it.
+- **A table can be dropped with two file writes**: `DROP TABLE kb_chunks;`
+  into `kb_chunks/.delete/sql`, then any write to `.delete/.commit`. The table
+  was gone.
+- **A second schema is no shelter.** A table in a schema named `app` was
+  reachable at `.schemas/app/<table>/`.
+- **Privileges are.** Mounted as a role with no rights on those tables, the
+  mount came up and showed neither `tasks` nor `.schemas/app`.
+
+None of this needs a shell. They are ordinary file writes, which is what
+`Write` and `Edit` are, and `agent._options` passes
+`add_dirs=[config.kb_mount, ...]` — the whole mount, not `memory/` — under
+`permission_mode="acceptEdits"`. The savepoint's work tree is
+`$KB_MOUNT/memory` only, so a write there is also outside Revert.
+
+**So the Decision gains a condition: the ledger's tables must not be visible
+to the role TigerFS mounts with.** The mount gets its own Postgres role, with
+rights on the `tigerfs` schema and nothing else; the app's pool keeps a role
+that owns `tasks` and `kb_chunks`. That is enforced by the database rather
+than by a path check, and it is the only one of the candidates that is:
+
+1. *Separate roles* — measured to hide the tables. Costs a second connection
+   string, since `KB_DATABASE_URL` serves both the mount and `kb._pool` today.
+2. *Narrow `add_dirs` to `memory/`* — cheap, but the system prompt points the
+   agent at mount-level `.history/`, `.log/`, `.savepoint/` and `.undo/`, and
+   a path allowlist is the kind of rule ADR 0007 exists because of.
+3. *A `PreToolUse` guard on `Write|Edit`* — the same objection, and it fails
+   open by design.
+4. *Put the tables in the session database* — out of the mount where that is
+   a different database, but it is optional, and in `docker-compose.yml` it
+   is the same database as the KB.
+
+**This is a defect today, not only a condition on a proposal.** `kb_chunks`
+already sits in `public` in the KB database, so the search index can be
+edited or dropped through the mount now. The damage is bounded — the index is
+derived and reindexing rebuilds it — but an edited chunk is a way to plant
+text in search results that no wiki page contains. It has no bead yet: the
+session that measured it had no ledger database to file into.
+
+What was not measured: the deployed TigerFS version (the Dockerfile installs
+whatever the installer serves, unpinned), a real agent turn making these
+writes, and whether a restricted role can still serve the `memory` workspace
+— the workspace did not build on Postgres 16 here, so that half is untested.
