@@ -233,8 +233,15 @@ _OUTSIDE_WORKSPACE = (
 )
 
 
+# Directories inside the workspace that TigerFS turns into DDL when written.
+_WORKSPACE_CONTROL_WRITES = frozenset({".delete"})
+
+
 def outside_workspace(path: str) -> str | None:
     """Return the normalised path if it is in the mount but not the workspace.
+
+    The workspace's own `.delete/` counts as outside: writing it drops the
+    wiki's table.
 
     Pure and string-only: no filesystem call, because a `stat` on a stalled
     mount blocks, and this runs before every file edit. `..` is collapsed
@@ -246,13 +253,21 @@ def outside_workspace(path: str) -> str | None:
     candidate = PurePosixPath(path)
     if not candidate.is_absolute():
         candidate = PurePosixPath(config.work_dir) / "_" / candidate
-    norm = os.path.normpath(candidate)
+    # normpath keeps exactly two leading slashes (POSIX lets `//x` differ
+    # from `/x`), and Linux resolves `//mnt/kb` to the mount, so collapse them.
+    norm = "/" + os.path.normpath(candidate).lstrip("/")
     mount = os.path.normpath(config.kb_mount)
     workspace = _workspace()
     if norm != mount and not norm.startswith(mount + os.sep):
         return None
-    if norm == workspace or norm.startswith(workspace + os.sep):
+    if norm == workspace:
         return None
+    if norm.startswith(workspace + os.sep):
+        # The workspace's own `.delete/` drops the wiki's table, the same two
+        # writes as for any other table. Only the mount role closes that for
+        # certain; this refuses the spelling the agent would use.
+        first = norm[len(workspace) + 1 :].split(os.sep, 1)[0]
+        return norm if first in _WORKSPACE_CONTROL_WRITES else None
     return norm
 
 

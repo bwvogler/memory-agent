@@ -224,8 +224,10 @@ def describe_tool_arguments(
             {"name": "...", "value": f"{len(args) - MAX_ARGUMENTS} more arguments"}
         )
     if len(rows) == 1 and "omitted" not in rows[0]:
-        only = rows[0]["value"]
-        if "\n" not in only and len(only) <= MAX_DETAIL_CHARS:
+        # Only a string: describe_tool_input reads nothing else, so a lone
+        # number or flag would otherwise leave the card with no argument.
+        only = args.get(rows[0]["name"])
+        if isinstance(only, str) and "\n" not in only and len(only) <= MAX_DETAIL_CHARS:
             return []
     return rows
 

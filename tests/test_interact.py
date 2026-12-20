@@ -882,6 +882,15 @@ def test_a_single_short_argument_is_not_repeated():
     assert interact.describe_tool_arguments(None) == []
 
 
+@pytest.mark.parametrize(
+    "args", [{"event_id": 12345}, {"confirm": True}, {"ids": [1]}, {"n": 3, "s": ""}]
+)
+def test_a_single_argument_that_is_not_a_string_is_still_shown(args):
+    rows = interact.describe_tool_arguments(args)
+    assert len(rows) == 1
+    assert rows[0]["name"] in args
+
+
 def test_structured_and_empty_arguments():
     args = interact.describe_tool_arguments(
         {"attendees": ["a@example.com", "b@example.com"], "notes": "", "all_day": True}

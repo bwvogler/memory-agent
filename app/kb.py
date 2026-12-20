@@ -100,6 +100,12 @@ def exposed_tables(*, refresh: bool = False) -> list[str] | None:
     global _exposed  # noqa: PLW0603 - a startup-time cache, like the pools
     if _exposed is not None and not refresh:
         return _exposed
+    if not is_mounted():
+        # An unmounted mountpoint is an empty directory, and caching `[]` from
+        # it would report "only the wiki" for the life of the process once the
+        # mount came up. Not checked yet, so the next call looks again.
+        _exposed = None
+        return None
     try:
         names = sorted(
             entry.name

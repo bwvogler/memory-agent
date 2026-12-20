@@ -823,6 +823,10 @@ def _refused(result: dict) -> bool:
         f"{KB}/memory/../kb_chunks/.delete/sql",
         f"{KB}/memoryx/page.md",
         f"{KB}",
+        f"/{KB}/kb_chunks/.delete/sql",
+        f"{KB}/memory/.delete/sql",
+        f"{KB}/memory/.delete/.commit",
+        f"{KB}/memory/wiki/../.delete/sql",
     ],
 )
 def test_an_edit_in_the_mount_but_outside_the_workspace_is_refused(path):
@@ -840,6 +844,8 @@ def test_every_file_editing_tool_is_covered(tool):
         f"{KB}/memory/wiki/page.md",
         f"{KB}/memory/AGENT_GUIDE.md",
         f"{KB}/memory",
+        f"{KB}/memory/wiki/.delete-notes.md",
+        f"{KB}/memory/wiki/.delete/page.md",
         f"{config.work_dir}/someone/notes.md",
         "notes.md",
         "uploads/t1/file.csv",

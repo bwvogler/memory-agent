@@ -1051,7 +1051,10 @@ real agent turn. See the two amendments in `docs/decisions/0024`.
 Three things stand in front of it. TigerFS is **pinned** in the Dockerfile,
 because what the mount exposes is that binary's behaviour. `guards.
 workspace_guard_for` refuses a file-editing tool aimed inside the mount but
-outside `memory/` - a lexical path check that fails open, so a stopgap. And
+outside `memory/`, or at `memory/.delete/`, which drops the wiki's own table the
+same way - a lexical path check that fails open, so a stopgap. Until the role
+below is live, a write through any spelling it misses still reaches the
+database as the owner. And
 `KB_MOUNT_DATABASE_URL` lets `entrypoint.sh` mount as a different database
 role from the app's pool, which is the actual fix. `scripts/kb-mount-role.sql`
 is the five grants that role needs, and `tests/test_mount_role.py` runs that
