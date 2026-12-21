@@ -596,3 +596,179 @@ def _scratch_work_dir(monkeypatch, tmp_path) -> None:
 
 async def _false() -> bool:
     return False
+
+
+# --- review of PR #59 ---------------------------------------------------------
+
+
+def test_pausing_a_reflection_before_its_task_runs_does_not_wedge(
+    reg, monkeypatch, tmp_path
+):
+    """A cancel that lands before a task's first step runs none of its
+    handlers. The pause must be noticed by the task itself, or the turn stays
+    RUNNING and every later message queues forever."""
+    _scratch_work_dir(monkeypatch, tmp_path)
+
+    async def must_not_run(*_a, **_k):
+        msg = "a reflection paused before it started must not run"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(agent, "run_reflection", must_not_run)
+
+    async def go():
+        rid = await agent.maybe_reflect("brian", trigger="t", decision="d1")
+        assert rid is not None
+        turn = reg.get(rid)
+        assert agent.preempt_reflection(turn) is True  # before its first step
+        await asyncio.sleep(0.05)
+        return turn
+
+    turn = asyncio.run(go())
+    assert turn.finished
+    assert turn.terminal_reason == signals.OUTCOME_PREEMPTED
+    assert reg.running() is None
+    pending = agent.load_pending_reflection()
+    assert pending is not None
+    assert pending["triggers"] == ["t"]
+    assert pending["decisions"] == ["d1"]
+
+
+def test_a_reflection_that_has_logged_its_changes_is_not_paused():
+    turn = agent.Turn(id="r1", user_email="reflection@brian")
+    turn.reflection = True
+    turn.pausable = False
+    assert agent.preempt_reflection(turn) is False
+    assert turn.preempted is False
+
+
+class _SlowStore:
+    """get_conversation blocks until released: the await inside _launch."""
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+
+    async def get_conversation(self, _conversation_id):
+        await self.release.wait()
+
+
+def test_a_message_sent_while_a_queued_turn_launches_does_not_overtake(
+    reg, launched, monkeypatch
+):
+    slow = _SlowStore()
+    monkeypatch.setattr(main, "store", slow)
+    busy = reg.begin(
+        user_email="l@e.com", conversation_id="busy", actor_email="l@e.com"
+    )
+
+    async def go():
+        await _post("c1", {"message": "first"})
+        await _post("c1", {"message": "second"})
+        busy.finish(TurnState.DONE)
+        dispatch = asyncio.create_task(main._dispatch_outbox())
+        await asyncio.sleep(0.01)  # parked inside _launch
+        await _post("c1", {"message": "third"})
+        slow.release.set()
+        await dispatch
+
+    asyncio.run(go())
+    (only,) = launched
+    inbox = only["turn"].inbox
+    order = [inbox.get_nowait()[0] for _ in range(inbox.qsize())]
+    assert order == ["second", "third"]
+    texts = [d["text"] for d in _data("c1", "user_message")]
+    assert texts == ["first", "second", "third"]
+    assert len(main.outbox) == 0
+
+
+def test_a_deferred_signal_reflection_still_meets_an_enforcing_gate(reg, monkeypatch):
+    main.outbox.add(Pending("c9", "a@e.com", "a", "waiting"))
+    said: list[dict] = []
+
+    async def fake_announce(_conv, _kind, **payload):
+        said.append(payload)
+
+    async def skip(_turn, _filed):
+        return False, "d1"
+
+    monkeypatch.setattr(agent, "announce", fake_announce)
+    monkeypatch.setattr(agent.decide, "mode", lambda _p: "enforce")
+    monkeypatch.setattr(agent, "_reflection_gate", skip)
+    turn = agent.Turn(id="t1", user_email="b@e.com", conversation_id="c1")
+    asyncio.run(agent.reflect_on(turn, "brian", ["kb-1"]))
+
+    assert [p["state"] for p in said] == ["skipped"]
+    assert agent.load_pending_reflection() is None
+
+
+def test_a_deferred_signal_reflection_carries_its_shadow_decision(reg, monkeypatch):
+    main.outbox.add(Pending("c9", "a@e.com", "a", "waiting"))
+
+    async def quiet(*_a, **_k):
+        return None
+
+    async def shadow(_turn, _filed):
+        return True, "d1"
+
+    monkeypatch.setattr(agent, "announce", quiet)
+    monkeypatch.setattr(agent.decide, "mode", lambda _p: "shadow")
+    monkeypatch.setattr(agent, "_reflection_gate", shadow)
+    turn = agent.Turn(id="t1", user_email="b@e.com", conversation_id="c1")
+    asyncio.run(agent.reflect_on(turn, "brian", ["kb-1"]))
+    agent.defer_reflection("brian", "signal kb-2", decisions=["d2"])
+    main.outbox.clear()
+
+    calls: list[dict] = []
+
+    async def fake_maybe_reflect(user_slug, trigger, decision=None, **kw):
+        calls.append({"decision": decision, **kw})
+        return "r1"
+
+    monkeypatch.setattr(agent, "maybe_reflect", fake_maybe_reflect)
+    asyncio.run(agent.start_pending_reflection())
+    (call,) = calls
+    assert call["decision"] == "d1"
+    assert call["merged_decisions"] == ["d2"]
+
+
+def test_a_merged_reflection_settles_every_decision(monkeypatch):
+    settled: list[tuple] = []
+
+    async def fake_settle(decision, outcome):
+        settled.append((decision, outcome["result"]))
+
+    monkeypatch.setattr(agent.decide, "settle", fake_settle)
+    turn = agent.Turn(id="r1", user_email="reflection@brian")
+    turn.gate_decision = "d1"
+    turn.merged_decisions = ["d2"]
+    turn.finish(TurnState.DONE)
+    asyncio.run(agent._settle_reflection(turn))
+    assert settled == [("d1", "unchanged"), ("d2", "unchanged")]
+
+
+def test_a_queued_message_that_fails_to_start_is_dropped_after_starting(
+    reg, launched, monkeypatch
+):
+    """The server's order is queued, queue_started, queue_dropped; the client
+    hides rather than removes on queue_started so the drop can still be
+    drawn (static/app.js)."""
+    busy = reg.begin(
+        user_email="l@e.com", conversation_id="busy", actor_email="l@e.com"
+    )
+
+    def broken(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(main, "_stage_attachments", broken)
+
+    async def go():
+        await _post("c1", {"message": "x"})
+        busy.finish(TurnState.DONE)
+        await main._dispatch_outbox()
+
+    asyncio.run(go())
+    assert [k for k in _kinds("c1") if k.startswith("queue")] == [
+        "queued",
+        "queue_started",
+        "queue_dropped",
+    ]
+    assert reg.running() is None

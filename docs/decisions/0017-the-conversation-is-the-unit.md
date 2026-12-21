@@ -253,10 +253,14 @@ using the write guard's own bound (`_verify_reflection_edits`). It checks the
 bound rather than a hash of the approved content because the store
 re-serialises markdown and sorts frontmatter keys. If every file is intact, the
 edits are kept, logged to `evolution.md` as "paused for a message", and the
-reflection later resumes its own session (`resume=`). If any file is torn, or
-an approved write never landed, the reflection is rolled back to its savepoint
-and later restarts from scratch. Rolling back is safe at that point because
-nothing else has run since the savepoint. A pause records
+reflection later resumes its own session (`resume=`). If any file is torn, the
+reflection is rolled back to its savepoint and later restarts from scratch.
+Rolling back is safe at that point because nothing else has run since the
+savepoint. A write the guard approved that never reached the file is not
+torn: the file is unchanged, so it is not a change, and the resumed session is
+told which edits were kept and to re-read the files rather than trust its
+transcript. A reflection that has already logged its changes is finishing and
+is not paused. A pause records
 `signals.OUTCOME_PREEMPTED` and files no signal bead, since a bead would start
 another reflection.
 
@@ -264,7 +268,11 @@ A reflection that cannot start, whether a signal's, a flag's or a paused one,
 is folded into **one pending record on the volume**
 (`$WORK_DIR/.pending-reflection.json`, `agent.defer_reflection`). It is never
 skipped or polled for. The dispatcher starts it once nothing is queued, so
-queued messages always go first. This replaced `reflect_on_flag`'s polling
+queued messages always go first. A signal's reflection still meets the Jev
+gate (ADR 0022): it is asked when the reflection is deferred, while the turn
+it describes is at hand; enforcing, a skip defers nothing, and in shadow the
+decision travels in the record and is settled by the reflection that runs.
+This replaced `reflect_on_flag`'s polling
 wait, which could give up and lose a person's note after 31 minutes. A
 restart no longer loses one either.
 

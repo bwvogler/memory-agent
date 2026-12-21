@@ -231,6 +231,13 @@ class Turn:
     # cancelled it to go first - agent.preempt_reflection. Distinguishes a
     # pause, whose work is kept and resumed, from any other cancellation.
     preempted: bool = False
+    # Cleared once a reflection has logged its changes: past that point it is
+    # finishing, and pausing it would only cut off its consolidation bead and
+    # queue a resumed reflection for work that is already done.
+    pausable: bool = True
+    # Gate decisions of reflections folded into this one while it waited
+    # (agent.defer_reflection). Settled with the same result as gate_decision.
+    merged_decisions: list[str] = field(default_factory=list)
     # The last label a person put on this turn after it finished - reverted or
     # flagged - so a flag does not overwrite the stronger revert outcome.
     human_label: str | None = None

@@ -1777,6 +1777,7 @@ function drawQueued(d) {
 function settleQueued(queueId, label, offerResend) {
   const wrap = queuedWrap(queueId);
   if (!wrap) return;
+  wrap.classList.remove('started');
   wrap.classList.add('settled');
   const bar = wrap.querySelector('.queue-status');
   if (!bar) return;
@@ -2056,14 +2057,16 @@ function wireStreamHandlers(stream) {
   // muted bubble with Cancel until it starts, is cancelled, or is dropped by
   // a restart. Keyed by queue id, so replaying the log from seq 0 converges
   // on the same screen - a queued bubble whose `queue_started` follows is
-  // removed again, and the real `user_message` draws the message instead.
+  // hidden again, and the real `user_message` draws the message instead.
   stream.addEventListener('queued', (e) => {
     const d = parse(e); if (!d || !d.queue_id) return;
     drawQueued(d);
   });
   stream.addEventListener('queue_started', (e) => {
     const d = parse(e); if (!d || !d.queue_id) return;
-    queuedWrap(d.queue_id)?.remove();
+    // Hidden, not removed: a start that then fails is followed by
+    // queue_dropped, which has to find the bubble to say "Not sent".
+    queuedWrap(d.queue_id)?.classList.add('started');
   });
   stream.addEventListener('queue_cancelled', (e) => {
     const d = parse(e); if (!d || !d.queue_id) return;

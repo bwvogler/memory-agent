@@ -787,10 +787,23 @@ async def _dispatch_outbox() -> None:
     started, so three queued follow-ups become one turn, not three.
     """
     while registry.running() is None:
-        item = outbox.pop_front()
-        if item is None:
+        head = next(iter(outbox), None)
+        if head is None:
             await agent.start_pending_reflection()
             return
+        # Loaded before begin(), because no await may sit between a turn
+        # being admitted and its user_message being appended: a message for
+        # the same conversation arriving in that gap would be injected, and
+        # drawn, ahead of the one that started the turn.
+        conv = await conversations.get_or_load(head.conversation_id)
+        if registry.running() is not None:
+            return
+        item = outbox.pop_front()
+        if item is None:
+            continue
+        if item.id != head.id:  # the head was cancelled during the load
+            outbox.push_front(item)
+            continue
         try:
             turn = registry.begin(
                 user_email=item.actor_email,
@@ -801,8 +814,6 @@ async def _dispatch_outbox() -> None:
         except TurnInProgressError:  # an /mcp call or a revert won the race
             outbox.push_front(item)
             return
-        followers = outbox.take_injectable(item.conversation_id)
-        conv = await conversations.get_or_load(item.conversation_id)
         conv.append(
             "queue_started", interact.json_event(queue_id=item.id, turn_id=turn.id)
         )
@@ -817,10 +828,12 @@ async def _dispatch_outbox() -> None:
                     queue_id=item.id, reason=f"it could not be started: {detail}"
                 ),
             )
-            for follower in reversed(followers):
-                outbox.push_front(follower)
             continue
-        for follower in followers:
+        # Taken only now. Left in the outbox while _launch awaited, they kept
+        # post_message's `queued_here` true, so a message sent meanwhile was
+        # queued behind them instead of injected ahead of them; it is taken
+        # here too, in order.
+        for follower in outbox.take_injectable(item.conversation_id):
             conv.append(
                 "queue_started",
                 interact.json_event(queue_id=follower.id, turn_id=turn.id),
