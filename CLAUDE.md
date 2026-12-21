@@ -1037,6 +1037,16 @@ any one of them able to graduate to a home host. That is why each registry
 entry names its own `host` rather than one `deploy/target` for the repository,
 as the unmerged Pi branch has it.
 
+The registry is public, because this repository is, and so are the logs that
+deploy each household. That is accepted while the only household is the
+owner's. A second amendment in ADR 0023 rejects hiding it in a secret here
+(GitHub withholds secret-derived job outputs, which is what the matrix is
+built from). The fix it records for when another household joins is a
+private deployment repository that holds the registry, the deploy workflow and
+the tokens, and checks this one out. It also records two things no
+arrangement changes: every household runs what main holds, and the operator
+can reach every household's data until that household hosts itself.
+
 **Proposed, not built: the work ledger becomes a table.** ADR 0024 would move
 the deployed ledger from `bd` on the volume to `tasks` tables in the KB
 database, reached through an in-process `mcp__tasks__*` server, and drop

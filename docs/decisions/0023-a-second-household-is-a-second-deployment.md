@@ -226,3 +226,86 @@ stubbed deployment history, with the per-household base mutation-checked. The
 deploy job itself runs only on main, so the first merge after this is its
 first run. That run has one household, and it is the one whose behaviour must
 not change.
+
+## Amendment: the registry is public, and the way to hide it is a private deployment repo
+
+`deploy/households.json` sits in a public repository, so each household's
+app name, GitHub environment, `fly.dev` URL and bead prefix are readable by
+anyone. So are the Actions logs that plan and deploy each one. That is
+accepted for now, with one household. This amendment records what it costs
+and what the fix would be, so the choice is made again deliberately before a
+household that is not the owner's joins.
+
+**What is exposed, and what is not.** No secret is exposed. Tokens live on
+GitHub environments, and app secrets live on Fly. What anyone can learn:
+
+- that a household uses this app, from its registry entry;
+- where it is hosted, from the URL;
+- that the deployment is up, because `/healthz` answers without login and is
+  how Fly's own check and the deploy job read it;
+- its health fields: bead prefix, which tables the mount exposes, search
+  state, catalog state.
+
+For the owner's own household that is little. For someone else's it is
+information they did not choose to publish.
+
+**Hiding the registry inside this repository was considered and rejected.**
+
+- **As a secret,** GitHub masks a secret's whole value in logs but not its
+  parts, so each name and URL would need masking separately in every job.
+- **The matrix would break.** GitHub withholds a job output it judges to
+  contain a secret, and the deploy matrix is exactly such an output. The
+  deploy job would have to re-read the secret by opaque labels, and the
+  labels still appear in the public job list.
+- **flyctl names it anyway:** it prints the app name and hostname as it
+  deploys.
+
+Each of these can be worked around. Together they make a scheme where one
+missed log line publishes what it hides.
+
+**The fix, when it is wanted: a private deployment repository.** It holds:
+
+- the registry;
+- the deploy workflow, `scripts/deploy_plan.py` and its tests;
+- each household's GitHub environment and deploy token.
+
+Nothing else. Its workflow checks out this repository at a given commit and
+deploys it, and its logs are private. This repository keeps the code, the
+tests, CI and `BEADS_PREFIX`, which is app configuration. Nothing in it would
+name a household. The same private repository can be the target ADR 0025
+requires for agent-filed issues.
+
+It also changes the Pi branch's calculus. Its "two hosts, one live" ADR
+rejected a self-hosted Actions runner because a stranger's pull request to a
+public repository can choose to run on it. A runner registered to a private
+repository that only the owner pushes to does not have that problem, so a
+household's home host could deploy through ordinary CI, with failures as
+visible checks rather than a systemd unit nobody watches.
+
+**What it costs:**
+
+- **Two repositories to keep in step.** A merge here would no longer deploy
+  by itself. The private repository needs a trigger, such as a schedule or a
+  `repository_dispatch` from this repository's CI that names no household.
+- **Actions minutes.** Private repositories have a monthly allowance, and
+  public ones do not. The test tiers stay here and Fly builds images
+  remotely, so the private repository only runs short deploy jobs.
+- **A move, not a rewrite.** The planner, its tests and the per-household
+  matrix carry over almost unchanged.
+
+**Two things the move does not change, and a household should hear them
+before it joins:**
+
+- **Every household runs what main holds.** One merge reaches all of them,
+  with no per-household approval or pin.
+- **The operator can reach every household's data.** Each deploy token sits
+  in the operator's GitHub environment, and a token that can deploy an app
+  can change what runs on it. Separate deployments keep households apart from
+  each other, not from the operator.
+
+Graduating to a home host is the step that changes the second point. A
+household on its own hardware pulls the image, and no credential of theirs
+needs to sit with anyone else.
+
+**When to revisit:** before a second household's entry is added, if that
+household is not the owner's.
