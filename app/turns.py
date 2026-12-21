@@ -50,6 +50,34 @@ def spawn(coro: Coroutine[Any, Any, Any], *, name: str | None = None) -> asyncio
     return task
 
 
+# Woken whenever a turn finishes or a message is queued, so main._drain_outbox
+# starts the next queued message the moment the instance frees rather than on
+# a poll. Module-level rather than on the Registry because Turn.finish is what
+# frees the instance, and a Turn does not know which registry holds it.
+_instance_waiters: list[asyncio.Event] = []
+
+
+def notify_instance_change() -> None:
+    """Wake everything waiting in `wait_for_instance_change`."""
+    for waiter in _instance_waiters:
+        waiter.set()
+    _instance_waiters.clear()
+
+
+# ASYNC109: the timeout is the feature - it is the dispatcher's backstop poll.
+async def wait_for_instance_change(timeout: float) -> None:  # noqa: ASYNC109
+    """Block until a turn finishes, a message is queued, or `timeout`."""
+    waiter = asyncio.Event()
+    _instance_waiters.append(waiter)
+    try:
+        await asyncio.wait_for(waiter.wait(), timeout=timeout)
+    except TimeoutError:
+        pass
+    finally:
+        if waiter in _instance_waiters:
+            _instance_waiters.remove(waiter)
+
+
 class TurnState(enum.StrEnum):
     RUNNING = "running"
     DONE = "done"
@@ -117,7 +145,8 @@ class Turn:
     error: str | None = None
     events: list[Event] = field(default_factory=list)
     # Held so POST /api/turns/{id}/stop can cancel it. None until spawn() sets
-    # it, and always None for a turn with no stop route (reflection).
+    # it. A reflection holds one too, but only so a message can pause it
+    # (agent.preempt_reflection); the stop route refuses reflections.
     task: asyncio.Task | None = field(default=None, repr=False)
     # Messages sent while this turn is already running, for the same
     # conversation - injected rather than starting a second turn. None for a
@@ -195,6 +224,13 @@ class Turn:
     # the reflection as the conversation's running turn and inject the next
     # message someone sends into it.
     origin: tuple[str, str] | None = None
+    # More conversations to report back to, when one reflection carries the
+    # signals or flags of several turns (agent.defer_reflection folds them).
+    extra_origins: list[tuple[str, str]] = field(default_factory=list)
+    # Set when a message arrived while this reflection held the instance and
+    # cancelled it to go first - agent.preempt_reflection. Distinguishes a
+    # pause, whose work is kept and resumed, from any other cancellation.
+    preempted: bool = False
     # The last label a person put on this turn after it finished - reverted or
     # flagged - so a flag does not overwrite the stronger revert outcome.
     human_label: str | None = None
@@ -273,6 +309,7 @@ class Turn:
         self.state = state
         self.error = error
         self._wake()
+        notify_instance_change()
 
     def _wake(self) -> None:
         for waiter in self._waiters:

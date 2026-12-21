@@ -313,3 +313,16 @@ relax the guard, never wedge every reflection turn behind a bead it has no
 evidence to write), and a bead filed by the evolution guard must satisfy the
 Stop guard, since that filing happens in a subprocess and cannot appear in the
 transcript the guard reads.
+
+## Amendment — a reflection may be paused, and resumes its own session
+
+A message sent while a reflection runs now pauses it rather than waiting
+behind it. The rule "reflection starts cold, no `resume`" gains exactly one
+exception: a paused reflection resumes *its own* session, which holds the same
+judgement of the same evidence. Its prompt says other turns ran in the
+meantime and repeats the current evidence summary. It never resumes a chat
+session. Its edits are kept only if each one still passes the bound against
+the reflection's own savepoint, and they are logged to `evolution.md` at the
+moment of the pause, so no accepted edit goes unrecorded. Otherwise the
+reflection is rolled back and restarts from scratch. Details are in the
+amendment to `docs/decisions/0017`.

@@ -687,6 +687,27 @@ details.subagent .agent-text h3:first-child { margin-top: 0; }
 .msg .body.err, .err {
   background: var(--md-sys-color-error-container); color: var(--md-sys-color-on-error-container);
 }
+/* A message waiting for the agent (app/outbox.py): the same bubble, visibly
+   not sent yet - an outline instead of a fill, with its status and Cancel
+   underneath rather than inside, where they would read as message text. */
+.msg.queued .body {
+  background: transparent; color: var(--md-sys-color-on-surface);
+  outline: 1px dashed var(--md-sys-color-outline); outline-offset: -1px;
+}
+.msg.queued.settled .body { color: var(--md-sys-color-on-surface-variant); }
+.queue-status {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin: 4px 4px 0;
+  font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
+}
+.msg.me .queue-status { justify-content: flex-end; }
+.queue-action {
+  font: var(--md-sys-typescale-label-large); color: var(--md-sys-color-primary);
+  background: none; border: none; cursor: pointer;
+  min-height: 32px; padding: 0 12px; border-radius: var(--md-sys-shape-corner-full);
+}
+.queue-action:hover { background: var(--state-hover); }
+.queue-action:disabled { color: var(--md-sys-color-on-surface-variant); cursor: default; background: none; }
+
 .msg-images-note {
   display: flex; align-items: center; gap: 6px;
   font: var(--md-sys-typescale-body-small); opacity: .8;

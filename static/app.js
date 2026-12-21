@@ -1713,11 +1713,85 @@ function flagButton(turnId) {
   return btn;
 }
 
+// --- messages waiting for the agent ---------------------------------------
+
+function queuedWrap(queueId) {
+  return chatLog.querySelector(`.msg.queued[data-queue-id="${CSS.escape(String(queueId))}"]`);
+}
+
+// Put a message's text back in the composer - only into an empty box, so
+// recovering one message never destroys a newer one being typed (the same
+// rule as the failed-send path in the submit handler).
+function putBackInComposer(text) {
+  if (!text || input.value) return false;
+  input.value = text;
+  resizeTextarea();
+  input.focus();
+  return true;
+}
+
+function drawQueued(d) {
+  if (queuedWrap(d.queue_id)) return;
+  const isMe = d.actor === myEmail;
+  const { wrap, body } = addMessage(isMe ? 'you' : 'them', (isMe ? 'me' : 'other') + ' queued',
+                                     isMe ? null : displayNameFor(d.actor));
+  wrap.dataset.queueId = d.queue_id;
+  wrap.dataset.text = d.text || '';
+  if (d.text) body.appendChild(el('p', '', d.text));
+  const notes = [];
+  if (d.images) notes.push('image attached');
+  for (const name of d.files || []) notes.push(name);
+  for (const note of notes) body.appendChild(el('div', 'msg-images-note', note));
+
+  const bar = el('div', 'queue-status');
+  bar.appendChild(el('span', 'queue-label', 'Queued · waiting for ' + (d.waiting_for || 'the agent')));
+  const cancel = el('button', 'queue-action', 'Cancel');
+  cancel.type = 'button';
+  cancel.addEventListener('click', async () => {
+    cancel.disabled = true;
+    try {
+      const r = await fetch('/api/conversations/' + encodeURIComponent(activeConversationId)
+                            + '/queue/' + encodeURIComponent(d.queue_id), { method: 'DELETE' });
+      // 409: it started (or someone else cancelled it) in the meantime; the
+      // stream is about to say which, so the button just stays disabled.
+      if (r.ok && isMe) putBackInComposer((await r.json()).text);
+    } catch {
+      cancel.disabled = false;
+    }
+  });
+  bar.appendChild(cancel);
+  wrap.appendChild(bar);
+  scroll();
+}
+
+function settleQueued(queueId, label, offerResend) {
+  const wrap = queuedWrap(queueId);
+  if (!wrap) return;
+  wrap.classList.add('settled');
+  const bar = wrap.querySelector('.queue-status');
+  if (!bar) return;
+  bar.querySelector('.queue-label').textContent = label;
+  bar.querySelector('.queue-action')?.remove();
+  if (offerResend && wrap.classList.contains('me') && wrap.dataset.text) {
+    const again = el('button', 'queue-action', 'Put back in composer');
+    again.type = 'button';
+    again.addEventListener('click', () => { if (putBackInComposer(wrap.dataset.text)) again.remove(); });
+    bar.appendChild(again);
+  }
+}
+
 function reflectionText(d) {
   switch (d.state) {
     case 'started': return 'Reflecting on this turn…';
     case 'waiting': return 'Reflection waiting' + (d.reason ? ': ' + d.reason : '…');
     case 'skipped': return 'Reflection skipped' + (d.reason ? ': ' + d.reason : '');
+    // A message paused it (agent.preempt_reflection); what it had already
+    // changed is kept, and it carries on once nothing is waiting.
+    case 'paused':
+      return 'Reflection paused for a message'
+        + (d.summary && d.summary.length ? ' — kept: ' + d.summary.join('; ') : '')
+        + '; it will carry on later';
+    case 'resumed': return 'Reflection resumed…';
     case 'failed': return 'Reflection failed' + (d.error ? ': ' + d.error : '');
     case 'done':
       if (d.summary && d.summary.length) return 'Reflection changed ' + d.summary.join('; ');
@@ -1966,6 +2040,28 @@ function wireStreamHandlers(stream) {
     ensureTurnUI(d.turn_id);
     if (isNewTurn) startAgentBubble();
     else turnUI.newParaNext = true; // an injected message is a paragraph break too
+  });
+
+  // A message accepted while the agent was busy (app/outbox.py): drawn as a
+  // muted bubble with Cancel until it starts, is cancelled, or is dropped by
+  // a restart. Keyed by queue id, so replaying the log from seq 0 converges
+  // on the same screen - a queued bubble whose `queue_started` follows is
+  // removed again, and the real `user_message` draws the message instead.
+  stream.addEventListener('queued', (e) => {
+    const d = parse(e); if (!d || !d.queue_id) return;
+    drawQueued(d);
+  });
+  stream.addEventListener('queue_started', (e) => {
+    const d = parse(e); if (!d || !d.queue_id) return;
+    queuedWrap(d.queue_id)?.remove();
+  });
+  stream.addEventListener('queue_cancelled', (e) => {
+    const d = parse(e); if (!d || !d.queue_id) return;
+    settleQueued(d.queue_id, 'Cancelled' + (d.by && d.by !== myEmail ? ' by ' + displayNameFor(d.by) : ''), false);
+  });
+  stream.addEventListener('queue_dropped', (e) => {
+    const d = parse(e); if (!d || !d.queue_id) return;
+    settleQueued(d.queue_id, 'Not sent' + (d.reason ? ' — ' + d.reason : ''), true);
   });
 
   stream.addEventListener('attachment', (e) => {
@@ -2445,9 +2541,10 @@ form.addEventListener('submit', async (e) => {
     }
     if (!res.ok) {
       // Surface the server's own reason. A rejected attachment answers 400
-      // or 413 with a detail that names the file, and a 409 names who is
-      // busy - "submit failed: 409" alone sends the user hunting for a
-      // problem the server already described.
+      // or 413 with a detail that names the file, and a full queue answers
+      // 429 - "submit failed: 429" alone sends the user hunting for a
+      // problem the server already described. A busy instance is not an
+      // error any more: the message is queued (202) and the stream draws it.
       let detail = '';
       try { detail = (await res.json()).detail || ''; } catch {}
       throw new Error(detail || 'submit failed: ' + res.status);
