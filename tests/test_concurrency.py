@@ -122,30 +122,22 @@ def _coro(value):
     return _call
 
 
-def test_the_browser_path_answers_409(clean_registry):
-    """The regression this whole change exists for: it used to answer 202."""
+def test_the_browser_path_queues_rather_than_refusing(clean_registry):
+    """It used to answer 409 and bounce the text back; now it waits its turn.
+
+    Still exactly one turn at a time: nothing new is admitted to the registry.
+    """
     clean_registry.begin(user_email="someone@e.com")  # a turn in another conversation
     identity = auth.Identity(email="brian@e.com", subject="s")
     body = {"message": "hello"}
 
-    with pytest.raises(HTTPException) as caught:
-        asyncio.run(main.post_message("conv-elsewhere", _request(body), identity))
+    response = asyncio.run(
+        main.post_message("conv-elsewhere", _request(body), identity)
+    )
 
-    assert caught.value.status_code == 409
-    assert "savepoints" in caught.value.detail
-
-
-def test_the_browser_path_says_why_it_refused(clean_registry):
-    """The UI renders `detail` verbatim, so the reason has to be in it."""
-    clean_registry.begin(user_email="someone@e.com")  # a turn in another conversation
-    identity = auth.Identity(email="brian@e.com", subject="s")
-    body = {"message": "hello"}
-
-    with pytest.raises(HTTPException) as caught:
-        asyncio.run(main.post_message("conv-elsewhere", _request(body), identity))
-
-    assert "already running" in caught.value.detail
-    assert "Try again" in caught.value.detail
+    assert response.status_code == 202
+    assert jsonlib.loads(bytes(response.body))["queued"] is True
+    assert len(main.outbox) == 1
 
 
 def test_a_message_for_the_same_conversation_is_injected_not_refused(clean_registry):

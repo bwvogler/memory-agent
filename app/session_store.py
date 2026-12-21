@@ -1037,6 +1037,40 @@ class PostgresSessionStore:
             )
         return [(r["conversation_id"], r["turn_id"]) for r in rows]
 
+    @_retry_read
+    async def unfinished_queued_messages(self) -> list[tuple[str, str]]:
+        """(conversation_id, queue_id) for every `queued` event with no
+        `queue_started`, `queue_cancelled` or `queue_dropped` after it.
+
+        `data` is TEXT and only these four kinds are known to hold JSON, so
+        the cast sits inside a CASE on the kind: a filter alone does not stop
+        the planner evaluating the cast on a `text_delta` row first.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                WITH q AS (
+                    SELECT conversation_id, kind,
+                           CASE WHEN kind IN ('queued', 'queue_started',
+                                              'queue_cancelled', 'queue_dropped')
+                                THEN (data::jsonb ->> 'queue_id') END AS queue_id
+                    FROM conversation_events
+                    WHERE kind IN ('queued', 'queue_started',
+                                   'queue_cancelled', 'queue_dropped')
+                )
+                SELECT DISTINCT s.conversation_id, s.queue_id
+                FROM q s
+                WHERE s.kind = 'queued' AND s.queue_id IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM q e
+                      WHERE e.conversation_id = s.conversation_id
+                        AND e.queue_id = s.queue_id
+                        AND e.kind <> 'queued'
+                  )
+                """
+            )
+        return [(r["conversation_id"], r["queue_id"]) for r in rows]
+
     async def finish_conversation_turn(self, turn_id: str, state: str) -> None:
         async with self._conn() as conn:
             await conn.execute(

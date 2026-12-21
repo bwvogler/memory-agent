@@ -303,6 +303,23 @@ async def diff_since_savepoint(name: str) -> str:
     return out.strip() if rc == 0 else ""
 
 
+async def file_at_savepoint(name: str, path: Path) -> str | None:
+    """A workspace file's content as of a savepoint, or None if unknown.
+
+    For checking a paused reflection's edits against what the file held
+    before it started (agent._verify_reflection_edits).
+    """
+    target = await _savepoint_sha(name)
+    if not target:
+        return None
+    try:
+        rel = path.relative_to(workspace_root())
+    except ValueError:
+        return None
+    rc, out, _ = await _run(*_git_args(), "show", f"{target}:{rel.as_posix()}")
+    return out if rc == 0 else None
+
+
 async def undo_to_savepoint(name: str) -> bool:
     """Roll the knowledge base back to a named savepoint via git reset."""
     target = await _savepoint_sha(name)

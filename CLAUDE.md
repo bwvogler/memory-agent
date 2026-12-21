@@ -21,6 +21,8 @@ the TigerFS workspace.
   about its own skills, enforced as a hook, plus the evolution log
 - `app/interact.py` — the round-trips to the human (a question tool, a
   permission callback) and the hooks that report tool results and subagents
+- `app/outbox.py` — messages accepted while the instance was busy, started by
+  `main._drain_outbox` the moment it frees (amendment to `docs/decisions/0017`)
 - `app/conversations.py` — the durable, household-shared event log a
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
@@ -312,19 +314,28 @@ reverting either roll back both. Each caller keeps its own *answer* — 409 for
 a browser, a `Busy` payload for a machine, a quiet skip for reflection — but
 none keeps its own rule.
 
-This is a refusal, not a queue: a queued turn hands the browser a turn id that
-streams nothing until the turn ahead finishes, which is the "it looked hung"
-failure this UI has already been fixed for once. The UI restores the composer
-on a 409 so a refusal never eats a typed message.
+For a browser message the answer is now a **queue**, not a refusal
+(`app/outbox.py`, the amendment to `docs/decisions/0017`). The old objection -
+a queued turn hands the browser a turn id that streams nothing, "it looked
+hung" - no longer applies, because a conversation is a durable log and the
+queued message is *drawn*: a `queued` event with why it waits, a Cancel
+(`DELETE /api/conversations/{id}/queue/{queue_id}`), then `queue_started`,
+`queue_cancelled` or `queue_dropped`. `main._drain_outbox` calls `begin()` for
+the head of the queue when `Turn.finish` wakes it
+(`turns.notify_instance_change`), and injects that conversation's next
+attachment-free messages into the same turn. The queue lives in memory, because
+attachments are not persisted before a turn stages them. A restart therefore
+marks queued messages dropped (`conversations.close_orphaned_queued`), and
+`/healthz` `busy` counts the queue so a deploy waits for it. `/mcp`, manual
+reflect and revert still refuse.
 
 That refusal is instance-wide, not conversation-wide, and stays that way —
 what changed with conversations (`docs/decisions/0017`) is what a caller does
 *before* reaching it. `POST /api/conversations/{id}/messages` checks whether
 the turn already running belongs to the SAME conversation; if so the message
 is injected into it (`turns.Turn.inbox`, `agent._input_stream`) instead of
-calling `begin()` a second time. A turn running for a *different*
-conversation still gets the refusal above, now naming who is busy instead of
-repeating the bare `BUSY` text. Injection is not a second exemption from "one
+calling `begin()` a second time. A message for a *different* conversation is
+queued behind the running turn, and its bubble names who is busy. Injection is not a second exemption from "one
 turn at a time" — it is still exactly one turn, one savepoint — it is a
 second person's message joining the turn already in flight rather than
 starting a competing one.
@@ -358,8 +369,8 @@ durable log, so startup closes every such turn
 `conversation_turns`, which a turn stalled in setup never wrote, and without
 touching `updated_at`); an orphan earlier in a conversation's history is retired
 client-side when the next turn starts (`retireTurn` in `static/app.js`). Once the
-input stream has queued its closing `None`, a new message is refused with a 409
-rather than shown and dropped (`Turn.inbox_closed`) — and *when* to close is
+input stream has queued its closing `None`, a new message is queued for the
+next turn rather than shown and dropped (`Turn.inbox_closed`) — and *when* to close is
 subtler than "inbox empty" (`agent._after_result`): an injected message leaves
 the inbox the moment the CLI takes it, and the CLI may answer it in the current
 run or a run of its own, so a pending prompt closes the stream only after a
@@ -842,11 +853,25 @@ and nobody has to repeat it in the thread.
 `reflect_on_flag` differs from the signal path twice, both found in review.
 It skips the Jev gate: `signals.describe` reads the commonest flagged turn as
 a clean `ok`, and a cheap model guessing from that must not overrule a person
-saying "that was wrong". And it **waits** for a busy instance (polling, up to
-`FLAG_REFLECT_WAIT_SECONDS`, announcing `waiting`) rather than skipping, since
-a flag usually arrives while someone's turn, or the flagged turn's own
-reflection, still holds it - and a skip would lose the note from the prompt.
-A restart during the wait loses the wait, not the bead.
+saying "that was wrong". And it **waits** for a busy instance rather than skipping, since a flag
+usually arrives while someone's turn, or the flagged turn's own reflection,
+still holds it - and a skip would lose the note from the prompt. It used to
+poll and could give up. Now it is folded into the one pending reflection
+(`agent.defer_reflection`, a JSON file on the volume), which survives a restart
+and starts once nothing is queued.
+
+**Reflection yields to people.** A message sent while a reflection runs is
+queued and pauses the reflection (`agent.preempt_reflection`). The reflection
+re-checks each skill file it touched against its own savepoint, using the
+write guard's bound and not a content hash, since the store re-serialises
+markdown. If every file is intact, its edits are kept and logged to
+`evolution.md` as paused, and it later resumes its own session. If any file
+is torn, it is rolled back and restarts from scratch. A signal reflection that
+finds a message queued is deferred the same way. A pause records
+`signals.OUTCOME_PREEMPTED`, which files no bead, since a bead would start
+another reflection. Stop refuses a reflection, because the task it holds is
+only there so a message can pause it. See the amendments to
+`docs/decisions/0008` and `0017`.
 
 **Flag and Revert work on turns from before a restart.** The `Registry` is a
 dict in this process, so every deploy emptied it while the conversation -

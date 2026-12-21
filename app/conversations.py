@@ -335,6 +335,38 @@ class ConversationRegistry:
             closed.append(turn_id)
         return closed
 
+    async def close_orphaned_queued(self) -> list[str]:
+        """Append `queue_dropped` to every message still queued at a restart.
+
+        Startup only, like `close_orphaned_turns`. The queue (app/outbox.py)
+        is in memory on purpose - images and attachments are never persisted
+        until a turn stages them - so a message queued before a restart can
+        no longer be sent. Saying so leaves its text on screen to resend; not
+        saying so leaves a "Queued" bubble that waits forever.
+        """
+        if self._store is None:
+            return []
+        try:
+            orphans = await self._store.unfinished_queued_messages()
+        except Exception:
+            log.exception("could not look for messages queued before a restart")
+            return []
+        dropped = []
+        for conversation_id, queue_id in orphans:
+            conv = await self.get_or_load(conversation_id)
+            conv.append(
+                "queue_dropped",
+                json.dumps(
+                    {
+                        "queue_id": queue_id,
+                        "reason": "the server restarted before it was sent",
+                    }
+                ),
+            )
+            await conv.flush(self._store, touch=False)
+            dropped.append(queue_id)
+        return dropped
+
     async def needs_title(self, conversation_id: str) -> bool:
         """Whether this conversation has no title yet - the gate agent.py
         checks before spending a model call on generating one. False (not

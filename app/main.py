@@ -38,8 +38,17 @@ from . import (
 from .auth import Identity, current_identity, display_name_for
 from .config import config
 from .conversations import conversations
+from .outbox import OutboxFullError, Pending, outbox
 from .session_store import PostgresSessionStore
-from .turns import Turn, TurnInProgressError, TurnState, registry, spawn
+from .turns import (
+    Turn,
+    TurnInProgressError,
+    TurnState,
+    notify_instance_change,
+    registry,
+    spawn,
+    wait_for_instance_change,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -177,7 +186,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # Before the first request, while no turn can be running.
     if closed := await conversations.close_orphaned_turns():
         log.warning("closed %d turn(s) orphaned by a restart: %s", len(closed), closed)
+    if dropped := await conversations.close_orphaned_queued():
+        log.warning("dropped %d message(s) queued before a restart", len(dropped))
     conversations.start_flusher()
+    dispatcher = spawn(_drain_outbox(), name="outbox")
 
     # The MCP surface is a MOUNTED sub-app, and a mount's own lifespan never
     # runs. Its session manager therefore has to be started from here or every
@@ -185,6 +197,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     async with mcp_server.session_manager():
         yield
 
+    dispatcher.cancel()
     # Drains anything still queued before the store closes underneath it.
     await conversations.stop_flusher()
     if store:
@@ -244,7 +257,10 @@ async def healthz() -> JSONResponse:
             # KB_MOUNT_DATABASE_URL); `null` means not checked. Not part of
             # `ok` - a restart changes nothing - but it must not be invisible.
             "mount_exposes": kb.exposed_tables(),
-            "busy": registry.any_running(),
+            # A queued message counts: a deploy that restarted now would drop
+            # it, so the pipeline's wait-for-idle waits for the queue as well.
+            "busy": registry.any_running() or len(outbox) > 0,
+            "queued": len(outbox),
             # Which household's ledger this is: the configured prefix, and the
             # prefixes the ledgers on the volume were actually created with
             # (read at startup; `null` if unread, `[]` if there are none yet).
@@ -515,11 +531,22 @@ async def post_message(
 ) -> JSONResponse:
     """Submit a message into a conversation.
 
-    If a turn is already running IN THIS conversation, the message is
-    injected into it rather than refused - turn-taking by injection, see
-    `agent._input_stream` and docs/decisions/0017. A turn running in a
-    DIFFERENT conversation still refuses: exactly one turn runs at a time,
-    instance-wide (savepoints are workspace-wide - ADR 0009), unchanged.
+    Three answers, all 202:
+
+    * A turn is already running IN THIS conversation: the message is injected
+      into it - turn-taking by injection, see `agent._input_stream` and
+      docs/decisions/0017.
+    * The instance is free: a new turn starts.
+    * Anything else - another conversation's turn, a reflection, a revert, a
+      turn that is just closing its input, or attachments for a running turn:
+      the message is QUEUED (`app/outbox.py`) and starts the moment the
+      instance frees. It used to be a 409 that bounced the text back. A
+      running reflection is paused so the message goes first
+      (`agent.preempt_reflection`).
+
+    Exactly one turn runs at a time, instance-wide (savepoints are
+    workspace-wide - ADR 0009), unchanged: the queue only decides who calls
+    `Registry.begin` next.
     """
     body = await request.json()
     prompt = (body.get("message") or "").strip()
@@ -531,86 +558,173 @@ async def post_message(
     viewer_context = _resolve_viewer_context(body.get("context"))
 
     conv = await conversations.get_or_load(conversation_id)
+    item = Pending(
+        conversation_id=conversation_id,
+        actor_email=identity.email,
+        user_slug=identity.slug,
+        prompt=prompt,
+        images=images,
+        decoded=decoded,
+        viewer_context=viewer_context,
+    )
     running = registry.running()
+    # Never overtake: a message already queued for this conversation (one
+    # with attachments, say) goes before this one, so this one queues too.
+    queued_here = any(q.conversation_id == conversation_id for q in outbox)
 
-    if running is not None and running.conversation_id == conversation_id:
-        if decoded:
-            # Attaching a file mid-turn would need a turn id to stage it
-            # under, and this message has none yet - simpler to ask the
-            # sender to wait than to invent a second staging path.
-            raise HTTPException(
-                409,
-                "attachments cannot be added to a running turn; wait for it to finish",
-            )
-        if running.inbox is None:  # pragma: no cover - every conversation turn has one
-            raise HTTPException(409, str(TurnInProgressError(running)))
-        if running.inbox_closed:
-            raise HTTPException(
-                409,
-                "the agent is just finishing its reply - send that again in a moment",
-            )
-        # turn_id/actor are duplicated into the JSON payload as well as the
-        # column: the SSE frame only forwards (seq, kind, data), and the
-        # client needs both to detect a turn boundary and attribute the
-        # bubble without a second round trip. See docs/decisions/0017.
-        event = conv.append(
-            "user_message",
-            interact.json_event(
-                text=prompt,
-                images=bool(images),
-                turn_id=running.id,
-                actor=identity.email,
-            ),
-            turn_id=running.id,
-            actor=identity.email,
-        )
-        running.inbox.put_nowait(
-            (prompt, images or None, identity.email, viewer_context)
-        )
-        running.injected_by.add(identity.email)
+    if (
+        running is not None
+        and running.conversation_id == conversation_id
+        and running.inbox is not None
+        and not running.inbox_closed
+        and item.injectable
+        and not queued_here
+    ):
+        event = _inject(running, conv, item)
         return JSONResponse(
             {"turn_id": running.id, "injected": True, "seq": event.seq}, status_code=202
         )
 
-    if running is not None:
-        # Named, not the bare BUSY text - the point of a shared log is that a
-        # refusal can say WHY instead of just that. See docs/decisions/0017.
-        who = (
-            display_name_for(running.actor_email) if running.actor_email else "Someone"
-        )
-        detail = f"{who} has a turn running elsewhere. {TurnInProgressError(running)}"
-        raise HTTPException(409, detail)
+    if running is None and not len(outbox):
+        try:
+            turn = registry.begin(
+                user_email=identity.email,
+                interactive=True,
+                conversation_id=conversation_id,
+                actor_email=identity.email,
+            )
+        except TurnInProgressError as exc:  # pragma: no cover - no await above
+            running = exc.running
+        else:
+            await _launch(turn, conv, item)
+            return JSONResponse(
+                {"turn_id": turn.id, "injected": False}, status_code=202
+            )
 
-    try:
-        turn = registry.begin(
-            user_email=identity.email,
-            interactive=True,
-            conversation_id=conversation_id,
-            actor_email=identity.email,
-        )
-    except TurnInProgressError as exc:  # a race with the check above
-        raise HTTPException(409, str(exc)) from exc
+    return await _enqueue(conv, item, running)
 
+
+def _inject(running: Turn, conv: Any, item: Pending) -> Any:
+    """Push a message into the turn already running for its conversation."""
+    # turn_id/actor are duplicated into the JSON payload as well as the
+    # column: the SSE frame only forwards (seq, kind, data), and the client
+    # needs both to detect a turn boundary and attribute the bubble without a
+    # second round trip. See docs/decisions/0017.
+    assert running.inbox is not None  # noqa: S101 - every conversation turn has one
+    event = conv.append(
+        "user_message",
+        interact.json_event(
+            text=item.prompt,
+            images=bool(item.images),
+            turn_id=running.id,
+            actor=item.actor_email,
+        ),
+        turn_id=running.id,
+        actor=item.actor_email,
+    )
+    running.inbox.put_nowait(
+        (item.prompt, item.images or None, item.actor_email, item.viewer_context)
+    )
+    running.injected_by.add(item.actor_email)
+    return event
+
+
+def _waiting_for(running: Turn | None, conversation_id: str) -> dict[str, str]:
+    """Why a queued message is waiting, for its bubble.
+
+    `waiting_kind` and `waiting_actor` let the client say "your turn" to the
+    person whose turn it is and a name to everyone else - the server cannot,
+    since the event is shared by the whole household. `waiting_for` is the
+    third-person wording, for a client that predates the other two.
+    """
+    if running is None:
+        return {
+            "waiting_kind": "queue",
+            "waiting_for": "the messages queued ahead of it",
+        }
+    if running.reflection:
+        return {
+            "waiting_kind": "reflection",
+            "waiting_for": "a background reflection to pause",
+        }
+    if running.conversation_id == conversation_id:
+        return {
+            "waiting_kind": "same_conversation",
+            "waiting_for": "the agent to finish its reply",
+        }
+    if running.conversation_id and running.actor_email:
+        return {
+            "waiting_kind": "turn_elsewhere",
+            "waiting_actor": running.actor_email,
+            "waiting_for": f"{display_name_for(running.actor_email)}'s turn "
+            "in another conversation",
+        }
+    return {"waiting_kind": "other", "waiting_for": "another task to finish"}
+
+
+async def _enqueue(conv: Any, item: Pending, running: Turn | None) -> JSONResponse:
+    """Queue a message, tell its conversation, and pause a reflection."""
     try:
-        staged = _stage_attachments(identity.slug, turn.id, decoded)
-    except OSError as exc:
+        position = outbox.add(item)
+    except OutboxFullError as exc:
+        raise HTTPException(429, str(exc)) from exc
+    conv.append(
+        "queued",
+        interact.json_event(
+            queue_id=item.id,
+            text=item.prompt,
+            images=bool(item.images),
+            files=item.file_names(),
+            actor=item.actor_email,
+            **_waiting_for(running, item.conversation_id),
+            position=position,
+        ),
+        actor=item.actor_email,
+    )
+    if running is not None and running.reflection:
+        agent.preempt_reflection(running)
+    notify_instance_change()
+    # Durable now, so a restart before dispatch can find it and say it was
+    # dropped (conversations.close_orphaned_queued) instead of leaving a
+    # bubble that waits forever.
+    await conversations.flush_one(item.conversation_id)
+    return JSONResponse(
+        {"queued": True, "queue_id": item.id, "position": position}, status_code=202
+    )
+
+
+async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
+    """Stage, announce and spawn a turn that `Registry.begin` just admitted.
+
+    Shared by a message that found the instance free and by
+    `_dispatch_outbox`. Every failure finishes the turn: between begin() and
+    the spawn, nothing else could.
+    """
+    try:
+        staged = _stage_attachments(item.user_slug, turn.id, item.decoded)
+    except (OSError, HTTPException) as exc:
         log.exception("could not stage attachments for turn %s", turn.id)
         turn.finish(TurnState.ERROR, error=f"could not save attachments: {exc}")
+        if isinstance(exc, HTTPException):
+            raise
         raise HTTPException(500, "could not save attachments") from exc
 
     # From begin() until run_turn is spawned, nothing else can finish this
     # turn: it is RUNNING with no task, so Stop answers 409, every message for
     # this conversation is injected into an inbox nobody reads, and every
-    # other conversation is refused - until a restart. So any failure in
-    # between ends the turn here and tells the conversation so.
+    # other conversation is queued behind it - until a restart. So any failure
+    # in between ends the turn here and tells the conversation so.
     try:
         conv.append(
             "user_message",
             interact.json_event(
-                text=prompt, images=bool(images), turn_id=turn.id, actor=identity.email
+                text=item.prompt,
+                images=bool(item.images),
+                turn_id=turn.id,
+                actor=item.actor_email,
             ),
             turn_id=turn.id,
-            actor=identity.email,
+            actor=item.actor_email,
         )
         for path in staged:
             turn.append(
@@ -623,25 +737,26 @@ async def post_message(
         resume = None
         if store:
             try:
-                conv_row = await store.get_conversation(conversation_id)
+                conv_row = await store.get_conversation(item.conversation_id)
                 resume = (conv_row or {}).get("session_id")
             except Exception:
                 # Losing `resume` costs this turn the SDK's own memory of the
                 # conversation; refusing would cost the reply. The event log -
                 # what the household sees - is unaffected either way.
                 log.exception(
-                    "could not look up the session to resume for %s", conversation_id
+                    "could not look up the session to resume for %s",
+                    item.conversation_id,
                 )
 
         turn.task = spawn(
             agent.run_turn(
                 turn,
-                prompt=prompt,
-                user_slug=identity.slug,
+                prompt=item.prompt,
+                user_slug=item.user_slug,
                 resume=resume,
-                images=images or None,
+                images=item.images or None,
                 files=staged or None,
-                viewer_context=viewer_context,
+                viewer_context=item.viewer_context,
             ),
             name=f"turn-{turn.id}",
         )
@@ -653,7 +768,114 @@ async def post_message(
                 interact.json_event(turn_id=turn.id, error=turn.error or ""),
             )
         raise
-    return JSONResponse({"turn_id": turn.id, "injected": False}, status_code=202)
+
+
+# How often the dispatcher looks even when nothing woke it. A backstop: a
+# finished turn and a queued message both wake it at once.
+OUTBOX_POLL_SECONDS = 5.0
+
+
+async def _drain_outbox() -> None:
+    """Start queued messages, then any deferred reflection, as the instance frees.
+
+    Runs for the life of the process. Woken by `turns.notify_instance_change`
+    (every Turn.finish, every enqueue), and polls as a backstop.
+    """
+    while True:
+        try:
+            await _dispatch_outbox()
+        except Exception:
+            log.exception("the outbox dispatcher failed; retrying")
+        await wait_for_instance_change(OUTBOX_POLL_SECONDS)
+
+
+async def _dispatch_outbox() -> None:
+    """Start the next queued message if the instance is free.
+
+    Queued messages go before a deferred or paused reflection: a person
+    waiting beats background housekeeping. Later messages for the SAME
+    conversation that need no staging are injected into the turn just
+    started, so three queued follow-ups become one turn, not three.
+    """
+    while registry.running() is None:
+        head = next(iter(outbox), None)
+        if head is None:
+            await agent.start_pending_reflection()
+            return
+        # Loaded before begin(), because no await may sit between a turn
+        # being admitted and its user_message being appended: a message for
+        # the same conversation arriving in that gap would be injected, and
+        # drawn, ahead of the one that started the turn.
+        conv = await conversations.get_or_load(head.conversation_id)
+        if registry.running() is not None:
+            return
+        item = outbox.pop_front()
+        if item is None:
+            continue
+        if item.id != head.id:  # the head was cancelled during the load
+            outbox.push_front(item)
+            continue
+        try:
+            turn = registry.begin(
+                user_email=item.actor_email,
+                interactive=True,
+                conversation_id=item.conversation_id,
+                actor_email=item.actor_email,
+            )
+        except TurnInProgressError:  # an /mcp call or a revert won the race
+            outbox.push_front(item)
+            return
+        conv.append(
+            "queue_started", interact.json_event(queue_id=item.id, turn_id=turn.id)
+        )
+        try:
+            await _launch(turn, conv, item)
+        except Exception as exc:
+            log.exception("could not start queued message %s", item.id)
+            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            conv.append(
+                "queue_dropped",
+                interact.json_event(
+                    queue_id=item.id, reason=f"it could not be started: {detail}"
+                ),
+            )
+            continue
+        # Taken only now. Left in the outbox while _launch awaited, they kept
+        # post_message's `queued_here` true, so a message sent meanwhile was
+        # queued behind them instead of injected ahead of them; it is taken
+        # here too, in order.
+        for follower in outbox.take_injectable(item.conversation_id):
+            conv.append(
+                "queue_started",
+                interact.json_event(queue_id=follower.id, turn_id=turn.id),
+            )
+            _inject(turn, conv, follower)
+        await conversations.flush_one(item.conversation_id)
+        return
+
+
+@app.delete("/api/conversations/{conversation_id}/queue/{queue_id}")
+async def cancel_queued(
+    conversation_id: str, queue_id: str, identity: CurrentUser
+) -> dict[str, Any]:
+    """Take a queued message back before it starts.
+
+    Any household member may, the same as Stop and Revert (ADR 0017). 409
+    once it has started or was already cancelled - the stream will have said
+    which.
+    """
+    item = outbox.get(queue_id)
+    if item is None or item.conversation_id != conversation_id:
+        raise HTTPException(409, "that message has already started or was cancelled")
+    outbox.cancel(queue_id)
+    conv = await conversations.get_or_load(conversation_id)
+    conv.append(
+        "queue_cancelled",
+        interact.json_event(queue_id=queue_id, by=identity.email),
+        actor=identity.email,
+    )
+    await conversations.flush_one(conversation_id)
+    return {"cancelled": queue_id, "text": item.prompt}
 
 
 @app.get("/api/turns/{turn_id}")
@@ -836,7 +1058,9 @@ async def stop_turn(turn_id: str, identity: CurrentUser) -> dict[str, Any]:  # n
         raise HTTPException(404, "no such turn")
     if turn.finished:
         raise HTTPException(409, "this turn has already finished")
-    if turn.task is None:
+    # A reflection holds a task only so a message can pause it; stopping one
+    # outright would throw away work that agent.preempt_reflection keeps.
+    if turn.task is None or turn.reflection:
         raise HTTPException(409, "this turn cannot be stopped")
     turn.task.cancel()
     return {"stopping": turn_id}
