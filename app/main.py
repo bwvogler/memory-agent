@@ -618,17 +618,37 @@ def _inject(running: Turn, conv: Any, item: Pending) -> Any:
     return event
 
 
-def _waiting_for(running: Turn | None, conversation_id: str) -> str:
-    """Why a queued message is waiting, in words for its bubble."""
+def _waiting_for(running: Turn | None, conversation_id: str) -> dict[str, str]:
+    """Why a queued message is waiting, for its bubble.
+
+    `waiting_kind` and `waiting_actor` let the client say "your turn" to the
+    person whose turn it is and a name to everyone else - the server cannot,
+    since the event is shared by the whole household. `waiting_for` is the
+    third-person wording, for a client that predates the other two.
+    """
     if running is None:
-        return "the messages queued ahead of it"
+        return {
+            "waiting_kind": "queue",
+            "waiting_for": "the messages queued ahead of it",
+        }
     if running.reflection:
-        return "a background reflection to pause"
+        return {
+            "waiting_kind": "reflection",
+            "waiting_for": "a background reflection to pause",
+        }
     if running.conversation_id == conversation_id:
-        return "the agent to finish its reply"
+        return {
+            "waiting_kind": "same_conversation",
+            "waiting_for": "the agent to finish its reply",
+        }
     if running.conversation_id and running.actor_email:
-        return f"{display_name_for(running.actor_email)}'s turn in another conversation"
-    return "another task to finish"
+        return {
+            "waiting_kind": "turn_elsewhere",
+            "waiting_actor": running.actor_email,
+            "waiting_for": f"{display_name_for(running.actor_email)}'s turn "
+            "in another conversation",
+        }
+    return {"waiting_kind": "other", "waiting_for": "another task to finish"}
 
 
 async def _enqueue(conv: Any, item: Pending, running: Turn | None) -> JSONResponse:
@@ -645,7 +665,7 @@ async def _enqueue(conv: Any, item: Pending, running: Turn | None) -> JSONRespon
             images=bool(item.images),
             files=item.file_names(),
             actor=item.actor_email,
-            waiting_for=_waiting_for(running, item.conversation_id),
+            **_waiting_for(running, item.conversation_id),
             position=position,
         ),
         actor=item.actor_email,

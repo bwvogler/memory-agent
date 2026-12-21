@@ -138,6 +138,9 @@ def test_a_message_behind_another_conversation_is_queued_and_drawn(reg):
     assert queued["text"] == "charity receipts?"
     assert queued["actor"] == "brian@e.com"
     assert "Laura" in queued["waiting_for"]
+    # The client says "your turn" from these, since only it knows the viewer.
+    assert queued["waiting_kind"] == "turn_elsewhere"
+    assert queued["waiting_actor"] == "laura@e.com"
     assert "user_message" not in _kinds("c1")
 
 

@@ -1730,6 +1730,16 @@ function putBackInComposer(text) {
   return true;
 }
 
+// "your turn" to the person whose turn it is, their name to everyone else:
+// the event is shared, so only the viewer's page can tell which.
+function waitingText(d) {
+  if (d.waiting_kind === 'turn_elsewhere' && d.waiting_actor) {
+    return (d.waiting_actor === myEmail ? 'your' : displayNameFor(d.waiting_actor) + "'s")
+      + ' turn in another conversation';
+  }
+  return d.waiting_for || 'the agent';
+}
+
 function drawQueued(d) {
   if (queuedWrap(d.queue_id)) return;
   const isMe = d.actor === myEmail;
@@ -1744,7 +1754,7 @@ function drawQueued(d) {
   for (const note of notes) body.appendChild(el('div', 'msg-images-note', note));
 
   const bar = el('div', 'queue-status');
-  bar.appendChild(el('span', 'queue-label', 'Queued · waiting for ' + (d.waiting_for || 'the agent')));
+  bar.appendChild(el('span', 'queue-label', 'Queued · waiting for ' + waitingText(d)));
   const cancel = el('button', 'queue-action', 'Cancel');
   cancel.type = 'button';
   cancel.addEventListener('click', async () => {
@@ -2311,7 +2321,19 @@ stopBtn.addEventListener('click', async () => {
   if (!turnUI || turnUI.finished) return;
   stopBtn.disabled = true;
   try {
-    await fetch('/api/turns/' + turnUI.turnId + '/stop', { method: 'POST' });
+    const r = await fetch('/api/turns/' + turnUI.turnId + '/stop', { method: 'POST' });
+    // A refused stop used to do nothing visible: the turn had just finished,
+    // or a restart had already ended it and its `turn_failed` was still on
+    // the way. Say so, rather than leave a button that seems broken.
+    if (!r.ok) {
+      let detail = '';
+      try { detail = (await r.json()).detail || ''; } catch {}
+      hint.textContent = r.status === 404
+        ? 'That turn is no longer running here - it ended, or the server restarted.'
+        : 'Could not stop: ' + (detail || 'status ' + r.status);
+    }
+  } catch {
+    hint.textContent = 'Could not reach the server to stop the turn.';
   } finally {
     stopBtn.disabled = false;
   }
