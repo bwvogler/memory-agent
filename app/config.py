@@ -1,6 +1,7 @@
 """Configuration, read once from the environment at import time."""
 
 import os
+import re
 from dataclasses import dataclass, field
 
 
@@ -33,6 +34,12 @@ def _name_map(name: str) -> dict[str, str]:
 # JEV_PURPOSES or JEV_ENFORCE is a typo, and a typo there is silent - the
 # purpose is simply never asked, or never acts - so validate() reports it.
 JEV_PURPOSES = ("reflect", "search", "deferral")
+
+
+# Shared with scripts/deploy_plan.py, which checks deploy/households.json
+# against the same rule before anything is deployed.
+BEADS_PREFIX_PATTERN = re.compile(r"[a-z][a-z0-9]{1,9}")
+REPO_BEADS_PREFIX = "img"
 
 
 @dataclass(frozen=True)
@@ -164,6 +171,13 @@ class Config:
     )
     jev_enforce: list[str] = field(default_factory=lambda: _csv("JEV_ENFORCE"))
 
+    # The id prefix of this deployment's bead ledger. Ids are the join key
+    # between a volume ledger and this repo's (scripts/beads-pull.sh,
+    # docs/shipped-beads.jsonl), so each household's deployment needs its own
+    # (docs/decisions/0023). Fixed when the ledger is first created: changing
+    # it later renames nothing. CI passes it from deploy/households.json.
+    beads_prefix: str = os.environ.get("BEADS_PREFIX", "").strip() or "kb"
+
     # Attachments arrive base64-encoded inside a JSON body, which has no
     # natural size limit: without a cap, one large file is decoded into memory
     # and written to the volume before anything can object. The per-request cap
@@ -216,6 +230,16 @@ class Config:
             problems.append(
                 f"JEV_ENFORCE lists {unasked}, which JEV_PURPOSES does not, so "
                 "they are never asked and can never act"
+            )
+        if not BEADS_PREFIX_PATTERN.fullmatch(self.beads_prefix):
+            problems.append(
+                f"BEADS_PREFIX {self.beads_prefix!r} must be 2-10 lowercase "
+                "letters or digits, starting with a letter"
+            )
+        elif self.beads_prefix == REPO_BEADS_PREFIX:
+            problems.append(
+                f"BEADS_PREFIX may not be {REPO_BEADS_PREFIX!r}: that is this "
+                "repository's own ledger, and a pulled bead would collide"
             )
         if self.jev_enforce and not self.typesafe_api_key:
             problems.append(

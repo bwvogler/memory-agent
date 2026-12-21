@@ -172,6 +172,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # see docs/decisions/0010.
     if closed := await kb.reconcile_shipped_all():
         log.info("closed shipped beads: %s", closed)
+    # Before any turn can create a ledger, so the first new one already
+    # follows the volume's prefix rather than the environment's.
+    await kb.refresh_ledger_prefixes()
 
     global store  # noqa: PLW0603 - the store outlives every request
     if config.session_database_url:
@@ -258,6 +261,14 @@ async def healthz() -> JSONResponse:
             # it, so the pipeline's wait-for-idle waits for the queue as well.
             "busy": registry.any_running() or len(outbox) > 0,
             "queued": len(outbox),
+            # Which household's ledger this is: the configured prefix, and the
+            # prefixes the ledgers on the volume were actually created with
+            # (read at startup; `null` if unread, `[]` if there are none yet).
+            # The deploy job fails unless every one of the second matches
+            # deploy/households.json, since ids that drift from the registry
+            # collide across households (docs/decisions/0023).
+            "beads_prefix": config.beads_prefix,
+            "ledger_prefixes": kb.ledger_prefixes(),
             # Not part of `ok` either. The surface is always mounted and always
             # verified; this says whether a machine caller could get past that
             # verification, which is the difference between "MCP is off" and

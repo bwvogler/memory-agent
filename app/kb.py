@@ -605,8 +605,8 @@ def toggle_checkbox(rel_path: str, index: int, *, checked: bool) -> str | None:
 # ---------------------------------------------------------------------------
 
 # Bead IDs read as kb-a3f2dd rather than inheriting the per-user directory
-# name, which bd would otherwise use and which is an email slug here.
-BEADS_PREFIX = "kb"
+# name, which bd would otherwise use and which is an email slug here. One
+# prefix per deployment (config.beads_prefix, docs/decisions/0023).
 
 BACKLOG_FILE = "backlog.md"
 
@@ -616,6 +616,76 @@ _STATUS_ORDER = ["in_progress", "blocked", "open", "deferred", "closed"]
 def _bd_env() -> dict[str, str]:
     # bd prompts on a TTY and would hang a headless turn forever.
     return {**os.environ, "BD_NON_INTERACTIVE": "1", "CI": "true"}
+
+
+# The prefixes of the ledgers already on this volume, read once at startup by
+# refresh_ledger_prefixes(). None until then (or if it could not run). The
+# volume, not the environment, is what decides a new ledger's prefix: an
+# environment that changed - a registry edit, or a hand `fly deploy` that left
+# BEADS_PREFIX out and fell back to `kb` - would otherwise start new users'
+# ledgers on a different prefix from everyone else's, and ids would drift
+# (docs/decisions/0023).
+_ledger_prefixes: list[str] | None = None
+
+
+async def _ledger_prefix(user_slug: str) -> str | None:
+    """The prefix one existing ledger was created with, or None if unreadable."""
+    rc, out, err = await _run(
+        "bd",
+        "config",
+        "get",
+        "issue_prefix",
+        cwd=scratch_dir_for(user_slug),
+        env=_bd_env(),
+    )
+    value = out.strip()
+    if rc != 0 or not value or " " in value:
+        log.warning("could not read the bead prefix for %s: %s", user_slug, err.strip())
+        return None
+    return value
+
+
+async def refresh_ledger_prefixes() -> list[str] | None:
+    """Read every ledger's prefix off the volume, and remember the set.
+
+    Startup only: it runs bd once per ledger, which /healthz - unauthenticated
+    and polled - must never pay for. A ledger whose prefix cannot be read makes
+    the whole answer None rather than a partial list, because a partial list
+    could report agreement that is not there.
+    """
+    global _ledger_prefixes  # noqa: PLW0603 - a startup snapshot, read by healthz
+    found: set[str] = set()
+    for slug in _ledger_slugs():
+        prefix = await _ledger_prefix(slug)
+        if prefix is None:
+            _ledger_prefixes = None
+            return None
+        found.add(prefix)
+    _ledger_prefixes = sorted(found)
+    if _ledger_prefixes and _ledger_prefixes != [config.beads_prefix]:
+        log.warning(
+            "BEADS_PREFIX is %r but the ledgers on this volume use %s; "
+            "new ledgers will follow the volume",
+            config.beads_prefix,
+            _ledger_prefixes,
+        )
+    return _ledger_prefixes
+
+
+def ledger_prefixes() -> list[str] | None:
+    """The startup snapshot, for /healthz: `null` means not read."""
+    return _ledger_prefixes
+
+
+def effective_beads_prefix() -> str:
+    """The prefix a NEW ledger gets: the volume's, when it has exactly one.
+
+    Two or more means ids have already drifted; nothing here can repair that,
+    so the configured value is used and /healthz shows the disagreement.
+    """
+    if _ledger_prefixes is not None and len(_ledger_prefixes) == 1:
+        return _ledger_prefixes[0]
+    return config.beads_prefix
 
 
 async def ensure_beads(user_slug: str) -> bool:
@@ -633,7 +703,7 @@ async def ensure_beads(user_slug: str) -> bool:
         "--init-if-missing",
         "--non-interactive",
         "--prefix",
-        BEADS_PREFIX,
+        effective_beads_prefix(),
         cwd=scratch,
         env=_bd_env(),
     )

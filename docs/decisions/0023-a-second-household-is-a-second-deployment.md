@@ -1,6 +1,6 @@
 # 0023 — A second household is a second deployment, not a second tenant
 
-**Status:** proposed
+**Status:** accepted
 
 ## Context
 
@@ -149,3 +149,172 @@ are reasoned from how those files and Fly are documented to behave. The bead-id
 collision is an argument from the shared prefix and the manifest's close-by-id,
 not an observed collision. The storage figure is ADR 0002's, not a new
 measurement, and no database host's price was checked.
+
+## Amendment: households come first, and any one of them can later move home
+
+The owner chose an order: support several households on Fly first, then make
+it possible for any one of them to graduate to its own hosting at home. That
+order settles how this ADR meets the Raspberry Pi work on the unmerged
+`claude/pi-health-dashboard-8dbce2` branch, whose own ADR is "two hosts, one
+live": Fly and a Pi as interchangeable hosts for *one* household, named by a
+committed word in `deploy/target`.
+
+**The unit that has a host is the household, not the repository.** One word
+for the whole repository cannot say "household A on the Pi, household B on
+Fly". So the registry is `deploy/households.json`, one entry per deployment,
+and each entry names its own host. That file is the Pi branch's
+`deploy/target` with a row per household. Graduating a household is then the
+same reviewed-commit move that ADR makes for one: change that household's
+`host`, after moving its data.
+
+**What landed with this amendment is the two prerequisites the Consequences
+above named, and nothing that needs a second household to exist:**
+
+- **`deploy/households.json`**, holding today's one deployment: the existing
+  app, its `production` environment, its URL and the bead prefix `kb`.
+- **`scripts/deploy_plan.py`** does what the inline `plan deploy` step did,
+  once per household. Each household's base is the last commit *its own*
+  GitHub environment deployed. It refuses the whole registry over a duplicate
+  name, app, environment or prefix, an unknown field, or a host the pipeline
+  does not deploy, since an entry nothing deploys would be silently stale.
+  Only `fly` is accepted until the Pi branch adds `pi`.
+- **The `fly deploy` job is a matrix** over the households the plan selected,
+  with its environment, token, concurrency group, app and health URL taken
+  from the entry, and `fail-fast` off so one household's failure does not
+  cancel another's deploy.
+- **The bead prefix is configuration** (`BEADS_PREFIX`, default `kb`),
+  validated by `config.validate()` against the same rule as the registry.
+  `img` is refused, because that is this repository's own ledger. The deploy
+  passes it from the registry with `flyctl deploy --env`, and `/healthz`
+  reports it. That alone would prove only that the flag arrived, so the
+  volume is the authority on the prefix instead. The prefix is fixed when a
+  ledger is first created and changing it renames nothing, so at startup the
+  app reads the prefix of every ledger already on the volume
+  (`kb.refresh_ledger_prefixes`), a new ledger takes that prefix rather than
+  the environment's (`kb.effective_beads_prefix`), and `/healthz` reports
+  them as `ledger_prefixes`. The deploy job fails if any of them differs from
+  the registry. So an edit to an existing household's prefix fails its next
+  deploy instead of starting new users on a second prefix, and a hand
+  `fly deploy` that leaves the flag out and falls back to `kb` does not change
+  a household that already has a ledger. One gap stays: a household with no
+  ledger yet takes whatever the environment says.
+
+**Adding a household is then provisioning plus one registry entry:**
+
+1. A Fly app with its volume.
+2. A Neon project holding its KB and session databases.
+3. The app's secrets, including `KB_MOUNT_DATABASE_URL` for a mount role made
+   as in `scripts/kb-mount-role.sql`.
+4. A Cloudflare Access application.
+5. A GitHub environment holding that app's `FLY_API_TOKEN`.
+6. An entry with a new prefix in the registry.
+
+The first push to main after the entry lands deploys the household, because
+its environment has no deployment on record.
+
+**Graduating a household to a home host needs the Pi branch brought onto
+this.** It is based on main as of #43 and conflicts with main today. Bringing
+it over means:
+
+- renumbering its ADR, since 0022 is taken;
+- reading the host from that household's registry entry rather than
+  `deploy/target`;
+- having the Pi's pull-based deploy match only its own entry;
+- running the mount role on the Pi's local Postgres, where the example
+  configuration connects as a superuser that ignores grants.
+
+The cutover in that branch, `docs/pi-cutover.md`, moves one household's
+databases and volume. It already handles a session store that shares the KB
+database, which is how this deployment is set up. It does not carry roles
+(`--no-owner --no-acl`), so the mount role is made again on the Pi.
+
+**Not done, and why.** No second household exists, so nothing here has
+deployed to two apps. The matrix is checked by `actionlint` and the plan by
+`tests/test_deploy_plan.py`, against a real throwaway git repository and a
+stubbed deployment history, with the per-household base mutation-checked. The
+deploy job itself runs only on main, so the first merge after this is its
+first run. That run has one household, and it is the one whose behaviour must
+not change.
+
+## Amendment: the registry is public, and the way to hide it is a private deployment repo
+
+`deploy/households.json` sits in a public repository, so each household's
+app name, GitHub environment, `fly.dev` URL and bead prefix are readable by
+anyone. So are the Actions logs that plan and deploy each one. That is
+accepted for now, with one household. This amendment records what it costs
+and what the fix would be, so the choice is made again deliberately before a
+household that is not the owner's joins.
+
+**What is exposed, and what is not.** No secret is exposed. Tokens live on
+GitHub environments, and app secrets live on Fly. What anyone can learn:
+
+- that a household uses this app, from its registry entry;
+- where it is hosted, from the URL;
+- that the deployment is up, because `/healthz` answers without login and is
+  how Fly's own check and the deploy job read it;
+- its health fields: bead prefix, which tables the mount exposes, search
+  state, catalog state.
+
+For the owner's own household that is little. For someone else's it is
+information they did not choose to publish.
+
+**Hiding the registry inside this repository was considered and rejected.**
+
+- **As a secret,** GitHub masks a secret's whole value in logs but not its
+  parts, so each name and URL would need masking separately in every job.
+- **The matrix would break.** GitHub withholds a job output it judges to
+  contain a secret, and the deploy matrix is exactly such an output. The
+  deploy job would have to re-read the secret by opaque labels, and the
+  labels still appear in the public job list.
+- **flyctl names it anyway:** it prints the app name and hostname as it
+  deploys.
+
+Each of these can be worked around. Together they make a scheme where one
+missed log line publishes what it hides.
+
+**The fix, when it is wanted: a private deployment repository.** It holds:
+
+- the registry;
+- the deploy workflow, `scripts/deploy_plan.py` and its tests;
+- each household's GitHub environment and deploy token.
+
+Nothing else. Its workflow checks out this repository at a given commit and
+deploys it, and its logs are private. This repository keeps the code, the
+tests, CI and `BEADS_PREFIX`, which is app configuration. Nothing in it would
+name a household. The same private repository can be the target ADR 0025
+requires for agent-filed issues.
+
+It also changes the Pi branch's calculus. Its "two hosts, one live" ADR
+rejected a self-hosted Actions runner because a stranger's pull request to a
+public repository can choose to run on it. A runner registered to a private
+repository that only the owner pushes to does not have that problem, so a
+household's home host could deploy through ordinary CI, with failures as
+visible checks rather than a systemd unit nobody watches.
+
+**What it costs:**
+
+- **Two repositories to keep in step.** A merge here would no longer deploy
+  by itself. The private repository needs a trigger, such as a schedule or a
+  `repository_dispatch` from this repository's CI that names no household.
+- **Actions minutes.** Private repositories have a monthly allowance, and
+  public ones do not. The test tiers stay here and Fly builds images
+  remotely, so the private repository only runs short deploy jobs.
+- **A move, not a rewrite.** The planner, its tests and the per-household
+  matrix carry over almost unchanged.
+
+**Two things the move does not change, and a household should hear them
+before it joins:**
+
+- **Every household runs what main holds.** One merge reaches all of them,
+  with no per-household approval or pin.
+- **The operator can reach every household's data.** Each deploy token sits
+  in the operator's GitHub environment, and a token that can deploy an app
+  can change what runs on it. Separate deployments keep households apart from
+  each other, not from the operator.
+
+Graduating to a home host is the step that changes the second point. A
+household on its own hardware pulls the image, and no credential of theirs
+needs to sit with anyone else.
+
+**When to revisit:** before a second household's entry is added, if that
+household is not the owner's.
