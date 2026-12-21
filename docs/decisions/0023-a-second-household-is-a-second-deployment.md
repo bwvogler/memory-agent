@@ -185,10 +185,19 @@ above named, and nothing that needs a second household to exist:**
 - **The bead prefix is configuration** (`BEADS_PREFIX`, default `kb`),
   validated by `config.validate()` against the same rule as the registry.
   `img` is refused, because that is this repository's own ledger. The deploy
-  passes it from the registry with `flyctl deploy --env`, `/healthz` reports
-  it, and the deploy job fails if the two disagree. The prefix is fixed when a
-  ledger is first created; changing it later renames nothing, and the check
-  would then fail loudly rather than let ids drift.
+  passes it from the registry with `flyctl deploy --env`, and `/healthz`
+  reports it. That alone would prove only that the flag arrived, so the
+  volume is the authority on the prefix instead. The prefix is fixed when a
+  ledger is first created and changing it renames nothing, so at startup the
+  app reads the prefix of every ledger already on the volume
+  (`kb.refresh_ledger_prefixes`), a new ledger takes that prefix rather than
+  the environment's (`kb.effective_beads_prefix`), and `/healthz` reports
+  them as `ledger_prefixes`. The deploy job fails if any of them differs from
+  the registry. So an edit to an existing household's prefix fails its next
+  deploy instead of starting new users on a second prefix, and a hand
+  `fly deploy` that leaves the flag out and falls back to `kb` does not change
+  a household that already has a ledger. One gap stays: a household with no
+  ledger yet takes whatever the environment says.
 
 **Adding a household is then provisioning plus one registry entry:**
 

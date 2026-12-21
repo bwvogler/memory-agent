@@ -268,7 +268,10 @@ jobs:
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         # BEADS_PREFIX comes from the registry rather than a Fly secret, so
-        # the file that refuses a duplicate is also the one that sets it.
+        # the file that refuses a duplicate is also the one that sets it. A
+        # deploy that leaves it out (`fly deploy` by hand) falls back to `kb`,
+        # which is harmless once a ledger exists: a new ledger takes the
+        # prefix the volume's ledgers already use (kb.effective_beads_prefix).
         run: flyctl deploy --remote-only -a "$FLY_APP" --env "BEADS_PREFIX=$BEADS_PREFIX"
 
       # `fly deploy` already waits on Fly's own health check, which only asks
@@ -281,10 +284,19 @@ jobs:
           for i in $(seq 1 20); do
             body=$(curl -sS --max-time 30 "$APP_URL/healthz" || true)
             if jq -e '.kb_mounted == true and .transcripts == "ready"' <<<"$body" >/dev/null 2>&1; then
-              jq '{kb_mounted, transcripts, busy, beads_prefix, search: .search.state}' <<<"$body"
+              jq '{kb_mounted, transcripts, busy, beads_prefix, ledger_prefixes, search: .search.state}' <<<"$body"
               got=$(jq -r '.beads_prefix' <<<"$body")
               if [ "$got" != "$BEADS_PREFIX" ]; then
                 echo "::error::$FLY_APP reports bead prefix '$got', but deploy/households.json says '$BEADS_PREFIX'."
+                exit 1
+              fi
+              # What the ledgers on the volume were created with, which is what
+              # ids are actually made of. A registry edit to an existing
+              # household's prefix renames nothing, and lands here.
+              if jq -e '.ledger_prefixes == null' <<<"$body" >/dev/null; then
+                echo "::warning::$FLY_APP could not read its ledgers' prefixes at startup; the prefix check covers only the configured value."
+              elif ! jq -e --arg p "$BEADS_PREFIX" '.ledger_prefixes | all(. == $p)' <<<"$body" >/dev/null; then
+                echo "::error::$FLY_APP's ledgers use $(jq -c '.ledger_prefixes' <<<"$body"), but deploy/households.json says '$BEADS_PREFIX'. A prefix is fixed when a ledger is created; restore the registry's old value."
                 exit 1
               fi
               exit 0

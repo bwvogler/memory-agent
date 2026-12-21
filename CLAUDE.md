@@ -1031,8 +1031,13 @@ deployment with its app, GitHub environment, URL, host and bead prefix.
 household against the last commit *its own* environment deployed; `fly deploy`
 is a matrix over the households it selects. `BEADS_PREFIX` (default `kb`) is
 validated by `config.validate()` against the same rule the registry uses,
-passed by the deploy with `--env`, reported by `/healthz` and checked after
-the deploy. The order is the owner's: several households on Fly first, then
+passed by the deploy with `--env` and reported by `/healthz`. It decides
+only a household's *first* ledger: after that the volume decides, since a
+prefix is fixed at creation. Startup reads every ledger's prefix, a new
+ledger takes the volume's, and the deploy fails if `/healthz`'s
+`ledger_prefixes` disagree with the registry - so a registry edit, or a hand
+`fly deploy` that drops the flag and falls back to `kb`, cannot start new
+users on a second prefix. The order is the owner's: several households on Fly first, then
 any one of them able to graduate to a home host. That is why each registry
 entry names its own `host` rather than one `deploy/target` for the repository,
 as the unmerged Pi branch has it.
