@@ -431,7 +431,13 @@ def test_a_paused_reflection_keeps_intact_edits_and_resumes_its_session(
         msg = "intact edits are kept"
         raise AssertionError(msg)
 
+    consolidated: list[list] = []
+
+    async def fake_consolidate(_slug, changes):
+        consolidated.append(changes)
+
     monkeypatch.setattr(agent.evolve, "log_changes", fake_log)
+    monkeypatch.setattr(agent.evolve, "request_consolidation", fake_consolidate)
     monkeypatch.setattr(agent.kb, "undo_to_savepoint", must_not_undo)
     turn = _paused_turn(skill_file)
 
@@ -440,6 +446,9 @@ def test_a_paused_reflection_keeps_intact_edits_and_resumes_its_session(
     assert turn.finished
     assert turn.terminal_reason == signals.OUTCOME_PREEMPTED
     assert logged == [(1, "reflect-r1", "signal kb-1 (paused for a message)")]
+    # The resume is a new turn and never sees these edits, so the pause
+    # files their consolidation bead itself.
+    assert [len(c) for c in consolidated] == [1]
     pending = agent.load_pending_reflection()
     assert pending is not None
     assert pending["session_id"] == "sess-1"
@@ -633,12 +642,95 @@ def test_pausing_a_reflection_before_its_task_runs_does_not_wedge(
     assert pending["decisions"] == ["d1"]
 
 
-def test_a_reflection_that_has_logged_its_changes_is_not_paused():
-    turn = agent.Turn(id="r1", user_email="reflection@brian")
-    turn.reflection = True
-    turn.pausable = False
-    assert agent.preempt_reflection(turn) is False
+def test_a_reflection_that_has_logged_its_changes_is_not_paused(
+    reg, monkeypatch, tmp_path
+):
+    """Driven through run_reflection, so it fails if the line clearing
+    `pausable` after log_changes goes: parked in consolidation, the
+    reflection is finishing and a message must not pause it."""
+    _scratch_work_dir(monkeypatch, tmp_path)
+    consolidating = asyncio.Event()
+    release = asyncio.Event()
+
+    async def no_messages(**_kwargs):
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    async def ok(*_a, **_k):
+        return True
+
+    async def nothing(*_a, **_k):
+        return ""
+
+    async def zero(*_a, **_k):
+        return 0
+
+    async def no_beads(*_a, **_k):
+        return []
+
+    async def parked(*_a, **_k):
+        consolidating.set()
+        await release.wait()
+
+    monkeypatch.setattr(agent, "query", no_messages)
+    monkeypatch.setattr(agent.kb, "create_savepoint", ok)
+    monkeypatch.setattr(agent.kb, "ensure_beads", lambda *_a: _false())
+    monkeypatch.setattr(agent.kb, "export_backlog", nothing)
+    monkeypatch.setattr(agent.signals, "evidence_summary", nothing)
+    monkeypatch.setattr(agent.signals, "no_skill_failures", zero)
+    monkeypatch.setattr(agent.signals, "record_turn", no_beads)
+    monkeypatch.setattr(agent.evolve, "log_changes", nothing)
+    monkeypatch.setattr(agent.evolve, "request_consolidation", parked)
+    monkeypatch.setattr(agent, "_settle_reflection", nothing)
+    monkeypatch.setattr(agent, "announce", nothing)
+
+    async def go():
+        rid = await agent.maybe_reflect("brian", trigger="signal kb-1")
+        assert rid is not None
+        turn = reg.get(rid)
+        await asyncio.wait_for(consolidating.wait(), timeout=2)
+        refused = agent.preempt_reflection(turn)
+        release.set()
+        await asyncio.wait_for(turn.task, timeout=2)
+        return turn, refused
+
+    turn, refused = asyncio.run(go())
+    assert refused is False
     assert turn.preempted is False
+    assert turn.state is TurnState.DONE
+    assert turn.terminal_reason != signals.OUTCOME_PREEMPTED
+    assert agent.load_pending_reflection() is None
+
+
+def test_a_shadow_answer_after_a_pause_travels_to_the_resume(monkeypatch):
+    """Jev may answer after the reflection it is about was paused; the
+    decision then belongs to the resume, not to the paused half."""
+    settled: list = []
+
+    async def fake_settle(decision, outcome):
+        settled.append((decision, outcome))
+
+    async def shadow(_turn, _filed):
+        return True, "d1"
+
+    monkeypatch.setattr(agent.decide, "settle", fake_settle)
+    monkeypatch.setattr(agent, "_reflection_gate", shadow)
+    fresh = Registry()
+    monkeypatch.setattr(agent, "registry", fresh)
+    paused = fresh.begin(user_email="reflection@brian", interactive=False)
+    paused.reflection = True
+    agent.defer_reflection("brian", "signal kb-1", paused=True, session_id="s1")
+    paused.terminal_reason = signals.OUTCOME_PREEMPTED
+    paused.finish(TurnState.DONE)
+
+    turn = agent.Turn(id="t1", user_email="b@e.com")
+    asyncio.run(agent._shadow_gate(turn, ["kb-1"], paused.id))
+
+    assert settled == []
+    pending = agent.load_pending_reflection()
+    assert pending is not None
+    assert pending["decisions"] == ["d1"]
+    assert pending["triggers"] == ["signal kb-1"]
 
 
 class _SlowStore:

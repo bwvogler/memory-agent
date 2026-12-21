@@ -1191,6 +1191,10 @@ async def _pause_reflection(
         await evolve.log_changes(
             kept, f"reflect-{turn.id}", f"{trigger} (paused for a message)"
         )
+        # Here, not in the resume: its own turn only sees what it changes
+        # after resuming, so a Learned append made before the pause would
+        # otherwise never file or escalate its prune bead.
+        await evolve.request_consolidation(user_slug, evolve.merge(kept))
     turn.evolved = kept
     defer_reflection(
         user_slug,
@@ -2044,9 +2048,28 @@ async def _shadow_gate(turn: Turn, filed: list[str], started: str | None) -> Non
     if reflection is None:
         await decide.settle(decision, {"result": "not_run"})
         return
+    if reflection.terminal_reason == signals.OUTCOME_PREEMPTED:
+        # Paused before the answer came: the decision belongs to the run
+        # that resumes it, which is the one that says what it bought.
+        _carry_decision(decision)
+        return
     reflection.gate_decision = decision
     if reflection.finished:
         await _settle_reflection(reflection)
+
+
+def _carry_decision(decision: str) -> None:
+    """Hand a late gate decision to the paused reflection's resume."""
+    record = load_pending_reflection()
+    if record is not None:
+        defer_reflection(record["user_slug"], "", decisions=[decision])
+        return
+    running = registry.running()
+    if running is not None and running.reflection and not running.finished:
+        running.merged_decisions.append(decision)
+        return
+    # The resume already finished: nothing left to settle against.
+    spawn(decide.settle(decision, {"result": "resumed_unrecorded"}), name="settle-late")
 
 
 # --- whether a signal is worth a reflection turn ----------------------------
