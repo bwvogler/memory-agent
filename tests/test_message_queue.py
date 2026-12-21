@@ -11,6 +11,7 @@ logged, and it resumes its own session once nothing is queued.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 from typing import TYPE_CHECKING, Any, cast
 
@@ -512,7 +513,10 @@ def test_a_refused_start_puts_the_pending_reflection_back(monkeypatch):
     assert pending["details"] == ["note"]
 
 
-def test_the_options_resume_only_when_asked():
+def test_the_options_resume_only_when_asked(monkeypatch, tmp_path):
+    # The options make the per-user CLI config dir under WORK_DIR, which is
+    # not writable on CI.
+    _scratch_work_dir(monkeypatch, tmp_path)
     turn = agent.Turn(id="r1", user_email="reflection@brian")
     assert agent._reflection_options("brian", turn, "").resume is None
     resumed = agent._reflection_options("brian", turn, "", resume="sess-1")
@@ -520,7 +524,7 @@ def test_the_options_resume_only_when_asked():
 
 
 def test_pausing_a_real_reflection_task_finishes_it_and_frees_the_instance(
-    reg, monkeypatch
+    reg, monkeypatch, tmp_path
 ):
     """Through maybe_reflect and run_reflection, with the agent loop blocked:
     the cancel must land in run_reflection's pause branch, not its shutdown
@@ -549,6 +553,7 @@ def test_pausing_a_real_reflection_task_finishes_it_and_frees_the_instance(
     async def fake_announce(_conv, _kind, **payload):
         said.append(payload)
 
+    _scratch_work_dir(monkeypatch, tmp_path)
     monkeypatch.setattr(agent, "query", blocked_query)
     monkeypatch.setattr(agent.kb, "create_savepoint", ok)
     monkeypatch.setattr(agent.kb, "ensure_beads", lambda *_a: _false())
@@ -579,6 +584,14 @@ def test_pausing_a_real_reflection_task_finishes_it_and_frees_the_instance(
     assert pending is not None
     assert pending["triggers"] == ["signal kb-1"]
     assert pending["origins"] == [["c1", "t1"]]
+
+
+def _scratch_work_dir(monkeypatch, tmp_path) -> None:
+    """Point WORK_DIR at a temp dir: CI cannot create the real /work."""
+    for module in (agent, agent.kb):
+        monkeypatch.setattr(
+            module, "config", dataclasses.replace(module.config, work_dir=str(tmp_path))
+        )
 
 
 async def _false() -> bool:

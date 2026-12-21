@@ -994,8 +994,8 @@ def test_ready_work_excludes_blocked_beads(beads):
         bd("close", blocker_id, "--reason=smoke test cleanup", check=False)
 
 
-def test_a_second_turn_is_refused_by_the_real_stack(stack):
-    """The img-lsp regression, end to end: two tabs used to both get a 202.
+def test_a_second_turn_is_queued_not_started_by_the_real_stack(stack):
+    """The img-lsp regression, end to end: two tabs used to both START a turn.
 
     Only the real stack proves this. A unit test can hold Registry.begin to the
     rule, but the rule is worthless if the route reaches it after a stray await
@@ -1008,9 +1008,9 @@ def test_a_second_turn_is_refused_by_the_real_stack(stack):
     files into the wrong savepoint and reverting either rolls back both.
 
     A message for the SAME conversation is deliberately not this case any
-    more - see docs/decisions/0017's turn-taking-by-injection. Only a
-    DIFFERENT conversation's message still hits the refusal, which is what
-    this test now has to construct to keep exercising it.
+    more - see docs/decisions/0017's turn-taking-by-injection. A DIFFERENT
+    conversation's message is no longer refused either: it is queued
+    (app/outbox.py), which still never starts a second turn while one runs.
     """
     wait_until_idle(stack)
     conv_a = httpx.post(f"{stack}/api/conversations", timeout=10).json()[
@@ -1028,15 +1028,16 @@ def test_a_second_turn_is_refused_by_the_real_stack(stack):
     assert first.status_code == 202, first.text
     turn_id = first.json()["turn_id"]
 
-    # A different conversation still refuses outright.
+    # A different conversation is queued behind it, not started beside it.
     second = httpx.post(
         f"{stack}/api/conversations/{conv_b}/messages",
         json={"message": "also hello"},
         timeout=30,
     )
-    assert second.status_code == 409, second.text
-    # The UI renders `detail` verbatim, so it has to explain itself.
-    assert "already running" in second.json()["detail"]
+    assert second.status_code == 202, second.text
+    queued = second.json()
+    assert queued["queued"] is True, queued
+    assert "turn_id" not in queued, queued
 
     # The SAME conversation, in contrast, is injected into the running turn
     # rather than refused - the whole point of docs/decisions/0017.
@@ -1051,9 +1052,12 @@ def test_a_second_turn_is_refused_by_the_real_stack(stack):
     assert payload["injected"] is True, payload
     assert isinstance(payload["seq"], int) and payload["seq"] > 0, payload
 
-    # And the refusal is temporary, not a wedge: the gate reopens on its own.
+    # And the queue is not a wedge: it drains on its own, and `busy` (which
+    # counts it, so a deploy waits) clears once it has.
     wait_until_idle(stack)
-    assert httpx.get(f"{stack}/healthz", timeout=10).json()["busy"] is False
+    health = httpx.get(f"{stack}/healthz", timeout=10).json()
+    assert health["busy"] is False, health
+    assert health["queued"] == 0, health
 
 
 # --- the interaction surface, against the real image -------------------------
