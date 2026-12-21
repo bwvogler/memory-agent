@@ -180,7 +180,7 @@ def test_a_started_reflection_is_announced_and_never_joins_the_conversation(
     monkeypatch.setattr(agent, "registry", reg)
     ran: list[tuple] = []
 
-    async def fake_run(turn, user_slug, trigger, trigger_detail=""):
+    async def fake_run(turn, user_slug, trigger, trigger_detail="", **_kw):
         ran.append((turn, trigger_detail))
 
     monkeypatch.setattr(agent, "run_reflection", fake_run)
@@ -637,10 +637,12 @@ def test_savepoints_after_reads_heads_history(monkeypatch):
 # --- a flag's reflection waits for a busy instance, and skips no gate ---------
 
 
-def test_a_flag_waits_for_the_running_turn_then_reflects(monkeypatch, announced):
+def test_a_flag_on_a_busy_instance_is_deferred_then_started(monkeypatch, announced):
+    """It used to poll and could give up; now it is folded into the pending
+    reflection, which the outbox dispatcher starts once the instance frees -
+    note, trigger and origin intact."""
     reg = Registry()
     monkeypatch.setattr(agent, "registry", reg)
-    monkeypatch.setattr(agent, "FLAG_REFLECT_POLL_SECONDS", 0.01)
     busy = reg.begin(user_email="laura@e.com")
     started: list[dict] = []
 
@@ -655,38 +657,40 @@ def test_a_flag_waits_for_the_running_turn_then_reflects(monkeypatch, announced)
     monkeypatch.setattr(agent, "maybe_reflect", fake_maybe_reflect)
     monkeypatch.setattr(agent, "_reflection_gate", gate_must_not_be_asked)
 
-    async def go():
-        task = asyncio.create_task(
-            agent.reflect_on_flag(
-                _turn(conversation_id="c1"), "brian", "kb-1", "Flagged by Brian: x"
-            )
+    asyncio.run(
+        agent.reflect_on_flag(
+            _turn(conversation_id="c1"), "brian", "kb-1", "Flagged by Brian: x"
         )
-        await asyncio.sleep(0.05)
-        assert started == []  # still waiting
-        busy.finish(TurnState.DONE)
-        await asyncio.wait_for(task, timeout=2)
+    )
+    assert started == []
+    assert [p["state"] for _, _, p in announced] == ["waiting"]
+    assert agent.load_pending_reflection() is not None
 
-    asyncio.run(go())
+    busy.finish(TurnState.DONE)
+    assert asyncio.run(agent.start_pending_reflection()) == "r1"
     (only,) = started
     assert only["trigger"] == "flag kb-1"
     assert only["trigger_detail"] == "Flagged by Brian: x"
     assert only["origin"] == ("c1", "t1")
-    assert [p["state"] for _, _, p in announced] == ["waiting"]
+    assert agent.load_pending_reflection() is None
 
 
-def test_a_flag_gives_up_waiting_and_says_so(monkeypatch, announced):
+def test_a_flag_on_a_free_instance_reflects_at_once(monkeypatch, announced):
     reg = Registry()
-    reg.begin(user_email="laura@e.com")
     monkeypatch.setattr(agent, "registry", reg)
-    monkeypatch.setattr(agent, "FLAG_REFLECT_POLL_SECONDS", 0.01)
-    monkeypatch.setattr(agent, "FLAG_REFLECT_WAIT_SECONDS", 0.05)
+    started: list[str] = []
+
+    async def fake_maybe_reflect(user_slug, trigger, decision=None, **_kw):
+        started.append(trigger)
+        return "r1"
+
+    monkeypatch.setattr(agent, "maybe_reflect", fake_maybe_reflect)
     asyncio.run(
-        asyncio.wait_for(
-            agent.reflect_on_flag(_turn(conversation_id="c1"), "brian", "kb-1", "x"),
-            timeout=2,
-        )
+        agent.reflect_on_flag(_turn(conversation_id="c1"), "brian", "kb-1", "x")
     )
-    assert [p["state"] for _, _, p in announced] == ["waiting", "skipped"]
+    assert started == ["flag kb-1"]
+    assert agent.load_pending_reflection() is None
+    assert announced == []
 
 
 def test_the_per_skill_evidence_line_counts_flags():

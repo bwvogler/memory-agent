@@ -210,3 +210,78 @@ others could have: `tests/test_container.py` posting straight to the removed
 `POST /api/turns`, and `tests/test_live_turn.py` depending on `GET
 /api/turns/{id}` as a polling client, which is what turned "removed outright"
 back into "kept, deliberately, as the one exception" above.
+
+## Amendment: a busy instance queues a message instead of refusing it, and a reflection steps aside
+
+A household member on a phone sent a message while a turn in another
+conversation held the instance, and got the bare 409 back: "has a turn running
+elsewhere ... Try again in a moment." What they wanted was to send it and go
+on with their day. Two things change, and the rule underneath them does not:
+one turn at a time, instance-wide, through `Registry.begin`.
+
+**The refusal becomes a queue** (`app/outbox.py`). `POST
+/api/conversations/{id}/messages` still injects into a running turn for the
+same conversation and still starts a turn on a free instance. Every case that
+used to answer 409 now answers 202 with `queued: true`: another
+conversation's turn, a reflection, a revert, a turn whose input stream has
+just closed, and attachments for a running turn. `main._drain_outbox`, woken by
+`turns.notify_instance_change` on every `Turn.finish`, starts the next queued
+message the moment the instance frees, and injects that conversation's next
+attachment-free messages into the same turn, so three queued follow-ups become
+one turn, not three. A message never overtakes an earlier queued one from the
+same conversation.
+
+"A refusal, not a queue" was right when a queued turn meant a turn id that
+streamed nothing. It is wrong now that a conversation is a durable shared log:
+the queued message is *drawn*. A `queued` event says why it is waiting,
+`DELETE /api/conversations/{id}/queue/{queue_id}` cancels it (any household
+member, like Stop), and `queue_started` / `queue_cancelled` / `queue_dropped`
+settle it, so a replay from seq 0 converges on the same screen.
+
+The queue is in memory on purpose. Images and attachments are never persisted
+until a turn stages them, so a restart cannot honestly send a queued message.
+Startup appends `queue_dropped` (`conversations.close_orphaned_queued`) and the
+bubble offers to put the text back in the composer. `/healthz` `busy` now
+includes the queue, so the pipeline's wait-for-idle waits for it rather than
+dropping it. The queue is capped at `MAX_QUEUED` (10), and past that the answer
+is a 429, because each entry may hold 25 MB of decoded attachments.
+
+**Reflection is never urgent, so it yields** (`agent.preempt_reflection`). A
+message that arrives during a reflection is queued and pauses the reflection.
+The reflection checks each skill file it touched against its own savepoint
+using the write guard's own bound (`_verify_reflection_edits`). It checks the
+bound rather than a hash of the approved content because the store
+re-serialises markdown and sorts frontmatter keys. If every file is intact, the
+edits are kept, logged to `evolution.md` as "paused for a message", and the
+reflection later resumes its own session (`resume=`). If any file is torn, the
+reflection is rolled back to its savepoint and later restarts from scratch.
+Rolling back is safe at that point because nothing else has run since the
+savepoint. A write the guard approved that never reached the file is not
+torn: the file is unchanged, so it is not a change, and the resumed session is
+told which edits were kept and to re-read the files rather than trust its
+transcript. A reflection that has already logged its changes is finishing and
+is not paused. A pause records
+`signals.OUTCOME_PREEMPTED` and files no signal bead, since a bead would start
+another reflection.
+
+A reflection that cannot start, whether a signal's, a flag's or a paused one,
+is folded into **one pending record on the volume**
+(`$WORK_DIR/.pending-reflection.json`, `agent.defer_reflection`). It is never
+skipped or polled for. The dispatcher starts it once nothing is queued, so
+queued messages always go first. A signal's reflection still meets the Jev
+gate (ADR 0022): it is asked when the reflection is deferred, while the turn
+it describes is at hand; enforcing, a skip defers nothing, and in shadow the
+decision travels in the record and is settled by the reflection that runs.
+This replaced `reflect_on_flag`'s polling
+wait, which could give up and lose a person's note after 31 minutes. A
+restart no longer loses one either.
+
+Verified in the fast tier (`tests/test_message_queue.py`, including a real
+reflection task cancelled mid-loop) and in a Pixel 6 Pro emulation against
+the app on a local Postgres, with the agent stubbed to hold the instance for
+15 seconds. That run showed the queued bubble, cancel putting the text back,
+`/healthz` reporting `busy` with `queued: 1`, dispatch when the instance
+freed, and a reload that replayed the same screen. It was not run on the
+Docker stack: the image build cannot reach nodejs.org through this
+environment's proxy. Not exercised: resuming a real reflection session
+against the real CLI, which needs `--live`.

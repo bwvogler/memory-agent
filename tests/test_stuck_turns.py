@@ -29,7 +29,6 @@ import pathlib
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from fastapi import HTTPException
 
 from app import agent, auth, kb, main
 from app.conversations import ConversationRegistry, conversations
@@ -269,7 +268,9 @@ def test_stopping_a_turn_in_setup_tells_the_conversation(monkeypatch, quiet_tail
 # --- the injection window ----------------------------------------------------
 
 
-def test_a_message_after_the_input_stream_closed_is_refused_not_dropped(monkeypatch):
+def test_a_message_after_the_input_stream_closed_is_queued_not_dropped(monkeypatch):
+    """Injected, it would sit behind the stream's closing None, shown and never
+    answered. It used to be refused; now it waits for the next turn."""
     fresh = Registry()
     monkeypatch.setattr(main, "registry", fresh)
     running = fresh.begin(
@@ -282,12 +283,12 @@ def test_a_message_after_the_input_stream_closed_is_refused_not_dropped(monkeypa
             return {"message": "one more thing"}
 
     identity = auth.Identity(email="a@e.com", subject="s")
-    with pytest.raises(HTTPException) as caught:
-        asyncio.run(
-            main.post_message("conv-closing", cast("Request", _Req()), identity)
-        )
+    response = asyncio.run(
+        main.post_message("conv-closing", cast("Request", _Req()), identity)
+    )
 
-    assert caught.value.status_code == 409
+    assert response.status_code == 202
+    assert json.loads(bytes(response.body))["queued"] is True
     assert running.inbox is not None
     assert running.inbox.empty()
 

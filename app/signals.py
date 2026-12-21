@@ -77,6 +77,10 @@ MAX_NOTE_CHARS = 2000
 # human_denials below, applied to a whole turn rather than one tool call. See
 # docs/decisions/0017 and app/agent.py's CancelledError handling.
 OUTCOME_STOPPED = "stopped"
+# A reflection paused so a waiting message could go first
+# (agent.preempt_reflection). Like a stop it files nothing - a pause filing a
+# signal would start another reflection - and its work is resumed, not lost.
+OUTCOME_PREEMPTED = "preempted"
 
 
 class TurnOutcomeStore(Protocol):
@@ -327,8 +331,8 @@ def _outcome(turn: Turn) -> str:
     # (it reads as "done", not "failed", in the UI - the person meant to end
     # it), but must not be filed as OUTCOME_OK either, since neither of the
     # blocks below would file anything for it and that silence is correct.
-    if turn.terminal_reason == OUTCOME_STOPPED:
-        return OUTCOME_STOPPED
+    if turn.terminal_reason in (OUTCOME_STOPPED, OUTCOME_PREEMPTED):
+        return turn.terminal_reason
     if turn.state is TurnState.ERROR:
         return OUTCOME_ERROR
     if turn.terminal_reason == OUTCOME_MAX_TURNS:
