@@ -214,7 +214,7 @@ that record's first 600 characters. What stays true and is only warned about:
 reverting an agent *turn* is still a workspace-wide reset and takes later hand
 edits with it, so the Revert button asks `GET /api/turns/{id}/revert-preview`
 - the server, because an edit is logged in whichever conversation its editor
-had open - and names them. See `docs/decisions/0023`.
+had open - and names them. See `docs/decisions/0026`.
 
 **Search ranks; it never lists.** `mcp__wiki__search` (`app/search.py`, an
 in-process SDK MCP tool registered in `agent._options` and allowlisted there)

@@ -1094,7 +1094,7 @@ async def revert_preview(turn_id: str, identity: CurrentUser) -> dict[str, Any]:
     Asked by the Revert button before it reverts. It has to be the server's
     answer: an edit is logged in whichever conversation its editor had open,
     so the chat a person is reverting from cannot see the others. See
-    docs/decisions/0023.
+    docs/decisions/0026.
     """
     turn = await _load_turn(turn_id)
     if not turn:
@@ -1534,7 +1534,7 @@ async def kb_file_save(request: Request, identity: CurrentUser) -> dict[str, Any
     savepoint either - one taken mid-turn would capture the agent's
     half-written files. `base_sha` does the work of both (a page that moved
     underneath the editor is a 409, not an overwrite), and the undo is per
-    edit (`kb_edit_undo`). See docs/decisions/0023.
+    edit (`kb_edit_undo`). See docs/decisions/0026.
     """
     body = await request.json()
     path = str(body.get("path") or "")

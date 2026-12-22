@@ -1509,7 +1509,7 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
             return
         next_text, next_images, next_actor, next_context, *rest = item
         if rest and rest[0] and turn.conversation_id:
-            # Hand edits made since the previous message (docs/decisions/0023),
+            # Hand edits made since the previous message (docs/decisions/0026),
             # bounded by this message's seq so a later one cannot claim them.
             edits = await conversations.unseen_edits(
                 turn.conversation_id, before_seq=rest[0]

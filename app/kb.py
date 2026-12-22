@@ -605,7 +605,7 @@ def toggle_checkbox(rel_path: str, index: int, *, checked: bool) -> str | None:
 
 # ---------------------------------------------------------------------------
 # hand edits - a person rewriting a page's body from the centre pane.
-# See docs/decisions/0023.
+# See docs/decisions/0026.
 # ---------------------------------------------------------------------------
 
 # A leading `---` block, returned verbatim. `(?:.*?\n)?` rather than `.*?\n`

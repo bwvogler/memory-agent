@@ -1,7 +1,7 @@
 """A person edits a page's body by hand, and the diff lands in the chat.
 
 This write skips the turn system on purpose (see `kb.write_kb_body` and
-docs/decisions/0023), so it works while the agent is working. That leaves it
+docs/decisions/0026), so it works while the agent is working. That leaves it
 without the three things a turn gives every other write for free, and each
 needs its own coverage here: frontmatter that survives (the store's `headers`
 column is full-replace), a refusal instead of an overwrite when the page moved

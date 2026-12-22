@@ -1,4 +1,4 @@
-# 0023 — A person may write the wiki directly, and the diff is the record
+# 0026 — A person may write the wiki directly, and the diff is the record
 
 **Status:** accepted
 
@@ -48,6 +48,13 @@ beside.**
   injected: `conversations.unseen_edits` reads the edits after the last
   `user_message` out of the event log, and `agent.edit_note` prepends them to
   what the model receives. The `user_message` event keeps what was typed.
+  The window is bounded by that message's own seq and read only after it is
+  appended - when a queued message becomes a turn (`main._launch`), or when
+  an injected one reaches the model (`agent._input_stream`, from the seq on
+  the inbox item). A message that waited in the queue is therefore told about
+  edits made while it waited, and an edit that lands after it is left for the
+  next one. Reading the window at send time, as the first cut did, stopped
+  being right once messages could wait (#59).
   An undo of an edit the agent was already told about is reported the same
   way; an edit undone before the next message is never mentioned at all.
 - The note leads what the model is sent but trails what `turn.prompt`

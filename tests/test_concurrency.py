@@ -178,7 +178,7 @@ def test_an_injected_message_carries_viewer_context(clean_registry):
 
     item = running.inbox.get_nowait()
     # The fifth element is the user_message's seq, which bounds the hand-edit
-    # note `agent._input_stream` adds (docs/decisions/0023).
+    # note `agent._input_stream` adds (docs/decisions/0026).
     assert item[:4] == (
         "hello",
         None,

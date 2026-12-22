@@ -894,7 +894,7 @@ document.addEventListener('selectionchange', handleSelectionChange);
 // the hash of the body this editor started from, and the server answers 409
 // if the page has moved on since, instead of overwriting whatever the agent
 // or someone else wrote. The diff then arrives in the chat as a `kb_edit`
-// event like everything else. See docs/decisions/0023.
+// event like everything else. See docs/decisions/0026.
 
 const editBtn = document.getElementById('edit-page');
 // {path, returnTo, sha, original, area, status, save, saving}
