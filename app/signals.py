@@ -64,10 +64,23 @@ OUTCOME_OK = "ok"
 OUTCOME_ERROR = "error"
 OUTCOME_MAX_TURNS = "max_turns"
 OUTCOME_REVERTED = "reverted"
+# A person pressed Flag: "that reply was wrong" without rolling anything back,
+# usually because there was nothing to roll back - a wrong answer or a broken
+# link writes no file. Like a revert it is a human label bound to one turn;
+# unlike a revert it starts a reflection, because a person who flags is
+# asking for the behaviour to change.
+OUTCOME_FLAGGED = "flagged"
+FLAG_LABEL = "flagged"
+MAX_REPLY_CHARS = 1500
+MAX_NOTE_CHARS = 2000
 # A person pressing Stop is not a deployment defect - the same reasoning as
 # human_denials below, applied to a whole turn rather than one tool call. See
 # docs/decisions/0017 and app/agent.py's CancelledError handling.
 OUTCOME_STOPPED = "stopped"
+# A reflection paused so a waiting message could go first
+# (agent.preempt_reflection). Like a stop it files nothing - a pause filing a
+# signal would start another reflection - and its work is resumed, not lost.
+OUTCOME_PREEMPTED = "preempted"
 
 
 class TurnOutcomeStore(Protocol):
@@ -98,6 +111,14 @@ class TurnOutcomeStore(Protocol):
     async def turn_totals(self) -> dict: ...
 
     async def no_skill_totals(self) -> dict: ...
+
+    async def record_side_call(
+        self,
+        purpose: str,
+        model: str,
+        input_tokens: int | None,
+        output_tokens: int | None,
+    ) -> None: ...
 
 
 _store: TurnOutcomeStore | None = None
@@ -171,11 +192,9 @@ def usage_of(message: ResultMessage) -> dict[str, Any]:
     already covers subagents and whichever model actually served the turn,
     and a table here would be wrong the day a price or a default model moved.
 
-    One caveat, stated because no test tier can see it. A turn that had a
-    message injected into it produces more than one ResultMessage, and the
-    last one wins here. That is right if the CLI reports running totals and
-    an undercount if it reports each run separately; which it does was not
-    measured. Such turns are rare, and the figure is a floor either way.
+    This is ONE result's figures. A turn that had a message injected into it
+    produces more than one, and they do not all count the same way - see
+    add_usage, which is what a turn's total is built with.
     """
     usage = message.usage if isinstance(message.usage, dict) else {}
     cost = message.total_cost_usd
@@ -186,7 +205,99 @@ def usage_of(message: ResultMessage) -> dict[str, Any]:
         "cache_write_tokens": _count(usage.get("cache_creation_input_tokens")),
         "cost_usd": float(cost) if isinstance(cost, int | float) else None,
         "model_rounds": _count(message.num_turns),
+        "models": _models(message.model_usage),
     }
+
+
+# model_usage's camelCase keys, and the names this ledger already uses.
+_MODEL_FIELDS = {
+    "inputTokens": "input_tokens",
+    "outputTokens": "output_tokens",
+    "cacheReadInputTokens": "cache_read_tokens",
+    "cacheCreationInputTokens": "cache_write_tokens",
+}
+
+
+def _models(model_usage: object) -> dict[str, dict[str, Any]] | None:
+    """The CLI's per-model split of a turn, or None if it reported none.
+
+    This is what tells the main model's spend from a subagent's, and so what
+    would show whether moving one of them to a smaller model did anything.
+    Only the counts and the cost are kept; the rest of each entry describes
+    the model (context window, provider), not the turn.
+    """
+    if not isinstance(model_usage, dict) or not model_usage:
+        return None
+    models: dict[str, dict[str, Any]] = {}
+    for name, entry in model_usage.items():
+        if not isinstance(entry, dict):
+            continue
+        cost = entry.get("costUSD")
+        models[str(name)] = {
+            **{
+                ours: _count(entry.get(theirs))
+                for theirs, ours in _MODEL_FIELDS.items()
+            },
+            "cost_usd": float(cost) if isinstance(cost, int | float) else None,
+        }
+    return models or None
+
+
+_SUMMED = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "model_rounds",
+)
+
+
+def add_usage(total: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """Fold one more result's figures into a turn's running total.
+
+    A turn has one result unless a message was injected into it, and then it
+    has one per run. The CLI does not count those the same way, which was
+    measured (two messages into one run, CLI 0.2.193) rather than assumed:
+
+    - `usage` and `num_turns` are PER RUN. The second result reported 46
+      cache-write tokens where the first had 18,910. These are summed.
+    - `total_cost_usd` and `model_usage` are RUNNING TOTALS for the process:
+      0.00391 then 0.00414, and a per-model cache-write count of 18,910 then
+      18,956. The latest is kept; summing would count the first run twice.
+
+    Keeping the last result of each, as this did at first, was right for the
+    cost and an undercount of every token column. A figure neither side
+    carries stays None - "not reported" is not zero.
+    """
+    merged = dict(total)
+    for key in _SUMMED:
+        counts = [n for n in (total.get(key), result.get(key)) if n is not None]
+        merged[key] = sum(counts) if counts else None
+    for key in ("cost_usd", "models"):
+        latest = result.get(key)
+        merged[key] = latest if latest is not None else total.get(key)
+    return merged
+
+
+async def record_side_call(purpose: str, model: str, usage: object) -> None:
+    """Note a model call that is not a turn, e.g. a title. Never raises.
+
+    `usage` is the Messages API's own usage object. Kept apart from
+    turn_outcomes on purpose - those rows are the denominator for per-skill
+    failure rates - and recorded in tokens, since a direct call reports no
+    cost. With no store there is nowhere to write and nothing happens.
+    """
+    if not _store:
+        return
+    try:
+        await _store.record_side_call(
+            purpose,
+            model,
+            _count(getattr(usage, "input_tokens", None)),
+            _count(getattr(usage, "output_tokens", None)),
+        )
+    except Exception:
+        log.exception("could not record a %s call", purpose)
 
 
 def observe_message(turn: Turn, message: object) -> None:
@@ -205,7 +316,7 @@ def observe_message(turn: Turn, message: object) -> None:
             turn.permission_denials = [
                 _denied_tool(d) for d in (message.permission_denials or [])
             ]
-            turn.usage = usage_of(message)
+            turn.usage = add_usage(turn.usage, usage_of(message))
     except Exception:  # observation must never break a turn
         log.exception("failed to observe message for turn %s", turn.id)
 
@@ -220,8 +331,8 @@ def _outcome(turn: Turn) -> str:
     # (it reads as "done", not "failed", in the UI - the person meant to end
     # it), but must not be filed as OUTCOME_OK either, since neither of the
     # blocks below would file anything for it and that silence is correct.
-    if turn.terminal_reason == OUTCOME_STOPPED:
-        return OUTCOME_STOPPED
+    if turn.terminal_reason in (OUTCOME_STOPPED, OUTCOME_PREEMPTED):
+        return turn.terminal_reason
     if turn.state is TurnState.ERROR:
         return OUTCOME_ERROR
     if turn.terminal_reason == OUTCOME_MAX_TURNS:
@@ -550,6 +661,7 @@ async def on_revert(
     try:
         if _store:
             await _store.mark_turn_outcome(turn.id, OUTCOME_REVERTED)
+        turn.human_label = OUTCOME_REVERTED
 
         by_line = (
             f"Reverted by: {reverted_by}\n"
@@ -588,6 +700,61 @@ async def on_revert(
         return None
 
 
+def flag_brief(turn: Turn, note: str, reply: str, flagged_by: str | None = None) -> str:
+    """What a Flag says, written once for both of its readers.
+
+    The same text is the bead body and the block the reflection it starts is
+    handed directly (evolve.reflection_prompt), so the note the person wrote
+    is the first thing that reflection reads rather than one bead among many.
+    """
+    who = flagged_by or turn.actor_email or "someone"
+    note = _clip(note.strip(), MAX_NOTE_CHARS)
+    return (
+        f"Flagged by {who}: {note or '(no note given)'}\n\n"
+        f"Turn: {turn.id}\n"
+        f"Skills that turn used: {_skill_list(turn)}\n\n"
+        f"Prompt:\n> {_clip(turn.prompt, MAX_PROMPT_CHARS)}\n\n"
+        f"Reply:\n> {_clip(reply.strip(), MAX_REPLY_CHARS) or '(no reply text)'}"
+    )
+
+
+async def on_flag(
+    turn: Turn,
+    user_slug: str,
+    note: str,
+    reply: str,
+    flagged_by: str | None = None,
+) -> str | None:
+    """Record a Flag click and return the bead id, or None if bd is unreachable.
+
+    Never deduped: each flag is a distinct judgement and the count is the data.
+    The outcome is not overwritten for a turn already reverted - a revert is
+    the stronger label, and what it rolled back is evidence a flag has not got.
+    """
+    try:
+        # Both inside the check: setting the label regardless erased the
+        # record of the revert, and a second flag then overwrote it.
+        if turn.human_label != OUTCOME_REVERTED:
+            if _store:
+                await _store.mark_turn_outcome(turn.id, OUTCOME_FLAGGED)
+            turn.human_label = OUTCOME_FLAGGED
+        return await _file_signal(
+            user_slug,
+            f"Flagged: {_clip(note.strip(), 60) or _clip(turn.prompt, 60) or turn.id}",
+            flag_brief(turn, note, reply, flagged_by)
+            + "\n\nA person said this reply was wrong. Nothing was rolled back. "
+            "The note is their own words about what; weigh it above your own "
+            "reading of the reply.",
+            priority=2,
+            labels=(FLAG_LABEL,),
+            turn=turn,
+            dedupe=False,
+        )
+    except Exception:  # a failed recording must not fail the request
+        log.exception("failed to record flag signal for turn %s", turn.id)
+        return None
+
+
 def _error_key(turn: Turn) -> str:
     """A stable-ish title fragment, so repeats of one error dedupe."""
     return _first_line(turn.error, 80)
@@ -621,11 +788,13 @@ async def evidence_summary() -> str:
         f"Turns recorded: {totals.get('turns', 0)} "
         f"(reverted {totals.get('reverted', 0)}, "
         f"errored {totals.get('errored', 0)}, "
-        f"max_turns {totals.get('max_turns', 0)})"
+        f"max_turns {totals.get('max_turns', 0)}, "
+        f"flagged {totals.get('flagged', 0)})"
     ]
     lines.extend(
         f"  {row.get('skill')}: used on {row.get('turns')} turn(s), "
-        f"reverted {row.get('reverted')}, errored {row.get('errored')}"
+        f"reverted {row.get('reverted')}, errored {row.get('errored')}, "
+        f"flagged {row.get('flagged', 0)}"
         for row in rows
     )
     # Named separately because it appears in none of the per-skill rows above:
@@ -636,7 +805,8 @@ async def evidence_summary() -> str:
         f"  (no skill read): {no_skill.get('turns', 0)} turn(s), "
         f"reverted {no_skill.get('reverted', 0)}, "
         f"errored {no_skill.get('errored', 0)}, "
-        f"max_turns {no_skill.get('max_turns', 0)}"
+        f"max_turns {no_skill.get('max_turns', 0)}, "
+        f"flagged {no_skill.get('flagged', 0)}"
     )
     return "\n".join(lines)
 
@@ -657,4 +827,7 @@ async def no_skill_failures() -> int:
     except Exception:
         log.exception("could not count no-skill failures")
         return 0
-    return sum(int(row.get(key) or 0) for key in ("reverted", "errored", "max_turns"))
+    return sum(
+        int(row.get(key) or 0)
+        for key in ("reverted", "errored", "max_turns", "flagged")
+    )

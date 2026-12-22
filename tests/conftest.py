@@ -263,3 +263,22 @@ def _wait_for_health(timeout_s: int = 180) -> None:
         f"last /healthz: {last}\n\n--- app logs (tail) ---\n"
         + "\n".join(logs.splitlines()[-30:])
     )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_outbox_and_pending_reflection(tmp_path, monkeypatch):
+    """Keep the message queue and the pending-reflection slot per test.
+
+    Both are process-wide by design (app/outbox.py, agent.defer_reflection),
+    and the slot is a file under WORK_DIR - without this a test that defers a
+    reflection leaves it for every later test to find, and writes to a real
+    /work on a developer's machine.
+    """
+    from app import agent  # noqa: PLC0415 - keep conftest import-light
+    from app.outbox import outbox  # noqa: PLC0415
+
+    slot = tmp_path / ".pending-reflection.json"
+    monkeypatch.setattr(agent, "_pending_path", lambda: slot)
+    outbox.clear()
+    yield
+    outbox.clear()

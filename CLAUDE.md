@@ -21,6 +21,8 @@ the TigerFS workspace.
   about its own skills, enforced as a hook, plus the evolution log
 - `app/interact.py` — the round-trips to the human (a question tool, a
   permission callback) and the hooks that report tool results and subagents
+- `app/outbox.py` — messages accepted while the instance was busy, started by
+  `main._drain_outbox` the moment it frees (amendment to `docs/decisions/0017`)
 - `app/conversations.py` — the durable, household-shared event log a
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
@@ -200,7 +202,11 @@ The diff is a `kb_edit` conversation event with **no turn id**, drawn by
 `buildEditCard` in `static/app.js` with `textContent` per line. The agent
 hears about it with the next message, new turn or injected:
 `conversations.unseen_edits` derives "edits since the last `user_message`"
-from the event log (so a restart loses nothing; an edit undone before the
+from the event log, bounded by the seq of the message the note rides on and
+computed only once that message is appended - in `_launch`, or in
+`agent._input_stream` from the seq an inbox item carries - because since the
+message queue a message can wait, and an edit made while it waited is its news
+(so a restart loses nothing; an edit undone before the
 message is dropped, and an undo of one already told about is reported), and
 `agent.edit_note` puts them in front of what the model gets - but *behind* the
 request in `turn.prompt` (`agent.with_edit_note`), since a revert bead quotes
@@ -341,19 +347,28 @@ reverting either roll back both. Each caller keeps its own *answer* — 409 for
 a browser, a `Busy` payload for a machine, a quiet skip for reflection — but
 none keeps its own rule.
 
-This is a refusal, not a queue: a queued turn hands the browser a turn id that
-streams nothing until the turn ahead finishes, which is the "it looked hung"
-failure this UI has already been fixed for once. The UI restores the composer
-on a 409 so a refusal never eats a typed message.
+For a browser message the answer is now a **queue**, not a refusal
+(`app/outbox.py`, the amendment to `docs/decisions/0017`). The old objection -
+a queued turn hands the browser a turn id that streams nothing, "it looked
+hung" - no longer applies, because a conversation is a durable log and the
+queued message is *drawn*: a `queued` event with why it waits, a Cancel
+(`DELETE /api/conversations/{id}/queue/{queue_id}`), then `queue_started`,
+`queue_cancelled` or `queue_dropped`. `main._drain_outbox` calls `begin()` for
+the head of the queue when `Turn.finish` wakes it
+(`turns.notify_instance_change`), and injects that conversation's next
+attachment-free messages into the same turn. The queue lives in memory, because
+attachments are not persisted before a turn stages them. A restart therefore
+marks queued messages dropped (`conversations.close_orphaned_queued`), and
+`/healthz` `busy` counts the queue so a deploy waits for it. `/mcp`, manual
+reflect and revert still refuse.
 
 That refusal is instance-wide, not conversation-wide, and stays that way —
 what changed with conversations (`docs/decisions/0017`) is what a caller does
 *before* reaching it. `POST /api/conversations/{id}/messages` checks whether
 the turn already running belongs to the SAME conversation; if so the message
 is injected into it (`turns.Turn.inbox`, `agent._input_stream`) instead of
-calling `begin()` a second time. A turn running for a *different*
-conversation still gets the refusal above, now naming who is busy instead of
-repeating the bare `BUSY` text. Injection is not a second exemption from "one
+calling `begin()` a second time. A message for a *different* conversation is
+queued behind the running turn, and its bubble names who is busy. Injection is not a second exemption from "one
 turn at a time" — it is still exactly one turn, one savepoint — it is a
 second person's message joining the turn already in flight rather than
 starting a competing one.
@@ -387,8 +402,8 @@ durable log, so startup closes every such turn
 `conversation_turns`, which a turn stalled in setup never wrote, and without
 touching `updated_at`); an orphan earlier in a conversation's history is retired
 client-side when the next turn starts (`retireTurn` in `static/app.js`). Once the
-input stream has queued its closing `None`, a new message is refused with a 409
-rather than shown and dropped (`Turn.inbox_closed`) — and *when* to close is
+input stream has queued its closing `None`, a new message is queued for the
+next turn rather than shown and dropped (`Turn.inbox_closed`) — and *when* to close is
 subtler than "inbox empty" (`agent._after_result`): an injected message leaves
 the inbox the moment the CLI takes it, and the CLI may answer it in the current
 run or a run of its own, so a pending prompt closes the stream only after a
@@ -760,9 +775,19 @@ and `GET /api/costs` reports them by week and kind. The CLI's own figure
 rather than a price table of ours: it already covers subagents and whichever
 model actually served the turn. A missing figure is `NULL`, never zero, and
 `costed` sits beside `turns` so a week from before the columns existed does
-not read as free. The titling call is deliberately **not** recorded: those
+not read as free. The titling call is deliberately **not** a row there: those
 rows are the denominator for per-skill failure rates, and a title is not a
-turn.
+turn. It goes to `side_calls` instead, in tokens, since a direct Messages call
+reports no cost.
+
+A turn's total is built by `signals.add_usage`, not read off its last result,
+because a turn with an injected message has several and the CLI counts them
+two ways - measured, not assumed: `usage` and `num_turns` restart with each
+run and are summed, `total_cost_usd` and `model_usage` are running totals and
+the latest is kept. Summing the second pair would charge the first run twice.
+`model_usage` is stored whole (`turn_outcomes.model_usage`) and `/api/costs`
+reports it as `models`: the same money as `weeks` divided by model, which is
+what tells a subagent's spend from the main model's.
 
 **A cheap model may advise; it may not act until the ledger says it was
 right.** `app/decide.py` asks TypeSafe's Jev - a model that returns a
@@ -784,7 +809,7 @@ anything (`guards._false_alarm`). Three rules hold for all of them:
   That holds for all three now and did not at first: the reflection gate
   awaited its answer between a turn finishing and `Registry.begin`, so a
   message arriving in that gap took the reflection's place.
-  `agent._reflect_on` starts the reflection first and asks afterwards; only
+  `agent.reflect_on` starts the reflection first and asks afterwards; only
   an *enforcing* gate is waited for.
 
 The price is not the argument - the whole Jev bill here is cents a year. The
@@ -798,7 +823,11 @@ For `search` the label is a function of the two ranks and nothing else
 (`search.outcome_label`), because the agent only ever sees one ordering and
 the table must not measure which. A file either ordering put first, or that
 either would not have shown, is `set_aside`; swapping the orderings swaps the
-label and does no more, and a test asserts exactly that.
+label and does no more, and a test asserts exactly that. "Would not have
+shown" includes what an enforcing rerank trims, not only what falls past
+`limit`: that is `jev_shows`, read off `rerank()`'s own result so the label
+cannot drift from the trim it models, and rows settled before it existed are
+corrected at startup (`mark_trimmed_search_reads`).
 The thresholds are TypeSafe's starting points, not values fitted here; that
 table is how they get fitted, and a purpose goes into `JEV_ENFORCE` only after
 it.
@@ -840,6 +869,90 @@ Two rules the code depends on: signal beads are `deferred` so evidence never
 reaches `bd ready`, and *every* turn is recorded, not just failing ones —
 `kb-curator` loads on every turn, so without the denominator it appears in
 every revert by construction. See the amendment in `docs/decisions/0006`.
+
+**A Flag is a revert with nothing to roll back, and unlike a revert it
+reflects.** The commonest wrong turn writes no file - a wrong answer, a link
+that opens nothing - so Revert had nothing to undo and no signal was filed at
+all: a turn that completes is `ok` however wrong it was. `POST
+/api/turns/{id}/flag` (`signals.on_flag`) files a deferred `flagged` bead
+quoting the prompt, the reply and the person's note, marks the outcome
+`flagged` (never over a `reverted`, the stronger label, via `Turn.human_label`),
+and starts a reflection through `agent.reflect_on_flag`. The note is handed to
+that reflection *directly* (`evolve.reflection_prompt`'s `trigger_detail`,
+appended rather than `.format()`ted since it quotes a person and a reply), so
+it is the first thing reflection reads rather than one bead among two dozen,
+and nobody has to repeat it in the thread.
+
+`reflect_on_flag` differs from the signal path twice, both found in review.
+It skips the Jev gate: `signals.describe` reads the commonest flagged turn as
+a clean `ok`, and a cheap model guessing from that must not overrule a person
+saying "that was wrong". And it **waits** for a busy instance rather than skipping, since a flag
+usually arrives while someone's turn, or the flagged turn's own reflection,
+still holds it - and a skip would lose the note from the prompt. It used to
+poll and could give up. Now it is folded into the one pending reflection
+(`agent.defer_reflection`, a JSON file on the volume), which survives a restart
+and starts once nothing is queued.
+
+**Reflection yields to people.** A message sent while a reflection runs is
+queued and pauses the reflection (`agent.preempt_reflection`). The reflection
+re-checks each skill file it touched against its own savepoint, using the
+write guard's bound and not a content hash, since the store re-serialises
+markdown. If every file is intact, its edits are kept and logged to
+`evolution.md` as paused, and it later resumes its own session. If any file
+is torn, it is rolled back and restarts from scratch. A signal reflection that
+finds a message queued is deferred the same way. A pause records
+`signals.OUTCOME_PREEMPTED`, which files no bead, since a bead would start
+another reflection. Stop refuses a reflection, because the task it holds is
+only there so a message can pause it. See the amendments to
+`docs/decisions/0008` and `0017`.
+
+**Flag and Revert work on turns from before a restart.** The `Registry` is a
+dict in this process, so every deploy emptied it while the conversation -
+buttons and all - replayed from Postgres, and both buttons answered 404.
+`main._load_turn` now rebuilds a finished conversation turn from
+`conversation_turns`, its events, `turn_outcomes` and `turn_skill_uses`
+(`store.conversation_turn_facts`, one query) and never puts it back in the
+registry. The reply a flag quotes is read from Postgres too, never the
+in-memory tail, which holds nothing of an old turn after a restart and drops
+the start of one after 5,000 events. Reflection and `/mcp` turns have no
+durable record and still 404 once gone.
+
+That made Revert's reach explicit, because the registry had been its only
+bound. **Reverting a turn undoes every turn that started after it**, anyone's:
+a savepoint is the whole workspace at that moment and the undo is
+`git reset --hard`. So `kb.savepoints_after` lists the savepoints after the
+turn's own in HEAD's history, and the first call answers 409 with `later` -
+who, when, where and what for a conversation turn, the kind for anything
+else - and changes nothing. The revert happens only when `confirm` names
+exactly that list, so a turn that started between the question and the click
+is asked about rather than swept in. A revert is also refused while another
+turn runs, and for a savepoint an earlier revert already rolled back past.
+And it **holds the instance** for its whole length, taking a turn through
+`Registry.begin` like everything else: a check before the reset was not
+enough, since the reset is the slow part, and a turn admitted during it would
+savepoint a half-reset tree. While it holds, a message gets the usual 409, a
+flag's waiting reflection keeps waiting, and a deploy waits.
+
+**What happens after `turn_done` is told to the conversation.** Signals are
+recorded, and reflection starts, after the turn has already streamed `done` -
+so until this nothing on screen said a bead was filed or a reflection ran.
+`agent.announce` appends `signal`, `flag` and `reflection`
+(`started`/`skipped`/`done`/`failed`) events to the durable log and flushes,
+the same move auto-titling makes; the client draws them as a muted status
+line under the turn, found by `data-turn-id` rather than through `turnUI`,
+since they can arrive long after another turn has started. A reflection's
+`done` event carries `agent.reflection_trace` - its tool calls with
+success/failure and what it said, capped at `TRACE_MAX_CHARS` and saying so
+when cut - because the reflection turn's own events live in a private buffer
+the registry evicts, and this copy is the one a later visit replays.
+
+The reflection knows its conversation as `Turn.origin`, **never as
+`conversation_id`**: that field would make `post_message` treat the
+reflection as the conversation's running turn and inject the next message
+someone sends into it. `origin` is set only for a reflection a conversation
+turn's signal started; manual and `/mcp` reflections announce nothing. The
+"started" announcement waits until after `Registry.begin` and `spawn`, for the
+no-await-before-begin reason in `reflect_on`.
 
 **A turn that read no skill is its own bucket, and it used to be invisible.**
 Attribution counts a skill only when the turn actually *read* it — the SDK
@@ -960,6 +1073,102 @@ explicitly one household rather than many tenants.
 
 Neither is implemented. Both are `**Status:** proposed`.
 
+**A second household is a second deployment, and the pipeline now knows
+there can be several.** ADR 0023 answers "could someone else have their own
+wiki" with a whole second copy of this deployment - Fly app, volume, both
+databases, secrets, Access application - rather than a tenant inside the
+process. The tenant key is the hostname and that deployment's own
+`ALLOWED_EMAILS`, not a login email, because the unit here is the household.
+The reason is isolation: in one process two wikis are two directories in one
+filesystem namespace, kept apart only by permissions and hooks.
+
+Its two prerequisites have landed (the amendment in ADR 0023), and no second
+household exists yet. `deploy/households.json` is the registry, one entry per
+deployment with its app, GitHub environment, URL, host and bead prefix.
+`scripts/deploy_plan.py` replaces the inline `plan deploy` step and diffs each
+household against the last commit *its own* environment deployed; `fly deploy`
+is a matrix over the households it selects. `BEADS_PREFIX` (default `kb`) is
+validated by `config.validate()` against the same rule the registry uses,
+passed by the deploy with `--env` and reported by `/healthz`. It decides
+only a household's *first* ledger: after that the volume decides, since a
+prefix is fixed at creation. Startup reads every ledger's prefix, a new
+ledger takes the volume's, and the deploy fails if `/healthz`'s
+`ledger_prefixes` disagree with the registry - so a registry edit, or a hand
+`fly deploy` that drops the flag and falls back to `kb`, cannot start new
+users on a second prefix. The order is the owner's: several households on Fly first, then
+any one of them able to graduate to a home host. That is why each registry
+entry names its own `host` rather than one `deploy/target` for the repository,
+as the unmerged Pi branch has it.
+
+The registry is public, because this repository is, and so are the logs that
+deploy each household. That is accepted while the only household is the
+owner's. A second amendment in ADR 0023 rejects hiding it in a secret here
+(GitHub withholds secret-derived job outputs, which is what the matrix is
+built from). The fix it records for when another household joins is a
+private deployment repository that holds the registry, the deploy workflow and
+the tokens, and checks this one out. It also records two things no
+arrangement changes: every household runs what main holds, and the operator
+can reach every household's data until that household hosts itself.
+
+**Proposed, not built: the work ledger becomes a table.** ADR 0024 would move
+the deployed ledger from `bd` on the volume to `tasks` tables in the KB
+database, reached through an in-process `mcp__tasks__*` server, and drop
+`Bash(bd:*)` - the agent's only pre-approved shell. One graph per household
+replaces ADR 0012's fix, and existing `kb-` ids are preserved. The KB database
+rather than the session one, because the session store is optional and signal
+evidence must not depend on it. This repo's own `img` ledger stays on `bd`.
+The consequence most likely to be missed: seeded skills in each wiki carry
+`bd` commands in prose, and the seeder will not replace one that reflection
+has already edited.
+
+**The mount is the whole database, and only `memory/` is the wiki.** TigerFS
+shows every table its role can see as a directory at the mount root, each row
+a directory of column files, and plain file writes update, insert and delete
+rows - and drop the table, through `<table>/.delete/sql` then `.commit`. A
+second schema does not hide a table; a mount role without rights on it does.
+`add_dirs` is the whole mount under `acceptEdits` and savepoints cover only
+`memory/`, so `kb_chunks` was reachable by `Write`. Measured on TigerFS 0.7.0,
+which is what production runs, against a local Postgres 16; never through a
+real agent turn. See the two amendments in `docs/decisions/0024`.
+
+Three things stand in front of it. TigerFS is **pinned** in the Dockerfile,
+because what the mount exposes is that binary's behaviour. `guards.
+workspace_guard_for` refuses a file-editing tool aimed inside the mount but
+outside `memory/`, or at `memory/.delete/`, which drops the wiki's own table the
+same way - a lexical path check that fails open, so a stopgap. Until the role
+below is live, a write through any spelling it misses still reaches the
+database as the owner. And
+`KB_MOUNT_DATABASE_URL` lets `entrypoint.sh` mount as a different database
+role from the app's pool, which is the actual fix. `scripts/kb-mount-role.sql`
+is the five grants that role needs, and `tests/test_mount_role.py` runs that
+file in the container tier: mounted a second time as the role, the wiki reads,
+writes, renames and deletes, the root shows only `memory`, and DROP and
+workspace creation are refused by the database. One grant names
+`public.memory`, because a workspace is a `tigerfs` table presented through a
+view in `public` - "rights on the `tigerfs` schema only" does not mount a
+wiki. What is not yet done is production: the role does not exist there, and
+the app has never *booted* on a restricted mount, only been probed beside one.
+`/healthz` reports `mount_exposes` - the names beside `memory/` at the mount
+root - so `[]` is how you know it worked.
+
+**A permission card shows the whole call.** `describe_tool_input` is one
+argument clipped to 200 characters, which is right for a tool line and was
+all a person saw when approving - for an email draft, the start of the body
+and neither recipient nor subject. The `permission` event now also carries
+`arguments` (`interact.describe_tool_arguments`): every argument, each up to
+`MAX_ARGUMENT_CHARS`, with `omitted` counting any cut so a truncation is
+never silent. The card draws them with `textContent`. Not yet looked at in a
+browser.
+
+**Proposed, not built: image ideas filed as GitHub issues.** ADR 0025 would
+replace the pull for new image ideas with one single-purpose in-process tool,
+`mcp__ideas__file`, that is never auto-approved: a person reads the exact text
+on the permission card first, and a turn with nobody present only writes a
+draft. The target must be private - this repository is public - and the app
+checks. Deterministic leak checks and Jev run before the card and can only
+hold a draft back, never clear one, because the text they read is what an
+injection would shape.
+
 **One page, three panes: tree, renderer, chat.** `/`, `/kb` and
 `/kb/{path:path}` now serve the same `static/index.html`; the old
 `static/kb.html` navigated away from the chat entirely, which lost the
@@ -979,6 +1188,20 @@ now renders uploaded documents too, not just agent-written wiki pages — see
 docs/decisions/0016, including the reload-resume bug that first cut of this
 shipped with (`onerror` clearing the same localStorage marker a page reload
 needs intact) and the fix (clear only on an authoritative `done`/`failed`).
+
+**A chat link is normalised before it is followed, because the agent's paths
+drift.** The prompt once told it to use "the exact path you used in your tool
+call" (absolute) with "no leading slash", and it split the difference as
+`memory/wiki/x.md` - which resolves against a workspace root that already *is*
+`memory/`, and opens nothing. The prompt now gives an example built from
+`kb.workspace_root()`, and `normaliseKbPath` in `static/app.js` strips a
+leading `/`, `mnt/kb/`, `memory/` and `kb/` in turn, only while the path as
+written names nothing the tree knows, so a real `kb/` directory is never
+stripped. It runs at click time, because chat re-renders on every streamed
+chunk, possibly before the tree has loaded; article links are left alone.
+`linkifyKbPaths` also links a `<code>` span whose whole text is a known file
+(the agent's favourite way to name one, which the text walker rightly skips),
+and re-runs once the tree loads, so a replayed conversation is linked too.
 
 **The three panes now collapse, swipe, and land in true chronological
 order — see the amendments in `docs/decisions/0016`.** The flex-row layout had
@@ -1219,6 +1442,12 @@ tokens allowed in, and the household member every machine call acts as. Leaving
 before. `/healthz` reports `mcp` so "off" is distinguishable from "on and
 refusing everything".
 
+`KB_MOUNT_DATABASE_URL` is the connection string TigerFS mounts with, when it
+should differ from the app's own: a role granted by
+`scripts/kb-mount-role.sql`, so app tables such as `kb_chunks` do not appear
+on the mount. Unset
+mounts with `KB_DATABASE_URL`, as before, and logs a warning.
+
 `MCP_OAUTH_EMAILS` enables the same surface for a second, non-collapsing path:
 real per-person OAuth login via Cloudflare Access's Managed OAuth, gated
 independently of `MCP_CLIENT_IDS`/`MCP_IDENTITY_EMAIL` — this path needs
@@ -1246,8 +1475,9 @@ wedged and a restart is the cure), runs `flyctl deploy --remote-only`, and fails
 unless `/healthz` then reports `kb_mounted` and `transcripts: ready`.
 
 The part to preserve is what `plan deploy` diffs against: **the last commit
-actually deployed**, read from the `production` environment's deployment
-history, never the previous push. Main's runs are not cancelled once started,
+actually deployed**, read from each household's own environment's deployment
+history (`deploy/households.json`; today one household, on `production`),
+never the previous push. Main's runs are not cancelled once started,
 but GitHub keeps only one *pending* run per concurrency group and a newer one
 replaces it - so an app change whose run was replaced, or whose run failed,
 would otherwise be merged, skipped by the next docs-only merge with a green
@@ -1259,8 +1489,9 @@ re-checks that its commit is still main's head - failing, not passing, if not
 - because "Re-run failed jobs" reuses the plan's old answer. Re-running an old
 main run is therefore harmless rather than a rollback.
 
-The token lives on the `production` environment rather than the repo, so no
-other job can read it. It is a deploy token scoped to this one app:
+The token lives on the household's environment (`production` for today's
+one) rather than the repo, so no other job can read it. It is a deploy token
+scoped to that one app:
 
 ```sh
 fly tokens create deploy -a memory-agent-proud-island-3747

@@ -94,6 +94,25 @@ ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS cache_read_tokens BIGINT;
 ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS cache_write_tokens BIGINT;
 ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION;
 ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS model_rounds INTEGER;
+-- The CLI's own split of the turn by model: {model: {input_tokens, ...,
+-- cost_usd}}. It is how a subagent's spend is told from the main model's.
+-- NULL for a turn recorded before this existed, like the columns above.
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS model_usage JSONB;
+
+-- Model calls that are not turns. Today that is one: the conversation title
+-- (agent._maybe_title_conversation). They are kept out of turn_outcomes
+-- because those rows are the denominator for per-skill failure rates, and a
+-- title is not a turn - but a call nothing records is a cost nobody can see.
+-- Tokens and the model, not dollars: a direct Messages call reports no cost,
+-- and this app keeps no price table (see signals.usage_of).
+CREATE TABLE IF NOT EXISTS side_calls (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    called_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    purpose TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens BIGINT,
+    output_tokens BIGINT
+);
 
 -- Every question app/decide.py put to Jev, beside what the existing rule did
 -- (`baseline`), what the answer said to do (`verdict`), whether that changed
@@ -351,18 +370,20 @@ class PostgresSessionStore:
     ) -> None:
         """Record one finished turn, the skills it used and what it cost.
 
-        `usage` is whatever signals.usage_of read off the turn's last
-        ResultMessage; a key it does not carry is stored as NULL, not 0.
+        `usage` is the turn's total as signals.add_usage built it; a key it
+        does not carry is stored as NULL, not 0.
         """
         usage = usage or {}
+        models = usage.get("models")
         async with self._conn() as conn, conn.transaction():
             await conn.execute(
                 """
                 INSERT INTO turn_outcomes
                     (turn_id, user_email, outcome, terminal_reason, kind,
                      input_tokens, output_tokens, cache_read_tokens,
-                     cache_write_tokens, cost_usd, model_rounds)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                     cache_write_tokens, cost_usd, model_rounds, model_usage)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                        $12::jsonb)
                 ON CONFLICT (turn_id) DO UPDATE
                     SET outcome = EXCLUDED.outcome,
                         terminal_reason = EXCLUDED.terminal_reason,
@@ -372,7 +393,8 @@ class PostgresSessionStore:
                         cache_read_tokens = EXCLUDED.cache_read_tokens,
                         cache_write_tokens = EXCLUDED.cache_write_tokens,
                         cost_usd = EXCLUDED.cost_usd,
-                        model_rounds = EXCLUDED.model_rounds
+                        model_rounds = EXCLUDED.model_rounds,
+                        model_usage = EXCLUDED.model_usage
                 """,
                 turn_id,
                 user_email,
@@ -385,6 +407,7 @@ class PostgresSessionStore:
                 usage.get("cache_write_tokens"),
                 usage.get("cost_usd"),
                 usage.get("model_rounds"),
+                json.dumps(models) if models else None,
             )
             if skills:
                 await conn.executemany(
@@ -416,7 +439,8 @@ class PostgresSessionStore:
                        count(*)                                        AS turns,
                        count(*) FILTER (WHERE o.outcome = 'reverted')  AS reverted,
                        count(*) FILTER (WHERE o.outcome = 'error')     AS errored,
-                       count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns
+                       count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns,
+                       count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged
                 FROM   turn_skill_uses u
                 JOIN   turn_outcomes o ON o.turn_id = u.turn_id
                 GROUP  BY u.skill
@@ -434,7 +458,8 @@ class PostgresSessionStore:
                 SELECT count(*)                                      AS turns,
                        count(*) FILTER (WHERE outcome = 'reverted')  AS reverted,
                        count(*) FILTER (WHERE outcome = 'error')     AS errored,
-                       count(*) FILTER (WHERE outcome = 'max_turns') AS max_turns
+                       count(*) FILTER (WHERE outcome = 'max_turns') AS max_turns,
+                       count(*) FILTER (WHERE outcome = 'flagged')     AS flagged
                 FROM   turn_outcomes
                 """
             )
@@ -457,7 +482,8 @@ class PostgresSessionStore:
                 SELECT count(*)                                        AS turns,
                        count(*) FILTER (WHERE o.outcome = 'reverted')  AS reverted,
                        count(*) FILTER (WHERE o.outcome = 'error')     AS errored,
-                       count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns
+                       count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns,
+                       count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged
                 FROM   turn_outcomes o
                 WHERE  NOT EXISTS (
                            SELECT 1 FROM turn_skill_uses u
@@ -499,6 +525,77 @@ class PostgresSessionStore:
                 FROM   turn_outcomes
                 GROUP  BY 1, 2
                 ORDER  BY 1 DESC, 2
+                """
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
+    async def cost_by_model(self) -> list[dict]:
+        """Spend by week, kind of turn and model, newest week first.
+
+        From the CLI's own per-model split of each turn. `turns` is how many
+        turns in that week and kind used the model at all, so a subagent's
+        model shows up beside the main one with a smaller count.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT to_char(date_trunc('week', o.recorded_at), 'YYYY-MM-DD') AS week,
+                       COALESCE(o.kind, 'unknown')                AS kind,
+                       m.key                                      AS model,
+                       count(*)                                   AS turns,
+                       COALESCE(sum((m.value->>'cost_usd')::float8), 0)::float8
+                                                                  AS cost_usd,
+                       COALESCE(sum((m.value->>'input_tokens')::bigint), 0)::bigint
+                                                                  AS input_tokens,
+                       COALESCE(sum((m.value->>'cache_read_tokens')::bigint), 0)::bigint
+                                                                  AS cache_read_tokens,
+                       COALESCE(sum((m.value->>'cache_write_tokens')::bigint), 0
+                               )::bigint
+                                                                  AS cache_write_tokens,
+                       COALESCE(sum((m.value->>'output_tokens')::bigint), 0)::bigint
+                                                                  AS output_tokens
+                FROM   turn_outcomes o,
+                       jsonb_each(o.model_usage) AS m
+                WHERE  jsonb_typeof(o.model_usage) = 'object'
+                GROUP  BY 1, 2, 3
+                ORDER  BY 1 DESC, 2, 3
+                """
+            )
+        return [dict(r) for r in rows]
+
+    async def record_side_call(
+        self,
+        purpose: str,
+        model: str,
+        input_tokens: int | None,
+        output_tokens: int | None,
+    ) -> None:
+        async with self._conn() as conn:
+            await conn.execute(
+                "INSERT INTO side_calls (purpose, model, input_tokens, output_tokens) "
+                "VALUES ($1, $2, $3, $4)",
+                purpose,
+                model,
+                input_tokens,
+                output_tokens,
+            )
+
+    @_retry_read
+    async def side_call_summary(self) -> list[dict]:
+        """Model calls that are not turns, by week, purpose and model."""
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT to_char(date_trunc('week', called_at), 'YYYY-MM-DD') AS week,
+                       purpose,
+                       model,
+                       count(*)                                   AS calls,
+                       COALESCE(sum(input_tokens), 0)::bigint     AS input_tokens,
+                       COALESCE(sum(output_tokens), 0)::bigint    AS output_tokens
+                FROM   side_calls
+                GROUP  BY 1, 2, 3
+                ORDER  BY 1 DESC, 2, 3
                 """
             )
         return [dict(r) for r in rows]
@@ -546,6 +643,73 @@ class PostgresSessionStore:
                 decision_id,
                 json.dumps(outcome),
             )
+
+    async def mark_trimmed_search_reads(self, keep: int, drop_below: float) -> int:
+        """Relabel search reads settled before the label knew about the trim.
+
+        A `search` outcome written before img-mx6 compared any read inside
+        `limit`, including one of a passage an enforcing rerank would have
+        dropped for scoring under `drop_below` (past the `keep` it always
+        keeps). Those rows carry no `jev_shows` key, and what is needed to add
+        one is in the row: the read's Jev rank, and every candidate's score.
+        The score at Jev rank r is the r-th largest.
+
+        Except `limit`, which old rows do not record. A read Jev ranked past
+        it was already `set_aside` by the old label, so such a row gets
+        `jev_shows: null` - unknown - rather than a guess that would mean
+        something different from the live path's `false`. A row compared by
+        the old label was inside `limit` by definition, so for it the score
+        alone decides.
+
+        Returns how many rows changed from a comparison to `set_aside`.
+        Idempotent - a row is touched once, because touching it adds the key
+        this looks for - so it runs at every startup and normally does
+        nothing. A write, so it is not retried; see _retry_read.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                WITH old AS (
+                    SELECT d.id,
+                           (d.outcome->>'jev_rank')::int <= $1
+                           OR COALESCE((
+                               SELECT (c->>'relevance')::float8
+                               FROM   jsonb_array_elements(d.detail->'candidates') c
+                               ORDER  BY 1 DESC
+                               OFFSET (d.outcome->>'jev_rank')::int - 1
+                               LIMIT  1
+                           ), 0) >= $2 AS shows
+                    FROM   jev_decisions d
+                    WHERE  d.purpose = 'search'
+                      AND  d.outcome ? 'jev_rank'
+                      AND  NOT d.outcome ? 'jev_shows'
+                )
+                UPDATE jev_decisions d
+                SET    outcome = d.outcome
+                           -- A row already set aside keeps null: its read may
+                           -- have been past `limit`, which old rows do not
+                           -- record, so "would Jev show it" is unknowable.
+                           -- Null rather than no key, so it is touched once.
+                           || jsonb_build_object(
+                                  'jev_shows',
+                                  CASE WHEN d.outcome->>'result' = 'set_aside'
+                                       THEN NULL ELSE old.shows END)
+                           || CASE
+                                WHEN old.shows
+                                  OR d.outcome->>'result' = 'set_aside'
+                                THEN '{}'::jsonb
+                                ELSE jsonb_build_object(
+                                    'result', 'set_aside',
+                                    'relabelled_from', d.outcome->>'result')
+                              END
+                FROM   old
+                WHERE  d.id = old.id
+                RETURNING d.outcome ? 'relabelled_from' AS changed
+                """,
+                keep,
+                drop_below,
+            )
+        return sum(1 for r in rows if r["changed"])
 
     @_retry_read
     async def reflect_skips_since_reflection(self) -> int:
@@ -751,7 +915,7 @@ class PostgresSessionStore:
 
     @_retry_read
     async def read_edit_events_since_last_message(
-        self, conversation_id: str
+        self, conversation_id: str, *, before_seq: int
     ) -> list[dict]:
         """Hand-edit events after this conversation's last `user_message`.
 
@@ -763,11 +927,13 @@ class PostgresSessionStore:
             rows = await conn.fetch(
                 "SELECT seq, kind, data FROM conversation_events "
                 "WHERE conversation_id = $1 "
-                "AND kind IN ('kb_edit', 'kb_edit_undone') "
+                "AND kind IN ('kb_edit', 'kb_edit_undone') AND seq < $2 "
                 "AND seq > coalesce((SELECT max(seq) FROM conversation_events "
-                "WHERE conversation_id = $1 AND kind = 'user_message'), 0) "
+                "WHERE conversation_id = $1 AND kind = 'user_message' "
+                "AND seq < $2), 0) "
                 "ORDER BY seq ASC",
                 conversation_id,
+                before_seq,
             )
         return [dict(r) for r in rows]
 
@@ -797,6 +963,68 @@ class PostgresSessionStore:
                 conversation_id,
                 actor_email,
             )
+
+    @_retry_read
+    async def conversation_turn_facts(self, turn_id: str) -> dict | None:
+        """What is durable about one conversation turn, or None if none is.
+
+        Everything a Flag or a Revert needs once the in-memory Turn is gone -
+        which is every turn from before the last restart, i.e. the last
+        deploy: who asked, where, its savepoint and state, the outcome a
+        person last labelled it with, and the skills it read. One round trip.
+        """
+        async with self._conn() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT t.turn_id, t.conversation_id, t.actor_email, t.savepoint,
+                       t.state, t.started_at, c.title, o.outcome,
+                       COALESCE(
+                           (SELECT array_agg(u.skill ORDER BY u.skill)
+                            FROM turn_skill_uses u WHERE u.turn_id = t.turn_id),
+                           '{}'
+                       ) AS skills
+                FROM   conversation_turns t
+                JOIN   conversations c ON c.id = t.conversation_id
+                LEFT JOIN turn_outcomes o ON o.turn_id = t.turn_id
+                WHERE  t.turn_id = $1
+                """,
+                turn_id,
+            )
+        return dict(row) if row else None
+
+    @_retry_read
+    async def conversation_turns_by_id(self, turn_ids: list[str]) -> list[dict]:
+        """Who asked what, for the turns a revert would also undo."""
+        if not turn_ids:
+            return []
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT t.turn_id, t.actor_email, t.started_at, c.title,
+                       (SELECT e.data FROM conversation_events e
+                        WHERE  e.conversation_id = t.conversation_id
+                          AND  e.turn_id = t.turn_id
+                          AND  e.kind = 'user_message'
+                        ORDER  BY e.seq LIMIT 1) AS first_message
+                FROM   conversation_turns t
+                JOIN   conversations c ON c.id = t.conversation_id
+                WHERE  t.turn_id = ANY($1::text[])
+                """,
+                turn_ids,
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
+    async def read_turn_events(self, conversation_id: str, turn_id: str) -> list[dict]:
+        """One turn's events, in order, from the durable log."""
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                "SELECT seq, kind, data FROM conversation_events "
+                "WHERE conversation_id = $1 AND turn_id = $2 ORDER BY seq ASC",
+                conversation_id,
+                turn_id,
+            )
+        return [dict(r) for r in rows]
 
     async def set_conversation_turn_savepoint(
         self, turn_id: str, savepoint: str
@@ -832,6 +1060,40 @@ class PostgresSessionStore:
                 """
             )
         return [(r["conversation_id"], r["turn_id"]) for r in rows]
+
+    @_retry_read
+    async def unfinished_queued_messages(self) -> list[tuple[str, str]]:
+        """(conversation_id, queue_id) for every `queued` event with no
+        `queue_started`, `queue_cancelled` or `queue_dropped` after it.
+
+        `data` is TEXT and only these four kinds are known to hold JSON, so
+        the cast sits inside a CASE on the kind: a filter alone does not stop
+        the planner evaluating the cast on a `text_delta` row first.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                WITH q AS (
+                    SELECT conversation_id, kind,
+                           CASE WHEN kind IN ('queued', 'queue_started',
+                                              'queue_cancelled', 'queue_dropped')
+                                THEN (data::jsonb ->> 'queue_id') END AS queue_id
+                    FROM conversation_events
+                    WHERE kind IN ('queued', 'queue_started',
+                                   'queue_cancelled', 'queue_dropped')
+                )
+                SELECT DISTINCT s.conversation_id, s.queue_id
+                FROM q s
+                WHERE s.kind = 'queued' AND s.queue_id IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM q e
+                      WHERE e.conversation_id = s.conversation_id
+                        AND e.queue_id = s.queue_id
+                        AND e.kind <> 'queued'
+                  )
+                """
+            )
+        return [(r["conversation_id"], r["queue_id"]) for r in rows]
 
     async def finish_conversation_turn(self, turn_id: str, state: str) -> None:
         async with self._conn() as conn:

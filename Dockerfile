@@ -37,12 +37,22 @@ RUN set -eux; \
 
 # TigerFS. The installer may drop the binary in a non-standard location
 # (e.g. ~/.local/bin), so we find it and copy to /usr/local/bin explicitly.
-RUN curl -fsSL https://install.tigerfs.io | sh \
+#
+# Pinned, because what the mount exposes is this binary's behaviour: 0.7.0
+# shows every table as a writable directory, and app/guards.py and the mount
+# role are built around that being measured rather than assumed. An unpinned
+# install changes it on the next image build with no diff here. Bump on
+# purpose, and re-run the probe in docs/decisions/0024's amendment when you do.
+# The installer honours VERSION and verifies the archive's sha256; the
+# installer script itself is still fetched live.
+ARG TIGERFS_VERSION=0.7.0
+RUN curl -fsSL https://install.tigerfs.io | VERSION="${TIGERFS_VERSION}" sh \
     && TIGERFS=$(find / -name tigerfs -type f -perm /111 2>/dev/null | head -1) \
     && [ -n "$TIGERFS" ] || { echo "ERROR: tigerfs binary not found after install"; exit 1; } \
     && echo "Found tigerfs at: $TIGERFS" \
     && install -m 755 "$TIGERFS" /usr/local/bin/tigerfs \
-    && /usr/local/bin/tigerfs version
+    && /usr/local/bin/tigerfs version \
+    && /usr/local/bin/tigerfs version | grep -q "TigerFS ${TIGERFS_VERSION}\b"
 
 # No cloudflared. It was here to run a tunnel in-process, which cannot work
 # under this fly.toml - the tunnel suspends with the machine and only the Fly

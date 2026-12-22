@@ -329,6 +329,10 @@ async function loadFiles() {
   }
   knownKbFiles = new Set(files);
   dirNodes = new Map();
+  // A replayed conversation can finish its turns before this list arrives,
+  // and linkifyKbPaths does nothing without it. Safe to run again: it never
+  // relinks a link.
+  queueMicrotask(() => linkifyKbPaths(chatLog));
   if (!files.length) { navFileList.innerHTML = '<div class="empty">Empty.</div>'; return; }
 
   // Build a recursive tree: { dirs: {name: node}, files: [path] }
@@ -717,13 +721,38 @@ function wireChecklistCheckboxes(prose, path) {
   refresh();
 }
 
+// The agent is told to write chat links relative to the workspace root, and
+// does not always: it has written `memory/wiki/x.md` (the workspace's own
+// name prefixed, so memory/memory/...), the absolute `/mnt/kb/memory/...` it
+// used in its tool call, and `/kb/...` copied from the URL bar. Each strip is
+// tried only when the path as written names nothing, and the first candidate
+// the tree knows wins - so a real top-level `kb/` directory is never stripped.
+const KB_PREFIXES = [/^\/+/, /^mnt\/kb\//, /^memory\//, /^kb\//];
+function isKnownKbPath(p) { return knownKbFiles.has(p) || dirNodes.has(p.replace(/\/+$/, '')); }
+function normaliseKbPath(p) {
+  if (!p || isKnownKbPath(p)) return p;
+  let candidate = p;
+  for (const prefix of KB_PREFIXES) {
+    candidate = candidate.replace(prefix, '');
+    if (isKnownKbPath(candidate)) return candidate;
+  }
+  return p;
+}
+
 function wireRelativeKbLinks(container, baseDir) {
   container.querySelectorAll('a').forEach(a => {
     const href = a.getAttribute('href');
     if (href && !HAS_SCHEME.test(href)) {
-      const target = resolveKbHref(href, baseDir || '');
+      const resolved = resolveKbHref(href, baseDir || '');
       a.href = '#';
-      a.onclick = (e) => { e.preventDefault(); openKbPath(target); goToArticleOnMobile(); };
+      // Normalised at click time, not here: chat re-renders on every streamed
+      // chunk, which can be before the tree has loaded. Chat only - an
+      // article's relative links mean what they say.
+      a.onclick = (e) => {
+        e.preventDefault();
+        openKbPath(baseDir ? resolved : normaliseKbPath(resolved));
+        goToArticleOnMobile();
+      };
     }
   });
 }
@@ -1356,8 +1385,28 @@ window.addEventListener('popstate', () => {
 // itself is replaced, everything around it is untouched. Built with DOM
 // nodes rather than string-and-innerHTML, so this cannot itself become an
 // injection vector no matter what text the agent wrote.
+function kbLinkTo(path, text) {
+  const a = document.createElement('a');
+  a.href = '#';
+  a.textContent = text;
+  a.onclick = (e) => { e.preventDefault(); openInPane({ kind: 'kb', path }); goToArticleOnMobile(); };
+  return a;
+}
+
 function linkifyKbPaths(container) {
   if (!knownKbFiles.size) return;
+  // A path in backticks is how the agent most often names a file, and the
+  // walker below rightly refuses code - so a code span whose WHOLE text is
+  // a known file (after the same normalisation links get) becomes a link
+  // around the code. Never inside <pre>: a block is source, not a mention.
+  container.querySelectorAll('.body code').forEach((code) => {
+    if (code.closest('pre') || code.closest('a')) return;
+    const path = normaliseKbPath(code.textContent.trim());
+    if (!knownKbFiles.has(path)) return;
+    const a = kbLinkTo(path, '');
+    code.replaceWith(a);
+    a.appendChild(code);
+  });
   container.querySelectorAll('.body').forEach((body) => {
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
@@ -1379,10 +1428,14 @@ function linkifyKbPaths(container) {
       const text = textNode.nodeValue;
       const matches = [];
       for (const path of knownKbFiles) {
-        let idx = text.indexOf(path);
-        while (idx !== -1) {
-          matches.push({ idx, len: path.length, path });
-          idx = text.indexOf(path, idx + path.length);
+        // The prefixed forms first, so the longest match wins the overlap
+        // check below and `memory/wiki/x.md` links whole, not from `wiki/`.
+        for (const form of ['/mnt/kb/memory/' + path, 'memory/' + path, path]) {
+          let idx = text.indexOf(form);
+          while (idx !== -1) {
+            matches.push({ idx, len: form.length, path });
+            idx = text.indexOf(form, idx + form.length);
+          }
         }
       }
       if (!matches.length) continue;
@@ -1398,11 +1451,7 @@ function linkifyKbPaths(container) {
       let pos = 0;
       for (const m of kept) {
         if (m.idx > pos) frag.appendChild(document.createTextNode(text.slice(pos, m.idx)));
-        const a = document.createElement('a');
-        a.href = '#';
-        a.textContent = text.slice(m.idx, m.idx + m.len);
-        a.onclick = (e) => { e.preventDefault(); openInPane({ kind: 'kb', path: m.path }); goToArticleOnMobile(); };
-        frag.appendChild(a);
+        frag.appendChild(kbLinkTo(m.path, text.slice(m.idx, m.idx + m.len)));
         pos = m.idx + m.len;
       }
       if (pos < text.length) frag.appendChild(document.createTextNode(text.slice(pos)));
@@ -1594,6 +1643,9 @@ function updateStopButton() {
 function startAgentBubble() {
   const msg = addMessage('agent', '');
   turnUI.msg = msg;
+  // How a signal, flag or reflection that lands after the turn finished -
+  // possibly long after, on a later visit - finds the turn it is about.
+  msg.wrap.dataset.turnId = turnUI.turnId;
   // Pulsing indicator, with the elapsed time beside it. It stays for the
   // WHOLE turn and is removed only when it reaches a terminal state.
   //
@@ -1758,17 +1810,298 @@ function finishTurn(d, failed) {
   linkifyKbPaths(turnUI.msg.wrap);
   // Every turn is wrapped in a TigerFS savepoint, so reverting is atomic —
   // and the undo is itself reversible.
-  const btn = el('button', 'revert', 'Revert this turn');
-  btn.onclick = async () => {
-    btn.disabled = true;
-    if (!(await confirmRevert(d.turn_id))) { btn.disabled = false; return; }
-    btn.textContent = 'Reverting…';
-    const r = await fetch('/api/turns/' + d.turn_id + '/revert', { method: 'POST' });
-    btn.textContent = r.ok ? 'Reverted' : 'Revert failed';
-  };
-  turnUI.msg.wrap.appendChild(btn);
+  const btn = revertButton(d.turn_id);
+  const actions = el('div', 'turn-actions');
+  actions.appendChild(btn);
+  actions.appendChild(flagButton(d.turn_id));
+  turnUI.msg.wrap.appendChild(actions);
   updateStopButton();
   scroll();
+}
+
+// --- reverting, which can reach further than the turn it is on ---------
+//
+// A savepoint is the whole wiki at the moment a turn started, so reverting
+// an older turn also undoes every turn after it - anyone's. The server
+// refuses (409 with `later`) until the request names exactly those turns,
+// and this is where a person sees them first.
+
+function laterTurnLabel(t) {
+  if (t.kind === 'reflection') return 'A reflection (the agent editing its own skills)';
+  if (t.kind === 'laptop') return 'A Claude Code session editing the wiki directly';
+  if (t.kind === 'mcp') return 'A turn from a connected app (MCP)';
+  if (t.kind !== 'turn') return 'Savepoint ' + t.savepoint;
+  const when = t.when ? new Date(t.when).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+  const where = t.conversation ? ' in “' + t.conversation + '”' : '';
+  return (t.who || 'Someone') + (when ? ', ' + when : '') + where + (t.text ? ': “' + t.text + '”' : '');
+}
+
+async function postRevert(turnId, confirm) {
+  const r = await fetch('/api/turns/' + turnId + '/revert', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(confirm ? { confirm } : {}),
+  });
+  let body = {};
+  try { body = await r.json(); } catch {}
+  return { r, body };
+}
+
+function revertButton(turnId) {
+  const btn = el('button', 'revert', 'Revert this turn');
+  const done = (r, body) => {
+    btn.textContent = r.ok ? 'Reverted' : 'Revert failed';
+    if (r.ok && body.signal_bead) statusLine(turnId, 'revert', 'Revert filed ' + body.signal_bead);
+    if (!r.ok) {
+      btn.disabled = false;
+      if (r.status === 404) statusLine(turnId, 'revert', 'Could not revert: this turn is no longer on record');
+      else if (body.detail) statusLine(turnId, 'revert', 'Could not revert: ' + body.detail);
+    }
+  };
+  btn.onclick = async () => {
+    btn.disabled = true;
+    if (!(await confirmRevert(turnId))) { btn.disabled = false; return; }
+    btn.textContent = 'Reverting…';
+    const { r, body } = await postRevert(turnId);
+    if (r.status !== 409 || !Array.isArray(body.later)) { done(r, body); return; }
+
+    // Nothing has changed yet. Show what else would go, and ask.
+    btn.textContent = 'Revert this turn';
+    const box = el('div', 'revert-confirm');
+    box.appendChild(el('div', 'verdict',
+      'Reverting this turn puts the whole wiki back to how it was when this turn started, ' +
+      'so it also undoes ' + (body.later.length === 1 ? 'this later turn:' : 'these ' + body.later.length + ' later turns:')));
+    const list = el('ul');
+    for (const t of body.later) list.appendChild(el('li', '', laterTurnLabel(t)));
+    box.appendChild(list);
+    const go = el('button', 'revert danger', body.later.length === 1 ? 'Revert both' : 'Revert all of these');
+    const cancel = el('button', 'revert', 'Cancel');
+    const row = el('div', 'turn-actions');
+    row.append(go, cancel);
+    box.appendChild(row);
+    cancel.onclick = () => { box.remove(); btn.disabled = false; };
+    go.onclick = async () => {
+      go.disabled = true; cancel.disabled = true;
+      btn.textContent = 'Reverting…';
+      const again = await postRevert(turnId, body.later.map((t) => t.savepoint));
+      box.remove();
+      // A turn that started since the list was drawn changes the list; the
+      // server refuses rather than sweep it in, so ask again.
+      if (again.r.status === 409 && Array.isArray(again.body.later)) { btn.disabled = false; btn.click(); return; }
+      done(again.r, again.body);
+    };
+    (btn.closest('.turn-actions') || btn).after(box);
+    scroll();
+  };
+  return btn;
+}
+
+// --- after the turn: flag, signal beads, reflection -------------------
+//
+// Everything here can arrive after `turn_done`, and on a later visit, as a
+// replay - so it finds its turn by id rather than through turnUI, which by
+// then belongs to some other turn.
+
+function turnWrap(turnId) {
+  return chatLog.querySelector(`.msg[data-turn-id="${CSS.escape(turnId)}"]`);
+}
+
+function turnStatusBox(turnId) {
+  const wrap = turnWrap(turnId);
+  if (!wrap) return null;
+  let box = wrap.querySelector(':scope > .turn-status');
+  if (!box) { box = el('div', 'turn-status'); wrap.appendChild(box); }
+  return box;
+}
+
+// One line per key, rewritten in place: "Reflecting…" becomes the result
+// rather than gaining a second line beneath it.
+function statusLine(turnId, key, text) {
+  const box = turnStatusBox(turnId);
+  if (!box) return null;
+  let line = box.querySelector(`:scope > [data-key="${key}"]`);
+  if (!line) { line = el('div', 'status-line'); line.dataset.key = key; box.appendChild(line); }
+  line.textContent = text;
+  scroll();
+  return line;
+}
+
+// A flag is "that was wrong" with nothing to roll back - the common case,
+// since a wrong answer or a dead link writes no file. The note goes to the
+// reflection directly, so nobody has to say it again in the thread.
+function flagButton(turnId) {
+  const btn = el('button', 'revert flag', 'Flag');
+  btn.title = 'Tell the agent this reply was wrong, without reverting anything';
+  btn.onclick = () => {
+    btn.hidden = true;
+    const form = el('form', 'flag-form');
+    const input = el('textarea');
+    input.rows = 2;
+    input.maxLength = 2000;
+    input.placeholder = 'What was wrong? (optional - reflection reads this)';
+    const send = el('button', 'revert', 'Send flag');
+    send.type = 'submit';
+    const cancel = el('button', 'revert', 'Cancel');
+    cancel.type = 'button';
+    cancel.onclick = () => { form.remove(); btn.hidden = false; };
+    const row = el('div', 'turn-actions');
+    row.append(send, cancel);
+    form.append(input, row);
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      send.disabled = true; cancel.disabled = true; input.disabled = true;
+      let detail = '';
+      try {
+        const r = await fetch('/api/turns/' + turnId + '/flag', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ note: input.value }),
+        });
+        if (r.ok) { form.remove(); btn.hidden = false; btn.disabled = true; btn.textContent = 'Flagged'; return; }
+        try { detail = (await r.json()).detail || ''; } catch {}
+        if (r.status === 404) detail = 'this turn is too old to flag';
+      } catch (err) { detail = String(err && err.message || err); }
+      send.disabled = false; cancel.disabled = false; input.disabled = false;
+      statusLine(turnId, 'flag-error', 'Could not flag: ' + (detail || 'unknown error'));
+    };
+    // Below the button row, full width - inside it the box was squeezed
+    // beside Revert.
+    (btn.closest('.turn-actions') || btn).after(form);
+    input.focus();
+  };
+  return btn;
+}
+
+// --- messages waiting for the agent ---------------------------------------
+
+function queuedWrap(queueId) {
+  return chatLog.querySelector(`.msg.queued[data-queue-id="${CSS.escape(String(queueId))}"]`);
+}
+
+// Put a message's text back in the composer - only into an empty box, so
+// recovering one message never destroys a newer one being typed (the same
+// rule as the failed-send path in the submit handler).
+function putBackInComposer(text) {
+  if (!text || input.value) return false;
+  input.value = text;
+  resizeTextarea();
+  input.focus();
+  return true;
+}
+
+// "your turn" to the person whose turn it is, their name to everyone else:
+// the event is shared, so only the viewer's page can tell which.
+function waitingText(d) {
+  if (d.waiting_kind === 'turn_elsewhere' && d.waiting_actor) {
+    return (d.waiting_actor === myEmail ? 'your' : displayNameFor(d.waiting_actor) + "'s")
+      + ' turn in another conversation';
+  }
+  return d.waiting_for || 'the agent';
+}
+
+function drawQueued(d) {
+  if (queuedWrap(d.queue_id)) return;
+  const isMe = d.actor === myEmail;
+  const { wrap, body } = addMessage(isMe ? 'you' : 'them', (isMe ? 'me' : 'other') + ' queued',
+                                     isMe ? null : displayNameFor(d.actor));
+  wrap.dataset.queueId = d.queue_id;
+  wrap.dataset.text = d.text || '';
+  if (d.text) body.appendChild(el('p', '', d.text));
+  const notes = [];
+  if (d.images) notes.push('image attached');
+  for (const name of d.files || []) notes.push(name);
+  for (const note of notes) body.appendChild(el('div', 'msg-images-note', note));
+
+  const bar = el('div', 'queue-status');
+  bar.appendChild(el('span', 'queue-label', 'Queued · waiting for ' + waitingText(d)));
+  const cancel = el('button', 'queue-action', 'Cancel');
+  cancel.type = 'button';
+  cancel.addEventListener('click', async () => {
+    cancel.disabled = true;
+    try {
+      const r = await fetch('/api/conversations/' + encodeURIComponent(activeConversationId)
+                            + '/queue/' + encodeURIComponent(d.queue_id), { method: 'DELETE' });
+      // 409: it started (or someone else cancelled it) in the meantime; the
+      // stream is about to say which, so the button just stays disabled.
+      if (r.ok && isMe) putBackInComposer((await r.json()).text);
+    } catch {
+      cancel.disabled = false;
+    }
+  });
+  bar.appendChild(cancel);
+  wrap.appendChild(bar);
+  scroll();
+}
+
+function settleQueued(queueId, label, offerResend) {
+  const wrap = queuedWrap(queueId);
+  if (!wrap) return;
+  wrap.classList.remove('started');
+  wrap.classList.add('settled');
+  const bar = wrap.querySelector('.queue-status');
+  if (!bar) return;
+  bar.querySelector('.queue-label').textContent = label;
+  bar.querySelector('.queue-action')?.remove();
+  if (offerResend && wrap.classList.contains('me') && wrap.dataset.text) {
+    const again = el('button', 'queue-action', 'Put back in composer');
+    again.type = 'button';
+    again.addEventListener('click', () => { if (putBackInComposer(wrap.dataset.text)) again.remove(); });
+    bar.appendChild(again);
+  }
+}
+
+function reflectionText(d) {
+  switch (d.state) {
+    case 'started': return 'Reflecting on this turn…';
+    case 'waiting': return 'Reflection waiting' + (d.reason ? ': ' + d.reason : '…');
+    case 'skipped': return 'Reflection skipped' + (d.reason ? ': ' + d.reason : '');
+    // A message paused it (agent.preempt_reflection); what it had already
+    // changed is kept, and it carries on once nothing is waiting.
+    case 'paused':
+      return 'Reflection paused for a message'
+        + (d.summary && d.summary.length ? ' — kept: ' + d.summary.join('; ') : '')
+        + '; it will carry on later';
+    case 'resumed': return 'Reflection resumed…';
+    case 'failed': return 'Reflection failed' + (d.error ? ': ' + d.error : '');
+    case 'done':
+      if (d.summary && d.summary.length) return 'Reflection changed ' + d.summary.join('; ');
+      if (d.guide_gap) return 'Reflection: no skill change; filed a guide-gap bead for a human';
+      return 'Reflection: no changes';
+    default: return 'Reflection: ' + String(d.state || '');
+  }
+}
+
+// What the reflection did, kept in the conversation log so it is still here
+// on a later visit (the reflection turn's own buffer is evicted). Same
+// collapsed-run look as in-turn activity; a failed step forces it open.
+function reflectionTrace(turnId, trace) {
+  const box = turnStatusBox(turnId);
+  if (!box || !trace) return;
+  box.querySelector(':scope > details.reflection-trace')?.remove();
+  const d = el('details', 'activity reflection-trace');
+  const steps = trace.steps || [];
+  d.appendChild(el('summary', '', 'Reflection trace — ' + steps.length + (steps.length === 1 ? ' step' : ' steps')));
+  const list = el('div', 'steps');
+  for (const step of steps) {
+    const label = LABELS[step.name] || String(step.name || '').toLowerCase();
+    const line = el('div', 'tool', '→ ' + label + ' ');
+    if (step.detail) line.appendChild(el('span', 'detail args', step.detail));
+    if (step.ok === false) {
+      line.classList.add('failed');
+      line.appendChild(el('span', 'detail', ' — failed' + (step.error ? ': ' + step.error : '')));
+      d.classList.add('failed');
+      d.open = true;
+    }
+    list.appendChild(line);
+  }
+  if (trace.text) {
+    const said = el('div', 'body');
+    renderMarkdownInto(said, trace.text);
+    list.appendChild(said);
+  }
+  if (trace.truncated) list.appendChild(el('div', 'verdict', 'Trace shortened; the earliest steps were left out.'));
+  d.appendChild(list);
+  box.appendChild(d);
 }
 
 // --- the two round-trips back into the running turn -------------------
@@ -1979,6 +2312,30 @@ function wireStreamHandlers(stream) {
     else turnUI.newParaNext = true; // an injected message is a paragraph break too
   });
 
+  // A message accepted while the agent was busy (app/outbox.py): drawn as a
+  // muted bubble with Cancel until it starts, is cancelled, or is dropped by
+  // a restart. Keyed by queue id, so replaying the log from seq 0 converges
+  // on the same screen - a queued bubble whose `queue_started` follows is
+  // hidden again, and the real `user_message` draws the message instead.
+  stream.addEventListener('queued', (e) => {
+    const d = parse(e); if (!d || !d.queue_id) return;
+    drawQueued(d);
+  });
+  stream.addEventListener('queue_started', (e) => {
+    const d = parse(e); if (!d || !d.queue_id) return;
+    // Hidden, not removed: a start that then fails is followed by
+    // queue_dropped, which has to find the bubble to say "Not sent".
+    queuedWrap(d.queue_id)?.classList.add('started');
+  });
+  stream.addEventListener('queue_cancelled', (e) => {
+    const d = parse(e); if (!d || !d.queue_id) return;
+    settleQueued(d.queue_id, 'Cancelled' + (d.by && d.by !== myEmail ? ' by ' + displayNameFor(d.by) : ''), false);
+  });
+  stream.addEventListener('queue_dropped', (e) => {
+    const d = parse(e); if (!d || !d.queue_id) return;
+    settleQueued(d.queue_id, 'Not sent' + (d.reason ? ' — ' + d.reason : ''), true);
+  });
+
   stream.addEventListener('attachment', (e) => {
     const d = parse(e); if (!d || !lastYouBubble) return;
     if (!lastYouBubble.filesBox) {
@@ -2129,6 +2486,25 @@ function wireStreamHandlers(stream) {
     const sub = [d.description, d.detail, d.blocked_path, d.reason].filter(Boolean).join(' — ');
     if (sub) box.appendChild(el('div', 'sub', sub));
 
+    // Everything the call would send, not the one-line summary: this card is
+    // where someone decides whether a draft or an event leaves. textContent
+    // only, and a cut is stated with its size rather than left to look whole.
+    if (Array.isArray(d.arguments) && d.arguments.length) {
+      const args = el('div', 'args');
+      for (const a of d.arguments) {
+        if (!a || typeof a.value !== 'string') continue;
+        const row = el('div', 'arg');
+        row.appendChild(el('div', 'arg-name', String(a.name || '')));
+        row.appendChild(el('div', 'arg-value', a.value));
+        if (a.omitted) {
+          row.appendChild(el('div', 'arg-cut',
+            a.omitted + ' more characters are not shown here.'));
+        }
+        args.appendChild(row);
+      }
+      if (args.childNodes.length) box.appendChild(args);
+    }
+
     const actions = el('div', 'actions');
     const allow = el('button', 'allow', 'Allow');
     const deny = el('button', 'deny', 'Deny');
@@ -2184,6 +2560,23 @@ function wireStreamHandlers(stream) {
   // see app/agent.py's _maybe_title_conversation. Only the picker option
   // needs updating; a full loadConversations() would reorder/flicker the
   // whole list for a change that touched exactly one row.
+  stream.addEventListener('signal', (e) => {
+    const d = parse(e); if (!d || !d.turn_id) return;
+    statusLine(d.turn_id, 'signal', 'Filed ' + (d.beads || []).join(', '));
+  });
+  stream.addEventListener('flag', (e) => {
+    const d = parse(e); if (!d || !d.turn_id) return;
+    statusLine(d.turn_id, 'flag', 'Flagged by ' + (d.by || 'someone')
+      + (d.note ? ': ' + d.note : '') + (d.bead ? ' · ' + d.bead : ''));
+    const btn = turnWrap(d.turn_id)?.querySelector('button.flag');
+    if (btn) { btn.disabled = true; btn.textContent = 'Flagged'; }
+  });
+  stream.addEventListener('reflection', (e) => {
+    const d = parse(e); if (!d || !d.turn_id) return;
+    statusLine(d.turn_id, 'reflection', reflectionText(d));
+    if (d.trace) reflectionTrace(d.turn_id, d.trace);
+  });
+
   stream.addEventListener('title', (e) => {
     const d = parse(e); if (!d || !d.title) return;
     const opt = conversationPicker.querySelector(`option[value="${CSS.escape(activeConversationId)}"]`);
@@ -2204,7 +2597,19 @@ stopBtn.addEventListener('click', async () => {
   if (!turnUI || turnUI.finished) return;
   stopBtn.disabled = true;
   try {
-    await fetch('/api/turns/' + turnUI.turnId + '/stop', { method: 'POST' });
+    const r = await fetch('/api/turns/' + turnUI.turnId + '/stop', { method: 'POST' });
+    // A refused stop used to do nothing visible: the turn had just finished,
+    // or a restart had already ended it and its `turn_failed` was still on
+    // the way. Say so, rather than leave a button that seems broken.
+    if (!r.ok) {
+      let detail = '';
+      try { detail = (await r.json()).detail || ''; } catch {}
+      hint.textContent = r.status === 404
+        ? 'That turn is no longer running here - it ended, or the server restarted.'
+        : 'Could not stop: ' + (detail || 'status ' + r.status);
+    }
+  } catch {
+    hint.textContent = 'Could not reach the server to stop the turn.';
   } finally {
     stopBtn.disabled = false;
   }
@@ -2435,9 +2840,10 @@ form.addEventListener('submit', async (e) => {
     }
     if (!res.ok) {
       // Surface the server's own reason. A rejected attachment answers 400
-      // or 413 with a detail that names the file, and a 409 names who is
-      // busy - "submit failed: 409" alone sends the user hunting for a
-      // problem the server already described.
+      // or 413 with a detail that names the file, and a full queue answers
+      // 429 - "submit failed: 429" alone sends the user hunting for a
+      // problem the server already described. A busy instance is not an
+      // error any more: the message is queued (202) and the stream draws it.
       let detail = '';
       try { detail = (await res.json()).detail || ''; } catch {}
       throw new Error(detail || 'submit failed: ' + res.status);

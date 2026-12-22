@@ -243,8 +243,15 @@ class ConversationRegistry:
     def get(self, conversation_id: str) -> Conversation | None:
         return self._conversations.get(conversation_id)
 
-    async def unseen_edits(self, conversation_id: str) -> list[dict]:
+    async def unseen_edits(
+        self, conversation_id: str, *, before_seq: int | None = None
+    ) -> list[dict]:
         """Hand edits made in this conversation since its last message.
+
+        With `before_seq`, "its last message" is the last `user_message` before
+        that seq - the caller has already appended the message the note rides
+        on, which is how a message that waited in the queue still hears about
+        edits made while it waited.
 
         Derived from the event log rather than kept in a list beside it, so a
         restart between an edit and the next message loses nothing. The
@@ -254,7 +261,8 @@ class ConversationRegistry:
         still send if this cannot be answered.
         """
         conv = await self.get_or_load(conversation_id)
-        buffered = [(e.kind, e.data) for e in conv.events]
+        limit = before_seq if before_seq is not None else conv.next_seq + 1
+        buffered = [(e.kind, e.data) for e in conv.events if e.seq < limit]
         reaches_back = conv.earliest_buffered_seq == 0 or any(
             kind == "user_message" for kind, _ in buffered
         )
@@ -263,7 +271,7 @@ class ConversationRegistry:
         try:
             await conv.flush(self._store, touch=False)
             rows = await self._store.read_edit_events_since_last_message(
-                conversation_id
+                conversation_id, before_seq=limit
             )
         except Exception:
             log.exception("could not read hand edits for %s", conversation_id)
@@ -309,6 +317,45 @@ class ConversationRegistry:
             await self._store.set_conversation_turn_savepoint(turn_id, savepoint)
         except Exception:
             log.exception("could not record the savepoint for turn %s", turn_id)
+
+    # -- reading a finished turn back, for Flag and Revert after a restart --
+    #
+    # These return None / [] on any failure, like the writers above: a route
+    # that cannot reach the store answers 404 or quotes no reply, which is the
+    # behaviour before these existed, never a 500.
+
+    async def turn_facts(self, turn_id: str) -> dict | None:
+        if self._store is None:
+            return None
+        try:
+            return await self._store.conversation_turn_facts(turn_id)
+        except Exception:
+            log.exception("could not read turn %s back from the store", turn_id)
+            return None
+
+    async def turns_by_id(self, turn_ids: list[str]) -> list[dict]:
+        if self._store is None or not turn_ids:
+            return []
+        try:
+            return await self._store.conversation_turns_by_id(turn_ids)
+        except Exception:
+            log.exception("could not read %d turn(s) from the store", len(turn_ids))
+            return []
+
+    async def turn_events(self, conversation_id: str, turn_id: str) -> list[dict]:
+        """One turn's events from Postgres, after flushing what is pending.
+
+        The in-memory tail holds only what this process appended, so after a
+        restart it has none of an old turn's events; the store has all of them.
+        """
+        if self._store is None:
+            return []
+        await self.flush_one(conversation_id)
+        try:
+            return await self._store.read_turn_events(conversation_id, turn_id)
+        except Exception:
+            log.exception("could not read events for turn %s", turn_id)
+            return []
 
     async def record_turn_end(self, turn_id: str, state: str) -> None:
         if self._store is None:
@@ -361,6 +408,38 @@ class ConversationRegistry:
             await conv.flush(self._store, touch=False)
             closed.append(turn_id)
         return closed
+
+    async def close_orphaned_queued(self) -> list[str]:
+        """Append `queue_dropped` to every message still queued at a restart.
+
+        Startup only, like `close_orphaned_turns`. The queue (app/outbox.py)
+        is in memory on purpose - images and attachments are never persisted
+        until a turn stages them - so a message queued before a restart can
+        no longer be sent. Saying so leaves its text on screen to resend; not
+        saying so leaves a "Queued" bubble that waits forever.
+        """
+        if self._store is None:
+            return []
+        try:
+            orphans = await self._store.unfinished_queued_messages()
+        except Exception:
+            log.exception("could not look for messages queued before a restart")
+            return []
+        dropped = []
+        for conversation_id, queue_id in orphans:
+            conv = await self.get_or_load(conversation_id)
+            conv.append(
+                "queue_dropped",
+                json.dumps(
+                    {
+                        "queue_id": queue_id,
+                        "reason": "the server restarted before it was sent",
+                    }
+                ),
+            )
+            await conv.flush(self._store, touch=False)
+            dropped.append(queue_id)
+        return dropped
 
     async def needs_title(self, conversation_id: str) -> bool:
         """Whether this conversation has no title yet - the gate agent.py

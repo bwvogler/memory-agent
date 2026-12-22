@@ -81,6 +81,53 @@ def is_mounted() -> bool:
         return False
 
 
+# What the mounting role can see at the mount root besides the wiki. None
+# until checked. See exposed_tables().
+_exposed: list[str] | None = None
+
+
+def exposed_tables(*, refresh: bool = False) -> list[str] | None:
+    """Name the database tables the mount shows beside the workspace.
+
+    TigerFS presents every table its role can see as a directory at the mount
+    root, and a file write there edits, inserts, deletes or drops (measured on
+    0.7.0; the amendment in docs/decisions/0024). `kb_chunks` is one. The fix
+    is a mount role that cannot see them - KB_MOUNT_DATABASE_URL - and this is
+    how a deployment tells whether it has that: an empty list means the mount
+    shows only the wiki.
+
+    Read once at startup and cached, because it is one directory listing
+    against the database and /healthz is polled. `None` means not checked or
+    the listing failed, which is not the same as "nothing exposed".
+    """
+    global _exposed  # noqa: PLW0603 - a startup-time cache, like the pools
+    if _exposed is not None and not refresh:
+        return _exposed
+    if not is_mounted():
+        # An unmounted mountpoint is an empty directory, and caching `[]` from
+        # it would report "only the wiki" for the life of the process once the
+        # mount came up. Not checked yet, so the next call looks again.
+        _exposed = None
+        return None
+    try:
+        names = sorted(
+            entry.name
+            for entry in mount_root().iterdir()
+            if not entry.name.startswith(".") and entry.name != WORKSPACE_NAME
+        )
+    except OSError:
+        return _exposed
+    _exposed = names
+    if names:
+        log.warning(
+            "the KB mount exposes database tables beside the workspace (%s); "
+            "file writes can change or drop them. Mount with a role that "
+            "cannot see them: set KB_MOUNT_DATABASE_URL.",
+            ", ".join(names),
+        )
+    return _exposed
+
+
 def probe_control_surface() -> dict[str, bool]:
     """Report mount and savepoint health."""
     found: dict[str, bool] = {}
@@ -220,6 +267,31 @@ async def _savepoint_sha(name: str) -> str | None:
     return None
 
 
+async def savepoints_after(name: str) -> list[str] | None:
+    """Savepoints taken after `name`, newest first; None if `name` is gone.
+
+    Reverting to a savepoint is `git reset --hard`, and savepoints cover the
+    whole workspace, so it undoes every turn that started afterwards too -
+    anyone's. This is the list a person has to see before that happens.
+
+    Read from HEAD's history, which is what a reset actually moves: a turn
+    already rolled back by an earlier revert is not in it, and neither is the
+    savepoint itself once something reverted past it (hence None, not []).
+    """
+    rc, out, _ = await _run(*_git_args(), "log", "--format=%s")
+    if rc != 0:
+        return None
+    later: list[str] = []
+    for subject in out.splitlines():
+        if not subject.startswith("savepoint:"):
+            continue
+        found = subject.removeprefix("savepoint:")
+        if found == name:
+            return later
+        later.append(found)
+    return None
+
+
 async def diff_since_savepoint(name: str) -> str:
     """Summarise what changed since a savepoint, as `git diff --stat`.
 
@@ -232,6 +304,23 @@ async def diff_since_savepoint(name: str) -> str:
         return ""
     rc, out, _ = await _run(*_git_args(), "diff", "--stat", target)
     return out.strip() if rc == 0 else ""
+
+
+async def file_at_savepoint(name: str, path: Path) -> str | None:
+    """A workspace file's content as of a savepoint, or None if unknown.
+
+    For checking a paused reflection's edits against what the file held
+    before it started (agent._verify_reflection_edits).
+    """
+    target = await _savepoint_sha(name)
+    if not target:
+        return None
+    try:
+        rel = path.relative_to(workspace_root())
+    except ValueError:
+        return None
+    rc, out, _ = await _run(*_git_args(), "show", f"{target}:{rel.as_posix()}")
+    return out if rc == 0 else None
 
 
 async def undo_to_savepoint(name: str) -> bool:
@@ -774,8 +863,8 @@ def edits_since(started_at: float) -> list[dict[str, str]]:
 # ---------------------------------------------------------------------------
 
 # Bead IDs read as kb-a3f2dd rather than inheriting the per-user directory
-# name, which bd would otherwise use and which is an email slug here.
-BEADS_PREFIX = "kb"
+# name, which bd would otherwise use and which is an email slug here. One
+# prefix per deployment (config.beads_prefix, docs/decisions/0023).
 
 BACKLOG_FILE = "backlog.md"
 
@@ -785,6 +874,76 @@ _STATUS_ORDER = ["in_progress", "blocked", "open", "deferred", "closed"]
 def _bd_env() -> dict[str, str]:
     # bd prompts on a TTY and would hang a headless turn forever.
     return {**os.environ, "BD_NON_INTERACTIVE": "1", "CI": "true"}
+
+
+# The prefixes of the ledgers already on this volume, read once at startup by
+# refresh_ledger_prefixes(). None until then (or if it could not run). The
+# volume, not the environment, is what decides a new ledger's prefix: an
+# environment that changed - a registry edit, or a hand `fly deploy` that left
+# BEADS_PREFIX out and fell back to `kb` - would otherwise start new users'
+# ledgers on a different prefix from everyone else's, and ids would drift
+# (docs/decisions/0023).
+_ledger_prefixes: list[str] | None = None
+
+
+async def _ledger_prefix(user_slug: str) -> str | None:
+    """The prefix one existing ledger was created with, or None if unreadable."""
+    rc, out, err = await _run(
+        "bd",
+        "config",
+        "get",
+        "issue_prefix",
+        cwd=scratch_dir_for(user_slug),
+        env=_bd_env(),
+    )
+    value = out.strip()
+    if rc != 0 or not value or " " in value:
+        log.warning("could not read the bead prefix for %s: %s", user_slug, err.strip())
+        return None
+    return value
+
+
+async def refresh_ledger_prefixes() -> list[str] | None:
+    """Read every ledger's prefix off the volume, and remember the set.
+
+    Startup only: it runs bd once per ledger, which /healthz - unauthenticated
+    and polled - must never pay for. A ledger whose prefix cannot be read makes
+    the whole answer None rather than a partial list, because a partial list
+    could report agreement that is not there.
+    """
+    global _ledger_prefixes  # noqa: PLW0603 - a startup snapshot, read by healthz
+    found: set[str] = set()
+    for slug in _ledger_slugs():
+        prefix = await _ledger_prefix(slug)
+        if prefix is None:
+            _ledger_prefixes = None
+            return None
+        found.add(prefix)
+    _ledger_prefixes = sorted(found)
+    if _ledger_prefixes and _ledger_prefixes != [config.beads_prefix]:
+        log.warning(
+            "BEADS_PREFIX is %r but the ledgers on this volume use %s; "
+            "new ledgers will follow the volume",
+            config.beads_prefix,
+            _ledger_prefixes,
+        )
+    return _ledger_prefixes
+
+
+def ledger_prefixes() -> list[str] | None:
+    """The startup snapshot, for /healthz: `null` means not read."""
+    return _ledger_prefixes
+
+
+def effective_beads_prefix() -> str:
+    """The prefix a NEW ledger gets: the volume's, when it has exactly one.
+
+    Two or more means ids have already drifted; nothing here can repair that,
+    so the configured value is used and /healthz shows the disagreement.
+    """
+    if _ledger_prefixes is not None and len(_ledger_prefixes) == 1:
+        return _ledger_prefixes[0]
+    return config.beads_prefix
 
 
 async def ensure_beads(user_slug: str) -> bool:
@@ -802,7 +961,7 @@ async def ensure_beads(user_slug: str) -> bool:
         "--init-if-missing",
         "--non-interactive",
         "--prefix",
-        BEADS_PREFIX,
+        effective_beads_prefix(),
         cwd=scratch,
         env=_bd_env(),
     )

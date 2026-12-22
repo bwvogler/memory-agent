@@ -72,7 +72,15 @@ from . import decide, evolve, guards, interact, kb, mcp_catalog, search, signals
 from .auth import display_name_for
 from .config import config
 from .conversations import conversations
-from .turns import Turn, TurnInProgressError, TurnState, registry, spawn
+from .outbox import outbox
+from .turns import (
+    Turn,
+    TurnInProgressError,
+    TurnState,
+    notify_instance_change,
+    registry,
+    spawn,
+)
 
 log = logging.getLogger(__name__)
 
@@ -661,10 +669,18 @@ def _system_prompt_append(bd_context: str = "", *, shared: bool = False) -> str:
         "around it reliably: `cat > /absolute/kb/path <<'EOF'` with the full "
         "file content and a closing `EOF`, never `>>` or any append form. Do "
         "this once, then re-read the file to confirm.",
+        # The old wording said "the exact path you used in your tool call" and
+        # then "no leading slash" - two rules that cannot both hold for an
+        # absolute path, and the agent split the difference as `memory/wiki/..`,
+        # which resolves to memory/memory/.. and opens nothing. An example built
+        # from the real root leaves nothing to reconcile.
         "When mentioning a KB file or directory you just wrote, or one you want "
-        "the user to open, link to it with `[label](workspace/relative/path)` — "
-        "the exact path you used in your tool call, no leading slash and no "
-        "`/kb/` prefix. That opens it directly in the wiki viewer.",
+        "the user to open, link to it with a markdown link whose target is the "
+        f"path RELATIVE to `{kb.workspace_root()}`: for "
+        f"`{kb.workspace_root()}/wiki/recipes/soup.md` write "
+        "`[soup](wiki/recipes/soup.md)`. Never start the target with `/`, "
+        f"`{kb.workspace_root().name}/` or `/kb/`. That opens it directly in "
+        "the wiki viewer; a bare path in backticks does not reliably.",
     ]
     parts.append(_SEARCHING)
     parts.append(_ASKING)
@@ -825,7 +841,11 @@ def _options(
         # this one, because it is not in its writable cwd. See app/guards.py.
         hooks={
             "PreToolUse": [
-                HookMatcher(matcher="Bash", hooks=[guards.kb_write_guard_for(turn)])
+                HookMatcher(matcher="Bash", hooks=[guards.kb_write_guard_for(turn)]),
+                # The mount is the whole database; only `memory/` is the wiki.
+                # No matcher, like evolve's guard below: the hook filters by
+                # tool name itself, so a renamed edit tool cannot slip a regex.
+                HookMatcher(hooks=[guards.workspace_guard_for(turn)]),
             ],
             # Catches the turn that names future work and then drops it. The
             # instruction below was not enough on its own; see app/guards.py.
@@ -850,15 +870,23 @@ def _options(
 
 
 def _reflection_options(
-    user_slug: str, turn: Turn, bd_context: str, no_skill_failures: int = 0
+    user_slug: str,
+    turn: Turn,
+    bd_context: str,
+    no_skill_failures: int = 0,
+    resume: str | None = None,
 ) -> ClaudeAgentOptions:
     """Options for a reflection turn: a deliberately narrower surface.
 
     Differences from an ordinary turn, each of them a safety property rather
     than a preference:
 
-    * No `resume`. Reflection starts cold every time, so it judges the evidence
-      in the ledger rather than a conversation it half-remembers.
+    * No `resume`, with one exception. Reflection starts cold, so it judges
+      the evidence in the ledger rather than a conversation it
+      half-remembers. The exception is a reflection a message paused
+      (`preempt_reflection`): it resumes *its own* session, whose transcript
+      is that same judgement of that same evidence, and its prompt says the
+      evidence may have moved on since. It never resumes a chat session.
     * A small `max_turns`. A reflection that starts wandering hits the wall
       early, and the max_turns signal records that it did.
     * The evolution guard replaces nothing - it is added *alongside* the KB
@@ -887,6 +915,7 @@ def _reflection_options(
         model=config.agent_model,
         cwd=str(scratch),
         max_turns=evolve.MAX_REFLECTION_TURNS,
+        resume=resume,
         setting_sources=[],
         add_dirs=[config.kb_mount, str(SKILLS_DIR)],
         system_prompt={
@@ -912,6 +941,7 @@ def _reflection_options(
         hooks={
             "PreToolUse": [
                 HookMatcher(matcher="Bash", hooks=[guards.kb_write_guard_for(turn)]),
+                HookMatcher(hooks=[guards.workspace_guard_for(turn)]),
                 HookMatcher(hooks=[evolve.write_guard_for(turn, user_slug)]),
             ],
             # Not the ordinary deferred-work Stop guard: reflection has no
@@ -938,13 +968,26 @@ def _reflection_options(
     )
 
 
-async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
+async def run_reflection(
+    turn: Turn,
+    user_slug: str,
+    trigger: str,
+    trigger_detail: str = "",
+    *,
+    resume: str | None = None,
+    kept: list[str] | None = None,
+) -> None:
     """Let the agent improve one of its own skills, within the evolve.py remit.
 
     Savepointed like any other turn, so the whole thing is one Revert away -
     which is the single reason self-modification is defensible here at all.
+
+    A message may pause it (`preempt_reflection`): the edits it has already
+    made are kept if they are intact, and it is resumed later from its own
+    session with `resume` and the summaries in `kept`.
     """
     savepoint = f"reflect-{turn.id}"
+    logged = False
     turn.reflection = True
     turn.prompt = f"[reflection: {trigger}]"
     # The same shape as _run_turn, for the same reason: reflection holds
@@ -967,16 +1010,27 @@ async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
             # cannot disagree.
             no_skill_failures = await signals.no_skill_failures()
 
+            prompt = evolve.reflection_prompt(
+                await signals.evidence_summary(), trigger_detail
+            )
+            if resume:
+                prompt = f"{resume_note(kept or [])}\n\n{prompt}"
             async for message in query(
-                prompt=evolve.reflection_prompt(await signals.evidence_summary()),
+                prompt=prompt,
                 options=_reflection_options(
-                    user_slug, turn, bd_context, no_skill_failures
+                    user_slug, turn, bd_context, no_skill_failures, resume=resume
                 ),
             ):
                 for kind, data in _render(message):
                     turn.append(kind, data)
                 signals.observe_message(turn, message)
+                # Kept so a pause can resume this exact session later.
+                session_id = _extract_session_id(message)
+                if session_id and not turn.session_id:
+                    turn.session_id = session_id
             await evolve.log_changes(turn.evolved, savepoint, trigger)
+            logged = True
+            turn.pausable = False
             await evolve.request_consolidation(user_slug, evolve.merge(turn.evolved))
         await kb.export_backlog(user_slug)
         # Detached, not awaited - a network round trip to a third party has
@@ -985,6 +1039,15 @@ async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
         spawn(search.reindex(), name="reindex")
         turn.finish(TurnState.DONE)
         log.info("reflection %s finished with %d change(s)", turn.id, len(turn.evolved))
+    except asyncio.CancelledError:
+        # Only a pause is handled here. Shutdown, or anything else that
+        # cancels a reflection, still propagates exactly as before.
+        if not turn.preempted:
+            raise
+        task = asyncio.current_task()
+        if task is not None:
+            task.uncancel()
+        await _pause_reflection(turn, user_slug, trigger, trigger_detail, logged=logged)
     except TimeoutError:
         log.warning(
             "reflection %s exceeded %.0fs and was abandoned",
@@ -1004,7 +1067,359 @@ async def run_reflection(turn: Turn, user_slug: str, trigger: str) -> None:
         if not turn.finished:
             turn.finish(TurnState.ERROR, error="reflection ended unexpectedly")
         await signals.record_turn(turn, user_slug)
-        await _settle_reflection(turn)
+        # A paused reflection's decisions travel with it to the resume, which
+        # is the run that says what the reflection bought.
+        if turn.terminal_reason != signals.OUTCOME_PREEMPTED:
+            await _settle_reflection(turn)
+        if turn.terminal_reason == signals.OUTCOME_PREEMPTED:
+            state = "paused"
+        elif turn.state is TurnState.DONE:
+            state = "done"
+        else:
+            state = "failed"
+        for origin in _origins(turn):
+            await announce(
+                origin[0],
+                "reflection",
+                turn_id=origin[1],
+                reflection_id=turn.id,
+                state=state,
+                error=turn.error or "",
+                summary=[c.summary() for c in evolve.merge(turn.evolved)],
+                guide_gap=turn.guide_gap_filed,
+                trace=reflection_trace(turn),
+            )
+
+
+def _origins(turn: Turn) -> list[tuple[str, str]]:
+    """Every conversation turn this reflection reports back to."""
+    return [o for o in (turn.origin, *turn.extra_origins) if o]
+
+
+# --- pausing a reflection for a person ---------------------------------------
+#
+# Reflection is never urgent, and it holds the instance: a message sent while
+# one runs used to wait behind it for a minute or more. Now the message is
+# queued (app/outbox.py) and the reflection is paused for it. What it has
+# already done is kept when every edit is intact, logged to evolution.md so
+# no accepted edit goes unrecorded, and the reflection resumes its own
+# session once the queue has drained. If any edit is not intact - a write cut
+# off halfway, so the file fails the guard's own bound - the reflection is
+# rolled back to its own savepoint (safe: nothing else has run since) and
+# retried from scratch, because a transcript claiming edits that were undone
+# is worse than no transcript. A write the guard approved that never reached
+# the file is not a torn edit: the file is exactly as it was, so it is simply
+# not a change, and the resumed session is told which edits are kept
+# (resume_note) and to re-read the files rather than trust its transcript.
+
+
+def preempt_reflection(turn: Turn) -> bool:
+    """Pause a running reflection so a waiting message can go first.
+
+    False if there is nothing to pause. The reflection notices in its own
+    CancelledError handler (`run_reflection`), finishes, and the outbox
+    dispatcher then starts the message.
+    """
+    if not turn.reflection or turn.finished or turn.preempted or not turn.pausable:
+        return False
+    turn.preempted = True
+    # A task that has not taken its first step is never cancelled: asyncio
+    # would throw into a coroutine that has not started, so no handler of its
+    # own would run and the turn would stay RUNNING forever. maybe_reflect's
+    # task sets turn.task as its first statement and checks `preempted` there.
+    if turn.task is not None:
+        turn.task.cancel()
+    log.info("pausing reflection %s for a waiting message", turn.id)
+    return True
+
+
+async def _verify_reflection_edits(turn: Turn) -> tuple[list[evolve.Change], bool]:
+    """The edits a paused reflection made, re-checked against its savepoint.
+
+    Returns (changes to keep, intact). Each touched file is compared with
+    its content at the reflection's savepoint using the same bound the write
+    guard applies, so a file a cancelled write left half-written fails here
+    exactly as it would have been refused. A file identical to the savepoint
+    was approved and never written, and is simply not a change. Not a hash
+    of the approved content: the store re-serialises markdown and sorts
+    frontmatter keys, so what was sent rarely reads back byte for byte.
+    """
+    if not turn.evolved:
+        return [], True
+    if not turn.savepoint:
+        return [], False
+    kept: list[evolve.Change] = []
+    for path_str in sorted({c.path for c in turn.evolved}):
+        path = Path(path_str)
+        original = await kb.file_at_savepoint(turn.savepoint, path)
+        try:
+            current = await asyncio.to_thread(path.read_text, encoding="utf-8")
+        except OSError:
+            return [], False
+        if original is None:
+            return [], False
+        if current == original:
+            continue
+        bound = (
+            evolve.bounded_overlay_edit
+            if path.name == evolve.OVERLAY_FILE
+            else evolve.bounded_skill_edit
+        )
+        if bound(original, current) is not None:
+            log.warning("paused reflection %s left %s malformed", turn.id, path)
+            return [], False
+        kept.append(evolve.describe_edit(original, current, path))
+    return kept, True
+
+
+async def _pause_reflection(
+    turn: Turn,
+    user_slug: str,
+    trigger: str,
+    trigger_detail: str,
+    *,
+    logged: bool,
+) -> None:
+    """Keep or undo a preempted reflection's work, and save it for later."""
+    kept, intact = await _verify_reflection_edits(turn)
+    session_id = turn.session_id
+    if not intact:
+        if turn.savepoint and not await kb.undo_to_savepoint(turn.savepoint):
+            log.error("could not roll back paused reflection %s", turn.id)
+        kept, session_id = [], None
+    elif kept and not logged:
+        await evolve.log_changes(
+            kept, f"reflect-{turn.id}", f"{trigger} (paused for a message)"
+        )
+        # Here, not in the resume: its own turn only sees what it changes
+        # after resuming, so a Learned append made before the pause would
+        # otherwise never file or escalate its prune bead.
+        await evolve.request_consolidation(user_slug, evolve.merge(kept))
+    turn.evolved = kept
+    defer_reflection(
+        user_slug,
+        trigger,
+        trigger_detail,
+        origins=_origins(turn),
+        session_id=session_id,
+        kept=[c.summary() for c in evolve.merge(kept)],
+        paused=True,
+        decisions=_decisions(turn),
+    )
+    turn.terminal_reason = signals.OUTCOME_PREEMPTED
+    turn.append("status", "paused")
+    turn.finish(TurnState.DONE)
+
+
+def resume_note(kept: list[str]) -> str:
+    """What a resumed reflection is told before its prompt is repeated."""
+    edits = (
+        "\n".join(f"- {k}" for k in kept)
+        if kept
+        else "- none yet; any edit you had started was not kept"
+    )
+    return (
+        "You were paused so a person could use the instance, and are now "
+        "resuming. These edits of yours are kept and logged:\n"
+        f"{edits}\n\n"
+        "Other turns ran while you were paused, so the evidence may have "
+        "changed: the current summary follows. Re-read any file before you "
+        "write it, and carry on from where you were."
+    )
+
+
+# --- the one pending reflection ----------------------------------------------
+#
+# A reflection that cannot start now - because a message is waiting, another
+# turn holds the instance, or one was paused - is folded into ONE pending
+# record rather than skipped or polled for. It lives on the volume, so a
+# deploy does not lose a person's flag note, and the outbox dispatcher
+# (main._dispatch_outbox) starts it once nothing is queued.
+
+
+def _pending_path() -> Path:
+    return Path(config.work_dir) / ".pending-reflection.json"
+
+
+def load_pending_reflection() -> dict | None:
+    try:
+        return json.loads(_pending_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        log.exception("unreadable pending reflection; discarding it")
+        _pending_path().unlink(missing_ok=True)
+        return None
+
+
+def _save_pending(record: dict | None) -> None:
+    path = _pending_path()
+    if record is None:
+        path.unlink(missing_ok=True)
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        # The signal or flag bead is filed either way; losing this loses
+        # only the prompt nudge, and the next signal reflects anyway.
+        log.exception("could not save the pending reflection")
+
+
+def defer_reflection(
+    user_slug: str,
+    trigger: str,
+    trigger_detail: str = "",
+    *,
+    origins: list[tuple[str, str]] | None = None,
+    session_id: str | None = None,
+    kept: list[str] | None = None,
+    paused: bool = False,
+    decisions: list[str] | None = None,
+) -> None:
+    """Fold a reflection that cannot start now into the pending one.
+
+    Triggers, flag notes and origins accumulate. A paused reflection's
+    session wins the slot, since resuming it is the cheaper path; one that
+    was merely waiting never had a session to give.
+    """
+    record = load_pending_reflection() or {
+        "user_slug": user_slug,
+        "triggers": [],
+        "details": [],
+        "origins": [],
+        "session_id": None,
+        "kept": [],
+        "pauses": 0,
+        "decisions": [],
+    }
+    if trigger and trigger not in record["triggers"]:
+        record["triggers"].append(trigger)
+    if trigger_detail and trigger_detail not in record["details"]:
+        record["details"].append(trigger_detail)
+    for origin in origins or []:
+        if list(origin) not in record["origins"]:
+            record["origins"].append(list(origin))
+    record.setdefault("decisions", [])
+    for decision in decisions or []:
+        if decision not in record["decisions"]:
+            record["decisions"].append(decision)
+    if paused:
+        record["session_id"] = session_id
+        record["kept"] = list(kept or [])
+        record["pauses"] += 1
+    _save_pending(record)
+    notify_instance_change()
+
+
+def instance_free_for_reflection() -> bool:
+    """Whether a reflection may take the instance right now.
+
+    Queued messages and an already-pending reflection both go first: the
+    first because a person is waiting, the second so its triggers are folded
+    together rather than racing it.
+    """
+    return (
+        registry.running() is None
+        and not _reflecting.locked()
+        and not len(outbox)
+        and load_pending_reflection() is None
+    )
+
+
+async def start_pending_reflection() -> str | None:
+    """Start the pending reflection, if there is one and nothing is queued.
+
+    Called by the outbox dispatcher with the instance free. Clears the slot
+    before starting and puts it back if the start is refused, so a pause
+    landing mid-start writes a fresh slot rather than being cleared.
+    """
+    record = load_pending_reflection()
+    if record is None or len(outbox) or _reflecting.locked():
+        return None
+    _save_pending(None)
+    origins = [tuple(o) for o in record.get("origins") or []]
+    decisions = list(record.get("decisions") or [])
+    started = await maybe_reflect(
+        record["user_slug"],
+        trigger=", ".join(record.get("triggers") or []) or "deferred",
+        decision=decisions[0] if decisions else None,
+        merged_decisions=decisions[1:],
+        origin=origins[0] if origins else None,
+        extra_origins=origins[1:],
+        trigger_detail="\n\n---\n\n".join(record.get("details") or []),
+        resume=record.get("session_id"),
+        kept=record.get("kept") or [],
+    )
+    if started is None:
+        # Refused (another reflection is running): put it back, folded into
+        # anything deferred meanwhile rather than overwriting it.
+        fresh = load_pending_reflection()
+        _save_pending(record)
+        if fresh is not None:
+            defer_reflection(
+                fresh["user_slug"],
+                ", ".join(fresh.get("triggers") or []),
+                "\n\n---\n\n".join(fresh.get("details") or []),
+                origins=[tuple(o) for o in fresh.get("origins") or []],
+                decisions=fresh.get("decisions") or [],
+            )
+    return started
+
+
+# Enough to read back what a reflection did, not a transcript of it: the
+# conversation log is household-shared and replayed in full on every visit.
+TRACE_MAX_CHARS = 8000
+
+
+def reflection_trace(turn: Turn) -> dict:
+    """What a reflection turn did, compact enough to keep in the conversation.
+
+    Built from the turn's own private event buffer, which the registry evicts -
+    this is the copy that survives. Steps are tool calls with whether each
+    succeeded; `text` is what the agent said, which for a reflection is its
+    reasoning about the evidence. Over budget, the oldest steps go first and
+    `truncated` says so rather than leaving a silently shorter list.
+    """
+    steps: dict[str, dict] = {}
+    deltas: list[str] = []
+    whole: list[str] = []
+    for event in turn.events:
+        if event.kind == "text_delta":
+            deltas.append(event.data)
+            continue
+        if event.kind == "text":
+            whole.append(event.data)
+            continue
+        if event.kind not in ("tool_use", "tool_result"):
+            continue
+        try:
+            data = json.loads(event.data)
+        except (TypeError, ValueError):
+            continue
+        tool_id = data.get("id") or f"anon-{len(steps)}"
+        step = steps.setdefault(tool_id, {"name": "", "detail": "", "ok": None})
+        if event.kind == "tool_use":
+            step["name"] = data.get("name") or step["name"]
+            step["detail"] = data.get("detail") or step["detail"]
+        else:
+            step["ok"] = bool(data.get("ok"))
+            if not step["ok"]:
+                step["error"] = data.get("detail") or ""
+    # `text` repeats what the deltas already streamed, so it is only the
+    # fallback for a run that produced no deltas at all.
+    said = ("".join(deltas) if deltas else "\n\n".join(whole)).strip()
+    ordered = [s for s in steps.values() if s["name"]]
+    truncated = False
+    if len(said) > TRACE_MAX_CHARS // 2:
+        said = said[-(TRACE_MAX_CHARS // 2) :]
+        truncated = True
+    while ordered and len(json.dumps(ordered)) + len(said) > TRACE_MAX_CHARS:
+        ordered.pop(0)
+        truncated = True
+    return {"steps": ordered, "text": said, "truncated": truncated}
 
 
 async def _settle_reflection(turn: Turn) -> None:
@@ -1021,7 +1436,14 @@ async def _settle_reflection(turn: Turn) -> None:
         result = "changed"
     else:
         result = "unchanged"
-    await decide.settle(turn.gate_decision, {"result": result})
+    for decision in _decisions(turn):
+        await decide.settle(decision, {"result": result})
+
+
+def _decisions(turn: Turn) -> list[str]:
+    """Every gate decision this reflection answers for."""
+    first = [turn.gate_decision] if turn.gate_decision else []
+    return first + [d for d in turn.merged_decisions if d != turn.gate_decision]
 
 
 def _speaker_prefix(actor_email: str | None) -> str:
@@ -1085,7 +1507,16 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
         item = await turn.inbox.get()
         if item is None:
             return
-        next_text, next_images, next_actor, next_context = item
+        next_text, next_images, next_actor, next_context, *rest = item
+        if rest and rest[0] and turn.conversation_id:
+            # Hand edits made since the previous message (docs/decisions/0023),
+            # bounded by this message's seq so a later one cannot claim them.
+            edits = await conversations.unseen_edits(
+                turn.conversation_id, before_seq=rest[0]
+            )
+            note = edit_note(edits)
+            if note:
+                next_text = f"{note}\n\n{next_text}" if next_text else note
         if next_context:
             note = _viewer_context_note(next_context, next_actor)
             if note:
@@ -1300,6 +1731,9 @@ async def _maybe_title_conversation(conversation_id: str, prompt: str) -> None:
     except Exception:
         log.exception("could not generate a title for conversation %s", conversation_id)
         return
+    # Paid for whether or not the title is used, so recorded before either
+    # early return below. Not a turn: see signals.record_side_call.
+    await signals.record_side_call("title", _TITLE_MODEL, response.usage)
     if not title:
         return
     title = title[:_TITLE_MAX_CHARS]
@@ -1525,10 +1959,74 @@ async def _run_turn(
         filed = await signals.record_turn(turn, user_slug)
 
     if filed:
-        await _reflect_on(turn, user_slug, filed)
+        if turn.conversation_id:
+            await announce(turn.conversation_id, "signal", turn_id=turn.id, beads=filed)
+        await reflect_on(turn, user_slug, filed)
 
 
-async def _reflect_on(turn: Turn, user_slug: str, filed: list[str]) -> None:
+async def reflect_on_flag(
+    turn: Turn, user_slug: str, bead_id: str, trigger_detail: str
+) -> None:
+    """Start the reflection a person's flag asked for, now or later.
+
+    Not `reflect_on`, for two reasons. The Jev gate is not consulted: it is
+    given `signals.describe(turn)`, which for the commonest flag - a wrong
+    answer that wrote nothing - reads as a clean `ok` turn, and a cheap
+    model's guess must not overrule a person saying "that was wrong". And it
+    never skips: a flag arrives while someone else's turn is running, or while
+    the flagged turn's own signal is still being reflected on, often enough
+    that "skipped" would usually mean the note never reached a prompt. It used
+    to poll for a free instance; now it is folded into the pending reflection
+    (`defer_reflection`), which outlives a restart and waits behind queued
+    messages like every other reflection.
+    """
+    origin = (turn.conversation_id, turn.id) if turn.conversation_id else None
+    trigger = f"flag {bead_id}"
+    # No await between this check and maybe_reflect's begin(), so a free
+    # instance cannot be taken in between.
+    if instance_free_for_reflection():
+        started = await maybe_reflect(
+            user_slug, trigger=trigger, origin=origin, trigger_detail=trigger_detail
+        )
+        if started:
+            return
+    defer_reflection(
+        user_slug, trigger, trigger_detail, origins=[origin] if origin else []
+    )
+    if origin:
+        await announce(
+            origin[0],
+            "reflection",
+            turn_id=origin[1],
+            state="waiting",
+            reason="waiting until nothing else needs the agent",
+        )
+
+
+async def announce(conversation_id: str, kind: str, **payload: object) -> None:
+    """Append one event to a conversation from outside any running turn.
+
+    For what happens after `turn_done` has already streamed - a signal bead
+    filed, a reflection started or finished - which the client would otherwise
+    only learn by reloading, and for a reflection never at all. Flushed, so a
+    later visit replays it from Postgres. Never raises: an announcement is a
+    courtesy, and the bead or reflection it reports has already happened.
+    """
+    try:
+        # get_or_load, not get: after a restart nothing has loaded this
+        # conversation yet, and a flag on an old turn would be announced to
+        # nobody. Loading seeds the seq counter from Postgres, so the event
+        # lands after the replayed history rather than colliding with it.
+        conv = await conversations.get_or_load(conversation_id)
+        conv.append(kind, interact.json_event(**payload))
+        await conversations.flush_one(conversation_id)
+    except Exception:
+        log.exception("could not announce %s to %s", kind, conversation_id)
+
+
+async def reflect_on(
+    turn: Turn, user_slug: str, filed: list[str], trigger_detail: str = ""
+) -> None:
     """Start the reflection the signals `turn` filed call for, if any.
 
     Only an enforcing gate is waited for, because only then does its answer
@@ -1540,13 +2038,67 @@ async def _reflect_on(turn: Turn, user_slug: str, filed: list[str]) -> None:
     that would have run was dropped.
     """
     trigger = f"signal {', '.join(filed)}"
+    origin = (turn.conversation_id, turn.id) if turn.conversation_id else None
+    if not instance_free_for_reflection():
+        # A message is waiting, or a reflection is already pending or
+        # running: this one waits its turn rather than being skipped. The
+        # gate is asked now, while this turn is still at hand to describe -
+        # waiting for an answer costs nothing here, since nothing is about to
+        # take the instance on this reflection's behalf. In shadow its
+        # decision travels with the pending record and is settled by the
+        # reflection that eventually runs; enforcing, a skip defers nothing.
+        decision = None
+        if decide.mode("reflect") != "off":
+            reflect, decision = await _reflection_gate(turn, filed)
+            if not reflect:
+                if origin:
+                    await announce(
+                        origin[0],
+                        "reflection",
+                        turn_id=origin[1],
+                        state="skipped",
+                        reason="judged not fixable by a skill change",
+                    )
+                return
+        defer_reflection(
+            user_slug,
+            trigger,
+            trigger_detail,
+            origins=[origin] if origin else [],
+            decisions=[decision] if decision else [],
+        )
+        if origin:
+            await announce(
+                origin[0],
+                "reflection",
+                turn_id=origin[1],
+                state="waiting",
+                reason="waiting until nothing else needs the agent",
+            )
+        return
     gate = decide.mode("reflect")
     if gate == "enforce":
         reflect, decision = await _reflection_gate(turn, filed)
         if reflect:
-            await maybe_reflect(user_slug, trigger=trigger, decision=decision)
+            await maybe_reflect(
+                user_slug,
+                trigger=trigger,
+                decision=decision,
+                origin=origin,
+                trigger_detail=trigger_detail,
+            )
+        elif origin:
+            await announce(
+                origin[0],
+                "reflection",
+                turn_id=origin[1],
+                state="skipped",
+                reason="judged not fixable by a skill change",
+            )
         return
-    started = await maybe_reflect(user_slug, trigger=trigger)
+    started = await maybe_reflect(
+        user_slug, trigger=trigger, origin=origin, trigger_detail=trigger_detail
+    )
     if gate == "shadow":
         spawn(_shadow_gate(turn, filed, started), name=f"reflect-gate-{turn.id}")
 
@@ -1565,9 +2117,28 @@ async def _shadow_gate(turn: Turn, filed: list[str], started: str | None) -> Non
     if reflection is None:
         await decide.settle(decision, {"result": "not_run"})
         return
+    if reflection.terminal_reason == signals.OUTCOME_PREEMPTED:
+        # Paused before the answer came: the decision belongs to the run
+        # that resumes it, which is the one that says what it bought.
+        _carry_decision(decision)
+        return
     reflection.gate_decision = decision
     if reflection.finished:
         await _settle_reflection(reflection)
+
+
+def _carry_decision(decision: str) -> None:
+    """Hand a late gate decision to the paused reflection's resume."""
+    record = load_pending_reflection()
+    if record is not None:
+        defer_reflection(record["user_slug"], "", decisions=[decision])
+        return
+    running = registry.running()
+    if running is not None and running.reflection and not running.finished:
+        running.merged_decisions.append(decision)
+        return
+    # The resume already finished: nothing left to settle against.
+    spawn(decide.settle(decision, {"result": "resumed_unrecorded"}), name="settle-late")
 
 
 # --- whether a signal is worth a reflection turn ----------------------------
@@ -1697,7 +2268,16 @@ _reflecting = asyncio.Lock()
 
 
 async def maybe_reflect(
-    user_slug: str, trigger: str, decision: str | None = None
+    user_slug: str,
+    trigger: str,
+    decision: str | None = None,
+    *,
+    origin: tuple[str, str] | None = None,
+    trigger_detail: str = "",
+    extra_origins: list[tuple[str, str]] | None = None,
+    resume: str | None = None,
+    kept: list[str] | None = None,
+    merged_decisions: list[str] | None = None,
 ) -> str | None:
     """Start a reflection turn if it is safe to, otherwise skip it quietly.
 
@@ -1707,6 +2287,14 @@ async def maybe_reflect(
     """
     if _reflecting.locked():
         log.info("reflection already running; not starting another (%s)", trigger)
+        if origin:
+            await announce(
+                origin[0],
+                "reflection",
+                turn_id=origin[1],
+                state="skipped",
+                reason="another reflection is already running",
+            )
         return None
 
     # Non-interactive: a signal triggered this, not a person, so there is nobody
@@ -1721,15 +2309,69 @@ async def maybe_reflect(
         turn = registry.begin(user_email=f"reflection@{user_slug}", interactive=False)
     except TurnInProgressError:
         log.info("a turn is running; skipping reflection (%s)", trigger)
+        if origin:
+            await announce(
+                origin[0],
+                "reflection",
+                turn_id=origin[1],
+                state="skipped",
+                reason="the instance was busy with another turn",
+            )
         return None
     turn.reflection = True
     turn.gate_decision = decision
+    turn.origin = origin
+    turn.extra_origins = list(extra_origins or [])
+    turn.merged_decisions = list(merged_decisions or [])
+
+    def _put_back() -> None:
+        """Paused before any work: only the reflection itself to save."""
+        defer_reflection(
+            user_slug,
+            trigger,
+            trigger_detail,
+            origins=_origins(turn),
+            session_id=resume,
+            kept=kept,
+            paused=True,
+            decisions=_decisions(turn),
+        )
+        turn.terminal_reason = signals.OUTCOME_PREEMPTED
+        turn.finish(TurnState.DONE)
 
     async def _run() -> None:
-        async with _reflecting:
-            await run_reflection(turn, user_slug, trigger)
+        # Set here, not from spawn()'s return value: until this line runs,
+        # preempt_reflection cannot cancel a task that would never run its
+        # own handlers, and only marks the turn - which is checked next,
+        # with no await in between.
+        turn.task = asyncio.current_task()
+        if turn.preempted:
+            _put_back()
+            return
+        try:
+            async with _reflecting:
+                await run_reflection(
+                    turn, user_slug, trigger, trigger_detail, resume=resume, kept=kept
+                )
+        except asyncio.CancelledError:
+            # Paused before run_reflection's own handler was reached: there is
+            # no work to keep, only the reflection itself to put back.
+            if not turn.preempted or turn.finished:
+                raise
+            _put_back()
 
+    # Its handle is taken inside _run - see there - so a message can pause it.
     spawn(_run(), name=f"reflection-{turn.id}")
+    # After begin() and spawn(), never before: nothing may await between a
+    # turn finishing and the reflection taking the instance (see reflect_on).
+    for each in _origins(turn):
+        await announce(
+            each[0],
+            "reflection",
+            turn_id=each[1],
+            state="resumed" if resume else "started",
+            reflection_id=turn.id,
+        )
     return turn.id
 
 

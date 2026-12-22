@@ -284,7 +284,7 @@ recorded because each is a way the design above can be quietly wrong again.
 three purposes did; `reflect` awaited its answer, for up to five seconds, in
 the gap between a turn finishing and `Registry.begin` — so a message arriving
 in that gap took the instance and the reflection that would have run was
-dropped. Observing changed the thing observed. `agent._reflect_on` now starts
+dropped. Observing changed the thing observed. `agent.reflect_on` now starts
 the reflection first, with no `await` in between, and asks afterwards; the
 decision is handed to the running reflection so it can still report what it
 bought, and a reflection that could not start is labelled `not_run`.
@@ -376,3 +376,62 @@ higher on the list in front of it, so the comparison leans toward the shown
 ordering — in shadow, toward RRF, which is at least the cautious direction.
 `shown_rank` stays on every outcome for that reason. Expect most rows to be
 `set_aside`: this label is now honest and slow.
+
+## Amendment: the search label ignored half of what enforcing does (`img-mx6`)
+
+The third review of the pull request found that the label modelled an
+enforcing rerank as a reordering and nothing else. It also trims: a passage in
+Jev's top `limit` that scored under `RERANK_DROP_BELOW` is dropped, never going
+below `RERANK_KEEP_AT_LEAST`. A read of such a file was compared by rank as
+though Jev would have shown it, and could be credited to either side, so
+`/api/decisions` overstated how many reads Jev's result would really have
+served.
+
+`search.outcome_label` now takes `jev_shows`, and a file Jev would not have
+shown is `set_aside`, exactly as one past `limit` is. What Jev would show is
+read off `rerank()`'s own return value - the function the enforcing path calls
+- so there is no second copy of the trim rule to drift. Each outcome records
+`jev_shows`, and each decision's `detail` now records `limit`.
+
+The swap symmetry the previous amendment claims holds among files Jev would
+show. The trim is Jev's alone, so a trimmed file has no mirror image; it is
+set aside on both sides.
+
+Rows settled before this are corrected, not discarded. Everything needed was
+already in each row - the read's Jev rank and every candidate's score - so
+`PostgresSessionStore.mark_trimmed_search_reads` adds `jev_shows` to them at
+startup and moves a comparison Jev would have trimmed to `set_aside`, keeping
+the old label as `relabelled_from`. A row that was already `set_aside` gets
+`jev_shows: null`: its read may have been past `limit`, which old rows do not
+record, and the live path would have said `false` there - a guess of `true`
+would make the field mean different things by date (found by review). It
+touches a row once and normally does nothing. The SQL was run against a local Postgres 16, twice; how many
+production rows it changes is not known from here.
+
+## Amendment: the three gaps in the cost ledger (`img-mba`)
+
+**Injected messages.** "Note on verification" left open whether the CLI
+reports running totals or per-run figures when a turn has more than one
+result. It was measured by sending two messages into one run (CLI 0.2.193, not
+through this app): the answer is both. `usage` and `num_turns` restart with
+each run - the second result reported 46 cache-write tokens where the first
+had 18,910 - while `total_cost_usd` and `model_usage` carry on, 0.00391 then
+0.00414. Keeping the last result was therefore exact for cost and an
+undercount of every token column and of `model_rounds`. `signals.add_usage`
+now sums the first kind and keeps the latest of the second. Only the case of a
+message arriving after the first result was measured; one folded into a run
+already underway yields a single result and needs no handling.
+
+**The per-model split.** `ResultMessage.model_usage` is stored as
+`turn_outcomes.model_usage` and `GET /api/costs` reports it under `models`, by
+week, kind and model. It is the same money as `weeks`, divided another way.
+One thing the measurement showed: it counts more than `usage` does (1,211
+input tokens against 2 for the same run), so the CLI makes calls of its own
+that only this column sees. The token columns still hold `usage`.
+
+**The title.** The call is still not a turn, for the reason under
+Consequences, and it is no longer invisible: `side_calls` records each one
+with its model and token counts, and `/api/costs` reports them under
+`side_calls`. Tokens and not dollars, because a direct Messages call reports
+no cost and this app keeps no price table. A call that failed is not
+recorded; one whose title lost the race is, since it was paid for.

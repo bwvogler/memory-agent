@@ -354,6 +354,8 @@ def app_state(workspace, monkeypatch):
     convs = conversations.ConversationRegistry()
     monkeypatch.setattr(main, "registry", fresh)
     monkeypatch.setattr(main, "conversations", convs)
+    # agent._input_stream builds an injected message's edit note itself.
+    monkeypatch.setattr(agent, "conversations", convs)
     monkeypatch.setattr(main, "store", None)
     monkeypatch.setattr(main, "spawn", lambda coro, **_kw: coro.close())
     return types.SimpleNamespace(registry=fresh, conversations=convs, root=workspace)
@@ -483,9 +485,69 @@ def test_an_edit_made_mid_turn_rides_on_the_injected_message(app_state):
 
     asyncio.run(main.post_message(CONV, _request({"message": "see that?"}), BRIAN))
 
-    text, *_ = running.inbox.get_nowait()
+    # The note is built where the message is handed to the model, from the
+    # seq the inbox item carries - that may need the store, and post_message
+    # must not await between its checks and the injection.
+    text = asyncio.run(_second_message_text(running))
     assert "edited soup.md by hand" in text
     assert text.endswith("see that?")
+
+
+async def _second_message_text(turn) -> str:
+    """The text `agent._input_stream` hands the model for the injected message."""
+    turn.inbox.put_nowait(None)
+    stream = agent._input_stream(turn, "first")
+    await anext(stream)
+    message = await anext(stream)
+    await stream.aclose()
+    return message["message"]["content"][-1]["text"]
+
+
+def test_a_message_that_waited_in_the_queue_hears_about_edits_made_meanwhile(
+    app_state, monkeypatch
+):
+    """Queued since #59: the note is computed when the message becomes a turn,
+    bounded by its own user_message, not when it was sent."""
+    write(app_state.root, "soup.md", PAGE)
+    seen = {}
+
+    async def nothing():
+        return None
+
+    def fake_run_turn(turn, **kwargs):
+        seen.update(kwargs)
+        return nothing()
+
+    monkeypatch.setattr(main.agent, "run_turn", fake_run_turn)
+    elsewhere = app_state.registry.begin(
+        user_email="laura@e.com", conversation_id="b" * 32, actor_email="laura@e.com"
+    )
+    queued = asyncio.run(main.post_message(CONV, _request({"message": "later"}), BRIAN))
+    assert json.loads(bytes(queued.body))["queued"] is True
+
+    _save("# Soup\n\nSimmer.\n", sha_of(app_state.root, "soup.md"))
+    elsewhere.finish(turns.TurnState.DONE)
+    asyncio.run(main._dispatch_outbox())
+
+    assert seen["prompt"] == "later"
+    assert "edited soup.md by hand" in seen["edit_note"]
+
+
+def test_an_edit_after_a_message_is_not_claimed_by_it(app_state):
+    """The bound is the message's own seq: an edit that lands after it is
+    the next message's news, even though this one is read later."""
+    write(app_state.root, "soup.md", PAGE)
+    conv = asyncio.run(app_state.conversations.get_or_load(CONV))
+    first = conv.append("user_message", json.dumps({"text": "hi"}))
+    _save("# Soup\n\nSimmer.\n", sha_of(app_state.root, "soup.md"))
+
+    before = asyncio.run(
+        app_state.conversations.unseen_edits(CONV, before_seq=first.seq)
+    )
+    assert before == []
+    assert [
+        e["path"] for e in asyncio.run(app_state.conversations.unseen_edits(CONV))
+    ] == ["soup.md"]
 
 
 def test_the_revert_preview_names_edits_logged_in_any_conversation(app_state):

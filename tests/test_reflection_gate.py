@@ -198,12 +198,12 @@ def test_shadow_mode_reflects_anyway_and_logs_the_skip_it_would_have_made(
 # decides something.
 
 
-def _reflect_on(monkeypatch, *, started="r1", reflection=None):
-    """Run agent._reflect_on; return what maybe_reflect was called with, in order
+def reflect_on(monkeypatch, *, started="r1", reflection=None):
+    """Run agent.reflect_on; return what maybe_reflect was called with, in order
     with the moments Jev was asked."""
     order = []
 
-    async def fake_maybe_reflect(user_slug, trigger, decision=None):
+    async def fake_maybe_reflect(user_slug, trigger, decision=None, **_kw):
         order.append(("reflect", trigger, decision))
         return started
 
@@ -220,7 +220,7 @@ def _reflect_on(monkeypatch, *, started="r1", reflection=None):
     monkeypatch.setattr(decide, "ask", recording_ask)
 
     async def run():
-        await agent._reflect_on(_turn(), "dev", ["kb-1"])
+        await agent.reflect_on(_turn(), "dev", ["kb-1"])
         waited_for = list(order)  # what had happened when the caller got control
         await asyncio.gather(*turns._background)
         return waited_for
@@ -231,7 +231,7 @@ def _reflect_on(monkeypatch, *, started="r1", reflection=None):
 def test_with_the_purpose_off_reflection_starts_and_nothing_is_asked(monkeypatch):
     asked = _jev(monkeypatch, OUTAGE)
 
-    _, order = _reflect_on(monkeypatch)
+    _, order = reflect_on(monkeypatch)
 
     assert order == [("reflect", "signal kb-1", None)]
     assert asked == []
@@ -246,7 +246,7 @@ def test_shadow_mode_starts_the_reflection_before_it_asks(monkeypatch):
     store = _attach()
     reflection = Turn(id="r1", user_email="reflection@dev")
 
-    waited_for, order = _reflect_on(monkeypatch, reflection=reflection)
+    waited_for, order = reflect_on(monkeypatch, reflection=reflection)
 
     assert waited_for == [("reflect", "signal kb-1", None)]  # Jev not yet asked
     assert order[1] == ("ask",)
@@ -267,7 +267,7 @@ def test_a_shadow_answer_that_arrives_after_the_reflection_is_settled_here(
     reflection = Turn(id="r1", user_email="reflection@dev")
     reflection.finish(TurnState.DONE)
 
-    _reflect_on(monkeypatch, reflection=reflection)
+    reflect_on(monkeypatch, reflection=reflection)
 
     (logged,) = store.decisions
     assert store.outcomes == {logged["id"]: {"result": "unchanged"}}
@@ -278,7 +278,7 @@ def test_a_shadow_decision_about_a_reflection_that_never_ran_says_so(monkeypatch
     _jev(monkeypatch, OUTAGE)
     store = _attach()
 
-    _reflect_on(monkeypatch, started=None)  # the instance was busy
+    reflect_on(monkeypatch, started=None)  # the instance was busy
 
     (logged,) = store.decisions
     assert store.outcomes == {logged["id"]: {"result": "not_run"}}
@@ -289,7 +289,7 @@ def test_enforce_mode_waits_for_the_answer_and_can_skip(monkeypatch):
     _jev(monkeypatch, OUTAGE)
     _attach(skips=0)
 
-    _, order = _reflect_on(monkeypatch)
+    _, order = reflect_on(monkeypatch)
 
     assert order == [("ask",)]  # asked, and no reflection started
 
@@ -299,7 +299,7 @@ def test_enforce_mode_hands_the_decision_to_the_reflection_it_allows(monkeypatch
     _jev(monkeypatch, FIXABLE)
     store = _attach()
 
-    _, order = _reflect_on(monkeypatch)
+    _, order = reflect_on(monkeypatch)
 
     assert order == [("ask",), ("reflect", "signal kb-1", store.decisions[0]["id"])]
 

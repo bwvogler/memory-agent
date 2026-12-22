@@ -181,6 +181,57 @@ def describe_tool_input(name: str, tool_input: Mapping[str, Any] | None) -> str:
     return _clip(value)
 
 
+# A permission card is where a person decides whether something leaves this
+# system - an email draft, a calendar write - and `describe_tool_input` shows
+# them one argument, clipped to a line: for a draft that was 200 characters of
+# `body` and neither the recipient nor the subject. These bounds are generous
+# on purpose; they exist so one pathological call cannot bloat the durable
+# event log, not to keep the card short.
+MAX_ARGUMENT_CHARS = 4000
+MAX_ARGUMENTS = 40
+
+
+def describe_tool_arguments(
+    tool_input: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Every argument of a tool call, for a person about to approve it.
+
+    Each entry is `{name, value}`, plus `omitted` - how many characters were
+    cut - when a value ran past `MAX_ARGUMENT_CHARS`. A cut is always counted,
+    never silent: approving text you were shown part of is the failure this
+    exists to end. Returns `[]` when the one-line detail already shows the
+    whole call (a single short string argument), so a `Bash` prompt does not
+    print its command twice.
+    """
+    args = tool_input or {}
+    rows: list[dict[str, Any]] = []
+    for name, raw in list(args.items())[:MAX_ARGUMENTS]:
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, str):
+            value = raw
+        else:
+            try:
+                value = json.dumps(raw, ensure_ascii=False, indent=2, default=str)
+            except (TypeError, ValueError):
+                value = str(raw)
+        row: dict[str, Any] = {"name": str(name), "value": value[:MAX_ARGUMENT_CHARS]}
+        if len(value) > MAX_ARGUMENT_CHARS:
+            row["omitted"] = len(value) - MAX_ARGUMENT_CHARS
+        rows.append(row)
+    if len(args) > MAX_ARGUMENTS:
+        rows.append(
+            {"name": "...", "value": f"{len(args) - MAX_ARGUMENTS} more arguments"}
+        )
+    if len(rows) == 1 and "omitted" not in rows[0]:
+        # Only a string: describe_tool_input reads nothing else, so a lone
+        # number or flag would otherwise leave the card with no argument.
+        only = args.get(rows[0]["name"])
+        if isinstance(only, str) and "\n" not in only and len(only) <= MAX_DETAIL_CHARS:
+            return []
+    return rows
+
+
 # Read is deliberately absent: following every Read would flicker the centre
 # pane through the whole corpus while the agent researches, for a call that
 # changed nothing.
@@ -619,6 +670,9 @@ async def _request_permission(
         "display_name": context.display_name or tool_name,
         "description": context.description or "",
         "detail": describe_tool_input(tool_name, tool_input),
+        # The whole call, not the one-line summary above: the person is
+        # approving all of it. Empty when the summary is already complete.
+        "arguments": describe_tool_arguments(tool_input),
         "blocked_path": context.blocked_path or "",
         "reason": context.decision_reason or "",
         "agent": context.agent_id or "",

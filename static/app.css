@@ -687,6 +687,28 @@ details.subagent .agent-text h3:first-child { margin-top: 0; }
 .msg .body.err, .err {
   background: var(--md-sys-color-error-container); color: var(--md-sys-color-on-error-container);
 }
+/* A message waiting for the agent (app/outbox.py): the same bubble, visibly
+   not sent yet - an outline instead of a fill, with its status and Cancel
+   underneath rather than inside, where they would read as message text. */
+.msg.queued .body {
+  background: transparent; color: var(--md-sys-color-on-surface);
+  outline: 1px dashed var(--md-sys-color-outline); outline-offset: -1px;
+}
+.msg.queued.started { display: none; }
+.msg.queued.settled .body { color: var(--md-sys-color-on-surface-variant); }
+.queue-status {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin: 4px 4px 0;
+  font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
+}
+.msg.me .queue-status { justify-content: flex-end; }
+.queue-action {
+  font: var(--md-sys-typescale-label-large); color: var(--md-sys-color-primary);
+  background: none; border: none; cursor: pointer;
+  min-height: 32px; padding: 0 12px; border-radius: var(--md-sys-shape-corner-full);
+}
+.queue-action:hover { background: var(--state-hover); }
+.queue-action:disabled { color: var(--md-sys-color-on-surface-variant); cursor: default; background: none; }
+
 .msg-images-note {
   display: flex; align-items: center; gap: 6px;
   font: var(--md-sys-typescale-body-small); opacity: .8;
@@ -783,6 +805,25 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 .ask input[type=text]:focus {
   outline: 2px solid var(--md-sys-color-primary); outline-offset: -2px; border-color: transparent;
 }
+.perm .args {
+  margin-top: 12px; max-height: 40vh; overflow: auto;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-small);
+}
+.perm .arg { padding: 8px 12px; }
+.perm .arg + .arg { border-top: 1px solid var(--md-sys-color-outline-variant); }
+.perm .arg-name {
+  font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-on-surface-variant);
+}
+.perm .arg-value {
+  font: var(--md-sys-typescale-body-medium);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.perm .arg-cut {
+  font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-error); margin-top: 4px;
+}
 .ask .actions, .perm .actions { display: flex; gap: 8px; margin-top: 16px; justify-content: flex-end; }
 /* Outlined by default; the affirmative one is filled. */
 .ask button, .perm button {
@@ -822,6 +863,37 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
   background: color-mix(in srgb, var(--md-sys-color-error) 8%, transparent);
 }
 .revert:disabled { color: var(--md-sys-color-on-surface); opacity: .38; cursor: default; }
+/* Revert and Flag sit together; Flag is not destructive, so it never turns
+   error-red on hover the way Revert does. */
+.turn-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.revert.flag:hover:not(:disabled) {
+  color: var(--md-sys-color-primary);
+  background: color-mix(in srgb, var(--md-sys-color-primary) 8%, transparent);
+}
+.flag-form { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; align-self: stretch; }
+.flag-form textarea { width: 100%; box-sizing: border-box; }
+.flag-form textarea {
+  font: var(--md-sys-typescale-body-medium); resize: vertical;
+  padding: 8px 12px; border-radius: var(--md-sys-shape-corner-small);
+  border: 1px solid var(--md-sys-color-outline);
+  background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface);
+}
+.flag-form textarea:focus { outline: 2px solid var(--md-sys-color-primary); outline-offset: -1px; }
+.revert-confirm {
+  margin-top: 4px; padding: 8px 12px; border-radius: var(--md-sys-shape-corner-small);
+  border: 1px solid var(--md-sys-color-error);
+  background: color-mix(in srgb, var(--md-sys-color-error) 6%, transparent);
+}
+.revert-confirm ul { margin: 4px 0; padding-left: 20px; font: var(--md-sys-typescale-body-medium); }
+.revert.danger { color: var(--md-sys-color-error); }
+/* What happened after the turn: beads filed, a flag, a reflection. Muted,
+   because it is bookkeeping about the reply rather than part of it. */
+.turn-status { margin: 4px 4px 0; display: flex; flex-direction: column; gap: 2px; }
+.turn-status .status-line {
+  font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
+  overflow-wrap: anywhere;
+}
+.turn-status details.reflection-trace { margin-top: 4px; }
 /* --- editing a page by hand, and the diff it leaves in the chat --------- */
 .text-btn, .filled-btn {
   height: 40px; padding: 0 16px; cursor: pointer; flex: none;

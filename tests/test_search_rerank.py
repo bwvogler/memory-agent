@@ -429,11 +429,21 @@ def test_the_label_is_a_function_of_the_two_ranks(rrf, jev, limit, expected):
     assert search.outcome_label(rrf, jev, limit) == expected
 
 
+@pytest.mark.parametrize(("rrf", "jev"), [(3, 2), (2, 3), (2, 2)])
+def test_a_file_jev_would_have_trimmed_is_set_aside_whatever_its_rank(rrf, jev):
+    assert search.outcome_label(rrf, jev, 8, jev_shows=False) == "set_aside"
+
+
 def test_swapping_the_orderings_swaps_the_label_and_nothing_else():
     """The agent is shown RRF's order in shadow and Jev's once enforced. A
     label that leans toward either - by counting the shown ordering's easy
     first hit, or by discarding only that - would read two equally good
-    orderings as a lead for one of them, and flip when enforcement began."""
+    orderings as a lead for one of them, and flip when enforcement began.
+
+    This holds among files Jev would show, which is what the default
+    `jev_shows=True` means. The trim is Jev's alone - RRF drops nothing - so
+    a trimmed file has no mirror image to swap with; it is set aside on both
+    sides of the swap, which the test above pins."""
     mirror = {"jev_better": "rrf_better", "rrf_better": "jev_better"}
     limit = 8
     for rrf in range(1, 25):
@@ -451,6 +461,7 @@ def test_reading_a_result_jev_ranked_higher_is_credited_to_jev(monkeypatch, stor
         "read": "wiki/c.md",
         "rrf_rank": 3,
         "jev_rank": 2,
+        "jev_shows": True,
         "shown_rank": 3,
     }
 
@@ -486,6 +497,83 @@ def test_a_result_only_one_ordering_would_show_is_credited_to_neither(
     assert outcome["result"] == "set_aside"
     assert (outcome["rrf_rank"], outcome["jev_rank"]) == (4, 1)
     assert outcome["shown_rank"] is None
+
+
+# Limit 6 over six candidates. Jev agrees with RRF's order and scores the
+# last three under RERANK_DROP_BELOW, so enforcement would show a, b, c only.
+TRIMMED = [0.9, 0.8, 0.7, 0.1, 0.05, 0.05]
+
+
+def _search_six_then_read(monkeypatch, relevance, path):
+    monkeypatch.setattr(decide, "config", _config())
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, relevance)
+
+    async def run():
+        await _rank(limit=6)
+        search.observe_message(_reads(path))
+        await asyncio.gather(*turns._background)
+
+    asyncio.run(run())
+
+
+def test_a_read_of_a_passage_jev_would_have_trimmed_is_credited_to_neither(
+    monkeypatch, store
+):
+    """d.md is fourth in both orderings and inside the limit, so by rank
+    alone this read is a `tie`. But Jev scored it 0.1: an enforcing rerank
+    drops it, and a file Jev would not have shown is no evidence about how
+    well Jev's ordering serves (img-mx6)."""
+    _search_six_then_read(monkeypatch, TRIMMED, "/mnt/kb/memory/wiki/d.md")
+
+    (outcome,) = store.outcomes.values()
+    assert outcome["result"] == "set_aside"
+    assert (outcome["rrf_rank"], outcome["jev_rank"]) == (4, 4)
+    assert outcome["jev_shows"] is False
+
+
+def test_a_low_score_inside_the_kept_three_is_still_compared(monkeypatch, store):
+    """The trim never goes below RERANK_KEEP_AT_LEAST, so a poorly scored
+    file in Jev's top three is one enforcement would still show."""
+    _search_six_then_read(
+        monkeypatch, [0.25, 0.1, 0.2, 0.05, 0.05, 0.05], "/mnt/kb/memory/wiki/b.md"
+    )
+
+    (outcome,) = store.outcomes.values()
+    assert outcome["result"] == "rrf_better"
+    assert (outcome["rrf_rank"], outcome["jev_rank"]) == (2, 3)
+    assert outcome["jev_shows"] is True
+
+
+def test_what_jev_would_show_is_whatever_the_enforcing_rerank_returns(
+    monkeypatch, store
+):
+    """Not a second copy of the trim rule: the label reads the paths out of
+    rerank()'s own result, so changing the rule changes both together."""
+    monkeypatch.setattr(decide, "config", _config())
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, TRIMMED)
+
+    async def run():
+        await _rank(limit=6)
+
+    asyncio.run(run())
+
+    kept, omitted = rerank(POOL, TRIMMED, 6)
+    assert omitted == 3
+    pending = search._pending_rerank
+    assert pending is not None
+    assert pending.jev_shows == frozenset(_paths(kept))
+
+
+def test_the_limit_is_logged_so_a_label_can_be_recomputed(monkeypatch, store):
+    monkeypatch.setattr(decide, "config", _config())
+    _fake_search(monkeypatch, POOL)
+    _fake_jev(monkeypatch, TRIMMED)
+
+    asyncio.run(_rank(limit=6))
+
+    assert store.decisions[0]["detail"]["limit"] == 6
 
 
 def test_the_label_does_not_change_when_jevs_order_is_the_one_shown(monkeypatch, store):

@@ -994,8 +994,8 @@ def test_ready_work_excludes_blocked_beads(beads):
         bd("close", blocker_id, "--reason=smoke test cleanup", check=False)
 
 
-def test_a_second_turn_is_refused_by_the_real_stack(stack):
-    """The img-lsp regression, end to end: two tabs used to both get a 202.
+def test_a_second_turn_is_queued_not_started_by_the_real_stack(stack):
+    """The img-lsp regression, end to end: two tabs used to both START a turn.
 
     Only the real stack proves this. A unit test can hold Registry.begin to the
     rule, but the rule is worthless if the route reaches it after a stray await
@@ -1008,9 +1008,9 @@ def test_a_second_turn_is_refused_by_the_real_stack(stack):
     files into the wrong savepoint and reverting either rolls back both.
 
     A message for the SAME conversation is deliberately not this case any
-    more - see docs/decisions/0017's turn-taking-by-injection. Only a
-    DIFFERENT conversation's message still hits the refusal, which is what
-    this test now has to construct to keep exercising it.
+    more - see docs/decisions/0017's turn-taking-by-injection. A DIFFERENT
+    conversation's message is no longer refused either: it is queued
+    (app/outbox.py), which still never starts a second turn while one runs.
     """
     wait_until_idle(stack)
     conv_a = httpx.post(f"{stack}/api/conversations", timeout=10).json()[
@@ -1028,15 +1028,16 @@ def test_a_second_turn_is_refused_by_the_real_stack(stack):
     assert first.status_code == 202, first.text
     turn_id = first.json()["turn_id"]
 
-    # A different conversation still refuses outright.
+    # A different conversation is queued behind it, not started beside it.
     second = httpx.post(
         f"{stack}/api/conversations/{conv_b}/messages",
         json={"message": "also hello"},
         timeout=30,
     )
-    assert second.status_code == 409, second.text
-    # The UI renders `detail` verbatim, so it has to explain itself.
-    assert "already running" in second.json()["detail"]
+    assert second.status_code == 202, second.text
+    queued = second.json()
+    assert queued["queued"] is True, queued
+    assert "turn_id" not in queued, queued
 
     # The SAME conversation, in contrast, is injected into the running turn
     # rather than refused - the whole point of docs/decisions/0017.
@@ -1051,9 +1052,12 @@ def test_a_second_turn_is_refused_by_the_real_stack(stack):
     assert payload["injected"] is True, payload
     assert isinstance(payload["seq"], int) and payload["seq"] > 0, payload
 
-    # And the refusal is temporary, not a wedge: the gate reopens on its own.
+    # And the queue is not a wedge: it drains on its own, and `busy` (which
+    # counts it, so a deploy waits) clears once it has.
     wait_until_idle(stack)
-    assert httpx.get(f"{stack}/healthz", timeout=10).json()["busy"] is False
+    health = httpx.get(f"{stack}/healthz", timeout=10).json()
+    assert health["busy"] is False, health
+    assert health["queued"] == 0, health
 
 
 # --- the interaction surface, against the real image -------------------------
@@ -1431,6 +1435,7 @@ def test_healthz_reports_search(stack):
 
 COST_AND_DECISION_SCRIPT = """
 import asyncio
+import json
 import uuid
 from app.config import config
 from app.session_store import PostgresSessionStore
@@ -1458,6 +1463,65 @@ async def main():
     assert chat['cost_usd'] >= 0.08 - 1e-9, chat
     assert isinstance(chat['median_cost_usd'], float), chat
     assert chat['cache_read_tokens'] >= 300, chat
+
+    # The per-model split round-trips, and a subagent's model is its own row.
+    split = {'main-model': {'input_tokens': 5, 'output_tokens': 7,
+                            'cache_read_tokens': 100, 'cache_write_tokens': 9,
+                            'cost_usd': 0.05},
+             'small-model': {'input_tokens': 2, 'output_tokens': 3,
+                             'cache_read_tokens': None, 'cache_write_tokens': None,
+                             'cost_usd': 0.01}}
+    await s.record_turn_outcome('cost-4', 'dev@localhost', 'ok', None, [],
+                                kind='chat', usage={'cost_usd': 0.06, 'models': split})
+    by_model = {r['model']: r for r in await s.cost_by_model() if r['kind'] == 'chat'}
+    assert by_model['small-model']['turns'] >= 1, by_model
+    assert by_model['small-model']['cost_usd'] >= 0.01 - 1e-9, by_model
+    assert by_model['main-model']['cache_read_tokens'] >= 100, by_model
+
+    await s.record_side_call('title', 'title-model', 57, 6)
+    await s.record_side_call('title', 'title-model', None, None)
+    titles = [r for r in await s.side_call_summary() if r['model'] == 'title-model'][0]
+    assert titles['calls'] >= 2 and titles['input_tokens'] >= 57, titles
+
+    # Search reads settled before the label knew about the trim (img-mx6).
+    # Six candidates; Jev's fourth scored 0.1, its third 0.7.
+    cands = [{'path': f'wiki/{n}.md', 'heading': '', 'rrf_rank': i + 1,
+              'relevance': p}
+             for i, (n, p) in enumerate(zip('abcdef', [.9, .8, .7, .1, .05, .05]))]
+    ids = {k: uuid.uuid4().hex for k in ('trimmed', 'shown', 'top3', 'aside', 'new')}
+    for d in ids.values():
+        await s.record_decision(d, 'search', None, 'jev-1.14.0', 10, 'rrf',
+                                'rrf', acted=False,
+                                detail={'candidates': cands, 'omitted': 3})
+    await s.set_decision_outcome(ids['trimmed'], {
+        'result': 'tie', 'read': 'wiki/d.md', 'rrf_rank': 4, 'jev_rank': 4})
+    await s.set_decision_outcome(ids['shown'], {
+        'result': 'jev_better', 'read': 'wiki/c.md', 'rrf_rank': 4, 'jev_rank': 3})
+    await s.set_decision_outcome(ids['aside'], {
+        'result': 'set_aside', 'read': 'wiki/e.md', 'rrf_rank': 1, 'jev_rank': 5})
+    await s.set_decision_outcome(ids['new'], {
+        'result': 'tie', 'read': 'wiki/d.md', 'rrf_rank': 4, 'jev_rank': 4,
+        'jev_shows': True})
+    assert await s.mark_trimmed_search_reads(3, 0.3) == 1
+    assert await s.mark_trimmed_search_reads(3, 0.3) == 0   # once only
+    async with s._conn() as conn:
+        raw = {k: await conn.fetchval(
+            'SELECT outcome FROM jev_decisions WHERE id = $1', d)
+            for k, d in ids.items()}
+    got = {k: json.loads(v) if v else None for k, v in raw.items()}
+    assert got['trimmed']['result'] == 'set_aside', got
+    assert got['trimmed']['relabelled_from'] == 'tie', got
+    assert got['trimmed']['jev_shows'] is False, got
+    assert got['shown'] == {'result': 'jev_better', 'read': 'wiki/c.md',
+                            'rrf_rank': 4, 'jev_rank': 3, 'jev_shows': True}, got
+    assert got['aside']['result'] == 'set_aside', got
+    assert 'relabelled_from' not in got['aside'], got
+    # Already set aside: its read may have been past `limit`, which old rows
+    # do not record, so whether Jev would show it is unknown.
+    assert got['aside']['jev_shows'] is None, got
+    assert got['top3'] is None, got                         # never settled
+    assert got['new'] == {'result': 'tie', 'read': 'wiki/d.md', 'rrf_rank': 4,
+                          'jev_rank': 4, 'jev_shows': True}, got
 
     # Skips are counted since the last reflection turn, so one has to exist
     # first and the skips have to come after it.
@@ -1498,6 +1562,8 @@ def test_the_cost_ledger_and_decision_log_work_against_real_postgres(stack):
 
     costs = httpx.get(f"{stack}/api/costs", timeout=10).json()
     assert any(w["kind"] == "chat" and w["costed"] >= 2 for w in costs["weeks"])
+    assert any(m["model"] == "small-model" for m in costs["models"])
+    assert any(c["purpose"] == "title" for c in costs["side_calls"])
 
     decisions = httpx.get(f"{stack}/api/decisions", timeout=10).json()
     assert any(row["purpose"] == "reflect" for row in decisions["decisions"])
@@ -1586,3 +1652,106 @@ def test_a_hand_edit_keeps_the_frontmatter_on_the_real_store(stack):
     assert "Slow." in restored["content"]
     assert "Slower." not in restored["content"]
     assert restored["fields"] == before["fields"]
+
+
+RESTART_REBUILD_SCRIPT = """
+import asyncio
+import json
+import uuid
+
+from app import main
+from app.config import config
+from app.conversations import conversations
+from app.session_store import PostgresSessionStore
+
+ids = {k: uuid.uuid4().hex for k in ('conv', 'old', 'later', 'bare')}
+print('IDS=' + json.dumps(ids))
+
+
+def msg(text, turn_id):
+    return json.dumps({'text': text, 'turn_id': turn_id})
+
+
+def ev(seq, turn_id, kind, data):
+    return {'seq': seq, 'turn_id': turn_id, 'kind': kind, 'data': data,
+            'actor': 'dev@localhost'}
+
+
+async def main_():
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+    conv, old, later, bare = ids['conv'], ids['old'], ids['later'], ids['bare']
+    await s.create_conversation(conv, 'dev@localhost', 'Recipes')
+    for turn in (old, later):
+        await s.create_conversation_turn(turn, conv, 'dev@localhost')
+    await s.set_conversation_turn_savepoint(old, 'turn-' + old)
+    await s.append_conversation_events(conv, [
+        ev(1, old, 'user_message', msg('where is the soup', old)),
+        ev(2, old, 'text_delta', 'It is in '),
+        ev(3, old, 'text_delta', 'wiki/soup.md'),
+        ev(4, old, 'text', 'It is in wiki/soup.md'),
+        ev(5, old, 'agent_text', 'subagent words'),
+        ev(6, None, 'signal', json.dumps({'turn_id': old, 'beads': ['kb-1']})),
+        ev(7, later, 'user_message', msg('and the bread?', later)),
+    ])
+    await s.record_turn_outcome(old, 'dev@localhost', 'ok', None,
+                                ['kb-curator', 'ingest'], kind='chat', usage={})
+    await s.mark_turn_outcome(old, 'flagged')
+
+    # The three queries, as the store answers them.
+    facts = await s.conversation_turn_facts(old)
+    assert facts['conversation_id'] == conv, facts
+    assert facts['title'] == 'Recipes', facts
+    assert facts['savepoint'] == 'turn-' + old, facts
+    assert facts['outcome'] == 'flagged', facts
+    assert facts['skills'] == ['ingest', 'kb-curator'], facts
+    assert facts['state'] == 'running', facts
+    # A turn with no outcome row and no skills still reads back, with [].
+    await s.create_conversation_turn(bare, conv, 'dev@localhost')
+    facts = await s.conversation_turn_facts(bare)
+    assert facts['skills'] == [] and facts['outcome'] is None, facts
+    assert await s.conversation_turn_facts('no-such-turn') is None
+
+    rows = {r['turn_id']: r for r in await s.conversation_turns_by_id([later, old])}
+    assert set(rows) == {later, old}, rows
+    assert json.loads(rows[later]['first_message'])['text'] == 'and the bread?', rows
+    assert rows[old]['title'] == 'Recipes' and rows[old]['started_at'], rows
+    assert await s.conversation_turns_by_id([]) == []
+
+    events = await s.read_turn_events(conv, old)
+    assert [e['seq'] for e in events] == [1, 2, 3, 4, 5], events
+
+    # And the path a restart takes: nothing in the registry, all from Postgres.
+    conversations.attach_store(s)
+    turn = await main._load_turn(old)
+    assert turn is not None and main.registry.get(old) is None
+    assert turn.prompt == 'where is the soup', turn.prompt
+    assert turn.savepoint == 'turn-' + old and turn.human_label == 'flagged'
+    assert await main._reply_text(turn) == 'It is in wiki/soup.md'
+    described = await main._describe_savepoints(['turn-' + later, 'reflect-x'])
+    assert described[0]['text'] == 'and the bread?', described
+    assert described[0]['conversation'] == 'Recipes', described
+    assert described[1]['kind'] == 'reflection', described
+    await s.close()
+
+asyncio.run(main_())
+"""
+
+
+def test_flag_and_revert_rebuild_a_turn_from_real_postgres(stack):
+    """The restart path's SQL, run for real: the fast tier only fakes it.
+
+    Rows are written from a separate process, so the serving app has never
+    held these turns in memory - which is exactly what a deploy leaves.
+    """
+    out = app_exec("python", "-c", RESTART_REBUILD_SCRIPT)
+    line = next(x for x in out.stdout.splitlines() if x.startswith("IDS="))
+    ids = json.loads(line.removeprefix("IDS="))
+
+    # Through the running server: it rebuilds the turn from Postgres, finds a
+    # savepoint git has never seen, and refuses rather than resetting anything.
+    response = httpx.post(f"{stack}/api/turns/{ids['old']}/revert", json={}, timeout=30)
+    assert response.status_code == 409, response.text
+    assert "no longer in the history" in response.json()["detail"]
+    missing = httpx.post(f"{stack}/api/turns/no-such-turn/revert", json={}, timeout=30)
+    assert missing.status_code == 404, missing.text
