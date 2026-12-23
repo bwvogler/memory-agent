@@ -914,6 +914,30 @@ class PostgresSessionStore:
                 )
 
     @_retry_read
+    async def read_edit_events_since_last_message(
+        self, conversation_id: str, *, before_seq: int
+    ) -> list[dict]:
+        """Hand-edit events after this conversation's last `user_message`.
+
+        The narrow read `conversations.unseen_edits` needs when its in-memory
+        tail does not reach back that far: a handful of rows by kind, rather
+        than replaying a whole conversation of `text_delta` to find them.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                "SELECT seq, kind, data FROM conversation_events "
+                "WHERE conversation_id = $1 "
+                "AND kind IN ('kb_edit', 'kb_edit_undone') AND seq < $2 "
+                "AND seq > coalesce((SELECT max(seq) FROM conversation_events "
+                "WHERE conversation_id = $1 AND kind = 'user_message' "
+                "AND seq < $2), 0) "
+                "ORDER BY seq ASC",
+                conversation_id,
+                before_seq,
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
     async def read_conversation_events(
         self, conversation_id: str, after_seq: int = 0
     ) -> list[dict]:

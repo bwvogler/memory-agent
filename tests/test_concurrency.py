@@ -177,12 +177,15 @@ def test_an_injected_message_carries_viewer_context(clean_registry):
     asyncio.run(main.post_message("conv1", _request(body), identity))
 
     item = running.inbox.get_nowait()
-    assert item == (
+    # The fifth element is the user_message's seq, which bounds the hand-edit
+    # note `agent._input_stream` adds (docs/decisions/0026).
+    assert item[:4] == (
         "hello",
         None,
         "brian@e.com",
         {"selection": "some highlighted text"},
     )
+    assert isinstance(item[4], int)
 
 
 def test_the_reflect_route_answers_409(clean_registry):

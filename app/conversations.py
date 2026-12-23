@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from .session_store import PostgresSessionStore
 
 log = logging.getLogger(__name__)
@@ -163,6 +165,43 @@ class Conversation:
                 self._pending = batch + self._pending
 
 
+EDIT_KIND = "kb_edit"
+EDIT_UNDONE_KIND = "kb_edit_undone"
+
+
+def pending_edits(events: Iterable[tuple[str, str]]) -> list[dict]:
+    """Hand edits and undos the agent has not been told about, in order.
+
+    "Not told" is defined by the log itself: everything after the last
+    `user_message`, because the note about them rides on the next message
+    (`agent.edit_note`). An edit undone before that message is dropped
+    outright - telling the agent about a change that is no longer in the file
+    would be worse than saying nothing. An undo whose edit is NOT pending is
+    the opposite case: the agent was already told about that edit, so the
+    undo is reported as one of its own (`"undone": True`), or the agent keeps
+    believing in text the page no longer holds.
+    """
+    edits: dict[str, dict] = {}
+    for kind, data in events:
+        if kind == "user_message":
+            edits.clear()
+            continue
+        if kind not in (EDIT_KIND, EDIT_UNDONE_KIND):
+            continue
+        try:
+            payload = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        edit_id = str(payload.get("edit_id") or "")
+        if kind == EDIT_KIND:
+            edits[edit_id] = payload
+        elif edits.pop(edit_id, None) is None:
+            edits["undo:" + edit_id] = {**payload, "undone": True}
+    return list(edits.values())
+
+
 class ConversationRegistry:
     """In-process cache of live Conversations, backed by Postgres.
 
@@ -203,6 +242,41 @@ class ConversationRegistry:
 
     def get(self, conversation_id: str) -> Conversation | None:
         return self._conversations.get(conversation_id)
+
+    async def unseen_edits(
+        self, conversation_id: str, *, before_seq: int | None = None
+    ) -> list[dict]:
+        """Hand edits made in this conversation since its last message.
+
+        With `before_seq`, "its last message" is the last `user_message` before
+        that seq - the caller has already appended the message the note rides
+        on, which is how a message that waited in the queue still hears about
+        edits made while it waited.
+
+        Derived from the event log rather than kept in a list beside it, so a
+        restart between an edit and the next message loses nothing. The
+        in-memory tail answers when it reaches back to a `user_message` (or to
+        the conversation's first event); otherwise the store does, after a
+        flush so it has seen what the tail has. Never raises: a message must
+        still send if this cannot be answered.
+        """
+        conv = await self.get_or_load(conversation_id)
+        limit = before_seq if before_seq is not None else conv.next_seq + 1
+        buffered = [(e.kind, e.data) for e in conv.events if e.seq < limit]
+        reaches_back = conv.earliest_buffered_seq == 0 or any(
+            kind == "user_message" for kind, _ in buffered
+        )
+        if reaches_back or self._store is None:
+            return pending_edits(buffered)
+        try:
+            await conv.flush(self._store, touch=False)
+            rows = await self._store.read_edit_events_since_last_message(
+                conversation_id, before_seq=limit
+            )
+        except Exception:
+            log.exception("could not read hand edits for %s", conversation_id)
+            return pending_edits(buffered)
+        return pending_edits((r["kind"], r["data"]) for r in rows)
 
     async def flush_all(self) -> None:
         for conv in list(self._conversations.values()):

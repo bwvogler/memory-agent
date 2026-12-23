@@ -1507,12 +1507,25 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
         item = await turn.inbox.get()
         if item is None:
             return
-        next_text, next_images, next_actor, next_context = item
+        next_text, next_images, next_actor, next_context, *rest = item
+        # Counted as sent the moment it leaves the inbox, before the await
+        # below: `_after_result` closes the input once the inbox is empty and
+        # every prompt sent has a result, and a result landing during that
+        # await would otherwise close it under this message.
+        turn.prompts_sent += 1
+        if rest and rest[0] and turn.conversation_id:
+            # Hand edits made since the previous message (docs/decisions/0026),
+            # bounded by this message's seq so a later one cannot claim them.
+            edits = await conversations.unseen_edits(
+                turn.conversation_id, before_seq=rest[0]
+            )
+            note = edit_note(edits)
+            if note:
+                next_text = f"{note}\n\n{next_text}" if next_text else note
         if next_context:
             note = _viewer_context_note(next_context, next_actor)
             if note:
                 next_text = f"{note}\n\n{next_text}" if next_text else note
-        turn.prompts_sent += 1
         yield _content_message(next_text, next_images, next_actor)
 
 
@@ -1586,6 +1599,62 @@ def _viewer_context_note(context: dict[str, str], actor_email: str | None) -> st
     if selection := context.get("selection"):
         parts.append(f'{who} highlighted this excerpt from it:\n"""\n{selection}\n"""')
     return "\n\n".join(parts)
+
+
+# Per edit. The diff is context for the agent, not the record of the change:
+# the file is, and Read costs nothing until the agent decides it matters.
+EDIT_NOTE_DIFF_CHARS = 4000
+
+
+def edit_note(edits: list[dict]) -> str:
+    """Tell the agent which pages a person rewrote by hand since it last heard.
+
+    A hand edit never passes through a turn (`kb.write_kb_body`), so without
+    this the agent's picture of a page it read earlier in the conversation is
+    silently stale. It rides on the next message, like `_viewer_context_note`,
+    rather than interrupting a running turn to announce a typo fix.
+    """
+    parts = []
+    for edit in edits:
+        path = str(edit.get("path") or "")
+        if not path:
+            continue
+        actor = str(edit.get("actor") or "")
+        who = display_name_for(actor) if actor else "Someone"
+        if edit.get("undone"):
+            parts.append(
+                f"{who} undid their hand edit to {path} since your last message. "
+                "The page is back to what it said before that edit; Read it "
+                "again before relying on anything that edit changed."
+            )
+            continue
+        diff = str(edit.get("diff") or "")
+        clipped = len(diff) > EDIT_NOTE_DIFF_CHARS or bool(edit.get("truncated"))
+        if len(diff) > EDIT_NOTE_DIFF_CHARS:
+            diff = diff[:EDIT_NOTE_DIFF_CHARS].rsplit("\n", 1)[0]
+        tail = "\n(diff cut short - Read the file for the rest)" if clipped else ""
+        parts.append(
+            f"{who} edited {path} by hand in the wiki viewer since your last "
+            f"message. Anything you read from it earlier may be out of date:\n"
+            f"```diff\n{diff}\n```{tail}"
+        )
+    return "\n\n".join(parts)
+
+
+def with_edit_note(prompt: str, note: str) -> tuple[str, str]:
+    """(what the model is sent, what `turn.prompt` records) for one turn.
+
+    The note goes first for the model, which should read the page's news
+    before a request that may depend on it - but LAST in the record. A bead
+    quotes the first 600 characters of `turn.prompt` and a title its first
+    2000, and one edit's diff can fill either, so a note in front would make
+    the record of a turn a diff rather than what was asked.
+    """
+    if not note:
+        return prompt, prompt
+    if not prompt:
+        return note, note
+    return f"{note}\n\n{prompt}", f"{prompt}\n\n{note}"
 
 
 def _attachment_note(files: list[Path], actor_email: str | None = None) -> str:
@@ -1691,6 +1760,7 @@ async def run_turn(
     images: list[dict] | None = None,
     files: list[Path] | None = None,
     viewer_context: dict[str, str] | None = None,
+    edit_note: str = "",
 ) -> None:
     """Run one agent turn to completion, streaming events into the turn buffer.
 
@@ -1711,7 +1781,9 @@ async def run_turn(
     turn that silently becomes the last one this process ever runs.
     """
     try:
-        await _run_turn(turn, prompt, user_slug, resume, images, files, viewer_context)
+        await _run_turn(
+            turn, prompt, user_slug, resume, images, files, viewer_context, edit_note
+        )
     except Exception as exc:  # surface everything to the client
         # Guarded on `finished` because _run_turn has an inner handler that
         # already reported the agent loop's own failures, and the tail it runs
@@ -1758,6 +1830,7 @@ async def _run_turn(
     images: list[dict] | None,
     files: list[Path] | None,
     viewer_context: dict[str, str] | None = None,
+    edit_note: str = "",
 ) -> None:
     try:
         # A whole-turn backstop, independent of max_turns (which counts model
@@ -1804,7 +1877,7 @@ async def _run_turn(
 
             # Kept for the signal layer: a revert files a bead quoting the prompt, and
             # by then run_turn is long gone.
-            turn.prompt = prompt
+            prompt, turn.prompt = with_edit_note(prompt, edit_note)
             turn.append("status", "started")
 
             bd_context = ""

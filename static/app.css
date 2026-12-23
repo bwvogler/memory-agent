@@ -894,6 +894,69 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
   overflow-wrap: anywhere;
 }
 .turn-status details.reflection-trace { margin-top: 4px; }
+/* --- editing a page by hand, and the diff it leaves in the chat --------- */
+.text-btn, .filled-btn {
+  height: 40px; padding: 0 16px; cursor: pointer; flex: none;
+  border: 0; border-radius: var(--md-sys-shape-corner-full);
+  font: var(--md-sys-typescale-label-large);
+}
+.text-btn { background: transparent; color: var(--md-sys-color-primary); }
+.text-btn:hover:not(:disabled) { background: var(--state-hover); }
+.filled-btn { background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); }
+.text-btn:disabled, .filled-btn:disabled { opacity: .38; cursor: default; }
+/* Floated so it sits beside the page's first line instead of pushing the
+   whole article down by a row that is empty for anyone not editing. */
+.edit-page { float: right; margin: -8px -12px 8px 16px; }
+.edit-error { color: var(--md-sys-color-error); font: var(--md-sys-typescale-body-medium); margin-bottom: 12px; }
+.editor { display: flex; flex-direction: column; gap: 12px; height: calc(var(--app-h, 100vh) - 190px); min-height: 280px; }
+.editor-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.editor-path {
+  font: var(--md-sys-typescale-title-small); color: var(--md-sys-color-on-surface-variant);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+}
+.editor-status {
+  flex: 1; min-width: 0; text-align: right;
+  font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-on-surface-variant);
+}
+.editor-status.err { color: var(--md-sys-color-error); }
+.editor-area {
+  flex: 1; width: 100%; resize: none; padding: 16px; box-sizing: border-box;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-low); color: var(--md-sys-color-on-surface);
+  font: .875rem/1.5 var(--md-ref-typeface-mono); tab-size: 2;
+  /* The bare `textarea` rule below caps the composer at 160px; a page is not
+     a chat message. */
+  max-height: none;
+}
+/* 16px, or iOS zooms the whole page into the field on focus. */
+@media (max-width: 820px) { .editor-area { font-size: 1rem; } }
+.editor-area:focus { outline: 2px solid var(--md-sys-color-primary); outline-offset: -1px; }
+
+.edit-card {
+  margin: 8px 0; padding: 12px 16px;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-high); color: var(--md-sys-color-on-surface);
+  font: var(--md-sys-typescale-body-medium); overflow-wrap: anywhere;
+}
+.edit-card.undone .edit-head { text-decoration: line-through; opacity: .7; }
+.edit-card a { color: var(--md-sys-color-primary); }
+.edit-counts {
+  margin-left: 8px; color: var(--md-sys-color-on-surface-variant);
+  font: var(--md-sys-typescale-label-medium); font-variant-numeric: tabular-nums;
+}
+.edit-diff summary { cursor: pointer; margin-top: 4px; color: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-label-large); }
+.edit-diff pre {
+  margin: 8px 0 0; padding: 8px 0; max-height: 320px; overflow: auto;
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--md-sys-color-surface-container-lowest);
+  font: .8125rem/1.45 var(--md-ref-typeface-mono); white-space: pre-wrap;
+}
+.edit-diff pre span { display: block; padding: 0 12px; }
+.edit-diff pre .add { background: var(--md-sys-color-primary-container); color: var(--md-sys-color-on-primary-container); }
+.edit-diff pre .del { background: var(--md-sys-color-error-container); color: var(--md-sys-color-on-error-container); }
+.edit-diff pre .hunk { color: var(--md-sys-color-on-surface-variant); }
+
 /* Present for the whole turn, so it has to be quiet: dots plus an elapsed
    clock, which is what separates "slow" from "hung" without guessing. */
 .working { display: flex; gap: 8px; align-items: center; margin: 8px 4px 0; }
