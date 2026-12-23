@@ -503,6 +503,36 @@ async def _second_message_text(turn) -> str:
     return message["message"]["content"][-1]["text"]
 
 
+def test_a_result_during_the_edit_lookup_does_not_close_the_input(monkeypatch):
+    """The note for an injected message is looked up after the message leaves
+    the inbox. A result landing during that lookup must not close the input:
+    the message is already counted as sent, so the run has not answered it."""
+
+    class SlowConversations:
+        async def unseen_edits(self, conversation_id, *, before_seq=None):
+            await asyncio.sleep(0.05)  # the store round trip
+            return []
+
+    monkeypatch.setattr(agent, "conversations", SlowConversations())
+
+    async def run():
+        turn = turns.Turn(id="t" * 32, user_email="a@e.com", conversation_id=CONV)
+        turn.inbox = asyncio.Queue()
+        stream = agent._input_stream(turn, "first")
+        await anext(stream)
+        turn.inbox.put_nowait(("follow-up", None, "a@e.com", None, 7))
+        pending = asyncio.ensure_future(anext(stream))
+        await asyncio.sleep(0.01)  # the stream is inside the lookup
+        turn.results_seen += 1  # the first run's result lands
+        agent._after_result(turn)
+        closed_during_lookup = turn.inbox_closed
+        await pending
+        await stream.aclose()
+        return closed_during_lookup
+
+    assert asyncio.run(run()) is False
+
+
 def test_a_message_that_waited_in_the_queue_hears_about_edits_made_meanwhile(
     app_state, monkeypatch
 ):

@@ -1508,6 +1508,11 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
         if item is None:
             return
         next_text, next_images, next_actor, next_context, *rest = item
+        # Counted as sent the moment it leaves the inbox, before the await
+        # below: `_after_result` closes the input once the inbox is empty and
+        # every prompt sent has a result, and a result landing during that
+        # await would otherwise close it under this message.
+        turn.prompts_sent += 1
         if rest and rest[0] and turn.conversation_id:
             # Hand edits made since the previous message (docs/decisions/0026),
             # bounded by this message's seq so a later one cannot claim them.
@@ -1521,7 +1526,6 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
             note = _viewer_context_note(next_context, next_actor)
             if note:
                 next_text = f"{note}\n\n{next_text}" if next_text else note
-        turn.prompts_sent += 1
         yield _content_message(next_text, next_images, next_actor)
 
 
