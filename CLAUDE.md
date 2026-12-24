@@ -698,7 +698,12 @@ entries keep `grant_ttl_days=7`. Publishing unverified was tried for calendar
 alone, on the reading that its scopes are only *sensitive*: Google answered "This
 app is blocked", with no way past. An account in Advanced Protection is refused
 separately. Google's terms also ask AI agents to use its own MCP servers from
-February 2027. See the last amendment in `docs/decisions/0015`.
+February 2027. The way out of both is **proposed, not built**: a personal-mode
+client against Google's own Calendar server, which
+`scripts/google-personal-test.py` showed reading shared calendars and changing
+them, with Google asking a person to approve each change to a shared one. Whether
+that sign-in outlasts seven days is the open question. See the last two amendments
+in `docs/decisions/0015`.
 
 Gmail cannot use the household-hub model Calendar uses. A Gmail token reaches
 only its own mailbox; consumer delegation exists but is web-UI only, and the API

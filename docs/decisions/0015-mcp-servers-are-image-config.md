@@ -418,3 +418,116 @@ it needs a remote server entry that `Server` cannot express today.
 The two refusals and the Data Access attempt were observed, on one project. The
 client was marked as an AI agent's; whether that affected the block was not
 tested. Everything in the last two paragraphs is read, not observed.
+
+## Amendment: personal mode works for calendar, if the sign-in lasts
+
+**Proposed, not built. Nothing below changes the deployed app.** The last
+amendment named Google's personal mode as the likely way out of the weekly
+renewal, and its own Calendar MCP server as the answer to the February 1, 2027
+rule. `scripts/google-personal-test.py` tested both from a laptop on December 24,
+2026, with a Desktop client created by the household's hub account.
+
+| Question | Answer |
+|---|---|
+| Does sign-in get through? | Yes, with no "This app is blocked" |
+| Are calendars shared with the hub readable? | Yes, on both of Google's servers |
+| Can it write to a calendar the hub owns? | Yes, and Google asks nobody |
+| Can it write to a calendar shared with the hub? | Only after a person approves each change |
+| Does the sign-in outlast seven days? | Not known until January 1, 2027 |
+
+**Google runs two servers, and only `/mcp/v1` is usable here.** `/mcp/v1self` is
+for clients that cannot show an approval question. It refused to create an event on
+a shared calendar, and shared calendars are this household's whole use.
+
+### Google's approval is a second call, not a prompt
+
+`/mcp/v1` answers a write it wants approved with `resultType: "input_required"`: a
+Markdown description of the change, the choices, and an opaque `requestState`. The
+client repeats the identical call with the answer attached. Creating an event and
+then renaming it asked twice. The format is in Google's
+[approval guide](https://developers.google.com/workspace/guides/mcp-elicitation).
+
+### The proposal
+
+**Calendar becomes an in-process tool server, like `wiki` and `ask`.** Each handler
+calls Google over HTTPS with an access token the app refreshes. The definition
+stays in the image and the credential in the environment, so this ADR's central
+rule holds. The tool names and schemas are a reviewed copy in the image: a tool
+Google adds later does not reach the agent until someone adds it.
+
+**Reads are pre-approved and writes are not, as today.** `list_calendars`,
+`list_events`, `get_event`, `search_events` and `suggest_time` go in
+`allowed_tools`. `create_event`, `update_event`, `delete_event` and
+`respond_to_event` fall through to `can_use_tool`.
+
+**The app's own card stays, and Google's question is a second one.** One card would
+be nicer, and neither way of getting there is acceptable:
+
+- *Drop ours and rely on Google's.* Google does not ask about a calendar the hub
+  owns, so those writes would run with nobody consulted. No savepoint covers a
+  calendar.
+- *Keep ours and answer Google's from it.* Google's guide says the client must
+  show its question whenever it asks. Its text also says things ours cannot, such
+  as an event's title before the change.
+
+So a change to a shared calendar costs two taps and a change to the hub's own costs
+one. The second card shows Google's text as text, never as HTML, because an event
+title is written by whoever sent the invitation.
+
+**Only "allow once" is offered.** Google also offers standing approvals for an
+event or a whole tool. They would be granted on the hub account for everyone in
+the household, last 90 days, and be invisible from this app.
+
+**No answer means no change.** A timeout or a Deny sends no approval, counts as a
+human denial so it files no permission bead, and tells the agent not to try
+another tool for the same end. A turn with nobody present, `/mcp` included, keeps
+its reads and is refused writes before Google is called. Reflection still gets no
+connected service.
+
+### What else has to change
+
+- **The auth script** needs its own browser flow, because today's belongs to the
+  npm package. The test script already has one.
+- **The credential** gets new variable names, so the old and new connections can
+  exist together and switching back is a config change.
+- **`/healthz`** keeps its probe. `grant_ttl_days` becomes `None` only if day eight
+  passes.
+- **Each household needs its own client**, since a personal one works only for the
+  account that made it. One Google app shared by every household (ADR 0023) is no
+  longer an option for calendar.
+- **The npm calendar server** leaves the image once the new path has run in
+  production. Node stays while Gmail does.
+
+### What day eight decides
+
+- **It still works:** build this, and the weekly renewal ends.
+- **It has expired:** the renewal stays, but building is still the answer to the
+  February rule. The alternative is a Workspace seat.
+
+Either way the target is before February 1, 2027. Gmail is out of scope: it was not
+tested, it is off by default, and the same rule would apply to it.
+
+### Alternatives considered
+
+**A remote HTTP entry in `CATALOG`, letting the CLI talk to Google.** Less code: the
+SDK takes a URL and headers, a turn is shorter than an access token's hour, and the
+SDK has an `Elicitation` hook. Not chosen because nobody has seen the pinned CLI
+handle an `input_required` result, or seen that hook fire for one. The in-process
+route uses only an exchange already seen to work. If a short test shows the hook
+does fire, this becomes the better option.
+
+**`/mcp/v1self`, with writes only to a calendar the hub owns.** No second card, but
+the household's existing calendars become read-only to the agent. It has no
+`delete_event` either. Whether a hub-owned calendar still writes freely once it is
+shared out was not tested.
+
+### Note on verification
+
+Observed, once, on one consumer account: the sign-in, reads through both servers, a
+create and a rename on a shared calendar with two approvals, the fallback's refusal,
+and the same writes without approval on the hub's own calendar. The event counts
+were not confirmed against the calendar itself, and it is not recorded whether
+Google stated an expiry at sign-in. `delete_event`, `respond_to_event`, invitations
+to other people, recurring events and denying a request at Google were not tried.
+Quotas for personal clients are not documented anywhere we found. The design is
+reasoned from this and from Google's guide.
