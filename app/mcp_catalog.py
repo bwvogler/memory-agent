@@ -72,8 +72,9 @@ makes the same call for the inbound direction. The consequence is not hidden:
 **enabling a server enables it for every user**, and behind one token the app
 cannot tell household members apart. For a Google Calendar that means pointing
 the token at a dedicated household account each person shares their calendar
-with - consumer Gmail has no domain-wide delegation, so it is per-calendar
-sharing either way.
+with, or at one member's own account used the same way - consumer Gmail has no
+domain-wide delegation, so it is per-calendar sharing either way. The Gmail entry
+is different: it reads a whole mailbox, so it wants the dedicated account.
 
 --- Three tiers, and why the third exists ---
 
@@ -114,9 +115,10 @@ through a new door. And `/healthz` never awaits Google - it reads a cache and
 schedules a refresh, because it is unauthenticated, it drives the host's suspend
 decision, and its latency is not Google's to set.
 
-CATALOG's two entries are Google Calendar and Gmail, both pointing at one
-household account. See docs/decisions/0015 for why the credential is shared, and
-`Server` below for what each field controls.
+CATALOG's two entries are Google Calendar and Gmail. Calendar alone is the
+default setup and Gmail is opt-in (`google-auth.sh --with-gmail`); together they
+point at one household account. See docs/decisions/0015 for why the credential is
+shared, and `Server` below for what each field controls.
 """
 
 from __future__ import annotations
@@ -175,10 +177,10 @@ class OAuthCheck:
     back to the root - see `_token_object`.
 
     `grant_ttl_days` is the seven-day clock a consent screen in Testing puts on
-    its refresh tokens. It is nullable because it is a property of the ACCOUNT
-    rather than of the API: on a Workspace domain with the consent screen set to
-    user type Internal there is no clock, and switching this to None is then the
-    whole change. It never affects the probe, which is about a different failure.
+    its refresh tokens. It is nullable because it is a property of the consent
+    screen rather than of the API: a published app, or a Workspace one with user
+    type Internal, has no clock. It never affects the probe, which is about a
+    different failure.
     """
 
     keys_var: str
@@ -280,7 +282,7 @@ class Server:
 # version bump is a security review, not a chore. See kb-b82.
 #
 # One OAuth client serves both, so MCP_GOOGLE_OAUTH_KEYS is shared and the two
-# token files differ. Both point at the same household Google account.
+# token files differ. When both are connected they point at the same account.
 CATALOG: tuple[Server, ...] = (
     Server(
         name="calendar",
@@ -338,6 +340,12 @@ CATALOG: tuple[Server, ...] = (
             # actually enforces it.
             token_var="MCP_GCAL_TOKEN",  # noqa: S106
             token_path=("normal",),
+            # No countdown: calendar-only is the default setup, its scope is not
+            # restricted, so its app is published and has no seven-day clock. A
+            # countdown here would warn forever about a token that is fine. The
+            # calendar token does have a clock when it shares a Testing client
+            # with Gmail, and then Gmail's countdown, below, is the same date.
+            grant_ttl_days=None,
         ),
     ),
     Server(
@@ -385,6 +393,9 @@ CATALOG: tuple[Server, ...] = (
             keys_var="MCP_GOOGLE_OAUTH_KEYS",
             token_var="MCP_GMAIL_TOKEN",  # noqa: S106 - a variable name; see calendar
             token_path=("tokens",),
+            # Gmail's scopes are restricted, so on a consumer account the app
+            # can never leave Testing. Set to None on an Internal Workspace app.
+            grant_ttl_days=7,
         ),
     ),
 )
@@ -654,7 +665,8 @@ async def _probe(check: OAuthCheck) -> str:
     if error in _DEAD_GRANT_ERRORS:
         log.warning(
             "mcp catalog: Google rejected the grant in %s (%s). Re-run "
-            "scripts/google-auth.sh and set the secrets it prints; /healthz "
+            "scripts/google-auth.sh (with --with-gmail if Gmail is connected) "
+            "and set the secrets it prints; /healthz "
             "reports this under mcp_catalog.",
             check.token_var,
             error,

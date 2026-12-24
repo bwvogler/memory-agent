@@ -274,25 +274,32 @@ become load on Google. None of it is folded into `ok` — an expired token is no
 reason to restart the host, because no restart would fix it. See
 `docs/decisions/0015`.
 
-Today that is `calendar` and `gmail`, both pointing at one household Google
-account. They report `missing MCP_…` until you run `scripts/google-auth.sh` and
-set the three secrets it prints, and an unconfigured server changes nothing about
-a turn.
+Today that is `calendar` and `gmail`. **Calendar alone is the default; Gmail is
+opt-in.** Each reports `missing MCP_…` until you run `scripts/google-auth.sh` and
+set the secrets it prints, and an unconfigured server changes nothing about a
+turn.
 
-**On a consumer `@gmail.com` account these are demos, not features.** Gmail's
-scopes are *restricted*, so an unverified app cannot use them in production —
-publishing gets the OAuth client disabled (`401: disabled_client`), and the only
-remaining status, Testing, expires refresh tokens after **seven days**. The fix
-is a Google Workspace account on a domain you own with the consent screen set to
-user type **Internal**: no verification, no warning screen, no timer. Roughly one
-seat. No code changes either way. See `docs/decisions/0015`.
+**Calendar works on a consumer `@gmail.com` account**, either a dedicated
+household one or one member's own that the others share their calendars with. The
+one step that matters is publishing the OAuth app *before* consenting: Google
+expires refresh tokens after **seven days** while its status is Testing. Calendar
+scopes are not restricted, so a household-sized app can be published without
+verification, at the cost of clicking through one warning screen. This follows
+Google's documentation and has not yet been watched past day seven here.
 
-`/healthz` does see this, which it did not always: `mcp_catalog` counts the seven
-days down as `expiring` with a `days_left`, and reports `expired` once Google
-actually refuses the grant. The chat page says so too, on load, since
-re-authorising is a chore somebody has to remember and nothing here schedules a
-reminder. What neither can do is fix it — that needs a browser and a person, so
-re-run `scripts/google-auth.sh` and set the secrets it prints.
+**Gmail on a consumer account is a demo, not a feature.** Its scopes are
+*restricted*, so publishing gets the OAuth client disabled
+(`401: disabled_client`) and Testing expires the token weekly — the calendar's
+too, since one client serves both. The fix is a Google Workspace account on a
+domain you own with the consent screen set to user type **Internal**, roughly one
+seat. Run `scripts/google-auth.sh --with-gmail`, and use a dedicated account:
+everyone who uses the wiki can read that whole mailbox through it.
+
+`/healthz` counts the seven days down for Gmail as `expiring` with a `days_left`.
+Calendar has no countdown, because a published app has no clock. Either reports
+`expired` once Google actually refuses the grant, and the chat page says so on
+load. Fixing it needs a browser and a person: re-run `scripts/google-auth.sh` and
+set the secrets it prints.
 
 Gmail reads the household account's **own inbox** and cannot read anyone else's —
 a Gmail token reaches only its own mailbox, and delegation is a web-UI feature the

@@ -107,9 +107,11 @@ nothing on its own.
 
 ### Re-authenticate a Google integration
 
-The clock: a consent screen left in "Testing" mode expires refresh tokens
-every 7 days, and nothing schedules the renewal. Run
-`scripts/google-auth.sh <path-to-client.json>` on a laptop (needs a browser),
+The clock: a consent screen in "Testing" expires refresh tokens every 7 days,
+and nothing schedules the renewal. A calendar-only app should be published, which
+removes the clock; one that also asks for Gmail cannot be. Run
+`scripts/google-auth.sh <path-to-client.json>` on a laptop (needs a browser; add
+`--with-gmail` if Gmail is connected),
 apply the printed `fly secrets set` line, then check `/healthz`'s
 `mcp_catalog` block for `"state": "ready"` and a valid `refresh` — `missing`
 means the config isn't there at all, which is a different problem from an

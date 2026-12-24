@@ -26,8 +26,10 @@ import ast
 import asyncio
 import dataclasses
 import json
+import os
 import pathlib
 import re
+import subprocess
 import types
 from datetime import UTC, date, datetime, timedelta
 
@@ -767,8 +769,8 @@ def test_a_token_with_no_expiry_date_is_ready_without_a_countdown(monkeypatch):
 
 
 def test_grant_ttl_days_of_none_switches_the_countdown_off(monkeypatch):
-    """What moving to a Workspace domain with user type Internal looks like: no
-    clock, so no prediction - while the probe carries on unchanged."""
+    """What a published or Internal consent screen looks like: no clock,
+    so no prediction - while the probe carries on unchanged."""
     server = dataclasses.replace(
         OAUTHY, oauth=dataclasses.replace(OAUTHY_CHECK, grant_ttl_days=None)
     )
@@ -1059,3 +1061,57 @@ def test_summaries_describe_on_demand_loading_not_its_absence(monkeypatch):
     text = mcp_catalog.summaries()
     assert "ToolSearch" in text
     assert "no tool-search" not in text
+
+
+def test_only_gmail_counts_down_because_only_gmail_is_stuck_in_testing(monkeypatch):
+    """A published calendar app has no seven-day clock, so predicting one would
+    put a permanent "needs renewing" banner over a token that works."""
+    for var in ("MCP_GOOGLE_OAUTH_KEYS", "MCP_GCAL_TOKEN", "MCP_GMAIL_TOKEN"):
+        monkeypatch.setenv(var, KEYS_JSON)
+    monkeypatch.setenv("MCP_GCAL_TOKEN", _token_json(30, nest="normal"))
+    monkeypatch.setenv("MCP_GMAIL_TOKEN", _token_json(6))
+    monkeypatch.setattr(mcp_catalog, "_refresh_state", {})
+
+    report = mcp_catalog.status()
+
+    assert report["calendar"]["state"] == "ready"
+    assert "days_left" not in report["calendar"]
+    assert report["gmail"]["state"] == "expiring"
+
+
+@pytest.mark.parametrize(
+    ("flags", "calendar", "gmail"),
+    [
+        ((), True, False),
+        (("--calendar-only",), True, False),
+        (("--with-gmail",), True, True),
+        (("--gmail-only",), False, True),
+    ],
+)
+def test_the_auth_script_asks_for_gmail_only_when_told_to(
+    tmp_path, flags, calendar, gmail
+):
+    """Runs the real script with a stub `npx` standing in for both consent flows."""
+    npx = tmp_path / "npx"
+    npx.write_text(
+        "#!/bin/sh\n"
+        'out="${GOOGLE_CALENDAR_MCP_TOKEN_PATH:-$GMAIL_CREDENTIALS_PATH}"\n'
+        "echo '{}' > \"$out\"\n"
+    )
+    npx.chmod(0o755)
+    keys = tmp_path / "client.json"
+    keys.write_text(KEYS_JSON)
+    script = pathlib.Path(__file__).parent.parent / "scripts" / "google-auth.sh"
+
+    done = subprocess.run(
+        [str(script), *flags, str(keys)],
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+
+    assert "MCP_GOOGLE_OAUTH_KEYS=" in done.stdout
+    assert ("MCP_GCAL_TOKEN=" in done.stdout) is calendar
+    assert ("MCP_GMAIL_TOKEN=" in done.stdout) is gmail

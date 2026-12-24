@@ -689,9 +689,16 @@ and `_materialise` writes it to `MCP_STATE_DIR` once per process — once, becau
 these servers write refreshed tokens back and rewriting per turn would discard
 the refresh. Container-local is the containment that matters, not the 0600: not
 the volume, not the KB, outside `add_dirs`. `scripts/google-auth.sh` runs the
-consent flow on a laptop and prints the `fly secrets set` line; its loudest
-warning is that a consent screen left in **Testing** expires refresh tokens after
-seven days, so the integration works and then dies a week later.
+consent flow on a laptop and prints the `fly secrets set` line.
+
+**Calendar alone is the default; Gmail is opt-in (`--with-gmail`).** A consent
+screen in **Testing** expires refresh tokens after seven days, and only Gmail's
+*restricted* scopes stop an app leaving Testing: published, they get the client
+disabled. A calendar-only app can be published unverified, so
+`grant_ttl_days` is `None` for calendar - a countdown there would warn forever
+about a live token - and 7 for Gmail, which also covers calendar when the two
+share a Testing client. From Google's docs, not yet watched past day seven. See
+the last amendment in `docs/decisions/0015`.
 
 Gmail cannot use the household-hub model Calendar uses. A Gmail token reaches
 only its own mailbox; consumer delegation exists but is web-UI only, and the API
@@ -1430,7 +1437,7 @@ Outbound MCP servers (`app/mcp_catalog.py`) add their own variables, one set per
 entry in `CATALOG`, named by the entry rather than listed in `config.py`. Today
 that is three, because one OAuth client serves both Google servers:
 `MCP_GOOGLE_OAUTH_KEYS`, `MCP_GCAL_TOKEN` and `MCP_GMAIL_TOKEN`, all produced by
-`scripts/google-auth.sh`. `/healthz` reports each entry's `state` under
+`scripts/google-auth.sh` (the last only with `--with-gmail`). `/healthz` reports each entry's `state` under
 `mcp_catalog`; unset is the shipped state and leaves every turn exactly as it was.
 `MCP_STATE_DIR` (default `/tmp/mcp-catalog`) is where the credential files are
 written and should stay container-local.

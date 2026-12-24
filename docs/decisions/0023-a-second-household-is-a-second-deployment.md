@@ -318,3 +318,12 @@ needs to sit with anyone else.
 
 **When to revisit:** before a second household's entry is added, if that
 household is not the owner's.
+
+## Amendment: a household does not need its own Google account
+
+The table above asks for one `scripts/google-auth.sh` run "per household
+account". That is still one run per household, but it no longer implies an account
+made for the purpose. The default is now calendar only, and one member's own
+account can be the hub the others share their calendars with. A dedicated account
+is needed only for a household that opts into Gmail. The credentials stay
+per-deployment either way. See the last amendment in ADR 0015.

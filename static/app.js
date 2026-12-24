@@ -2712,7 +2712,7 @@ async function boot() {
       if (s.state === 'expired') stale.push(`${name} (expired)`);
       else if (s.state === 'expiring') stale.push(`${name} (${s.days_left < 0 ? 'overdue' : s.days_left + 'd left'})`);
     }
-    if (stale.length) warnings.push(`Connected service access needs renewing: ${stale.join(', ')} — re-run scripts/google-auth.sh and set the secrets it prints.`);
+    if (stale.length) warnings.push(`Connected service access needs renewing: ${stale.join(', ')} — re-run scripts/google-auth.sh${stale.some((s) => s.startsWith('gmail ')) ? ' --with-gmail' : ''} and set the secrets it prints.`);
     if (warnings.length) hint.textContent = warnings.join(' ');
   } catch {}
 

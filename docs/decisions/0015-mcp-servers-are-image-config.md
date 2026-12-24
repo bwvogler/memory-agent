@@ -368,3 +368,47 @@ that is the whole delivery mechanism — there is no scheduler in `app/`, which 
 the Conception gap ADR 0011 names. Somebody has to open the page or query the
 endpoint. Re-authorising is a laptop-and-browser job either way, so the ceiling on
 this is a reminder, not automation.
+
+## Amendment: calendar alone is the default, and it can outlive the week
+
+The `kb-b82` amendment treated "a consumer account means Testing, and Testing
+means seven days" as true of both integrations, and named a Workspace seat as the
+only durable option. **It is true of Gmail. Calendar was only ever caught in it
+because the two share one OAuth client.**
+
+Google's rules, re-read in December 2026:
+
+- The seven-day expiry applies to an external app whose publishing status is
+  Testing ([OAuth 2.0](https://developers.google.com/identity/protocols/oauth2)).
+  It is about the status, not the kind of account.
+- Both Gmail scopes this app requests are on the
+  [restricted list](https://support.google.com/cloud/answer/13464325). No Calendar
+  scope is; reading Calendar events is Google's own example of a *sensitive* one.
+- An app with fewer than 100 users does not need verification
+  ([when it is not needed](https://support.google.com/cloud/answer/13464323)). Its
+  users click through a warning.
+
+So a calendar-only app, in a project that never asks for Gmail, can be published
+unverified. The pinned calendar server's own README recommends exactly that.
+
+**What changed.** `scripts/google-auth.sh` connects calendar only unless given
+`--with-gmail`, and tells you to publish *before* consenting, since a token issued
+in Testing keeps its clock. Gmail stays in `CATALOG`: without its token it is
+already dark, and this household barely used it.
+
+**`grant_ttl_days` is `None` for calendar and 7 for Gmail.** Left at 7, a
+published calendar would report `expiring` from day five and overdue forever
+after, and a warning that is always on teaches people to ignore it. The case given
+up is a calendar on a Testing client. If Gmail shares that client, Gmail's
+countdown is the same date. If someone skipped the publish step, there is no
+advance warning, only the probe reporting `expired` once Google refuses.
+
+**The account need not be a dedicated one for calendar.** One member's own works
+as the hub, with the others sharing to it. Gmail still wants a dedicated account,
+because its token reads the whole mailbox on behalf of everyone in the household.
+
+### Note on verification
+
+Read, not observed. Nobody has yet held a calendar token from a published,
+unverified app past day seven here, and a few forum reports say tokens died
+anyway. `/healthz` saying `refresh: valid` on day eight is the test.

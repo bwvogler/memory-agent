@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Get the Google credentials that app/mcp_catalog.py's two servers need, and
+# Get the Google credentials that app/mcp_catalog.py's servers need, and
 # print the `fly secrets set` line that ships them.
 #
-# This runs on a LAPTOP and cannot run anywhere else. Both servers authenticate
+# This runs on a LAPTOP and cannot run anywhere else. The servers authenticate
 # through a browser consent flow; the container has no browser, and its machine
 # suspends when nobody is looking at it. So the flow happens here once, and its
 # output travels as a secret. See docs/decisions/0015.
@@ -22,8 +22,11 @@ GM_VERSION=1.3.3    # keep in step with GMAIL_MCP_VERSION in the Dockerfile
 # and delete the `deny` tuple; nothing else changes.
 GMAIL_SCOPES="gmail.readonly,gmail.compose"
 
+# Calendar alone is the default because it is the half a consumer account can
+# keep: only Gmail's scopes stop the app being published, and publishing is what
+# ends the seven-day expiry. See the amendment in docs/decisions/0015.
 DO_CAL=1
-DO_GMAIL=1
+DO_GMAIL=0
 KEYS=""
 
 log() { printf 'google-auth: %s\n' "$*" >&2; }
@@ -34,89 +37,87 @@ die() { log "FATAL: $*"; exit 1; }
 # JSON, and that is precisely who runs this script with no arguments.
 usage() {
   cat <<'HELP_END'
-Get the Google credentials the calendar and gmail MCP servers need, and print
-the `fly secrets set` line that ships them. Runs on a laptop: both servers
-authenticate through a browser, and the container has neither one nor a way to
-be reached by one.
+Get the Google credentials the calendar MCP server needs (and, if asked, the
+gmail one), and print the `fly secrets set` line that ships them. Runs on a
+laptop: both servers authenticate through a browser, and the container has
+neither one nor a way to be reached by one.
 
 USAGE
-  scripts/google-auth.sh <path-to-oauth-client.json>
-  scripts/google-auth.sh --calendar-only <path>
-  scripts/google-auth.sh --gmail-only    <path>
+  scripts/google-auth.sh <path-to-oauth-client.json>               calendar only
+  scripts/google-auth.sh --with-gmail <path>                       both
+  scripts/google-auth.sh --gmail-only <path>                       gmail only
 
-FIRST, in the Google Cloud console — about ten minutes, once.
+  --calendar-only is still accepted, and is now the default.
 
-  Do all of this signed in as the HOUSEHOLD account, not your own. The token
-  this produces reaches every calendar shared with that account, and that
-  account's own mailbox.
+CALENDAR ONLY (the default) — about ten minutes in the console, once.
 
-  1. Create or pick a project.
+  Decide whose account this is, and do all of it signed in as that account.
+  A dedicated household account or one member's own both work: the token
+  reaches that account's calendars and every calendar shared with it, for
+  everyone who uses the wiki.
+
+  1. Create a NEW project, used for nothing else. A project that has already
+     asked for Gmail scopes is the wrong one to publish in step 4.
        https://console.cloud.google.com/projectcreate
 
-  2. Enable both APIs. They are separate; missing one fails only at first use.
+  2. Enable the Calendar API, and only that one.
        https://console.cloud.google.com/apis/library/calendar-json.googleapis.com
-       https://console.cloud.google.com/apis/library/gmail.googleapis.com
 
-  3. Configure the OAuth consent screen. User type "Internal" if the household
-     account is on a Google Workspace domain — see step 4 for why that is worth
-     it. "External" otherwise.
+  3. Configure the OAuth consent screen, user type "External" ("Internal" if
+     the account is on a Google Workspace domain; then skip step 4). Do not
+     add any Gmail scope.
        https://console.cloud.google.com/apis/credentials/consent
 
-  4. LEAVE publishing status on "Testing", and add the household account
-     under "Test users".
+  4. PUBLISH the app, so its status reads "In production", BEFORE running this
+     script. Google expires a refresh token after SEVEN DAYS when the status is
+     "Testing" at the moment of consent. Publishing later does not rescue a
+     token already issued: consent again.
 
-     Do NOT press "Publish app". The Gmail scopes below are RESTRICTED, not
-     merely sensitive, and Google does not allow an unverified app to use them
-     in production - verification means a CASA third-party security audit,
-     which for gmail.readonly is a full penetration test. Publish without it
-     and Google disables the OAuth client: the consent screen loads, the
-     "Advanced -> Go to ... (unsafe)" link fails with "Something went wrong",
-     and the next attempt is `401: disabled_client`. Setting it back to
-     "Testing" recovers it.
-
-     The cost of Testing is real and is the thing to plan around: Google
-     expires refresh tokens after SEVEN DAYS. Everything works, then a week
-     later every calendar and mail tool fails with `invalid_grant`, with no
-     deploy to blame. Re-running this script and re-setting the secrets fixes
-     it, for another week.
-
-     Verification is NOT the way out, and the console's "Push to production?"
-     dialog makes it look like one. For restricted scopes it means: a public
-     homepage on a domain you own, verified through Search Console; a privacy
-     policy on that domain; an unlisted YouTube video demonstrating each scope;
-     and an ANNUAL CASA Tier 2 assessment - a third-party security scan of your
-     production app, roughly $800-6000 a year, several weeks each time.
-
-     Google does exempt this shape of app from verification: "if you are the
-     only user of your app or if your app is used by only a few users, all of
-     whom are known personally to you". Read what that exempts, though. It
-     permits staying in Testing and clicking through the warning. It does not
-     stop the seven-day clock.
-
-     The way out is a Google WORKSPACE account on a domain you own, with the
-     consent screen's user type set to "Internal". Internal apps need no
-     verification, show no warning screen, and their refresh tokens do not
-     expire on a timer. That is roughly one Workspace seat for the household
-     account, and it is the only durable option that does not involve an audit.
+     Ignore the offer to submit for verification. Calendar scopes are
+     "sensitive", not "restricted", and Google does not require verification
+     of an app with fewer than 100 users. The cost is one "Google hasn't
+     verified this app" screen: "Advanced", then "Go to ... (unsafe)".
 
   5. Credentials -> Create credentials -> OAuth client ID -> "Desktop app".
-     ONE client serves both servers. Download the JSON.
+     Download the JSON.
        https://console.cloud.google.com/apis/credentials
 
 THEN run this script with the path to that download, e.g.
 
   scripts/google-auth.sh ~/Downloads/client_secret_1234-abcd.apps.googleusercontent.com.json
 
-A browser opens twice — once for Calendar, once for Gmail. Consent as the
-household account both times. The script prints one `fly secrets set` command;
-nothing is sent anywhere until you run it.
+A browser opens; consent as the account you chose. The script prints one
+`fly secrets set` command; nothing is sent anywhere until you run it.
+
+ADDING GMAIL (--with-gmail) changes steps 1 to 4.
+
+  Use a dedicated household account. The token can read that account's ENTIRE
+  mailbox, and so can everyone who uses the wiki through it. Forwarding filters
+  decide what lands there.
+
+  Enable the Gmail API as well:
+    https://console.cloud.google.com/apis/library/gmail.googleapis.com
+
+  Do NOT publish an External app that asks for Gmail. Its scopes are
+  RESTRICTED, and publishing without a third-party security audit gets the
+  OAuth client disabled: "Something went wrong", then `401: disabled_client`.
+  Setting it back to "Testing" recovers it. That leaves two choices:
+
+    - A Google Workspace account on a domain you own, user type "Internal".
+      No verification, no warning screen, no timer. About one paid seat.
+    - Status "Testing", with the account added under "Test users", and this
+      whole procedure again every SEVEN DAYS.
+
+  One OAuth client serves both servers, so in Testing the CALENDAR token
+  expires weekly too.
 HELP_END
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --calendar-only) DO_GMAIL=0 ;;
-    --gmail-only)    DO_CAL=0 ;;
+    --calendar-only) DO_CAL=1; DO_GMAIL=0 ;;
+    --with-gmail)    DO_CAL=1; DO_GMAIL=1 ;;
+    --gmail-only)    DO_CAL=0; DO_GMAIL=1 ;;
     -h|--help)       usage; exit 0 ;;
     -*)              usage >&2; die "unknown flag: $1" ;;
     *)               KEYS="$1" ;;
@@ -178,7 +179,7 @@ SECRETS=()
 SECRETS+=("$(emit MCP_GOOGLE_OAUTH_KEYS "$KEYS")")
 
 if [ "$DO_CAL" = 1 ]; then
-  log "--- Calendar: a browser will open. Consent as the HOUSEHOLD account. ---"
+  log "--- Calendar: a browser will open. Consent as the account whose calendars it should use. ---"
   GOOGLE_OAUTH_CREDENTIALS="$KEYS" \
   GOOGLE_CALENDAR_MCP_TOKEN_PATH="$WORK/cal-tokens.json" \
     npx -y "@cocal/google-calendar-mcp@${CAL_VERSION}" auth
@@ -187,7 +188,7 @@ if [ "$DO_CAL" = 1 ]; then
 fi
 
 if [ "$DO_GMAIL" = 1 ]; then
-  log "--- Gmail: consent as the SAME household account, scopes $GMAIL_SCOPES ---"
+  log "--- Gmail: consent as the HOUSEHOLD account, scopes $GMAIL_SCOPES ---"
   # gmail-mcp's OAuth callback hardcodes localhost:3000 unless a positional
   # http(s):// argv entry overrides it (any arg starting with http(s):// -
   # see parseCallbackArg in the package). 3000 is a common dev-server port,
@@ -211,22 +212,49 @@ EOF
 printf 'fly secrets set \\\n'
 printf "  '%s' \\\\\n" "${SECRETS[@]}"
 printf '  --app "${FLY_APP:-memory-agent-proud-island-3747}"\n'
+
+# One client secret variable serves both servers, so shipping a new client for
+# one strands a token the other was issued by the old client.
+if [ "$DO_GMAIL" = 0 ]; then
+  cat >&2 <<'EOF'
+
+If Gmail was connected before with a DIFFERENT OAuth client, its token stops
+working now. Remove it, or /healthz will report gmail as expired:
+
+  fly secrets unset MCP_GMAIL_TOKEN --app <app>
+EOF
+elif [ "$DO_CAL" = 0 ]; then
+  cat >&2 <<'EOF'
+
+If Calendar was connected with a DIFFERENT OAuth client, its token stops working
+now. Run this with --with-gmail instead, to renew both from one client.
+EOF
+fi
+
 cat >&2 <<'EOF'
 
-Then check /healthz. Under `mcp_catalog`, both servers should report
+Then check /healthz. Under `mcp_catalog`, each server you connected should report
 `"state": "ready"`, and within fifteen minutes `"refresh": "valid"` - which is
 Google itself confirming the grant, rather than us confirming the variable is set.
 
-  "state": "missing"   that variable did not arrive
-  "state": "expired"   Google refused the grant; consent again, or check that the
-                       publishing status is still Testing and not "In production"
+  "state": "missing"   that variable did not arrive (expected for a server you
+                       chose not to connect)
+  "state": "expired"   Google refused the grant; consent again. If a calendar-only
+                       token dies after a week, the app was still in Testing when
+                       you consented
   "refresh": "unknown" the check could not be completed - not an expiry
 
-`days_left` counts the seven-day Testing clock down from the grant, and the chat
-page warns when it is under two. Put a reminder in your own calendar as well: this
-app has no scheduler, so nothing chases you.
-
-These values are credentials to a live mailbox and calendar. Do not paste them
-into a file in this repo, a bead, or the knowledge base - `fly secrets` is the
-only place they belong.
+These values are credentials to a live account. Do not paste them into a file in
+this repo, a bead, or the knowledge base - `fly secrets` is the only place they
+belong.
 EOF
+
+if [ "$DO_GMAIL" = 1 ]; then
+  cat >&2 <<'EOF'
+
+Unless this is an Internal Workspace app, everything connected through this
+client expires in SEVEN DAYS, calendar included. Gmail's `days_left` in /healthz
+counts it down and the chat page warns at two days or fewer. Put a reminder in
+your own calendar as well: this app has no scheduler, so nothing chases you.
+EOF
+fi
