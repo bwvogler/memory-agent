@@ -66,12 +66,20 @@ CALENDAR ONLY (the default) — about ten minutes in the console, once.
   3. Configure the OAuth consent screen, user type "External" ("Internal" if
      the account is on a Google Workspace domain; then skip step 4). Do not
      add any Gmail scope.
-       https://console.cloud.google.com/apis/credentials/consent
+       https://console.cloud.google.com/auth/overview
+
+     Then, for an External app, open Branding and fill in the home page and
+     privacy policy links. The form does not mark them as required, but Google
+     says production apps need them, and "Publish app" can stay greyed out
+     without them. Both must be real public pages; PRIVACY.md in this repo is
+     written for this. Add their domain under "Authorized domains" first.
+       https://console.cloud.google.com/auth/branding
 
   4. PUBLISH the app, so its status reads "In production", BEFORE running this
      script. Google expires a refresh token after SEVEN DAYS when the status is
      "Testing" at the moment of consent. Publishing later does not rescue a
      token already issued: consent again.
+       https://console.cloud.google.com/auth/audience
 
      Ignore the offer to submit for verification. Calendar scopes are
      "sensitive", not "restricted", and Google does not require verification
@@ -80,7 +88,7 @@ CALENDAR ONLY (the default) — about ten minutes in the console, once.
 
   5. Credentials -> Create credentials -> OAuth client ID -> "Desktop app".
      Download the JSON.
-       https://console.cloud.google.com/apis/credentials
+       https://console.cloud.google.com/auth/clients
 
 THEN run this script with the path to that download, e.g.
 

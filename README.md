@@ -284,7 +284,9 @@ household one or one member's own that the others share their calendars with. Th
 one step that matters is publishing the OAuth app *before* consenting: Google
 expires refresh tokens after **seven days** while its status is Testing. Calendar
 scopes are not restricted, so a household-sized app can be published without
-verification, at the cost of clicking through one warning screen. This follows
+verification, at the cost of clicking through one warning screen. Google also
+wants a home page and a privacy policy link first; [`PRIVACY.md`](PRIVACY.md) is
+that policy. This follows
 Google's documentation and has not yet been watched past day seven here.
 
 **Gmail on a consumer account is a demo, not a feature.** Its scopes are
