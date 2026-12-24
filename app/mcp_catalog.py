@@ -178,7 +178,7 @@ class OAuthCheck:
 
     `grant_ttl_days` is the seven-day clock a consent screen in Testing puts on
     its refresh tokens. It is nullable because it is a property of the consent
-    screen rather than of the API: a published app, or a Workspace one with user
+    screen rather than of the API: a verified app, or a Workspace one with user
     type Internal, has no clock. It never affects the probe, which is about a
     different failure.
     """
@@ -340,12 +340,10 @@ CATALOG: tuple[Server, ...] = (
             # actually enforces it.
             token_var="MCP_GCAL_TOKEN",  # noqa: S106
             token_path=("normal",),
-            # No countdown: calendar-only is the default setup, its scope is not
-            # restricted, so its app is published and has no seven-day clock. A
-            # countdown here would warn forever about a token that is fine. The
-            # calendar token does have a clock when it shares a Testing client
-            # with Gmail, and then Gmail's countdown, below, is the same date.
-            grant_ttl_days=None,
+            # Calendar scopes are only "sensitive", but an unverified published app
+            # asking for them is still blocked outright, so a consumer account is
+            # stuck in Testing here too. None on an Internal Workspace app.
+            grant_ttl_days=7,
         ),
     ),
     Server(
@@ -393,9 +391,7 @@ CATALOG: tuple[Server, ...] = (
             keys_var="MCP_GOOGLE_OAUTH_KEYS",
             token_var="MCP_GMAIL_TOKEN",  # noqa: S106 - a variable name; see calendar
             token_path=("tokens",),
-            # Gmail's scopes are restricted, so on a consumer account the app
-            # can never leave Testing. Set to None on an Internal Workspace app.
-            grant_ttl_days=7,
+            grant_ttl_days=7,  # as for calendar
         ),
     ),
 )

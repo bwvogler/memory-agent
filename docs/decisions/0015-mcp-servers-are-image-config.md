@@ -369,46 +369,52 @@ the Conception gap ADR 0011 names. Somebody has to open the page or query the
 endpoint. Re-authorising is a laptop-and-browser job either way, so the ceiling on
 this is a reminder, not automation.
 
-## Amendment: calendar alone is the default, and it can outlive the week
+## Amendment: calendar alone is the default, and publishing does not save it
 
-The `kb-b82` amendment treated "a consumer account means Testing, and Testing
-means seven days" as true of both integrations, and named a Workspace seat as the
-only durable option. **It is true of Gmail. Calendar was only ever caught in it
-because the two share one OAuth client.**
+**`scripts/google-auth.sh` now connects calendar only, unless given
+`--with-gmail`.** This household barely used mail, and the two are not alike: a
+Gmail token reads an entire mailbox on behalf of everyone in the household. Gmail
+stays in `CATALOG`, dark without its token. For calendar alone the account need
+not be a dedicated one; a member's own can be the hub others share with.
 
-Google's rules, re-read in December 2026:
+**Publishing a calendar-only app was tried, and Google blocks it.** The case for
+trying was good on paper. The seven-day expiry applies to external apps in
+[Testing](https://developers.google.com/identity/protocols/oauth2). Calendar
+scopes are *sensitive*, not on the
+[restricted list](https://support.google.com/cloud/answer/13464325) that got the
+Gmail client disabled. Apps with
+[fewer than 100 users](https://support.google.com/cloud/answer/13464323) are said
+to need no verification, only a click through a warning.
 
-- The seven-day expiry applies to an external app whose publishing status is
-  Testing ([OAuth 2.0](https://developers.google.com/identity/protocols/oauth2)).
-  It is about the status, not the kind of account.
-- Both Gmail scopes this app requests are on the
-  [restricted list](https://support.google.com/cloud/answer/13464325). No Calendar
-  scope is; reading Calendar events is Google's own example of a *sensitive* one.
-- An app with fewer than 100 users does not need verification
-  ([when it is not needed](https://support.google.com/cloud/answer/13464323)). Its
-  users click through a warning.
+What happened, in December 2026, with a fresh project that had never asked for
+Gmail and was "In production":
 
-So a calendar-only app, in a project that never asks for Gmail, can be published
-unverified. The pinned calendar server's own README recommends exactly that.
+- An account in the Advanced Protection Program was refused: `Error 400:
+  policy_enforced`. That is the account's policy, and no setting here changes it.
+- An ordinary account got "This app is blocked", with no "Advanced" link.
+- Declaring the calendar scope under Data Access changed nothing.
 
-**What changed.** `scripts/google-auth.sh` connects calendar only unless given
-`--with-gmail`, and tells you to publish *before* consenting, since a token issued
-in Testing keeps its clock. Gmail stays in `CATALOG`: without its token it is
-already dark, and this household barely used it.
+So the `kb-b82` conclusion stands for both services: on a consumer account it is
+Testing and a weekly renewal, or a Workspace seat. Both entries keep
+`grant_ttl_days=7`.
 
-**`grant_ttl_days` is `None` for calendar and 7 for Gmail.** Left at 7, a
-published calendar would report `expiring` from day five and overdue forever
-after, and a warning that is always on teaches people to ignore it. The case given
-up is a calendar on a Testing client. If Gmail shares that client, Gmail's
-countdown is the same date. If someone skipped the publish step, there is no
-advance warning, only the probe reporting `expired` once Google refuses.
+**Two things found on the way that will force a decision.** Google's
+[AI tools addendum](https://workspace.google.com/terms/ai-tools) says tools driven
+by an AI agent must use Google's own MCP servers, with a February 1, 2027 date on
+its [rollout page](https://developers.google.com/workspace/tools-safety). The
+pinned calendar server calls the REST API directly. Whether a household app on
+consumer accounts is covered, and whether REST calls would be blocked or only held
+to lower quotas, is not stated anywhere we found.
 
-**The account need not be a dedicated one for calendar.** One member's own works
-as the hub, with the others sharing to it. Gmail still wants a dedicated account,
-because its token reads the whole mailbox on behalf of everyone in the household.
+The same change brings a
+[personal mode](https://developers.google.com/workspace/guides/configure-mcp-servers):
+an OAuth client that works only for the account that created it, with no
+verification and no consent screen to publish. It is the likely replacement for
+the weekly renewal. It is untested here, its token lifetime is not documented, and
+it needs a remote server entry that `Server` cannot express today.
 
 ### Note on verification
 
-Read, not observed. Nobody has yet held a calendar token from a published,
-unverified app past day seven here, and a few forum reports say tokens died
-anyway. `/healthz` saying `refresh: valid` on day eight is the test.
+The two refusals and the Data Access attempt were observed, on one project. The
+client was marked as an AI agent's; whether that affected the block was not
+tested. Everything in the last two paragraphs is read, not observed.

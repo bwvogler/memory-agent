@@ -325,5 +325,6 @@ The table above asks for one `scripts/google-auth.sh` run "per household
 account". That is still one run per household, but it no longer implies an account
 made for the purpose. The default is now calendar only, and one member's own
 account can be the hub the others share their calendars with. A dedicated account
-is needed only for a household that opts into Gmail. The credentials stay
+is needed only for a household that opts into Gmail, or whose members are in
+Google's Advanced Protection Program. The credentials stay
 per-deployment either way. See the last amendment in ADR 0015.

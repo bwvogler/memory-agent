@@ -691,14 +691,14 @@ the refresh. Container-local is the containment that matters, not the 0600: not
 the volume, not the KB, outside `add_dirs`. `scripts/google-auth.sh` runs the
 consent flow on a laptop and prints the `fly secrets set` line.
 
-**Calendar alone is the default; Gmail is opt-in (`--with-gmail`).** A consent
-screen in **Testing** expires refresh tokens after seven days, and only Gmail's
-*restricted* scopes stop an app leaving Testing: published, they get the client
-disabled. A calendar-only app can be published unverified, so
-`grant_ttl_days` is `None` for calendar - a countdown there would warn forever
-about a live token - and 7 for Gmail, which also covers calendar when the two
-share a Testing client. From Google's docs, not yet watched past day seven. See
-the last amendment in `docs/decisions/0015`.
+**Calendar alone is the default; Gmail is opt-in (`--with-gmail`)**, because
+Gmail gives the whole household one account's mailbox. Neither can leave
+**Testing** on a consumer account, so both tokens die after seven days and both
+entries keep `grant_ttl_days=7`. Publishing unverified was tried for calendar
+alone, on the reading that its scopes are only *sensitive*: Google answered "This
+app is blocked", with no way past. An account in Advanced Protection is refused
+separately. Google's terms also ask AI agents to use its own MCP servers from
+February 2027. See the last amendment in `docs/decisions/0015`.
 
 Gmail cannot use the household-hub model Calendar uses. A Gmail token reaches
 only its own mailbox; consumer delegation exists but is web-UI only, and the API

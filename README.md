@@ -279,27 +279,22 @@ opt-in.** Each reports `missing MCP_…` until you run `scripts/google-auth.sh` 
 set the secrets it prints, and an unconfigured server changes nothing about a
 turn.
 
-**Calendar works on a consumer `@gmail.com` account**, either a dedicated
-household one or one member's own that the others share their calendars with. The
-one step that matters is publishing the OAuth app *before* consenting: Google
-expires refresh tokens after **seven days** while its status is Testing. Calendar
-scopes are not restricted, so a household-sized app can be published without
-verification, at the cost of clicking through one warning screen. Google also
-wants a home page and a privacy policy link first; [`PRIVACY.md`](PRIVACY.md) is
-that policy. This follows
-Google's documentation and has not yet been watched past day seven here.
+**On a consumer `@gmail.com` account both need re-authorising every week.** An
+unverified Google app has to stay in Testing, where refresh tokens expire after
+**seven days**. Publishing it is not a way out: with calendar access Google shows
+"This app is blocked", and with Gmail it disables the OAuth client. The durable
+fix today is a Google Workspace account on a domain you own with the consent
+screen set to user type **Internal**, roughly one seat. See the last amendment in
+`docs/decisions/0015` for what may replace this.
 
-**Gmail on a consumer account is a demo, not a feature.** Its scopes are
-*restricted*, so publishing gets the OAuth client disabled
-(`401: disabled_client`) and Testing expires the token weekly — the calendar's
-too, since one client serves both. The fix is a Google Workspace account on a
-domain you own with the consent screen set to user type **Internal**, roughly one
-seat. Run `scripts/google-auth.sh --with-gmail`, and use a dedicated account:
-everyone who uses the wiki can read that whole mailbox through it.
+Calendar can use a dedicated household account or one member's own that the others
+share with, except that an account in Google's Advanced Protection Program is
+refused. Gmail (`scripts/google-auth.sh --with-gmail`) wants a dedicated account:
+everyone who uses the wiki can read that whole mailbox through it. What the app
+does with this data is in [`PRIVACY.md`](PRIVACY.md).
 
-`/healthz` counts the seven days down for Gmail as `expiring` with a `days_left`.
-Calendar has no countdown, because a published app has no clock. Either reports
-`expired` once Google actually refuses the grant, and the chat page says so on
+`/healthz` counts the seven days down as `expiring` with a `days_left`, and reports
+`expired` once Google actually refuses the grant. The chat page says so too, on
 load. Fixing it needs a browser and a person: re-run `scripts/google-auth.sh` and
 set the secrets it prints.
 

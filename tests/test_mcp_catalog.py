@@ -769,7 +769,7 @@ def test_a_token_with_no_expiry_date_is_ready_without_a_countdown(monkeypatch):
 
 
 def test_grant_ttl_days_of_none_switches_the_countdown_off(monkeypatch):
-    """What a published or Internal consent screen looks like: no clock,
+    """What a verified or Internal consent screen looks like: no clock,
     so no prediction - while the probe carries on unchanged."""
     server = dataclasses.replace(
         OAUTHY, oauth=dataclasses.replace(OAUTHY_CHECK, grant_ttl_days=None)
@@ -1063,19 +1063,17 @@ def test_summaries_describe_on_demand_loading_not_its_absence(monkeypatch):
     assert "no tool-search" not in text
 
 
-def test_only_gmail_counts_down_because_only_gmail_is_stuck_in_testing(monkeypatch):
-    """A published calendar app has no seven-day clock, so predicting one would
-    put a permanent "needs renewing" banner over a token that works."""
-    for var in ("MCP_GOOGLE_OAUTH_KEYS", "MCP_GCAL_TOKEN", "MCP_GMAIL_TOKEN"):
-        monkeypatch.setenv(var, KEYS_JSON)
-    monkeypatch.setenv("MCP_GCAL_TOKEN", _token_json(30, nest="normal"))
+def test_both_google_entries_count_down(monkeypatch):
+    """Publishing unverified is blocked for calendar as well as for Gmail, so a
+    consumer account is in Testing either way and both tokens die in a week."""
+    monkeypatch.setenv("MCP_GOOGLE_OAUTH_KEYS", KEYS_JSON)
+    monkeypatch.setenv("MCP_GCAL_TOKEN", _token_json(6, nest="normal"))
     monkeypatch.setenv("MCP_GMAIL_TOKEN", _token_json(6))
     monkeypatch.setattr(mcp_catalog, "_refresh_state", {})
 
     report = mcp_catalog.status()
 
-    assert report["calendar"]["state"] == "ready"
-    assert "days_left" not in report["calendar"]
+    assert report["calendar"]["state"] == "expiring"
     assert report["gmail"]["state"] == "expiring"
 
 
