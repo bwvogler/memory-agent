@@ -16,8 +16,11 @@ the weekly Google sign-in can go away (docs/decisions/0015, last amendment):
   scripts/google-personal-test.py forget      # delete the saved sign-in
 
 `check` only reads. `write` asks first, then creates one event per server and
-renames it; you delete them by hand. Output names your calendars and counts
-events, and never prints a token, an event's contents or the client secret.
+renames it; you delete them by hand. Where Google wants a person's approval
+for that, it shows Google's question and sends your answer, allowing that one
+change and never a standing "always allow". Output names your calendars and
+counts events, and never prints a token, the client secret or the contents of
+an event other than the test one.
 
 The sign-in is saved outside the repo, readable only by you, in
 ~/.config/memory-agent-google-test/. Stdlib only, so it needs no .venv.
@@ -38,6 +41,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -57,6 +61,8 @@ MCP_BASE = "https://calendarmcp.googleapis.com/mcp/"
 SERVERS = {"v1": "main", "v1self": "fallback"}
 PROTOCOL = "2026-07-28"
 NEEDS_APPROVAL_CODE = -32021
+# Google's own sample client gives up after this many questions for one call.
+MAX_QUESTIONS = 3
 
 STATE_FILE = Path.home() / ".config" / "memory-agent-google-test" / "signin.json"
 SIGNIN_TIMEOUT = 300
@@ -70,7 +76,18 @@ class TestError(Exception):
 
 
 class NeedsApprovalError(TestError):
-    """Google will not do this until a person approves it."""
+    """Google will not do this until a person approves it.
+
+    `result` is Google's question, when it sent one that can be answered.
+    """
+
+    def __init__(self, message: str, result: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.result = result
+
+
+class DeniedError(TestError):
+    """The person running this said no."""
 
 
 # --- HTTP -------------------------------------------------------------------
@@ -283,7 +300,7 @@ def parse_reply(status: int, text: str) -> dict[str, Any]:
     result = reply.get("result", {})
     if result.get("resultType") == "input_required":
         msg = "Google asked for a person's approval first"
-        raise NeedsApprovalError(msg)
+        raise NeedsApprovalError(msg, result)
     content = "\n".join(c.get("text", "") for c in result.get("content", []))
     if result.get("isError"):
         msg = f"HTTP {status}: {content}"
@@ -301,8 +318,12 @@ def parse_reply(status: int, text: str) -> dict[str, Any]:
     return data
 
 
-def call(
-    server: str, token: str, tool: str, arguments: dict[str, Any]
+def send(
+    server: str,
+    token: str,
+    tool: str,
+    arguments: dict[str, Any],
+    answer: dict[str, Any],
 ) -> dict[str, Any]:
     capabilities = {"elicitation": {"form": {}}} if server == "v1" else {}
     meta = "io.modelcontextprotocol/"
@@ -313,6 +334,7 @@ def call(
         "params": {
             "name": tool,
             "arguments": arguments,
+            **answer,
             "_meta": {
                 meta + "protocolVersion": PROTOCOL,
                 meta + "clientInfo": {"name": "calendar-test", "version": "1"},
@@ -333,6 +355,57 @@ def call(
         },
     )
     return parse_reply(status, text)
+
+
+def call(
+    server: str,
+    token: str,
+    tool: str,
+    arguments: dict[str, Any],
+    ask: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Call a tool. With `ask`, put Google's approval question to a person.
+
+    The answer goes back as the same call, unchanged, plus Google's opaque
+    `requestState`; it refuses an answer whose arguments differ.
+    """
+    answer: dict[str, Any] = {}
+    for _ in range(MAX_QUESTIONS):
+        try:
+            return send(server, token, tool, arguments, answer)
+        except NeedsApprovalError as e:
+            if ask is None or e.result is None:
+                raise
+            answer = ask(e.result)
+    msg = f"Google was still asking for approval after {MAX_QUESTIONS} tries"
+    raise NeedsApprovalError(msg)
+
+
+def printable(text: object) -> str:
+    """Google's text without anything that could redraw the terminal."""
+    return "".join(c for c in str(text) if c.isprintable() or c == "\n")
+
+
+def ask_person(result: dict[str, Any]) -> dict[str, Any]:
+    """Show Google's question; return the fields that answer it."""
+    key = "approval_choice"
+    request = result.get("inputRequests", {}).get(key, {}).get("params", {})
+    field = request.get("requestedSchema", {}).get("properties", {}).get(key, {})
+    choices = field.get("enum", [])
+    if "ALLOW_ONCE" not in choices or "requestState" not in result:
+        msg = "Google asked for approval in a form this script does not know"
+        raise NeedsApprovalError(msg)
+    print("\n--- Google asks ---")
+    print(printable(request.get("message", "")))
+    print(printable(field.get("title", "")))
+    print(f"(Choices Google offers: {printable(', '.join(map(str, choices)))})")
+    if input("Type yes to allow this once: ").strip().lower() != "yes":
+        msg = "you did not approve it"
+        raise DeniedError(msg)
+    return {
+        "requestState": result["requestState"],
+        "inputResponses": {key: {"action": "accept", "content": {key: "ALLOW_ONCE"}}},
+    }
 
 
 def list_calendars(server: str, token: str) -> list[dict[str, Any]]:
@@ -424,6 +497,13 @@ def write(state: dict[str, Any], number: int) -> bool:
     for server, label in SERVERS.items():
         title = f"Wiki calendar test ({label})"
         step = "create"
+        approved: list[str] = []
+
+        def ask(result: dict[str, Any], done: list[str] = approved) -> dict[str, Any]:
+            answer = ask_person(result)
+            done.append("asked")
+            return answer
+
         try:
             event = call(
                 server,
@@ -435,6 +515,7 @@ def write(state: dict[str, Any], number: int) -> bool:
                     "startTime": start.isoformat(),
                     "endTime": (start + timedelta(minutes=15)).isoformat(),
                 },
+                ask,
             )
             step = "change"
             call(
@@ -446,8 +527,13 @@ def write(state: dict[str, Any], number: int) -> bool:
                     "eventId": event["id"],
                     "summary": title + " - changed",
                 },
+                ask,
             )
-            print(f"PASS  3. The {label} server created and changed an event.")
+            how = f"with {len(approved)} approval(s)" if approved else "without asking"
+            print(f"PASS  3. The {label} server created and changed an event, {how}.")
+        except DeniedError as e:
+            print(f"STOP  3. The {label} server did not {step} the event: {e}.")
+            ok = False
         except NeedsApprovalError as e:
             print(f"ASK   3. The {label} server would not {step} the event: {e}.")
             ok = False

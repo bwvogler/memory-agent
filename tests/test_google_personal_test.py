@@ -34,6 +34,30 @@ _spec.loader.exec_module(gp)
 SECRETS = ("the-secret", "the-refresh", "the-access", "the-code", "private title")
 
 
+# The shape in Google's elicitation guide.
+QUESTION = {
+    "resultType": "input_required",
+    "inputRequests": {
+        "approval_choice": {
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "message": "**Wiki calendar test**\x1b[2J",
+                "requestedSchema": {
+                    "properties": {
+                        "approval_choice": {
+                            "title": "Allow calendar-test to use this tool?",
+                            "enum": ["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"],
+                        }
+                    }
+                },
+            },
+        }
+    },
+    "requestState": "opaque",
+}
+
+
 def _ok(data: dict[str, Any]) -> tuple[int, str]:
     return 200, json.dumps({"result": {"structuredContent": data}})
 
@@ -49,6 +73,8 @@ class Google:
         )
         self.create: dict[str, tuple[int, str]] = {}
 
+        self.needs_approval = False
+
     def post(self, url: str, body: bytes, headers: dict[str, str]) -> tuple[int, str]:
         if url == gp.TOKEN_URL:
             status, data = self.token_reply
@@ -62,6 +88,8 @@ class Google:
             return _ok({"events": [{"id": "e", "summary": "private title"}]})
         if params["name"] == "create_event" and server in self.create:
             return self.create[server]
+        if self.needs_approval and server == "v1" and "inputResponses" not in params:
+            return 200, json.dumps({"result": QUESTION})
         return _ok({"id": "event-1"})
 
 
@@ -212,3 +240,50 @@ def test_an_event_stream_reply_is_read() -> None:
 
 def test_google_naming_a_seven_day_expiry_is_said_on_day_zero() -> None:
     assert "7.0 days" in gp.lifetime_note({"refresh_token_expires_in": 604800})
+
+
+def test_an_approval_is_sent_back_with_the_same_call(
+    google: Google,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _signed_in()
+    google.needs_approval = True
+    monkeypatch.setattr("builtins.input", lambda _: "yes")
+    assert gp.main(["write", "1"]) == 0
+    first, second = [
+        p for srv, tool, p in google.calls if (srv, tool) == ("v1", "create_event")
+    ]
+    assert second["arguments"] == first["arguments"]
+    assert second["requestState"] == "opaque"
+    # Once, never a standing permission, whatever else Google offers.
+    assert second["inputResponses"] == {
+        "approval_choice": {
+            "action": "accept",
+            "content": {"approval_choice": "ALLOW_ONCE"},
+        }
+    }
+    out = capsys.readouterr().out
+    assert "with 2 approval(s)" in out
+    assert "\x1b" not in out
+
+
+def test_saying_no_sends_no_approval(
+    google: Google,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _signed_in()
+    google.needs_approval = True
+    answers = iter(["yes", "no"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert gp.main(["write", "1"]) == 1
+    assert "STOP  3" in capsys.readouterr().out
+    assert not [p for _, _, p in google.calls if "inputResponses" in p]
+
+
+def test_a_question_that_never_ends_is_given_up_on(google: Google) -> None:
+    google.create = {"v1": (200, json.dumps({"result": QUESTION}))}
+    with pytest.raises(gp.NeedsApprovalError, match="still asking"):
+        gp.call("v1", "the-access", "create_event", {}, lambda _: {"requestState": "x"})
+    assert len(google.calls) == gp.MAX_QUESTIONS
