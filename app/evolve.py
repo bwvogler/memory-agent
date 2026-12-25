@@ -42,13 +42,17 @@ rather than a fragment it would have to apply itself to judge.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import kb
+from .config import config
 
 log = logging.getLogger(__name__)
 
@@ -452,6 +456,10 @@ def write_guard_for(turn: Any, user_slug: str = "") -> Any:
 
             change = describe_edit(current, proposed, path)
             turn.evolved.append(change)
+            # The file as it was before this reflection first touched it: what
+            # a change record restores. First write wins, so a second write to
+            # the same file does not move the point an undo returns to.
+            _before_of(turn).setdefault(str(path), current)
             log.info("reflection accepted a bounded self-edit: %s", change.summary())
             return {}
         except Exception:  # see ADR 0007; guards fail open
@@ -459,6 +467,15 @@ def write_guard_for(turn: Any, user_slug: str = "") -> Any:
             return {}
 
     return guard
+
+
+def _before_of(turn: Any) -> dict[str, str | None]:
+    """`turn.skill_before`, created on first use so a bare test double works."""
+    before = getattr(turn, "skill_before", None)
+    if before is None:
+        before = {}
+        turn.skill_before = before
+    return before
 
 
 def _deny_write(turn: Any, reason: str) -> dict[str, Any]:
@@ -480,32 +497,70 @@ def _deny(reason: str, turn: Any = None, tool: str = "") -> dict[str, Any]:
 # --- the visible record ----------------------------------------------------
 
 
-async def log_changes(changes: list[Change], savepoint: str, trigger: str) -> None:
+async def log_changes(
+    changes: list[Change],
+    savepoint: str,
+    trigger: str,
+    records: list[dict[str, Any]] | None = None,
+) -> None:
     """Append to memory/evolution.md, newest first.
 
     Written by the application rather than by the reflecting agent, because the
     failure mode to design against is not a bad edit - it is a bad edit nobody
     noticed. A log the agent writes is a log the agent can forget to write.
+
+    `records` are the change records `finalise_changes` saved, so each line
+    can name the id its own undo takes.
     """
     if not changes:
         return
     changes = merge(changes)
-    path = kb.workspace_root() / EVOLUTION_LOG
+    ids = {r.get("skill"): r.get("id") for r in records or []}
     entry = [
         f"## {savepoint}",
         "",
         f"Triggered by: {trigger}",
         "",
     ]
-    entry += [f"- {c.summary()} (`{c.path}`)" for c in changes]
+    for change in changes:
+        line = f"- {change.summary()} (`{change.path}`)"
+        if change_id := ids.get(change.skill):
+            line += f" - change `{change_id}`"
+        entry.append(line)
+    undo = (
+        "To undo one change: its Undo button in the chat, or "
+        "`POST /api/skills/changes/<id>/undo`. That restores only that skill "
+        "and marks the proposal rejected so it is not proposed again."
+        if ids
+        else "These changes have no undo of their own."
+    )
     entry += [
         "",
-        f"To undo: revert this turn in the UI, or roll back to savepoint "
-        f"`{savepoint}`. A revert also marks the proposal rejected so it is "
-        "not proposed again.",
+        f"{undo} Rolling back to savepoint `{savepoint}` undoes them too, "
+        "along with every turn since.",
         "",
     ]
+    _prepend_entry(entry)
 
+
+def log_undo(record: dict[str, Any], by: str) -> None:
+    """Say in memory/evolution.md that one change was undone, and by whom."""
+    when = time.strftime("%Y-%m-%d", time.gmtime())
+    _prepend_entry(
+        [
+            f"## undone: {record.get('skill')} ({when})",
+            "",
+            f"{by or 'Someone'} undid change `{record.get('id')}` - "
+            f"{record.get('summary')}. The skill is back as it was before that "
+            "change, and the proposal is marked rejected.",
+            "",
+        ]
+    )
+
+
+def _prepend_entry(entry: list[str]) -> None:
+    """Put one `## ` entry at the top of the evolution log, under its header."""
+    path = kb.workspace_root() / EVOLUTION_LOG
     try:
         existing = path.read_text(encoding="utf-8") if path.exists() else ""
     except OSError:
@@ -526,6 +581,213 @@ async def log_changes(changes: list[Change], savepoint: str, trigger: str) -> No
         path.write_text(updated.rstrip("\n") + "\n", encoding="utf-8")
     except OSError as exc:
         log.warning("could not write %s: %s", path, exc)
+
+
+# --- one change, undone on its own -------------------------------------------
+#
+# Until this, the only undo for a self-edit was Revert on the reflection turn,
+# and a savepoint is the whole workspace: reverting one skill edit took every
+# later turn with it, anyone's. That made "small changes only" the price of
+# self-modification. A change record is the other way to pay it - the files a
+# reflection touched, as they were before, kept on the volume so that one
+# change can be put back without touching anything else.
+#
+# Not a savepoint, for the reason `kb.save_edit_undo` gives. And compared by a
+# hash of the file as it READS BACK, never of the text that was sent: the store
+# re-serialises markdown and sorts frontmatter keys, so what a reflection wrote
+# is rarely what the file holds a moment later.
+
+MAX_CHANGE_RECORDS = 200
+_CHANGE_ID = re.compile(r"\A[0-9a-f]{32}\Z")
+
+UNDO_DONE = "undone"
+UNDO_ALREADY = "already"
+UNDO_NOT_FOUND = "not_found"
+UNDO_CONFLICT = "conflict"
+UNDO_FAILED = "failed"
+
+
+def _changes_dir() -> Path:
+    # On the volume, never in the KB: see kb._edits_dir.
+    return Path(config.work_dir) / ".skill-changes"
+
+
+def skill_of(path: Path) -> str:
+    """The skill a file under `skills/` belongs to: the directory below it."""
+    skills_root = (kb.workspace_root() / "skills").resolve()
+    try:
+        return path.resolve().relative_to(skills_root).parts[0]
+    except (ValueError, IndexError, OSError):
+        return path.parent.name
+
+
+def _rel(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(kb.workspace_root().resolve()).as_posix()
+    except (ValueError, OSError):
+        return str(path)
+
+
+def finalise_changes(
+    turn: Any,
+    trigger: str,
+    user_slug: str,
+    origins: list[tuple[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Turn what the guard allowed into what actually landed, one record a skill.
+
+    The guard approves a write before it happens, so `turn.evolved` is what
+    was permitted, not what is on disk. This reads each touched file back:
+    one identical to how it started was approved and never written, and is
+    simply not a change. `turn.evolved` is replaced with the changes that
+    are real, so the log, the consolidation bead and the "did this reflection
+    change anything" verdict all describe the files rather than the intent.
+
+    Synchronous on purpose. It runs between the agent loop ending and the log
+    being written, and a pause must not be able to land halfway through it -
+    a reflection cancelled here would save its records twice.
+
+    Returns the saved records, each with a `files` list carrying a bounded
+    diff for the conversation. Never raises: a change with no record is still
+    a change, it just has no button.
+    """
+    before = dict(getattr(turn, "skill_before", None) or {})
+    if not before:
+        return []
+    real: list[Change] = []
+    by_skill: dict[str, list[dict[str, Any]]] = {}
+    shown: dict[str, list[dict[str, Any]]] = {}
+    for path_str in sorted(before):
+        path = Path(path_str)
+        original = before[path_str]
+        try:
+            current = path.read_text(encoding="utf-8")
+        except OSError:
+            # Unreadable now: keep the guard's own account of it, with no
+            # record, rather than claim nothing happened.
+            real += [c for c in turn.evolved if c.path == path_str]
+            continue
+        if current == original:
+            continue
+        skill = skill_of(path)
+        real.append(describe_edit(original or "", current, path))
+        by_skill.setdefault(skill, []).append(
+            {"path": path_str, "before": original, "after_sha": kb.body_sha(current)}
+        )
+        shown.setdefault(skill, []).append(
+            {
+                "path": _rel(path),
+                "created": original is None,
+                **kb.body_diff(original or "", current, _rel(path)),
+            }
+        )
+    turn.evolved = real
+
+    records: list[dict[str, Any]] = []
+    for skill, files in by_skill.items():
+        summary = "; ".join(c.summary() for c in merge(real) if c.skill == skill)
+        record = {
+            "id": uuid.uuid4().hex,
+            "skill": skill,
+            "summary": summary,
+            "reflection_id": getattr(turn, "id", ""),
+            "trigger": trigger,
+            "user_slug": user_slug,
+            "saved_at": time.time(),
+            "origins": [list(o) for o in origins or []],
+            "files": files,
+        }
+        if not save_change(record):
+            continue
+        records.append({**record, "shown": shown[skill]})
+    return records
+
+
+def save_change(record: dict[str, Any]) -> bool:
+    """Keep a change record on the volume. False if it could not be kept."""
+    try:
+        directory = _changes_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{record['id']}.json").write_text(
+            json.dumps(record), encoding="utf-8"
+        )
+        kept = sorted(directory.glob("*.json"), key=lambda p: p.stat().st_mtime)
+        for stale in kept[:-MAX_CHANGE_RECORDS]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        log.exception("could not keep change record %s", record.get("id"))
+        return False
+    return True
+
+
+def load_change(change_id: str) -> dict[str, Any] | None:
+    """The record `save_change` wrote, or None. `change_id` comes from a URL."""
+    if not _CHANGE_ID.match(change_id):
+        return None
+    try:
+        record = json.loads(
+            (_changes_dir() / f"{change_id}.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def announcement(record: dict[str, Any]) -> dict[str, Any]:
+    """What a conversation is told about one change: enough to draw its card."""
+    return {
+        "change_id": record["id"],
+        "skill": record["skill"],
+        "summary": record["summary"],
+        "reflection_id": record.get("reflection_id") or "",
+        "files": record.get("shown") or [],
+        "undoable": True,
+    }
+
+
+def undo_change(change_id: str, by: str = "") -> tuple[str, dict[str, Any] | None]:
+    """Put one skill back as it was before one change. Returns (status, record).
+
+    Only if every file still holds what that change left there. A skill
+    changed again since - by a later reflection, a turn, or a person - is a
+    conflict: writing the old text over it would silently discard whatever
+    came after, and there is no merge here. Checked for every file before any
+    is written, so an undo is all of a change or none of it.
+    """
+    record = load_change(change_id)
+    if record is None:
+        return UNDO_NOT_FOUND, None
+    if record.get("undone_at"):
+        return UNDO_ALREADY, record
+    files = record.get("files") or []
+    targets: list[tuple[Path, str | None]] = []
+    for entry in files:
+        # The record is our own file, but its paths are still checked: an undo
+        # is a write, and this is the only thing standing between a tampered
+        # record on the volume and a write anywhere in the wiki.
+        path = mutable_skill_path(str(entry.get("path") or ""))
+        if path is None:
+            return UNDO_CONFLICT, record
+        try:
+            current = path.read_text(encoding="utf-8")
+        except OSError:
+            return UNDO_CONFLICT, record
+        if kb.body_sha(current) != entry.get("after_sha"):
+            return UNDO_CONFLICT, record
+        targets.append((path, entry.get("before")))
+    try:
+        for path, original in targets:
+            if original is None:
+                path.unlink()
+            else:
+                path.write_text(original, encoding="utf-8")
+    except OSError:
+        log.exception("could not undo change %s", change_id)
+        return UNDO_FAILED, record
+    record["undone_at"] = time.time()
+    record["undone_by"] = by
+    save_change(record)
+    return UNDO_DONE, record
 
 
 REFLECTION_PROMPT = """\

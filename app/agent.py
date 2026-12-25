@@ -1028,7 +1028,14 @@ async def run_reflection(
                 session_id = _extract_session_id(message)
                 if session_id and not turn.session_id:
                     turn.session_id = session_id
-            await evolve.log_changes(turn.evolved, savepoint, trigger)
+            # No await that can suspend between here and `logged`: a pause
+            # landing mid-way would save and log the same changes twice.
+            turn.skill_changes = evolve.finalise_changes(
+                turn, trigger, user_slug, _origins(turn)
+            )
+            await evolve.log_changes(
+                turn.evolved, savepoint, trigger, turn.skill_changes
+            )
             logged = True
             turn.pausable = False
             await evolve.request_consolidation(user_slug, evolve.merge(turn.evolved))
@@ -1089,6 +1096,15 @@ async def run_reflection(
                 guide_gap=turn.guide_gap_filed,
                 trace=reflection_trace(turn),
             )
+            # One card per changed skill, each with its own Undo. After the
+            # status line, so the line that says what happened comes first.
+            for record in turn.skill_changes:
+                await announce(
+                    origin[0],
+                    "skill_change",
+                    turn_id=origin[1],
+                    **evolve.announcement(record),
+                )
 
 
 def _origins(turn: Turn) -> list[tuple[str, str]]:
@@ -1188,8 +1204,14 @@ async def _pause_reflection(
             log.error("could not roll back paused reflection %s", turn.id)
         kept, session_id = [], None
     elif kept and not logged:
+        paused_trigger = f"{trigger} (paused for a message)"
+        # Records now, not at the resume: the resumed reflection is a new
+        # turn, and would only ever record what it changes after resuming.
+        turn.skill_changes = evolve.finalise_changes(
+            turn, paused_trigger, user_slug, _origins(turn)
+        )
         await evolve.log_changes(
-            kept, f"reflect-{turn.id}", f"{trigger} (paused for a message)"
+            kept, f"reflect-{turn.id}", paused_trigger, turn.skill_changes
         )
         # Here, not in the resume: its own turn only sees what it changes
         # after resuming, so a Learned append made before the pause would

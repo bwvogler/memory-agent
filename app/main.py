@@ -27,6 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from . import (
     agent,
     decide,
+    evolve,
     interact,
     kb,
     kbview,
@@ -1339,6 +1340,52 @@ async def reflect(identity: CurrentUser) -> JSONResponse:
         name=f"reflection-{turn.id}",
     )
     return JSONResponse({"turn_id": turn.id}, status_code=202)
+
+
+@app.post("/api/skills/changes/{change_id}/undo")
+async def skill_change_undo(change_id: str, identity: CurrentUser) -> dict[str, Any]:
+    """Put one skill back as it was before one self-edit, and nothing else.
+
+    Revert on a reflection turn is a workspace-wide reset and takes every
+    later turn with it. This restores only the files that one change touched,
+    and only if each still holds what the change left there - a skill changed
+    again since is a 409. Outside the turn system, like the undo of a hand
+    edit and for the same reason (docs/decisions/0026): it takes no savepoint,
+    so it works while the agent is working.
+
+    An undo is also a rejection, so it files the same `REJECTED self-edit`
+    bead a Revert does. Without it the next reflection reads the same
+    evidence and makes the same change again.
+    """
+    who = display_name_for(identity.email)
+    status, record = await asyncio.to_thread(evolve.undo_change, change_id, who)
+    if record is None or status == evolve.UNDO_NOT_FOUND:
+        raise HTTPException(404, "no such change")
+    if status == evolve.UNDO_ALREADY:
+        return {"undone": change_id, "signal_bead": None}
+    if status == evolve.UNDO_CONFLICT:
+        raise HTTPException(
+            409,
+            "this skill has changed since, so that change cannot be undone on "
+            "its own - undo the later change first, or ask the agent to restore it",
+        )
+    if status != evolve.UNDO_DONE:
+        raise HTTPException(500, "undo failed; check the server log")
+
+    bead_id = await signals.note_rejected_change(identity.slug, record)
+    await asyncio.to_thread(evolve.log_undo, record, who)
+    for origin in record.get("origins") or []:
+        await agent.announce(
+            str(origin[0]),
+            "skill_change_undone",
+            turn_id=str(origin[1]),
+            change_id=change_id,
+            by=who,
+            bead=bead_id or "",
+        )
+    # The skill's text moved, so its chunks are stale until this runs.
+    spawn(search.reindex(), name="reindex")
+    return {"undone": change_id, "signal_bead": bead_id}
 
 
 @app.get("/api/sessions")

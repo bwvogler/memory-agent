@@ -215,6 +215,14 @@ class Turn:
     # thing a later Revert consults to mark a proposal rejected.
     reflection: bool = False
     evolved: list = field(default_factory=list)
+    # Each skill file as it was before this reflection first wrote it (None
+    # for one that did not exist), keyed by absolute path. The evolution
+    # guard fills it; `evolve.finalise_changes` turns it into change records,
+    # which is what lets one self-edit be undone without a workspace revert.
+    skill_before: dict[str, str | None] = field(default_factory=dict, repr=False)
+    # The change records this reflection saved, announced to the conversation
+    # it reports to once it has finished.
+    skill_changes: list[dict] = field(default_factory=list, repr=False)
     # Set when the evolution guard filed a `guide-gap` bead on this turn's
     # behalf - a finding that is real but not skill-shaped. The Stop guard
     # reads it so a turn that already reported one is not asked to report it

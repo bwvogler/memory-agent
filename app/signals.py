@@ -607,6 +607,41 @@ async def record_turn(turn: Turn, user_slug: str) -> list[str]:
     return [b for b in filed if b]
 
 
+_REJECTED_BODY = (
+    "Do not make this change again. If the evidence that prompted it still "
+    "looks actionable, propose something materially different, or conclude "
+    "that no skill change is warranted - which is a correct outcome.\n\n"
+    "Without this record the loop oscillates: reflection reads the same "
+    "evidence, reaches the same conclusion, is reverted again, forever, "
+    "and every cycle looks locally reasonable."
+)
+
+
+async def _file_rejection(
+    user_slug: str, summary: str, how: str, where: str, *, read_skills: bool
+) -> str | None:
+    # Labelled `signal` as well as `evolution-rejected` so it arrives in the
+    # same `bd list --label signal` that reflection already reads. A rejection
+    # nobody looks at is not immune memory, it is just a record.
+    labels = (SIGNAL_LABEL, "evolution-rejected")
+    footer = (
+        "\n\nThis bead is evidence, not a task. It is deferred so it stays out "
+        "of `bd ready`. Read it in bulk alongside the other `signal` beads "
+        "when working kb-3sv."
+    )
+    return await kb.create_bead(
+        user_slug,
+        f"REJECTED self-edit: {_clip(summary, 60)}",
+        description=(
+            f"A reflection turn made this change to its own skills and a human "
+            f"{how}:\n\n    {summary}\n\n{where}\n\n{_REJECTED_BODY}{footer}"
+        ),
+        priority=1,
+        labels=labels if read_skills else (*labels, NO_SKILL_LABEL),
+        status="deferred",
+    )
+
+
 async def note_rejected_proposals(turn: Turn, user_slug: str) -> None:
     """Immune memory: a self-edit the human reverted must not be re-proposed.
 
@@ -620,30 +655,40 @@ async def note_rejected_proposals(turn: Turn, user_slug: str) -> None:
     if not turn.evolved:
         return
     summary = "; ".join(c.summary() for c in turn.evolved)
-    # Labelled `signal` as well as `evolution-rejected` so it arrives in the
-    # same `bd list --label signal` that reflection already reads. A rejection
-    # nobody looks at is not immune memory, it is just a record.
-    await _file_signal(
+    await _file_rejection(
         user_slug,
-        f"REJECTED self-edit: {_clip(summary, 60)}",
-        "A reflection turn made this change to its own skills and a human "
-        "reverted it:\n\n"
-        f"    {summary}\n\n"
-        f"Reflection turn: {turn.id}\nSavepoint: {turn.savepoint}\n\n"
-        "Do not make this change again. If the evidence that prompted it still "
-        "looks actionable, propose something materially different, or conclude "
-        "that no skill change is warranted - which is a correct outcome.\n\n"
-        "Without this record the loop oscillates: reflection reads the same "
-        "evidence, reaches the same conclusion, is reverted again, forever, "
-        "and every cycle looks locally reasonable.",
-        priority=1,
-        labels=("evolution-rejected",),
-        turn=turn,
-        dedupe=False,
+        summary,
+        "reverted it",
+        f"Reflection turn: {turn.id}\nSavepoint: {turn.savepoint}",
+        read_skills=bool(turn.skills),
     )
     log.info(
         "recorded %d rejected self-edit(s) from turn %s", len(turn.evolved), turn.id
     )
+
+
+async def note_rejected_change(user_slug: str, record: dict) -> str | None:
+    """The same immune memory, for one change undone on its own.
+
+    Filed from the change record rather than from a Turn: an Undo can be
+    clicked days after the reflection that made the change, by which time
+    that turn is long gone from the registry.
+    """
+    try:
+        return await _file_rejection(
+            user_slug,
+            str(record.get("summary") or record.get("skill") or "a skill change"),
+            "undid it",
+            f"Reflection turn: {record.get('reflection_id')}\n"
+            f"Change: {record.get('id')}\n"
+            f"Started by: {record.get('trigger')}",
+            # A reflection reads beads, not skills, so this label would only
+            # ever say "no skill" about the turn that judged them.
+            read_skills=True,
+        )
+    except Exception:  # a failed recording must not fail the undo
+        log.exception("could not record the rejection of %s", record.get("id"))
+        return None
 
 
 async def on_revert(
