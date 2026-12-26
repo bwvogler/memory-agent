@@ -10,8 +10,11 @@ DEV_BYPASS_AUTH=1, so a 401 there would prove nothing about production.
 
 from __future__ import annotations
 
+import re
+
 from fastapi.routing import APIRoute
 
+from app import main
 from app.auth import current_identity
 from app.main import app
 
@@ -62,3 +65,25 @@ def test_hand_edit_routes_require_auth():
     assert current_identity in _dependency_callables(
         "/api/turns/{turn_id}/revert-preview", "GET"
     )
+
+
+def test_the_page_names_each_script_and_stylesheet_by_its_contents(
+    tmp_path, monkeypatch
+):
+    """A proxy that keeps `/static/app.js` past a deploy must not be able to
+    pair the new page with it: a changed file gets a URL nothing has seen."""
+    page = main._stamped_index()
+    for name in ("app.css", "app.js", "view.js", "vendor/marked.min.js"):
+        assert re.search(rf'"/static/{re.escape(name)}\?v=[0-9a-f]{{12}}"', page), name
+    # The font is fetched by app.css under its plain URL; a stamped preload
+    # would be a second download of it.
+    assert '"/static/vendor/roboto-flex-latin.woff2"' in page
+
+    (tmp_path / "index.html").write_text('<script src="/static/a.js"></script>')
+    (tmp_path / "a.js").write_text("one")
+    monkeypatch.setattr(main, "STATIC_DIR", tmp_path)
+    first = main._stamped_index()
+    (tmp_path / "a.js").write_text("two, and longer")
+    second = main._stamped_index()
+    assert first != second
+    assert first.startswith('<script src="/static/a.js?v=')

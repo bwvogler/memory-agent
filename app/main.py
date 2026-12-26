@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import os
@@ -21,7 +22,13 @@ from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 
 from . import (
@@ -1901,7 +1908,7 @@ def _sse_escape(text: str) -> str:
 @app.get("/kb", dependencies=AUTHENTICATED)
 @app.get("/kb/{path:path}", dependencies=AUTHENTICATED)
 @app.get("/c/{conversation_id}", dependencies=AUTHENTICATED)
-async def index() -> FileResponse:
+async def index() -> HTMLResponse:
     """The merged tree/renderer/chat page, at every URL that used to be two.
 
     `/` was unauthenticated when it was an empty shell whose every fetch was
@@ -1923,9 +1930,46 @@ async def index() -> FileResponse:
     default, so a browser falls back to a heuristic freshness window and can
     keep serving a pre-deploy copy of this page indefinitely.
     """
-    response = FileResponse(STATIC_DIR / "index.html")
-    response.headers["Cache-Control"] = "no-cache"
-    return response
+    return HTMLResponse(_stamped_index(), headers={"Cache-Control": "no-cache"})
+
+
+_STAMPED = re.compile(r'(href|src)="(/static/[^"?]+\.(?:css|js))"')
+_stamp_cache: dict[str, tuple[tuple[int, int], str]] = {}
+
+
+def _asset_stamp(url_path: str) -> str:
+    """A short hash of one static file's bytes, remembered until it changes."""
+    path = STATIC_DIR / url_path.removeprefix("/static/")
+    try:
+        stat = path.stat()
+        key = (stat.st_mtime_ns, stat.st_size)
+        cached = _stamp_cache.get(url_path)
+        if cached and cached[0] == key:
+            return cached[1]
+        stamp = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    except OSError:
+        return ""
+    _stamp_cache[url_path] = (key, stamp)
+    return stamp
+
+
+def _stamped_index() -> str:
+    """`index.html` with `?v=<hash>` on each script and stylesheet it loads.
+
+    `no-cache` (below) is a request to whoever holds a copy, and it was not
+    enough: after a deploy Chrome on a phone showed the new page with the
+    previous stylesheet and script out of its own HTTP cache, so a button the
+    page had just gained was unstyled and did nothing. The page itself was
+    fresh, so the URLs it names are where a deploy can force the issue - a
+    changed file has a URL nothing has seen before.
+    """
+
+    def stamp(match: re.Match[str]) -> str:
+        attr, url_path = match.group(1), match.group(2)
+        version = _asset_stamp(url_path)
+        return f'{attr}="{url_path}?v={version}"' if version else match.group(0)
+
+    return _STAMPED.sub(stamp, (STATIC_DIR / "index.html").read_text(encoding="utf-8"))
 
 
 @app.get("/sw.js")
@@ -1948,11 +1992,13 @@ async def service_worker() -> FileResponse:
 class _RevalidatingStaticFiles(StaticFiles):
     """Same gap as `index()` above, for every file under `/static/*`.
 
-    Nothing here is content-hashed (ADR 0016), so a plain URL like
-    `/static/app.js` never changes across a deploy - only `no-cache`
-    (revalidate every time) guarantees a new deploy is what the next load
-    actually sees, rather than whatever a browser's heuristic cache already
-    decided was still fresh.
+    No file here is renamed by its contents (ADR 0016), so `/static/app.js`
+    is the same path across a deploy, and `no-cache` (revalidate every time)
+    is what keeps a browser's heuristic cache from deciding an old copy is
+    still fresh. It proved not to be enough by itself, which is why the page
+    also asks for its scripts and stylesheet with `?v=<hash>`
+    (`_stamped_index`); this header still covers everything the page does
+    not name that way.
     """
 
     def file_response(
