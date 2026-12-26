@@ -346,7 +346,8 @@ _PLAN_MODE = (
 
 _PLAN_MODE_SHELL = (
     "Refused: this turn is in plan mode, and the only shell command it may "
-    "run is a single `bd` command, with no pipe, redirect or chaining. Use "
+    "run is a single `bd` command: no pipe, redirect, chaining, backtick or "
+    "$( ) outside single quotes. Use "
     "Read, Glob and Grep to look at files. Anything that would change "
     "something belongs in the plan: call mcp__ask__propose_plan, then end "
     "the turn."
@@ -355,11 +356,38 @@ _PLAN_MODE_SHELL = (
 _SHELL_OPERATORS = frozenset(";&|<>()")
 
 
+def _unquoted_hazard(command: str) -> bool:
+    """Whether the command has a newline outside quotes (a second command)
+    or a substitution the shell would run: a backtick or `$(` anywhere but
+    inside single quotes. A quoted newline is a bead description with a line
+    break, and backslash-newline is a continuation; both are one command."""
+    quote = ""
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+        elif ch == "\\":
+            i += 1  # the next character is literal, a newline included
+        elif ch == "`" or command.startswith("$(", i):
+            return True
+        elif quote == '"':
+            if ch == '"':
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\n":
+            return True
+        i += 1
+    return False
+
+
 def plan_mode_shell_ok(command: str) -> bool:
     """Whether a plan-mode turn may run this: one `bd` command and nothing
     else. Unquoted operators and any command substitution are refused, so
     `bd list; mv a b` is not a `bd` command. Unparseable is refused."""
-    if "`" in command or "$(" in command or "\n" in command:
+    if _unquoted_hazard(command):
         return False
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=True)

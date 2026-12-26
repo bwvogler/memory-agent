@@ -209,6 +209,9 @@ def _shell(turn: Turn | None, command: str) -> dict:
         'bd create "$(cat /mnt/kb/memory/x.md)"',
         "bd create `rm a`",
         "bd list\nrm a",
+        'bd create "x"\nrm a',
+        'bd create "see `rm a`"',
+        "bd list \\\\\nrm a",
         'bd "unterminated',
         "bdx",
         "",
@@ -226,9 +229,25 @@ def test_a_plan_mode_turn_runs_no_shell_but_bd(command):
 
 @pytest.mark.parametrize(
     "command",
-    ["bd ready", "  bd prime", 'bd create "move a -> b; then (c) | d" -p 2'],
+    [
+        "bd ready",
+        "  bd prime",
+        'bd create "move a -> b; then (c) | d" -p 2',
+        'bd create "Title" \\\n  --description="line one\nline two" \\\n  -p 2',
+        "bd create 'Move `wiki/a.md` and $(x)' -p 2",
+    ],
 )
 def test_a_plan_mode_turn_may_still_file_a_bead(command):
+    turn = Turn(id="t", user_email="b@e.com", plan_mode=True)
+    assert _shell(turn, command) == {}
+
+
+def test_plan_mode_allows_the_command_the_deferral_guard_dictates():
+    # The Stop guard counts an attempted `bd create` as filed whether or not
+    # it ran, so refusing the shape it hands the model would lose the bead.
+    shown = guards._FILE_IT[guards._FILE_IT.index("bd create") :]
+    command = shown.split("\n\n")[0]
+    assert "--priority" in command, "the whole command, continuations included"
     turn = Turn(id="t", user_email="b@e.com", plan_mode=True)
     assert _shell(turn, command) == {}
 
