@@ -18,7 +18,8 @@ the TigerFS workspace.
   shell command may corrupt a KB file, and no turn may defer work without
   filing it
 - `app/evolve.py` — bounded self-evolution: what a reflection turn may change
-  about its own skills, enforced as a hook, plus the evolution log
+  about its own skills, enforced as a hook, plus the evolution log and the
+  per-change records that let one change be undone alone
 - `app/interact.py` — the round-trips to the human (a question tool, a
   permission callback) and the hooks that report tool results and subagents
 - `app/outbox.py` — messages accepted while the instance was busy, started by
@@ -286,17 +287,17 @@ state file are never touched, since we cannot tell whether they were edited.
 Two constraints shape what a skill here may look like, and `bootstrap/skills/GUIDE.md`
 states both because neither is visible in the file that violates it. **Exactly
 two frontmatter keys, `name` and `description`, and nothing else** —
-`evolve.bounded_skill_edit` refuses any key added, removed or reordered, so a
-third key locks the skill out of the one change reflection is allowed to make
-to it, and the refusal surfaces months later inside a reflection turn rather
+`evolve.check_edit` refuses any other set of keys, and a `name` that is not
+the skill's directory, so a third key locks the skill out of every change
+reflection is allowed to make to it, and the refusal surfaces months later inside a reflection turn rather
 than at seed time. `test_every_bootstrap_skill_can_still_be_evolved` pins it
 for every skill, not just today's.
 
 The *set*, not the order — and that was measured rather than assumed, by a
 container test written to assert the wrong thing. **The store sorts frontmatter
 keys**, so a skill shipped `name` then `description` is stored `description`
-then `name`; the guard's reorder check is satisfied because both sides of its
-comparison come from the store and are normalised identically. This is also why
+then `name`; the wide bound compares the set, and the narrow one's reorder
+check is satisfied because both sides of its comparison come from the store. This is also why
 `shipped_source` in `tests/test_seed_bootstrap.py` writes them description-first,
 a detail that reads as arbitrary until you know. The fast tier cannot see any
 of it: its double simulates the folded-block collapse and not the sort.
@@ -984,19 +985,82 @@ store now retries at startup and `/healthz` reports `transcripts` as `ready`,
 turn that cannot reach its ledger should still answer the user, but never again
 invisible. `_wait_for_health` in the test suite gates on it.
 
-**The agent rewrites its own skills, within a remit it cannot exceed.** A
-reflection turn may rewrite one skill's `description` and append under a
-`## Learned` heading. That is the entire vocabulary of self-modification, and
-`app/evolve.py` enforces it by comparing the file on disk against the content
-about to be written — image skills, `AGENT_GUIDE.md`, new skills and `Edit`
-itself are all out of reach.
+**The agent rewrites its own skills without asking, and the bound is that
+each change is shown and undone alone.** A reflection turn may change ONE
+knowledge-base skill: rewrite its description and its instructions, add
+markdown files in its `references/`, create it if it does not exist, or retire
+it. `app/evolve.py` enforces that as a `PreToolUse` hook over the whole
+proposed file (`check_edit`), never by instruction. Out of reach, as before:
+image skills, `AGENT_GUIDE.md`, `memory/CLAUDE.md`, wiki pages, `Edit` itself,
+and capability - a skill is prose and cannot add a tool.
+
+The remit used to be a description rewrite and an append under `## Learned`,
+nothing else, because the only undo was Revert on the reflection turn and a
+savepoint is the whole workspace. Smallness stood in for a narrower undo.
+Now `evolve.finalise_changes` saves a record per skill
+(`$WORK_DIR/.skill-changes/`): each file as it was before the first write, and
+a hash of the file **as it reads back**, never of the text sent - the store
+re-serialises markdown, so a record keyed on the sent text would call every
+undo a conflict. The reflection's conversation gets a `skill_change` card
+(`buildSkillChangeCard` in `static/app.js`), and
+`POST /api/skills/changes/{id}/undo` restores those files only if each still
+holds what the change left - newest first, or a 409. An undo files the same
+`REJECTED self-edit` bead a Revert does. It runs outside the turn system and
+takes no savepoint, for the reason a hand edit does not (ADR 0026).
+
+What the wide bound (`evolvable_skill_edit`) still refuses is whatever would
+make a skill unreachable or unevolvable: frontmatter other than `name` and
+`description`, a `name` that is not its directory, an empty or over-long
+description, a body over 16k, a new skill named like an image skill (that copy
+would shadow it), more than 40 skills. Two files keep the old narrow bound:
+every `LEARNED.md` overlay, and the `reflect` skill's own `SKILL.md` - the
+procedure for changing skills is the one skill a reflection does not rewrite.
+
+Widening it lost a check the narrow bound gave for free. A write cut off
+halfway used to fail "the text above `## Learned` is byte-identical"; now a
+truncated skill is still a valid skill. So the guard keeps the last text it
+approved (`Turn.skill_proposed`) and `evolve.landed_whole` compares bodies,
+ignoring the store's reformatting. And a reflection that times out or raises
+after a write no longer leaves it unrecorded (`agent._salvage_reflection_edits`):
+intact edits get their record and card, torn ones are put back, and a
+half-written *new* skill is removed - `git reset --hard` to the savepoint
+would not do that, since a file created after a savepoint is untracked.
+
+**Reflection also starts from a turn that went well.** A signal is a failure,
+so a turn that worked out a good procedure taught the skills nothing.
+`agent.review_turn` runs after a chat turn that filed no signal;
+`signals.worth_reviewing` passes the few worth it without asking a model (8+
+tool calls, a failed tool call recovered from, a message added partway). A
+review is a reflection with `Turn.review` set: its own prompt
+(`evolve.REVIEW_PROMPT`, whose expected answer is "nothing worth keeping"),
+its own `review` kind in the cost ledger, and no Jev gate. It is a whole agent
+turn nobody asked for, so `REVIEW_MAX_PER_DAY` caps it, counted from
+`turn_outcomes`; a ledger that cannot count means no review, and the test
+stack sets it to 0. The digest it reads (`agent.turn_digest`) is the least
+trusted text a reflection is handed - a turn that read an email quotes it -
+so `evolve.review_detail` fences it and defangs its closing marker. That is
+hygiene; what bounds an injection is the remit and the Undo.
+
+**Retiring is the one change with a floor in code.** A reflection writes
+`retired: <why>` as a skill's whole `SKILL.md`; the guard *denies* that write
+with a message saying it was recorded, so the marker never lands, and the
+files move to `memory/retired-skills/<name>/` when the reflection finishes.
+Refused for a skill the image or the seeder ships, for one changed or read in
+the last 30 days, and outright when the ledger cannot say. The evidence block
+lists knowledge-base skills no recorded turn has read, which are otherwise
+invisible there. `GET /api/skills` shows every skill's tier, usage and recent
+changes.
+
+Nothing here is evidence that reflection improves the skills; `kb-3sv`'s gate
+is overridden a second time, and replay-testing a change before keeping it
+(`kb-56n`) is still not built. See the last amendment in `docs/decisions/0008`.
 
 A skill shipped in the image is still unwritable, but its *lessons* are not: it
 keeps an overlay at `memory/skills/<skill>/LEARNED.md`, seeded from
 `bootstrap/` like any other file, which its body tells the agent to read. The
 overlay carries no frontmatter and no description, so it is data rather than a
 second skill competing for the router's attention. Reflection appends to it
-under the same append-only bound; ordinary turns rewrite it freely, which is
+under an append-only bound (`bounded_overlay_edit`); ordinary turns rewrite it freely, which is
 what makes it prunable and is where human-stated curation preferences land
 instead of `memory/CLAUDE.md`. Because an image skill's body cannot absorb
 anything, its `consolidate` bead asks for a prune plus a proposed repo change
@@ -1010,7 +1074,7 @@ change lands in `memory/evolution.md`, written by the application rather than
 the agent, because the failure mode to design against is not a bad edit but an
 unnoticed one.
 
-It fires on a Stage-2 signal, and can be triggered directly with
+It fires on a Stage-2 signal or a turn worth reviewing, and can be triggered directly with
 `POST /api/reflect`. The manual path is not a convenience: bead `kb-3sv` gated
 Stage 3 on real signal data, the ledger held 6 turns and 0 reverts, and the
 user chose to proceed anyway — so a signal-only trigger would have shipped
@@ -1425,6 +1489,9 @@ request — the UI mirrors the first of these, and the server is the authority),
 waits for a person, and they resolve in opposite directions).
 `LOCATE_TIMEOUT_SECONDS` (60) is how long `locate_user` waits for a device.
 `MAX_EDIT_BYTES` (1 MB) caps the body a hand edit may save.
+`REVIEW_MAX_PER_DAY` (3) is how many turns that went well may be reviewed for
+a skill worth keeping per 24 hours; each is a whole agent turn, and 0 turns
+reviews off without touching reflection on failures.
 
 Outbound MCP servers (`app/mcp_catalog.py`) add their own variables, one set per
 entry in `CATALOG`, named by the entry rather than listed in `config.py`. Today

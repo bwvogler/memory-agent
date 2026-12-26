@@ -326,3 +326,138 @@ the reflection's own savepoint, and they are logged to `evolution.md` at the
 moment of the pause, so no accepted edit goes unrecorded. Otherwise the
 reflection is rolled back and restarts from scratch. Details are in the
 amendment to `docs/decisions/0017`.
+
+## Amendment — the bound is "shown and undone alone", not "small"
+
+**The remit was narrow because the undo was blunt, and the undo is no longer
+blunt.** This ADR let a reflection rewrite a `description` and append under
+`## Learned`, and nothing else, for a reason it stated plainly: a self-edit's
+only undo was Revert on the reflection turn, a savepoint is the whole
+workspace, and a change that is hard to take back has to be small. The owner
+asked for the skills to get better faster than that allows, and asked why they
+should have to approve anything. They should not. What stood in for approval
+was never the smallness; it was that a bad edit could be seen and removed.
+
+So the trade changes. A reflection may now do more, and each thing it does is
+recorded on its own, shown in the conversation with its diff, and undone on
+its own.
+
+### What changed
+
+- **Change records** (`evolve.finalise_changes`, `$WORK_DIR/.skill-changes/`).
+  One per skill per reflection: each file as it was before the first write,
+  and a hash of the file *as it reads back* afterwards. Never of the text that
+  was sent - the store re-serialises markdown and sorts frontmatter keys, so a
+  record keyed on the sent text would call every undo a conflict. The
+  conversation the reflection reports to gets a `skill_change` card.
+  `POST /api/skills/changes/{id}/undo` restores those files only, and only if
+  each still holds what the change left; a skill changed again since is a 409,
+  newest first or not at all. An undo files the same `REJECTED self-edit` bead
+  a Revert does, so the loop does not oscillate, and is written to
+  `evolution.md`. It runs outside the turn system and takes no savepoint, for
+  the reason ADR 0026 gives for a hand edit.
+- **A wider remit** (`evolve.check_edit`, `evolvable_skill_edit`). For a
+  knowledge-base skill: any description and any instructions, markdown files
+  in its `references/`, and creating a skill that does not exist. **One skill
+  per reflection**, enforced at the first accepted write. What is still
+  refused is what would make the result unreachable, unevolvable or expensive
+  on every later turn: frontmatter other than `name` and `description` (as a
+  set), a `name` that is not the directory's, an empty or over-long
+  description, no body or one over 16,000 characters, a new skill that takes
+  an image skill's name (the image copy would shadow it), more than 40 skills.
+- **Reviews of turns that went well** (`agent.review_turn`). Reflection
+  started only from a signal, and a signal is a failure. A chat turn that
+  filed none and was long (8 or more tool calls), recovered from a failed tool
+  call, or was steered by a message partway is now offered to a review: a
+  reflection with a different prompt, whose expected answer is "nothing worth
+  keeping". `REVIEW_MAX_PER_DAY` (default 3, 0 off) caps it from the ledger.
+  The Jev gate (ADR 0022) is not asked; its question is about a failure.
+- **Retirement.** A reflection may retire a knowledge-base skill by writing
+  `retired: <why>` as its whole `SKILL.md`. The files move to
+  `retired-skills/<name>/` when the reflection finishes. It is the one change
+  that removes guidance, so it has a floor in code: not a skill the image or
+  the seeder ships, and only one that nobody has changed and no turn has read
+  in 30 days, refused outright when the ledger cannot say.
+- **No unrecorded change.** A reflection that timed out or raised after a
+  write used to leave it in place with no log entry. Each exit now records
+  what landed or puts it back.
+
+### What did not change
+
+`AGENT_GUIDE.md`, `memory/CLAUDE.md`, wiki pages, image skills, `Edit`,
+everything in ADR 0007, and capability: a skill is prose, and nothing written
+here adds a tool, widens `allowed_tools` or connects a server. An image
+skill's `LEARNED.md` overlay stays append-only. So does the `reflect` skill's
+own file - the procedure for changing skills is the one skill a reflection
+does not rewrite. The `guide-gap` and consolidation beads are unchanged.
+
+### The gate is overridden a second time
+
+`kb-3sv` gated all of Stage 3 on real signal data, and this ADR already
+records the owner proceeding without it. This widens what was built on that
+override, on the same authority and with the same honesty owed: **nothing
+here is evidence that reflection improves the skills.** It is a decision that
+the cost of being wrong is now low enough to find out by running it. What
+would settle it is unchanged and still not built: replaying the turn that
+prompted a change and keeping the change only if it does better (`kb-56n`).
+
+### Consequences
+
+- **Skills will change without anyone asking, and some changes will be
+  mediocre.** The defence is that each is visible where the household already
+  looks, one click from gone, and that an undo teaches the next reflection.
+  A household that never opens the conversation a reflection reported to will
+  not see the card; `evolution.md` and `GET /api/skills` are the other two
+  places it is written.
+- **Injection is bounded, not prevented.** A review is handed a digest of a
+  turn that may have read an email or a document, and is asked to write
+  durable instructions. `evolve.review_detail` fences the digest, names it a
+  record and defangs its closing marker; the bound refuses zero-width and
+  bidirectional characters. Those are hygiene. What limits a successful
+  injection is structural: one skill, prose only, no capability, shown with
+  its diff, undone alone. A skill that tells a later turn to do something
+  harmful still meets that turn's own guards and permission prompts.
+- **A seeded skill a reflection rewrites stops receiving shipped updates.**
+  The seeder replaces only a file it can prove is unmodified. That was already
+  true of a description rewrite; it is now likely rather than occasional, for
+  `ingest`, `lint` and `views`. An improved bootstrap skill reaches such a
+  wiki only if someone merges it by hand, and the seeder's warning is the only
+  notice.
+- **Reviews cost money nobody asked to spend.** Up to three agent turns a day
+  at the default. `/api/costs` reports them as their own `review` kind.
+- **A retirement is dropped if its reflection is paused or fails.** It is
+  carried on the turn and executed at the end; nothing persists the intent.
+  The skill stays, and the next reflection sees the same evidence.
+- **Shutdown is the gap that remains.** A reflection cancelled by a restart
+  mid-write records nothing and restores nothing. Its savepoint still exists.
+- **Every number here is a starting point.** 8 tool calls, 3 reviews a day,
+  30 days, 40 skills, 16,000 characters: chosen, not fitted.
+- **Undo is not offered for skill files an ordinary chat turn writes.** Those
+  are covered by that turn's Revert, as before.
+
+### Note on verification
+
+Measured, in the fast tier: the bound's refusals and allowances; records,
+undo, conflict, the tampered-record and bad-id cases; a reflection that fails
+after a write and one that dies mid-write; the review heuristic, cap and
+digest; retirement and its floor. Mutations confirmed to fail a test: removing
+the hash comparison from `undo_change`, the `landed_whole` comparison from the
+pause check, and the daily cap from `review_turn`.
+
+Measured, against the real store in the container tier: a stored seeded skill
+passes the bound a reflection's write would meet (the store sorts the keys and
+the bound compares the set); a skill is created, rewritten, retired and each
+step undone through the mount, including that removing a file and its
+directory works there and that a file's `mtime` is its write time;
+`reviews_since` and `last_used` against real Postgres.
+
+Reasoned, not measured: **no reflection or review under this remit has run
+against a real model.** `tests/test_live_turn.py`'s remit test was rewritten
+to the new invariants and not run. Whether a model handed `REVIEW_PROMPT`
+says "nothing worth keeping" as often as it should, and whether what it
+writes is any good, are unknown.
+
+Looked at in a browser, on the container stack: the change card and the
+retirement card, each drawn from a real record made through the guard on the
+real mount, with Undo clicked and the page reloaded. The events that announce
+them were written to the log by hand, since no reflection can run there.
