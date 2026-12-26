@@ -1,8 +1,9 @@
 // Installable-PWA service worker.
 //
 // The server stamps every response `Cache-Control: no-cache` on purpose
-// (see app/main.py's index() and _RevalidatingStaticFiles - assets aren't
-// content-hashed), so this worker keeps its own versioned cache rather than
+// (see app/main.py's index() and _RevalidatingStaticFiles - the page asks
+// for its scripts and stylesheet with a `?v=<hash>` stamp, but the paths do
+// not change), so this worker keeps its own versioned cache rather than
 // trusting HTTP caching, and stays network-first: an online visit always
 // gets the live file, and the cache only rescues an offline or slow-cold-
 // start load. Bump CACHE_NAME on any deploy that changes a listed asset.
@@ -10,7 +11,7 @@
 // request.mode === 'navigate' is always passed straight through - this is
 // the one line that matters most, since it guarantees this worker never
 // intercepts the Cloudflare Access login redirect chain.
-const CACHE_NAME = 'memory-agent-shell-v13';
+const CACHE_NAME = 'memory-agent-shell-v15';
 const SHELL_ASSETS = [
   '/static/app.css',
   '/static/app.js',
@@ -52,10 +53,18 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     fetch(request)
       .then((response) => {
-        const copy = response.clone();
-        caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+        // Keyed by path, not by the request: the page asks for
+        // `app.js?v=<hash>` (main._stamped_index), and a key with the stamp
+        // would miss the copies `install` stored under the plain path, and
+        // would keep one entry per deploy for ever.
+        if (response.ok) {
+          const copy = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(url.pathname, copy));
+        }
         return response;
       })
-      .catch(() => caches.match(request))
+      // Offline, the copy held may be a deploy behind the page that asked.
+      // That is the better of the two failures: the other is no stylesheet.
+      .catch(() => caches.match(url.pathname))
   );
 });

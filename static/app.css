@@ -1097,9 +1097,10 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 }
 .plan-toggle:hover { background: var(--state-hover); }
 .plan-toggle.on {
-  background: var(--md-sys-color-secondary-container);
-  color: var(--md-sys-color-on-secondary-container); border-color: transparent;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary); border-color: transparent;
 }
+.plan-toggle.on::before { content: "\2713\00a0"; }
 
 /* A text button: present on every finished turn, so the quietest kind. */
 .revert {
