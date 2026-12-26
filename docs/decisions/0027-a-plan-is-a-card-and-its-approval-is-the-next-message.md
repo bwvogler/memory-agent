@@ -193,8 +193,9 @@ mistake again, one level in.)
 -o`, `setup`, `worktree`, `dolt set data-dir`), so the verb is an allowlist
 too: `guards._BD_PLAN_VERBS`, the ones that read the ledger or write only to
 it, checked against `bd <verb> --help` on the pinned 1.2.2. The verb must be
-the word straight after `bd`, and `-C`, `--db`, `--global` and `--profile`
-are refused. The tokens checked are the arguments `bd` receives: the scanner
+the word straight after `bd`, and `-C`, `--db`, `--global`, `--profile` and
+`create`'s `--repo` (which makes a `.beads` directory where it is pointed,
+found by reading `bd`'s source at the pinned tag) are refused. The tokens checked are the arguments `bd` receives: the scanner
 removes each backslash-newline as the shell does before tokenising, because
 `ex\`+newline+`port` is `export` to the shell and was not to `shlex`. A
 `bd` upgrade that gives one of these verbs an output flag would reopen this,

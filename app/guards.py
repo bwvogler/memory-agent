@@ -352,8 +352,8 @@ _PLAN_MODE_SHELL = (
     "quotes, no $, backtick or backslash: use single quotes for text that "
     "has one. The verb must come straight after bd and be one that reads "
     "or writes the ledger only (create, q, update, close, note, dep, label, "
-    "show, list, ready, search, ...), with no -C, --db or --profile. Use "
-    "Read, Glob and Grep to look at files. "
+    "show, list, ready, search, ...), with no -C, --db, --repo or --profile. "
+    "Use Read, Glob and Grep to look at files. "
     "Anything that would change something belongs in the plan: call "
     "mcp__ask__propose_plan, then end the turn."
 )
@@ -382,8 +382,12 @@ _BD_PLAN_VERBS = frozenset(
         "undefer", "update",
     }
 )  # fmt: skip
-# Global flags that move `bd` somewhere else or make it write a file.
-_BD_PLAN_FLAGS = ("--db", "--directory", "--global", "--profile")
+# Flags that move `bd` somewhere else or make it write a file. `--repo` is
+# `create`'s: pointed at a path, it makes a `.beads` directory there.
+_BD_PLAN_FLAGS = ("--db", "--directory", "--global", "--profile", "--repo")
+# `-C <dir>`, alone or behind other short flags (`-qC`). Letters only before
+# the C, so a description that opens with a markdown bullet is not a flag.
+_BD_SHORT_C = re.compile(r"-[A-Za-z]*C")
 
 
 def _plain_command(command: str) -> str | None:
@@ -438,13 +442,10 @@ def plan_mode_shell_ok(command: str) -> bool:
         return False
     if len(tokens) < 2 or tokens[0] != "bd" or tokens[1] not in _BD_PLAN_VERBS:  # noqa: PLR2004
         return False
-    for token in tokens[2:]:
-        if token.startswith(_BD_PLAN_FLAGS):
-            return False
-        # `-C <dir>`, alone or in a cluster of short flags such as `-qC`.
-        if token.startswith("-") and not token.startswith("--") and "C" in token:
-            return False
-    return True
+    return not any(
+        token.startswith(_BD_PLAN_FLAGS) or _BD_SHORT_C.match(token)
+        for token in tokens[2:]
+    )
 
 
 def plan_guard_for(turn: Any = None) -> Any:
