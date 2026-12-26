@@ -90,6 +90,12 @@ class Config:
     # img-r7o and docs/decisions/0017.
     turn_timeout_seconds: float = float(os.environ.get("TURN_TIMEOUT_SECONDS", "900"))
 
+    # How many turns that went WELL may be reviewed for something worth
+    # keeping, per 24 hours (agent.review_turn). A review is a whole agent
+    # turn nobody asked for, so the cap is what bounds its cost; 0 turns
+    # reviews off and leaves reflection on failures exactly as it was.
+    review_max_per_day: int = int(os.environ.get("REVIEW_MAX_PER_DAY", "3"))
+
     # Display names for the household chat, since Cloudflare Access does not
     # reliably carry a name claim. Reviewed config, same shape and same
     # argument as MCP_CLIENT_IDS/MCP_IDENTITY_EMAIL (ADR 0014): a name is

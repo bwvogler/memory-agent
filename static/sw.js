@@ -11,7 +11,7 @@
 // request.mode === 'navigate' is always passed straight through - this is
 // the one line that matters most, since it guarantees this worker never
 // intercepts the Cloudflare Access login redirect chain.
-const CACHE_NAME = 'memory-agent-shell-v15';
+const CACHE_NAME = 'memory-agent-shell-v16';
 const SHELL_ASSETS = [
   '/static/app.css',
   '/static/app.js',

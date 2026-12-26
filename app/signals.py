@@ -32,6 +32,7 @@ become a second thing going wrong.
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import PurePosixPath
 from typing import Any, Protocol
 
@@ -306,6 +307,7 @@ def observe_message(turn: Turn, message: object) -> None:
         if isinstance(message, AssistantMessage):
             for block in message.content:
                 if isinstance(block, ToolUseBlock):
+                    turn.tool_calls += 1
                     turn.skills |= skills_from_tool_use(block.name, block.input or {})
 
         elif isinstance(message, ResultMessage):
@@ -338,6 +340,66 @@ def _outcome(turn: Turn) -> str:
     if turn.terminal_reason == OUTCOME_MAX_TURNS:
         return OUTCOME_MAX_TURNS
     return OUTCOME_OK
+
+
+# A turn this long worked something out. Deliberately high: most turns are a
+# read and an answer, and a review costs a whole agent turn. A starting
+# point, not a fitted value - `/api/costs` reports what reviews spend and
+# evolution.md what they bought.
+REVIEW_MIN_TOOL_CALLS = 8
+REVIEW_WINDOW_SECONDS = 24 * 3600.0
+
+
+def worth_reviewing(turn: Turn) -> str | None:
+    """Why a turn that went well deserves a second look, or None.
+
+    Reflection used to start only from a signal, and a signal is a failure:
+    a turn that found a good way to do something taught the skills nothing.
+    This picks the successes most likely to hold a reusable procedure, by
+    three signs that need no model to read: the turn was long, it met a
+    failed tool call and finished anyway, or a person added a message
+    partway through (most often a correction). Pure, and only ever about a
+    person's own chat turn - an `/mcp` turn has no conversation to report
+    to, and a reflection reviewing a reflection would never stop.
+
+    Never a plan-mode turn (`app/plans.py`). It read a great deal and wrote
+    nothing, so it passes the length test easily while holding no procedure
+    that has been shown to work - and a review started behind a plan would
+    take the instance just as the person goes to approve it.
+    """
+    if turn.reflection or not turn.conversation_id or turn.human_label:
+        return None
+    if turn.plan_mode:
+        return None
+    if turn.state is not TurnState.DONE or _outcome(turn) != OUTCOME_OK:
+        return None
+    reasons = []
+    if turn.tool_calls >= REVIEW_MIN_TOOL_CALLS:
+        reasons.append(f"it took {turn.tool_calls} tool calls")
+    if turn.tool_failures:
+        tools = ", ".join(sorted(set(turn.tool_failures)))
+        reasons.append(f"it recovered from a failed {tools}")
+    if turn.injected_by:
+        reasons.append("someone added a message partway through")
+    return " and ".join(reasons) or None
+
+
+async def reviews_today() -> int | None:
+    """Review turns recorded in the last 24 hours, or None if unknown.
+
+    None, not 0, when the ledger cannot say: the caller treats "cannot count"
+    as "do not review", since an uncounted review is an uncapped one.
+    """
+    # Looked up rather than declared on the Protocol: it is the one method
+    # here a store may lack and still be a complete ledger for signals.
+    count = getattr(_store, "reviews_since", None)
+    if count is None:
+        return None
+    try:
+        return int(await count(REVIEW_WINDOW_SECONDS) or 0)
+    except Exception:
+        log.exception("could not count recent reviews")
+        return None
 
 
 def _skill_list(turn: Turn) -> str:
@@ -607,6 +669,41 @@ async def record_turn(turn: Turn, user_slug: str) -> list[str]:
     return [b for b in filed if b]
 
 
+_REJECTED_BODY = (
+    "Do not make this change again. If the evidence that prompted it still "
+    "looks actionable, propose something materially different, or conclude "
+    "that no skill change is warranted - which is a correct outcome.\n\n"
+    "Without this record the loop oscillates: reflection reads the same "
+    "evidence, reaches the same conclusion, is reverted again, forever, "
+    "and every cycle looks locally reasonable."
+)
+
+
+async def _file_rejection(
+    user_slug: str, summary: str, how: str, where: str, *, read_skills: bool
+) -> str | None:
+    # Labelled `signal` as well as `evolution-rejected` so it arrives in the
+    # same `bd list --label signal` that reflection already reads. A rejection
+    # nobody looks at is not immune memory, it is just a record.
+    labels = (SIGNAL_LABEL, "evolution-rejected")
+    footer = (
+        "\n\nThis bead is evidence, not a task. It is deferred so it stays out "
+        "of `bd ready`. Read it in bulk alongside the other `signal` beads "
+        "when working kb-3sv."
+    )
+    return await kb.create_bead(
+        user_slug,
+        f"REJECTED self-edit: {_clip(summary, 60)}",
+        description=(
+            f"A reflection turn made this change to its own skills and a human "
+            f"{how}:\n\n    {summary}\n\n{where}\n\n{_REJECTED_BODY}{footer}"
+        ),
+        priority=1,
+        labels=labels if read_skills else (*labels, NO_SKILL_LABEL),
+        status="deferred",
+    )
+
+
 async def note_rejected_proposals(turn: Turn, user_slug: str) -> None:
     """Immune memory: a self-edit the human reverted must not be re-proposed.
 
@@ -620,30 +717,40 @@ async def note_rejected_proposals(turn: Turn, user_slug: str) -> None:
     if not turn.evolved:
         return
     summary = "; ".join(c.summary() for c in turn.evolved)
-    # Labelled `signal` as well as `evolution-rejected` so it arrives in the
-    # same `bd list --label signal` that reflection already reads. A rejection
-    # nobody looks at is not immune memory, it is just a record.
-    await _file_signal(
+    await _file_rejection(
         user_slug,
-        f"REJECTED self-edit: {_clip(summary, 60)}",
-        "A reflection turn made this change to its own skills and a human "
-        "reverted it:\n\n"
-        f"    {summary}\n\n"
-        f"Reflection turn: {turn.id}\nSavepoint: {turn.savepoint}\n\n"
-        "Do not make this change again. If the evidence that prompted it still "
-        "looks actionable, propose something materially different, or conclude "
-        "that no skill change is warranted - which is a correct outcome.\n\n"
-        "Without this record the loop oscillates: reflection reads the same "
-        "evidence, reaches the same conclusion, is reverted again, forever, "
-        "and every cycle looks locally reasonable.",
-        priority=1,
-        labels=("evolution-rejected",),
-        turn=turn,
-        dedupe=False,
+        summary,
+        "reverted it",
+        f"Reflection turn: {turn.id}\nSavepoint: {turn.savepoint}",
+        read_skills=bool(turn.skills),
     )
     log.info(
         "recorded %d rejected self-edit(s) from turn %s", len(turn.evolved), turn.id
     )
+
+
+async def note_rejected_change(user_slug: str, record: dict) -> str | None:
+    """The same immune memory, for one change undone on its own.
+
+    Filed from the change record rather than from a Turn: an Undo can be
+    clicked days after the reflection that made the change, by which time
+    that turn is long gone from the registry.
+    """
+    try:
+        return await _file_rejection(
+            user_slug,
+            str(record.get("summary") or record.get("skill") or "a skill change"),
+            "undid it",
+            f"Reflection turn: {record.get('reflection_id')}\n"
+            f"Change: {record.get('id')}\n"
+            f"Started by: {record.get('trigger')}",
+            # A reflection reads beads, not skills, so this label would only
+            # ever say "no skill" about the turn that judged them.
+            read_skills=True,
+        )
+    except Exception:  # a failed recording must not fail the undo
+        log.exception("could not record the rejection of %s", record.get("id"))
+        return None
 
 
 async def on_revert(
@@ -766,13 +873,50 @@ def _first_line(text: str | None, limit: int) -> str:
     return _clip(text, limit)
 
 
-async def evidence_summary() -> str:
+def _ago(then: float | None, now: float) -> str:
+    if not then:
+        return "never"
+    days = int((now - then) // 86400)
+    if days <= 0:
+        return "today"
+    return f"{days} day(s) ago"
+
+
+async def skill_last_used() -> dict[str, float] | None:
+    """When each skill was last read by a turn, or None if nothing can say.
+
+    None is not "never used". A retirement is refused when the ledger cannot
+    show a skill is unused (`evolve._retirement_refusal`), so the two must
+    not be confused: an unreachable store would otherwise make every skill
+    look abandoned.
+    """
+    if not _store:
+        return None
+    try:
+        rows = await _store.skill_signal_summary()
+    except Exception:
+        log.exception("could not read when skills were last used")
+        return None
+    return {
+        str(row.get("skill")): float(row.get("last_used") or 0.0)
+        for row in rows
+        if row.get("skill")
+    }
+
+
+async def evidence_summary(kb_skills: dict[str, float] | None = None) -> str:
     """Outcome rates, as text a reflection prompt can carry.
 
     Injected rather than fetched: a reflection turn holds `Bash(bd:*)` and
     nothing else, so it cannot call `GET /api/signals` however clearly it is
     told to. An instruction the agent has no tool to follow does not merely
     fail, it burns turns being retried.
+
+    `kb_skills` is every skill the knowledge base holds, with when its file
+    last changed. A skill no turn has read joins no row in the ledger, so
+    without the list it is invisible here in exactly the way a turn that read
+    no skill once was - and it is the one a reflection should be asking
+    whether to fix the description of, or retire.
     """
     if not _store:
         return ""
@@ -784,6 +928,7 @@ async def evidence_summary() -> str:
         log.exception("could not summarise signal evidence")
         return ""
 
+    now = time.time()
     lines = [
         f"Turns recorded: {totals.get('turns', 0)} "
         f"(reverted {totals.get('reverted', 0)}, "
@@ -794,7 +939,8 @@ async def evidence_summary() -> str:
     lines.extend(
         f"  {row.get('skill')}: used on {row.get('turns')} turn(s), "
         f"reverted {row.get('reverted')}, errored {row.get('errored')}, "
-        f"flagged {row.get('flagged', 0)}"
+        f"flagged {row.get('flagged', 0)}, "
+        f"last used {_ago(row.get('last_used'), now)}"
         for row in rows
     )
     # Named separately because it appears in none of the per-skill rows above:
@@ -808,6 +954,16 @@ async def evidence_summary() -> str:
         f"max_turns {no_skill.get('max_turns', 0)}, "
         f"flagged {no_skill.get('flagged', 0)}"
     )
+    # By an ordinary turn: `last_used` is empty for a skill only a reflection
+    # or a review has opened, and that look is not use.
+    used = {str(row.get("skill")) for row in rows if row.get("last_used")}
+    unread = sorted(name for name in (kb_skills or {}) if name not in used)
+    if unread:
+        lines.append("Skills in the knowledge base that no recorded turn has read:")
+        lines.extend(
+            f"  {name}: last changed {_ago((kb_skills or {}).get(name), now)}"
+            for name in unread
+        )
     return "\n".join(lines)
 
 

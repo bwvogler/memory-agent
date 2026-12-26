@@ -245,8 +245,10 @@ async def reflect() -> dict[str, Any]:
     return {
         "ok": True,
         "turn_id": turn_id,
-        "note": "Reflection started. It runs detached; read what it changed in "
-        "memory/evolution.md, or revert it from the web UI.",
+        "note": "Reflection started. It runs detached, and with no "
+        "conversation to show a change in it keeps the narrow remit (a "
+        "description, or a lesson under ## Learned). Read what it changed in "
+        "memory/evolution.md, which names the route that undoes one change.",
     }
 
 

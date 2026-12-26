@@ -34,6 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from . import (
     agent,
     decide,
+    evolve,
     interact,
     kb,
     kbview,
@@ -1146,7 +1147,7 @@ async def stop_turn(turn_id: str, identity: CurrentUser) -> dict[str, Any]:  # n
 
 @app.get("/api/turns/{turn_id}/revert-preview")
 async def revert_preview(turn_id: str, identity: CurrentUser) -> dict[str, Any]:  # noqa: ARG001
-    """Hand edits a revert of this turn would also roll back.
+    """Hand edits and skill-change undos a revert of this turn would roll back.
 
     Asked by the Revert button before it reverts. It has to be the server's
     answer: an edit is logged in whichever conversation its editor had open,
@@ -1156,7 +1157,12 @@ async def revert_preview(turn_id: str, identity: CurrentUser) -> dict[str, Any]:
     turn = await _load_turn(turn_id)
     if not turn:
         raise HTTPException(404, "no such turn")
-    return {"edits": await asyncio.to_thread(kb.edits_since, turn.started_at)}
+    return {
+        "edits": await asyncio.to_thread(kb.edits_since, turn.started_at),
+        # The other write that takes no savepoint: a skill change undone since
+        # this turn started comes back with the reset.
+        "skill_undos": await asyncio.to_thread(evolve.undone_since, turn.started_at),
+    }
 
 
 _SAVEPOINT_KINDS = (
@@ -1474,6 +1480,77 @@ async def reflect(identity: CurrentUser) -> JSONResponse:
         name=f"reflection-{turn.id}",
     )
     return JSONResponse({"turn_id": turn.id}, status_code=202)
+
+
+@app.get("/api/skills", dependencies=AUTHENTICATED)
+async def skills_overview() -> dict[str, Any]:
+    """What the agent's skills are, how each is doing, and what changed lately.
+
+    The page a person would want before trusting an agent that rewrites its
+    own instructions without asking: every skill a turn is offered and where
+    it came from, the turns that read it by outcome with when it was last
+    read, and the recent changes with whether each can still be undone.
+    `usage` is null for a skill no recorded turn has read - not zeros, which
+    would say the ledger looked and found nothing when there may be no ledger.
+    """
+    listed = await asyncio.to_thread(agent.skill_inventory)
+    usage: dict[str, dict] = {}
+    if store:
+        try:
+            usage = {str(r["skill"]): r for r in await store.skill_signal_summary()}
+        except Exception:
+            log.exception("could not read skill usage")
+    return {
+        "skills": [{**skill, "usage": usage.get(skill["name"])} for skill in listed],
+        "changes": await asyncio.to_thread(evolve.recent_changes),
+        "ledger": "ready" if store else "unconfigured",
+    }
+
+
+@app.post("/api/skills/changes/{change_id}/undo")
+async def skill_change_undo(change_id: str, identity: CurrentUser) -> dict[str, Any]:
+    """Put one skill back as it was before one self-edit, and nothing else.
+
+    Revert on a reflection turn is a workspace-wide reset and takes every
+    later turn with it. This restores only the files that one change touched,
+    and only if each still holds what the change left there - a skill changed
+    again since is a 409. Outside the turn system, like the undo of a hand
+    edit and for the same reason (docs/decisions/0026): it takes no savepoint,
+    so it works while the agent is working.
+
+    An undo is also a rejection, so it files the same `REJECTED self-edit`
+    bead a Revert does. Without it the next reflection reads the same
+    evidence and makes the same change again.
+    """
+    who = display_name_for(identity.email)
+    status, record = await asyncio.to_thread(evolve.undo_change, change_id, who)
+    if record is None or status == evolve.UNDO_NOT_FOUND:
+        raise HTTPException(404, "no such change")
+    if status == evolve.UNDO_ALREADY:
+        return {"undone": change_id, "signal_bead": None}
+    if status == evolve.UNDO_CONFLICT:
+        raise HTTPException(
+            409,
+            "this skill has changed since, so that change cannot be undone on "
+            "its own - undo the later change first, or ask the agent to restore it",
+        )
+    if status != evolve.UNDO_DONE:
+        raise HTTPException(500, "undo failed; check the server log")
+
+    bead_id = await signals.note_rejected_change(identity.slug, record)
+    await asyncio.to_thread(evolve.log_undo, record, who)
+    for origin in record.get("origins") or []:
+        await agent.announce(
+            str(origin[0]),
+            "skill_change_undone",
+            turn_id=str(origin[1]),
+            change_id=change_id,
+            by=who,
+            bead=bead_id or "",
+        )
+    # The skill's text moved, so its chunks are stale until this runs.
+    spawn(search.reindex(), name="reindex")
+    return {"undone": change_id, "signal_bead": bead_id}
 
 
 @app.get("/api/sessions")

@@ -221,6 +221,33 @@ class Turn:
     # thing a later Revert consults to mark a proposal rejected.
     reflection: bool = False
     evolved: list = field(default_factory=list)
+    # A reflection started to look at a turn that went well, rather than by
+    # a signal or a person (agent.review_turn).
+    review: bool = False
+    # How many tool calls the turn made, subagents' included. Read by
+    # signals.worth_reviewing: a long turn is where a procedure was worked out.
+    tool_calls: int = 0
+    # The one skill this reflection has changed. The evolution guard sets it
+    # at the first accepted write and refuses a write to any other skill.
+    evolving_skill: str | None = None
+    # Whether this reflection's changes have a conversation to be shown in.
+    # Set by agent.run_reflection; without one it keeps the narrow remit
+    # (evolve.wide_remit).
+    wide_remit: bool = False
+    # (skill, reason) once this reflection has asked to retire a skill. The
+    # move happens when it finishes (evolve.finalise_changes), never sooner.
+    retire: tuple[str, str] | None = None
+    # Each skill file as it was before this reflection first wrote it (None
+    # for one that did not exist), keyed by absolute path. The evolution
+    # guard fills it; `evolve.finalise_changes` turns it into change records,
+    # which is what lets one self-edit be undone without a workspace revert.
+    skill_before: dict[str, str | None] = field(default_factory=dict, repr=False)
+    # The last text the guard approved for each of those files, so a pause can
+    # tell a write that landed whole from one cut off halfway.
+    skill_proposed: dict[str, str] = field(default_factory=dict, repr=False)
+    # The change records this reflection saved, announced to the conversation
+    # it reports to once it has finished.
+    skill_changes: list[dict] = field(default_factory=list, repr=False)
     # Set when the evolution guard filed a `guide-gap` bead on this turn's
     # behalf - a finding that is real but not skill-shaped. The Stop guard
     # reads it so a turn that already reported one is not asked to report it
@@ -269,7 +296,15 @@ class Turn:
 
     @property
     def kind(self) -> str:
-        """Which of the three ways a turn starts this one is, for the cost ledger."""
+        """Which way this turn started, for the cost ledger.
+
+        A review is a reflection in every other respect (`reflection` is True
+        for it too) and its own kind here: its spend is a choice with a cap of
+        its own, and the Jev backstop counts `reflection` rows to decide when
+        a reflection on failures last ran.
+        """
+        if self.review:
+            return "review"
         if self.reflection:
             return "reflection"
         return "chat" if self.conversation_id else "mcp"

@@ -208,12 +208,12 @@ that only matters while ingesting documents is overpriced there and correctly
 priced in the `ingest` skill. The test is one question: *would I want this to
 apply while doing something else?* If yes, it is memory.
 
-`## Learned` is append-only *to a reflection turn*, so a reflection revises a
-preference by adding an entry that says it supersedes the earlier one — a later
-entry wins. You are an ordinary turn and may rewrite these sections and overlays
-outright, which is the point: do not let them grow unbounded. Pruning them, and
-folding what is durable back into a skill's body, is ordinary work, and there is
-usually a `consolidate` bead already asking for it.
+An overlay is append-only *to a reflection turn*, so a reflection revises a
+preference there by adding an entry that says it supersedes the earlier one — a
+later entry wins. You are an ordinary turn and may rewrite these sections and
+overlays outright, which is the point: do not let them grow unbounded. Pruning
+them, and folding what is durable back into a skill's body, is ordinary work,
+and there is usually a `consolidate` bead already asking for it.
 
 ## Version history and undo
 

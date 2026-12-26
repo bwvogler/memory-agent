@@ -1192,6 +1192,8 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 }
 .edit-card.undone .edit-head { text-decoration: line-through; opacity: .7; }
 .edit-card a { color: var(--md-sys-color-primary); }
+.skill-summary { margin-top: 4px; color: var(--md-sys-color-on-surface-variant); }
+.edit-card .revert { margin-top: 8px; }
 .edit-counts {
   margin-left: 8px; color: var(--md-sys-color-on-surface-variant);
   font: var(--md-sys-typescale-label-medium); font-variant-numeric: tabular-nums;

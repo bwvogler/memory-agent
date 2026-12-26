@@ -424,7 +424,7 @@ def test_a_paused_reflection_keeps_intact_edits_and_resumes_its_session(
 ):
     logged: list[tuple] = []
 
-    async def fake_log(changes, savepoint, trigger):
+    async def fake_log(changes, savepoint, trigger, _records=None):
         logged.append((len(changes), savepoint, trigger))
 
     async def must_not_undo(_name):

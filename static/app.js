@@ -1031,6 +1031,24 @@ window.addEventListener('beforeunload', (e) => { if (editorDirty()) e.preventDef
 // edit_id -> its card, so `kb_edit_undone` can find it. Reset per conversation.
 let editCards = new Map();
 
+// A collapsed diff. textContent per line, never innerHTML: a diff is page
+// content, and page content is untrusted here for the reasons the sanitiser
+// above gives.
+function diffDetails(d, label) {
+  const details = el('details', 'edit-diff');
+  details.appendChild(el('summary', '', label));
+  const pre = el('pre');
+  for (const line of String(d.diff || '').split('\n')) {
+    const cls = line.startsWith('@@') ? 'hunk'
+      : line.startsWith('+') ? 'add'
+      : line.startsWith('-') ? 'del' : 'ctx';
+    pre.appendChild(el('span', cls, line + '\n'));
+  }
+  details.appendChild(pre);
+  if (d.truncated) details.appendChild(el('div', 'verdict', 'Diff cut short - open the page for the rest.'));
+  return details;
+}
+
 function buildEditCard(d) {
   const card = el('div', 'edit-card');
   const head = el('div', 'edit-head');
@@ -1043,20 +1061,7 @@ function buildEditCard(d) {
   head.appendChild(el('span', 'edit-counts', '+' + (d.added || 0) + ' −' + (d.removed || 0)));
   card.appendChild(head);
 
-  // textContent per line, never innerHTML: a diff is page content, and page
-  // content is untrusted here for the reasons the sanitiser above gives.
-  const details = el('details', 'edit-diff');
-  details.appendChild(el('summary', '', 'Show changes'));
-  const pre = el('pre');
-  for (const line of String(d.diff || '').split('\n')) {
-    const cls = line.startsWith('@@') ? 'hunk'
-      : line.startsWith('+') ? 'add'
-      : line.startsWith('-') ? 'del' : 'ctx';
-    pre.appendChild(el('span', cls, line + '\n'));
-  }
-  details.appendChild(pre);
-  if (d.truncated) details.appendChild(el('div', 'verdict', 'Diff cut short - open the page for the rest.'));
-  card.appendChild(details);
+  card.appendChild(diffDetails(d, 'Show changes'));
 
   if (d.undoable) {
     const btn = el('button', 'revert', 'Undo this edit');
@@ -1103,24 +1108,117 @@ function markEditUndone(editId, actor) {
   card.appendChild(el('div', 'verdict', note));
 }
 
+// --- the agent's changes to its own skills ---------------------------------
+//
+// A reflection that changed a skill says so with one card per skill: what it
+// did, the diff, and an Undo that puts back that skill alone. The other undo
+// for a self-edit is Revert, which resets the whole wiki to that moment.
+
+// change_id -> its card, so `skill_change_undone` can find it. Reset per
+// conversation.
+let skillCards = new Map();
+
+function buildSkillChangeCard(d) {
+  const card = el('div', 'edit-card skill-change');
+  const files = d.files || [];
+  const head = el('div', 'edit-head');
+  if (d.retired) {
+    // Moved out of skills/, so there is no file at the old path to open: the
+    // name is text, and the diff below is the whole skill as it was.
+    head.appendChild(document.createTextNode(
+      'The agent retired its skill ' + (d.skill || '') + ' (moved to retired-skills/)'));
+  } else {
+    head.appendChild(document.createTextNode('The agent changed its skill '));
+    const link = el('a', '', d.skill || 'a skill');
+    link.href = '#';
+    const first = files.length ? files[0].path : '';
+    link.onclick = (e) => { e.preventDefault(); if (first) { openKbPath(first); goToArticleOnMobile(); } };
+    head.appendChild(link);
+  }
+  const added = files.reduce((n, f) => n + (f.added || 0), 0);
+  const removed = files.reduce((n, f) => n + (f.removed || 0), 0);
+  head.appendChild(el('span', 'edit-counts', '+' + added + ' −' + removed));
+  card.appendChild(head);
+  if (d.summary) card.appendChild(el('div', 'skill-summary', d.summary));
+
+  for (const f of files) {
+    let label = 'Show changes';
+    if (d.retired) label = 'Show the skill as it was';
+    else if (files.length > 1 || f.created) label = (f.created ? 'New file: ' : 'Changes to ') + f.path;
+    card.appendChild(diffDetails(f, label));
+  }
+
+  if (d.undoable) {
+    const btn = el('button', 'revert', 'Undo this change');
+    btn.type = 'button';
+    btn.title = 'Put this skill back as it was. Nothing else is rolled back.';
+    btn.onclick = async () => {
+      btn.disabled = true;
+      btn.textContent = 'Undoing…';
+      let res = null;
+      try {
+        res = await fetch('/api/skills/changes/' + d.change_id + '/undo', { method: 'POST' });
+      } catch { /* reported below */ }
+      if (res && res.ok) {
+        markSkillChangeUndone(d.change_id);
+        if (!editing && currentPane && files.some((f) => f.path === currentPane.filePath)) {
+          openKbPath(currentPane.path, { push: false });
+        }
+        return;
+      }
+      btn.textContent = 'Undo this change';
+      btn.disabled = false;
+      card.querySelector('.undo-error')?.remove();
+      card.appendChild(el('div', 'verdict undo-error',
+        res ? await responseDetail(res, 'undo failed') : 'undo failed'));
+    };
+    card.appendChild(btn);
+  }
+  return card;
+}
+
+function markSkillChangeUndone(changeId, by) {
+  const card = skillCards.get(changeId);
+  if (!card || card.classList.contains('undone')) return;
+  card.classList.add('undone');
+  card.querySelector('button.revert')?.remove();
+  card.querySelector('.undo-error')?.remove();
+  card.appendChild(el('div', 'verdict', 'Undone' + (by ? ' by ' + by : '')
+    + ' - the skill is back as it was, and the agent is told not to try this again'));
+}
+
 // Hand edits a revert of this turn would also roll back, from the server:
 // the edit may have been logged beside another conversation, which this chat
 // never sees. A revert is a workspace-wide reset, so the person clicking it
 // should hear that before it happens rather than find out afterwards.
 async function confirmRevert(turnId) {
   let edits;
+  let undos;
   try {
     const res = await fetch('/api/turns/' + turnId + '/revert-preview', { cache: 'no-store' });
     if (!res.ok) throw new Error(String(res.status));
-    edits = (await res.json()).edits || [];
+    const body = await res.json();
+    edits = body.edits || [];
+    undos = body.skill_undos || [];
   } catch {
     return confirm('Could not check whether reverting this turn would also roll back '
       + 'hand edits to the wiki. Revert anyway?');
   }
-  if (!edits.length) return true;
-  const lines = edits.map((e) => e.path + ' (' + (e.actor === myEmail ? 'you' : displayNameFor(e.actor)) + ')');
-  return confirm('Reverting this turn also rolls back hand edits made since it started:\n\n'
-    + Array.from(new Set(lines)).join('\n') + '\n\nRevert anyway?');
+  if (!edits.length && !undos.length) return true;
+  const parts = [];
+  if (edits.length) {
+    const lines = edits.map((e) => e.path + ' (' + (e.actor === myEmail ? 'you' : displayNameFor(e.actor)) + ')');
+    parts.push('Reverting this turn also rolls back hand edits made since it started:\n\n'
+      + Array.from(new Set(lines)).join('\n'));
+  }
+  if (undos.length) {
+    // An undo takes no savepoint, so the reset puts the skill back as the
+    // agent's change left it - while its card goes on saying "undone".
+    const lines = undos.map((u) => u.summary || u.skill);
+    parts.push('It also brings back skill changes that were undone since it started:\n\n'
+      + Array.from(new Set(lines)).join('\n'));
+  }
+  return confirm(parts.join('\n\n') + '\n\nRevert anyway?');
 }
 
 function pathToKbUrl(path) {
@@ -2052,23 +2150,28 @@ function settleQueued(queueId, label, offerResend) {
 }
 
 function reflectionText(d) {
+  // A review is a reflection on a turn that went well (agent.review_turn):
+  // same machinery, different question, so it says which it is.
+  const what = d.review ? 'Review' : 'Reflection';
   switch (d.state) {
-    case 'started': return 'Reflecting on this turn…';
-    case 'waiting': return 'Reflection waiting' + (d.reason ? ': ' + d.reason : '…');
-    case 'skipped': return 'Reflection skipped' + (d.reason ? ': ' + d.reason : '');
+    case 'started':
+      return d.review ? 'Reviewing this turn for something worth keeping…'
+        : 'Reflecting on this turn…';
+    case 'waiting': return what + ' waiting' + (d.reason ? ': ' + d.reason : '…');
+    case 'skipped': return what + ' skipped' + (d.reason ? ': ' + d.reason : '');
     // A message paused it (agent.preempt_reflection); what it had already
     // changed is kept, and it carries on once nothing is waiting.
     case 'paused':
-      return 'Reflection paused for a message'
+      return what + ' paused for a message'
         + (d.summary && d.summary.length ? ' — kept: ' + d.summary.join('; ') : '')
         + '; it will carry on later';
-    case 'resumed': return 'Reflection resumed…';
-    case 'failed': return 'Reflection failed' + (d.error ? ': ' + d.error : '');
+    case 'resumed': return what + ' resumed…';
+    case 'failed': return what + ' failed' + (d.error ? ': ' + d.error : '');
     case 'done':
-      if (d.summary && d.summary.length) return 'Reflection changed ' + d.summary.join('; ');
-      if (d.guide_gap) return 'Reflection: no skill change; filed a guide-gap bead for a human';
-      return 'Reflection: no changes';
-    default: return 'Reflection: ' + String(d.state || '');
+      if (d.summary && d.summary.length) return what + ' changed ' + d.summary.join('; ');
+      if (d.guide_gap) return what + ': no skill change; filed a guide-gap bead for a human';
+      return d.review ? 'Review: nothing worth keeping' : 'Reflection: no changes';
+    default: return what + ': ' + String(d.state || '');
   }
 }
 
@@ -2923,6 +3026,19 @@ function wireStreamHandlers(stream) {
     statusLine(d.turn_id, 'reflection', reflectionText(d));
     if (d.trace) reflectionTrace(d.turn_id, d.trace);
   });
+  // Under the turn the reflection was about, like its status line. A turn
+  // that is not on screen still gets its card: a change nobody was shown is
+  // the failure the card exists to prevent.
+  stream.addEventListener('skill_change', (e) => {
+    const d = parse(e); if (!d || !d.change_id || skillCards.has(d.change_id)) return;
+    const card = buildSkillChangeCard(d);
+    skillCards.set(d.change_id, card);
+    (turnStatusBox(d.turn_id || '') || chatLog).appendChild(card);
+    scroll();
+  });
+  stream.addEventListener('skill_change_undone', (e) => {
+    const d = parse(e); if (d) markSkillChangeUndone(d.change_id, d.by);
+  });
 
   stream.addEventListener('title', (e) => {
     const d = parse(e); if (!d || !d.title) return;
@@ -2999,6 +3115,7 @@ function openConversation(id) {
   turnUI = null;
   lastYouBubble = null;
   editCards = new Map();
+  skillCards = new Map();
   planCards = new Map();
   // A plan left in the reading pane belongs to the conversation being left.
   if (currentPane && currentPane.kind === 'plan') openKbPath('', { push: false });

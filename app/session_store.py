@@ -431,6 +431,18 @@ class PostgresSessionStore:
 
         `reverted` alone says nothing: a skill loaded on every turn is present
         in every revert. `turns` is what makes the rate meaningful.
+
+        `last_used` is the epoch time of the latest turn that read the skill -
+        a number rather than a timestamp so the row stays plain JSON. It is
+        what tells a skill nothing reaches any more from one that works.
+
+        `last_used` leaves reflection and review turns out, and is NULL for a
+        skill only they have read. One of them opening a SKILL.md to judge it
+        is not the skill being used, and counting it made a skill nothing
+        reads look "used today" after a single look - which also refused its
+        retirement for another 30 days, every time. Only that column: the
+        counts beside it keep every kind, as `turn_totals` does, so the two
+        share a denominator. A row from before `kind` existed counts as chat.
         """
         async with self._conn() as conn:
             rows = await conn.fetch(
@@ -440,7 +452,11 @@ class PostgresSessionStore:
                        count(*) FILTER (WHERE o.outcome = 'reverted')  AS reverted,
                        count(*) FILTER (WHERE o.outcome = 'error')     AS errored,
                        count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns,
-                       count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged
+                       count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged,
+                       extract(epoch FROM max(o.recorded_at) FILTER (
+                           WHERE coalesce(o.kind, 'chat')
+                                 NOT IN ('reflection', 'review')
+                       ))::float8                                      AS last_used
                 FROM   turn_skill_uses u
                 JOIN   turn_outcomes o ON o.turn_id = u.turn_id
                 GROUP  BY u.skill
@@ -710,6 +726,23 @@ class PostgresSessionStore:
                 drop_below,
             )
         return sum(1 for r in rows if r["changed"])
+
+    @_retry_read
+    async def reviews_since(self, seconds: float) -> int:
+        """How many review turns were recorded in the last `seconds`.
+
+        The daily cap in agent.review_turn reads this. From the ledger, not a
+        counter in memory, so a deploy does not hand out a fresh allowance.
+        """
+        async with self._conn() as conn:
+            return await conn.fetchval(
+                """
+                SELECT count(*) FROM turn_outcomes
+                WHERE  kind = 'review'
+                  AND  recorded_at > now() - make_interval(secs => $1)
+                """,
+                float(seconds),
+            )
 
     @_retry_read
     async def reflect_skips_since_reflection(self) -> int:
