@@ -18,7 +18,8 @@ import types
 
 import pytest
 
-from app import agent, evolve, signals
+from app import agent, evolve, plans, signals
+from app import conversations as conv_module
 from app.turns import Registry, Turn, TurnState
 
 
@@ -276,6 +277,85 @@ def test_a_plan_that_cannot_be_read_does_not_stop_the_review(review, monkeypatch
     assert asyncio.run(agent.review_turn(_turn(tool_calls=12), "brian")) == "r1"
     ((_slug, kwargs),) = review.started
     assert "Approved the plan" in kwargs["trigger_detail"]
+
+
+# The four tests above hand the plan over by stub. These read it the way
+# production does - `plans.state`, the real registry, a store behind it -
+# because the miss a review found was in that read, not in the digest.
+
+PLAN_ID = "0123456789abcdef0123456789abcdef"
+PLAN_TEXT = "1. Move each trip under wiki/trips/.\n2. Rebuild the index."
+
+
+class _Log:
+    """The durable log, as a list: only what this path calls."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict] = []
+
+    async def max_conversation_seq(self, _conversation_id):
+        return max((r["seq"] for r in self.rows), default=0)
+
+    async def append_conversation_events(self, _conversation_id, events, **_kw):
+        self.rows.extend(events)
+
+    async def read_events_of_kinds(self, _conversation_id, kinds, *, mentioning):
+        return [
+            {"seq": r["seq"], "kind": r["kind"], "data": r["data"]}
+            for r in sorted(self.rows, key=lambda r: r["seq"])
+            if r["kind"] in kinds and mentioning in r["data"]
+        ]
+
+
+def _process_start(store, monkeypatch):
+    """What a restart leaves: an empty registry over the same store."""
+    registry = conv_module.ConversationRegistry()
+    registry.attach_store(store)
+    monkeypatch.setattr(plans, "conversations", registry)
+    monkeypatch.setattr(agent, "conversations", registry)
+    return registry
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_the_plan_is_found_for_an_approval_made_after_a_restart(restart, monkeypatch):
+    """Every deploy is a restart, and ADR 0027 names approving after one as
+    supported. The tail then holds the plan's resolution and not the plan,
+    and the lookup used to stop there without reading the store."""
+    store = _Log()
+
+    async def go():
+        registry = _process_start(store, monkeypatch)
+        conv = await registry.get_or_load("c1")
+        conv.append("user_message", json.dumps({"text": "Tidy trips", "plan": True}))
+        conv.append(
+            plans.PLAN_KIND,
+            json.dumps({"plan_id": PLAN_ID, "title": "Tidy trips", "plan": PLAN_TEXT}),
+        )
+        conv.append("turn_done", "{}")
+        await conv.flush(store)
+        if restart:
+            registry = _process_start(store, monkeypatch)
+            conv = await registry.get_or_load("c1")
+        # main._launch, for the approval: its message, then the resolution.
+        message = conv.append(
+            "user_message",
+            json.dumps({"text": "Approved the plan.", "plan_ref": PLAN_ID}),
+            turn_id="t2",
+        )
+        conv.append(
+            plans.RESOLVED_KIND,
+            json.dumps({"plan_id": PLAN_ID, "decision": "approve"}),
+        )
+        events = [{"kind": message.kind, "data": message.data}]
+        found = await agent._decided_plans("c1", events)
+        # The route's own question still gets both halves.
+        plan, resolution = await plans.state("c1", PLAN_ID)
+        return found, plan, resolution
+
+    found, plan, resolution = asyncio.run(go())
+    assert found == {PLAN_ID: PLAN_TEXT}
+    assert plan is not None
+    assert resolution is not None
 
 
 def test_an_ordinary_turn_starts_nothing_and_reads_nothing(review, monkeypatch):

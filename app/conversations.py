@@ -288,12 +288,16 @@ class ConversationRegistry:
     ) -> list[tuple[str, str]]:
         """This conversation's events of `kinds` whose data mentions a string.
 
-        The in-memory tail answers when it holds the conversation's whole
-        history or already has a match; otherwise the store does, after a
-        flush so it has seen what the tail has. That is enough for the one
-        caller (`app/plans.py`): a plan's resolution always follows the plan,
-        so a tail that holds the plan holds everything about it. Never
-        raises - an unreadable store reads as "nothing found".
+        The in-memory tail answers only when it holds the conversation's
+        whole history; otherwise the store does, after a flush so it has seen
+        what the tail has. "The tail already has a match" used to answer too,
+        on the reasoning that a plan's resolution always follows the plan, so
+        a tail holding the plan holds everything about it. That is true of
+        the plan and false of the resolution: after a restart the tail holds
+        a plan's `plan_resolved` and not the plan, so a caller asking once
+        the plan was decided (`agent._decided_plans`) was told there was no
+        plan, without the store being read. Never raises - an unreadable
+        store reads as whatever the tail holds.
         """
         conv = await self.get_or_load(conversation_id)
         buffered = [
@@ -301,7 +305,7 @@ class ConversationRegistry:
             for e in conv.events
             if e.kind in kinds and mentioning in e.data
         ]
-        if buffered or conv.earliest_buffered_seq == 0 or self._store is None:
+        if conv.earliest_buffered_seq == 0 or self._store is None:
             return buffered
         try:
             await conv.flush(self._store, touch=False)
