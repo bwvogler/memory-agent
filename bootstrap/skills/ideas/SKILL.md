@@ -30,9 +30,11 @@ work that was asked for first. Then:
 
 1. Search `wiki/ideas/` with `mcp__wiki__search` for an idea it supports or
    contradicts - including dropped ones.
-2. If one matches, add the observation to its `## What I have seen` and raise
-   `seen` by one. Evidence *against* an idea is recorded just the same, under
-   the same heading, and does not raise `seen`.
+2. If one matches, add the observation to its `## What I have seen`, set
+   `last` to today, and add the speaker to `raised_by` if they are not there.
+   Evidence *against* an idea is recorded just the same, under the same
+   heading, and moves `last` too - but only someone who voiced the idea
+   belongs in `raised_by`.
 3. If none matches, add one dated line to `wiki/ideas/observations.md`.
 4. Say you did, in a clause: "I noted that under ideas." Nothing written here
    is written silently.
@@ -54,11 +56,12 @@ want it written down, ask them with `mcp__ask__ask_user` rather than guess.
 3. Move a `forming` idea to `proposed` only when you can state it plainly and
    point at the evidence. Add the History line.
 4. Check for anything due or gone quiet: a `trying` idea past its `revisit`
-   date, a `forming` one with nothing new in about three months.
-5. Answer briefly, most supported first, with a link to each page: what you
-   saw, what you think it might mean, the smallest thing to try. Offer at most
-   three. Say which are well supported and which are thin - `seen: 2` is a
-   hunch and should sound like one.
+   date, a `forming` one whose `last` is more than about three months old.
+5. Answer briefly, with a link to each page: what you saw, what you think it
+   might mean, the smallest thing to try. Offer at most three, leading with
+   what more than one person has raised. Say plainly what each rests on - an
+   idea built on two remarks is a hunch and should sound like one, and one
+   that only a single person has raised goes to the others as a question.
 
 If there is nothing yet, say so. An invented idea costs more trust than an
 empty page.

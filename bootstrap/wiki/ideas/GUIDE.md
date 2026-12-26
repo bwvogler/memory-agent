@@ -51,8 +51,9 @@ frontmatter, because the folder's index is built from it:
 title: Decide the week's dinners on Saturday
 status: forming
 area: [meals, weekends]
-seen: 3
+raised_by: [sam, alex]
 since: 2026-03-08
+last: 2026-03-22
 ---
 ```
 
@@ -60,8 +61,9 @@ since: 2026-03-08
 |---|---|
 | `status` | `forming`, `proposed`, `trying`, `adopted` or `dropped` - see below |
 | `area` | one to three short words for what it is about; reuse ones already in use |
-| `seen` | how many separate observations support it - a count, not a feeling |
+| `raised_by` | first names of everyone who has voiced it, lower case; leave it out when it came from something you noticed yourself and nobody said |
 | `since` | the date of the earliest observation |
+| `last` | the date of the most recent one, for or against |
 | `revisit` | only while `trying`: the date to ask how it went |
 
 Repeat every key whenever you rewrite the page. The store replaces frontmatter
@@ -91,11 +93,21 @@ Dated lines: when it was raised and what was said back, in their words.
 
 | status | means | moves on when |
 |---|---|---|
-| `forming` | evidence is still arriving | there is enough to say it plainly, usually 3 or more |
+| `forming` | evidence is still arriving | you can say it plainly and point at what it rests on |
 | `proposed` | put to the household, no answer yet | someone answers |
 | `trying` | the household agreed to an experiment | the `revisit` date arrives |
 | `adopted` | this is how we do it now | - |
 | `dropped` | not for us, or it faded | - |
+
+**There is no score, on purpose.** How often something came up in front of the
+agent is not how much it matters, and whoever talks to the agent most would
+look best supported. How strong an idea is can be read from its evidence; how
+much it matters is for the household to say, and their answer goes in
+`## History`.
+
+**An idea only one person has raised is a question for the others.** Put it to
+them as "does this match how it is for you?", never as something already
+established.
 
 **Never rewrite an idea's past.** A change of mind, a new status, a correction
 to the hypothesis: add a dated line under `## History` saying what changed and
@@ -111,6 +123,6 @@ idea is only raised again if the reason it was dropped no longer holds.
 elsewhere in the wiki, a line in the relevant `GUIDE.md`, or a task in the
 ledger if something has to be done once. Link to it from `## History`.
 
-**Ideas fade.** A `forming` idea with nothing new in about three months has
-probably stopped being true. Say so the next time ideas are reviewed and ask
+**Ideas fade.** A `forming` idea whose `last` is more than about three months
+old has probably stopped being true. Say so the next time ideas are reviewed and ask
 whether to drop it; do not delete it quietly.

@@ -332,8 +332,10 @@ turn kind.
 Three things it relies on. Ordinary turns reach it through one subsection of
 `skills/kb-curator/SKILL.md`, in the image, because the seeded
 `kb-curator/LEARNED.md` and `wiki/GUIDE.md` are files a household has usually
-edited and the seeder will not replace those. An idea's "confidence" is `seen`,
-a count of observations, since nothing here could justify a decimal. And the
+edited and the seeder will not replace those. An idea carries no score: a count of observations was tried and dropped
+before it shipped, because it measures who talks to the agent most. Its
+frontmatter says who raised it and when it was `last` noticed, and how much
+it matters is the household's answer. And the
 rules on what may be written about people live in the folder's `GUIDE.md`
 rather than a guard: routines and arrangements, never a verdict on a person,
 and nothing that is private to one member, which a shared wiki cannot keep.

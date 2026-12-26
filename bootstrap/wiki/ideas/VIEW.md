@@ -2,14 +2,15 @@
 view:
   v: 1
   layout: cards
-  fields: [area, seen, since, revisit]
+  fields: [area, raised_by, last, revisit]
   labels:
     area: About
-    seen: Times seen
+    raised_by: Raised by
     since: First noticed
+    last: Last noticed
     revisit: Look again
   excerpt: true
-  sort: [-since]
+  sort: [-last]
   group_by: status
   group_order: [proposed, trying, forming, adopted, dropped, notebook]
   counts: true
@@ -24,10 +25,11 @@ view:
   empty_labels:
     status: Unsorted
     area: no area yet
+    raised_by: noticed by the agent
     revisit: no date set
   empty: No ideas yet. They appear here as the agent notices things - or ask it "what have you noticed?"
 page:
-  header: [status, area, seen, since, revisit]
+  header: [status, area, raised_by, since, last, revisit]
 ---
 # How this directory is displayed
 
