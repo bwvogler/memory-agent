@@ -65,6 +65,7 @@ if reason:
 
 SEEDED_SKILL_FRONTMATTER_SCRIPT = """
 import sys
+from pathlib import Path
 from app import evolve
 
 path = "/mnt/kb/memory/skills/views/SKILL.md"
@@ -73,21 +74,116 @@ fields = evolve._fields(evolve._split_frontmatter(current)[0] or [])
 keys = sorted(k for k, _ in fields)
 # Sorted, because the store reorders keys on the way in: a skill shipped
 # `name` then `description` is stored `description` then `name`. Only the SET
-# is load-bearing - the order the store picks is stable, which is all
-# bounded_skill_edit's reorder check needs.
+# is load-bearing, and it is the set the guard compares.
 if keys != ["description", "name"]:
     print(f"stored frontmatter is {keys}")
     sys.exit(1)
 
 # One word, because the store unfolds the `>` block and a multi-word anchor
 # could be re-wrapped across the join. A no-op replace needs no guard of its
-# own: bounded_skill_edit refuses an unchanged rewrite, so this still fails.
+# own: the bound refuses an unchanged rewrite, so this still fails.
 improved = current.replace("rendering", "layout", 1)
-reason = evolve.bounded_skill_edit(current, improved)
+reason = evolve.check_edit(Path(path), current, improved)
+if reason:
+    print(reason)
+    sys.exit(1)
+# The stored text is itself a writable skill: what the store did to the
+# frontmatter must not be something the wide bound refuses.
+reason = evolve.evolvable_skill_edit(None, current, "views")
 if reason:
     print(reason)
     sys.exit(1)
 """
+
+
+SKILL_CHANGE_SCRIPT = """
+import asyncio, sys
+from pathlib import Path
+from app import evolve
+
+class Reflection:
+    def __init__(self, id):
+        self.id = id
+        self.evolved, self.guard_denials, self.guide_gap_filed = [], [], False
+        self.skill_before, self.skill_proposed = {}, {}
+
+def fail(why):
+    print(why)
+    sys.exit(1)
+
+async def write(turn, path, content):
+    out = await evolve.write_guard_for(turn)(
+        {"tool_name": "Write",
+         "tool_input": {"file_path": str(path), "content": content}}, None, None)
+    if out:
+        fail(f"refused: {out}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+home = Path("/mnt/kb/memory/skills/ct-probe")
+skill, ref = home / "SKILL.md", home / "references" / "detail.md"
+sent = (
+    "---\\nname: ct-probe\\ndescription: >\\n  Probe skill for the container"
+    " tier.\\n---\\n\\n# Probe\\n\\nDo the thing, then check it.\\n"
+)
+try:
+    first = Reflection("ct-create")
+    asyncio.run(write(first, skill, sent))
+    asyncio.run(write(first, ref, "# Detail\\n\\nThe long part.\\n"))
+    stored = skill.read_text()
+    # A pause re-checks an edit against what was sent. If the store reshaped
+    # the BODY this would call every intact write torn.
+    if not evolve.landed_whole(sent, stored):
+        fail(f"an intact write reads back as torn: {stored!r}")
+    created = evolve.finalise_changes(first, "container", "dev")
+    if len(created) != 1 or [f["created"] for f in created[0]["shown"]] != [True, True]:
+        fail(f"creating a skill is not one change: {created}")
+
+    second = Reflection("ct-rewrite")
+    rewritten = stored.replace("Do the thing, then check it.", "Check, then do it.")
+    asyncio.run(write(second, skill, rewritten))
+    (rewrote,) = evolve.finalise_changes(second, "container", "dev")
+    if rewrote["summary"] != "ct-probe: rewrote its instructions":
+        fail(rewrote["summary"])
+
+    # Newest first, or not at all.
+    if evolve.undo_change(created[0]["id"])[0] != evolve.UNDO_CONFLICT:
+        fail("the older change was undone over the newer one")
+    if evolve.undo_change(rewrote["id"])[0] != evolve.UNDO_DONE:
+        fail("the rewrite could not be undone")
+    # The undo wrote the old text back through the store. If it does not read
+    # back as what the first change left, that change is stranded for good.
+    status = evolve.undo_change(created[0]["id"])[0]
+    if status != evolve.UNDO_DONE:
+        fail(f"undoing the creation after undoing the rewrite: {status}")
+    if skill.exists() or ref.exists():
+        fail("undoing a created skill left its files on the mount")
+    if home.exists():
+        fail("undoing a created skill left an empty directory in the wiki")
+finally:
+    for path in (ref, skill):
+        path.unlink(missing_ok=True)
+    for path in (ref.parent, home):
+        try:
+            path.rmdir()
+        except OSError:
+            pass
+"""
+
+
+def test_a_skill_is_created_rewritten_and_undone_on_the_real_store(stack):
+    """What the fast tier assumes about the mount and cannot check.
+
+    A change record compares the file as it reads back, so everything here
+    turns on what the store does to a skill between a write and a read: that
+    an intact write is not mistaken for a torn one, that an undo's own write
+    reads back as the text the earlier record hashed, and that a file - and a
+    directory - can be removed through the mount at all. The last had no
+    caller before a reflection could create a skill.
+    """
+    out = app_exec("python", "-c", SKILL_CHANGE_SCRIPT, check=False)
+
+    assert out.returncode == 0, f"{out.stdout}\n{out.stderr}"
 
 
 def wait_until_idle(stack, timeout: float = 60.0) -> None:
@@ -250,10 +346,10 @@ def test_a_seeded_skill_is_still_evolvable_after_the_store_rewrites_it(stack):
 
     That makes the ORDER in a bootstrap file cosmetic and the key SET the only
     load-bearing part: a third key is what locks a skill out of reflection
-    forever. `bounded_skill_edit`'s reorder check is satisfied because the store
-    normalises both sides identically, and this asserts that end to end rather
-    than reasoning about it. The fast tier cannot: its double only simulates the
-    folded-block collapse, not the sort.
+    forever. The guard compares the set, never the order, and this asserts
+    that end to end against a stored file rather than reasoning about it. The
+    fast tier cannot: its double only simulates the folded-block collapse, not
+    the sort.
     """
     out = app_exec("python", "-c", SEEDED_SKILL_FRONTMATTER_SCRIPT, check=False)
 

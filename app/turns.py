@@ -215,11 +215,17 @@ class Turn:
     # thing a later Revert consults to mark a proposal rejected.
     reflection: bool = False
     evolved: list = field(default_factory=list)
+    # The one skill this reflection has changed. The evolution guard sets it
+    # at the first accepted write and refuses a write to any other skill.
+    evolving_skill: str | None = None
     # Each skill file as it was before this reflection first wrote it (None
     # for one that did not exist), keyed by absolute path. The evolution
     # guard fills it; `evolve.finalise_changes` turns it into change records,
     # which is what lets one self-edit be undone without a workspace revert.
     skill_before: dict[str, str | None] = field(default_factory=dict, repr=False)
+    # The last text the guard approved for each of those files, so a pause can
+    # tell a write that landed whole from one cut off halfway.
+    skill_proposed: dict[str, str] = field(default_factory=dict, repr=False)
     # The change records this reflection saved, announced to the conversation
     # it reports to once it has finished.
     skill_changes: list[dict] = field(default_factory=list, repr=False)

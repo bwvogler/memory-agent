@@ -368,3 +368,154 @@ def test_a_reflection_announces_one_card_per_changed_skill(workspace, monkeypatc
     assert evolve.load_change(card["change_id"]) is not None
     log = (workspace / evolve.EVOLUTION_LOG).read_text(encoding="utf-8")
     assert card["change_id"] in log
+
+
+# --- a reflection that did not finish ---------------------------------------
+#
+# The wide remit makes these matter. A reflection that could only reword a
+# description left little behind when it died; one that can rewrite a skill's
+# instructions must either record what it left or put it back.
+
+
+def _reflection(workspace, monkeypatch, query):
+    """Drive run_reflection with `query` standing in for the model."""
+    announced: list[tuple[str, str, dict]] = []
+
+    async def announce(conversation_id, kind, **payload):
+        announced.append((conversation_id, kind, payload))
+
+    async def ok(*_a, **_k):
+        return True
+
+    async def no(*_a, **_k):
+        return False
+
+    async def nothing(*_a, **_k):
+        return ""
+
+    async def zero(*_a, **_k):
+        return 0
+
+    async def no_beads(*_a, **_k):
+        return []
+
+    reg = Registry()
+    turn = reg.begin(user_email="reflection@a", interactive=False)
+    turn.origin = ("c1", "t1")
+
+    monkeypatch.setattr(agent, "query", lambda **_k: query(turn))
+    monkeypatch.setattr(agent, "announce", announce)
+    monkeypatch.setattr(agent, "_reflection_options", lambda *_a, **_k: None)
+    monkeypatch.setattr(agent, "spawn", lambda coro, **_kw: coro.close())
+    monkeypatch.setattr(agent, "_settle_reflection", nothing)
+    monkeypatch.setattr(agent.kb, "create_savepoint", ok)
+    monkeypatch.setattr(agent.kb, "ensure_beads", no)
+    monkeypatch.setattr(agent.kb, "export_backlog", nothing)
+    monkeypatch.setattr(agent.signals, "evidence_summary", nothing)
+    monkeypatch.setattr(agent.signals, "no_skill_failures", zero)
+    monkeypatch.setattr(agent.signals, "record_turn", no_beads)
+    monkeypatch.setattr(agent.evolve, "request_consolidation", nothing)
+    asyncio.run(asyncio.wait_for(agent.run_reflection(turn, "a", "test"), timeout=5))
+    return turn, announced
+
+
+REWRITTEN = SKILL.replace(
+    "Read every page and look for contradictions.",
+    "Read the pages changed this week, then their neighbours.",
+)
+
+
+async def _guarded_write(turn, path, content, landed=None):
+    guard = evolve.write_guard_for(turn, "a")
+    allowed = await guard(
+        {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(path), "content": content},
+        },
+        None,
+        None,
+    )
+    assert allowed == {}, allowed
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content if landed is None else landed, encoding="utf-8")
+
+
+def test_a_reflection_that_fails_after_a_write_still_records_it(workspace, monkeypatch):
+    path = workspace / "skills" / "lint" / "SKILL.md"
+
+    async def write_then_die(turn):
+        await _guarded_write(turn, path, REWRITTEN)
+        msg = "the model call fell over"
+        raise RuntimeError(msg)
+        yield  # pragma: no cover
+
+    turn, announced = _reflection(workspace, monkeypatch, write_then_die)
+
+    assert turn.state is TurnState.ERROR
+    assert path.read_text(encoding="utf-8") == REWRITTEN
+    kinds = [kind for _c, kind, _p in announced]
+    assert kinds == ["reflection", "skill_change"]
+    card = announced[1][2]
+    assert card["summary"] == "lint: rewrote its instructions"
+    assert evolve.undo_change(card["change_id"])[0] == evolve.UNDO_DONE
+    assert path.read_text(encoding="utf-8") == SKILL
+    log = (workspace / evolve.EVOLUTION_LOG).read_text(encoding="utf-8")
+    assert "failed afterwards" in log
+
+
+def test_a_reflection_that_dies_mid_write_puts_the_skill_back(workspace, monkeypatch):
+    """Under the wide bound a skill cut off halfway is still a valid skill, so
+    nothing but the text that was sent can tell it is torn."""
+    path = workspace / "skills" / "lint" / "SKILL.md"
+
+    async def torn_write(turn):
+        await _guarded_write(turn, path, REWRITTEN, landed=REWRITTEN[:120])
+        msg = "cut off"
+        raise RuntimeError(msg)
+        yield  # pragma: no cover
+
+    turn, announced = _reflection(workspace, monkeypatch, torn_write)
+
+    assert path.read_text(encoding="utf-8") == SKILL
+    assert turn.evolved == []
+    assert [kind for _c, kind, _p in announced] == ["reflection"]
+    assert not list(evolve._changes_dir().glob("*.json"))
+
+
+def test_a_torn_new_skill_is_removed_not_left_half_written(workspace, monkeypatch):
+    """`git reset --hard` would leave it: a file created after the savepoint
+    is untracked. It would then be listed in every later turn's prompt."""
+    path = workspace / "skills" / "new" / "SKILL.md"
+    created = REWRITTEN.replace("name: lint", "name: new")
+
+    async def torn_create(turn):
+        await _guarded_write(turn, path, created, landed=created[:100])
+        msg = "cut off"
+        raise RuntimeError(msg)
+        yield  # pragma: no cover
+
+    _reflection(workspace, monkeypatch, torn_create)
+
+    assert not path.exists()
+
+
+def test_a_created_skill_is_one_change_and_undo_removes_it(workspace, monkeypatch):
+    path = workspace / "skills" / "new" / "SKILL.md"
+    ref = workspace / "skills" / "new" / "references" / "detail.md"
+    created = REWRITTEN.replace("name: lint", "name: new")
+
+    async def create(turn):
+        await _guarded_write(turn, path, created)
+        await _guarded_write(turn, ref, "# Detail\n\nThe long part.\n")
+        return
+        yield  # pragma: no cover
+
+    turn, announced = _reflection(workspace, monkeypatch, create)
+
+    assert turn.state is TurnState.DONE
+    (card,) = [p for _c, kind, p in announced if kind == "skill_change"]
+    assert card["summary"] == "new: created the skill and added references/detail.md"
+    assert [f["created"] for f in card["files"]] == [True, True]
+    assert evolve.undo_change(card["change_id"])[0] == evolve.UNDO_DONE
+    assert not path.exists()
+    assert not ref.exists()

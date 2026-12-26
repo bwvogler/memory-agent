@@ -93,7 +93,7 @@ SEED_STATE_FILE = ".bootstrap-state.json"
 # A description is the whole routing signal, so it is injected in full rather
 # than summarised. This bound only stops one pathological file from crowding
 # out the rest; the SKILL.md spec caps a description at 1024 characters anyway.
-MAX_SKILL_DESCRIPTION_CHARS = 1200
+MAX_SKILL_DESCRIPTION_CHARS = evolve.MAX_SKILL_DESCRIPTION_CHARS
 
 
 def _skill_description(path: Path) -> str | None:
@@ -1063,10 +1063,12 @@ async def run_reflection(
         )
         turn.terminal_reason = "timeout"
         turn.append("error", f"turn exceeded {config.turn_timeout_seconds:.0f}s")
+        await _salvage_reflection_edits(turn, user_slug, trigger, logged=logged)
         turn.finish(TurnState.ERROR, error="turn timed out")
     except Exception as exc:
         log.exception("reflection turn %s failed", turn.id)
         turn.append("error", str(exc))
+        await _salvage_reflection_edits(turn, user_slug, trigger, logged=logged)
         turn.finish(TurnState.ERROR, error=str(exc))
     finally:
         # Cancellation (shutdown) and anything unforeseen land here still
@@ -1105,6 +1107,49 @@ async def run_reflection(
                     turn_id=origin[1],
                     **evolve.announcement(record),
                 )
+
+
+SALVAGE_SECONDS = 30.0
+
+
+async def _salvage_reflection_edits(
+    turn: Turn, user_slug: str, trigger: str, *, logged: bool
+) -> None:
+    """Account for the skill files a reflection wrote before it failed.
+
+    A reflection that timed out or raised after a write used to leave that
+    write in place and unrecorded: no line in evolution.md, nothing in the
+    conversation. That was tolerable when the most it could have done was
+    reword a description. Now it may have rewritten a skill's instructions,
+    so every exit either records what landed - a card, a log entry, an Undo -
+    or puts the files back as they were.
+
+    Bounded and never raising: this runs where the turn is about to be
+    finished, and a stalled mount (the likeliest reason a reflection timed
+    out) must not hold the instance for a second time.
+    """
+    if logged or not turn.skill_before:
+        return
+    try:
+        async with asyncio.timeout(SALVAGE_SECONDS):
+            kept, intact = await _verify_reflection_edits(turn)
+            if not intact:
+                await asyncio.to_thread(evolve.restore_before, turn)
+                turn.evolved = []
+                log.warning("failed reflection %s left a torn edit; restored", turn.id)
+                return
+            if not kept:
+                turn.evolved = []
+                return
+            failed_trigger = f"{trigger} (the reflection failed afterwards)"
+            turn.skill_changes = evolve.finalise_changes(
+                turn, failed_trigger, user_slug, _origins(turn)
+            )
+            await evolve.log_changes(
+                turn.evolved, f"reflect-{turn.id}", failed_trigger, turn.skill_changes
+            )
+    except Exception:
+        log.exception("could not account for reflection %s's edits", turn.id)
 
 
 def _origins(turn: Turn) -> list[tuple[str, str]]:
@@ -1153,35 +1198,47 @@ async def _verify_reflection_edits(turn: Turn) -> tuple[list[evolve.Change], boo
     """The edits a paused reflection made, re-checked against its savepoint.
 
     Returns (changes to keep, intact). Each touched file is compared with
-    its content at the reflection's savepoint using the same bound the write
-    guard applies, so a file a cancelled write left half-written fails here
-    exactly as it would have been refused. A file identical to the savepoint
-    was approved and never written, and is simply not a change. Not a hash
-    of the approved content: the store re-serialises markdown and sorts
-    frontmatter keys, so what was sent rarely reads back byte for byte.
+    what it held before the reflection first wrote it, using the same bound
+    the write guard applies, and with the last text the guard approved for
+    it (`evolve.landed_whole`) - since a reflection may now rewrite a skill's
+    instructions, a file a cancelled write left half-written can still be a
+    valid skill, and only the second check catches it. A file identical to
+    how it started was approved and never written, and is simply not a
+    change. Not a hash of the approved content: the store re-serialises
+    markdown and sorts frontmatter keys, so what was sent rarely reads back
+    byte for byte.
     """
     if not turn.evolved:
         return [], True
-    if not turn.savepoint:
-        return [], False
     kept: list[evolve.Change] = []
     for path_str in sorted({c.path for c in turn.evolved}):
         path = Path(path_str)
-        original = await kb.file_at_savepoint(turn.savepoint, path)
+        if path_str in turn.skill_before:
+            # What the guard read before the first write, which also knows a
+            # file that did not exist - the savepoint cannot tell "absent"
+            # from "unreadable".
+            original, known = turn.skill_before[path_str], True
+        elif turn.savepoint:
+            original = await kb.file_at_savepoint(turn.savepoint, path)
+            known = original is not None
+        else:
+            return [], False
+        if not known:
+            return [], False
         try:
             current = await asyncio.to_thread(path.read_text, encoding="utf-8")
-        except OSError:
+        except FileNotFoundError:
+            if original is None:
+                continue  # approved, never created: not a change
             return [], False
-        if original is None:
+        except OSError:
             return [], False
         if current == original:
             continue
-        bound = (
-            evolve.bounded_overlay_edit
-            if path.name == evolve.OVERLAY_FILE
-            else evolve.bounded_skill_edit
-        )
-        if bound(original, current) is not None:
+        sent = turn.skill_proposed.get(path_str)
+        if evolve.check_edit(path, original, current) is not None or (
+            sent is not None and not evolve.landed_whole(sent, current)
+        ):
             log.warning("paused reflection %s left %s malformed", turn.id, path)
             return [], False
         kept.append(evolve.describe_edit(original, current, path))
@@ -1202,14 +1259,21 @@ async def _pause_reflection(
     if not intact:
         if turn.savepoint and not await kb.undo_to_savepoint(turn.savepoint):
             log.error("could not roll back paused reflection %s", turn.id)
+        # The reset leaves a file this reflection created: it is untracked.
+        await asyncio.to_thread(evolve.restore_before, turn)
+        turn.evolved = []
         kept, session_id = [], None
     elif kept and not logged:
         paused_trigger = f"{trigger} (paused for a message)"
         # Records now, not at the resume: the resumed reflection is a new
         # turn, and would only ever record what it changes after resuming.
-        turn.skill_changes = evolve.finalise_changes(
-            turn, paused_trigger, user_slug, _origins(turn)
-        )
+        # Unless the pause landed just after they were saved and before the
+        # log was written - then they exist, and saving again would leave a
+        # second record nothing ever shows.
+        if not turn.skill_changes:
+            turn.skill_changes = evolve.finalise_changes(
+                turn, paused_trigger, user_slug, _origins(turn)
+            )
         await evolve.log_changes(
             kept, f"reflect-{turn.id}", paused_trigger, turn.skill_changes
         )

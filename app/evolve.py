@@ -1,9 +1,18 @@
 """Bounded self-evolution: the rules a reflection turn cannot talk its way out of.
 
-The agent may rewrite a skill's `description` and append to a `## Learned`
-section. That is the whole permitted vocabulary of self-modification. It may
-not touch a single existing body line, delete anything, or edit any file that
-is not a skill in the knowledge base.
+A reflection turn may change ONE skill in the knowledge base: rewrite its
+description and its instructions, add reference files beside it, or create it
+if it does not exist yet. It may not touch anything that is not a skill, a
+skill shipped in the image, or more than one skill at a time.
+
+**This is wider than it was, and the reason it can be is in this file.** The
+remit used to be a description rewrite and an append under `## Learned`,
+nothing else, because the only undo for a self-edit was a workspace-wide
+revert. Each change is now recorded on its own (`finalise_changes`), shown in
+the conversation with its diff, and undone on its own (`undo_change`) - so
+the bound no longer has to make every change small, only make every change
+visible, attributable to one skill, and reversible. See the amendment in
+docs/decisions/0008.
 
 **Why the bound is here and not in the skill's instructions.** ADR 0007 records
 two rules that were written into the prompt, agreed to by the model, and then
@@ -12,27 +21,26 @@ is the worst possible place to rely on a promise: a reflection turn that
 misreads its remit edits the instructions every later turn depends on, and the
 damage compounds silently. So the remit is enforced by a `PreToolUse` hook over
 the proposed file content, computed by comparing what is on disk against what
-the agent is about to write. `bounded_skill_edit` is pure, which means the
-entire policy is unit-testable without an agent.
-
-**Why description and Learned specifically.** The description is the only
-routing signal that exists before a skill loads, so it is where an
-under-triggering skill is actually broken - high value. And an append-only
-section is monotonic: it can be read as a diff, trimmed by a human, and can
-never destroy what it is adding to. Both are recoverable by construction.
+the agent is about to write. `check_edit` and the functions under it are pure,
+which means the entire policy is unit-testable without an agent.
 
 **What is deliberately out of reach.**
 
 - Skills shipped in the image (`skills/kb-curator/`). They are code, reviewed
   and deployed atomically. An edit there would also silently vanish on the next
   deploy, which is worse than being refused. Their *lessons* are not out of
-  reach: an image skill keeps a `LEARNED.md` overlay in the knowledge base, and
-  that file follows the same append-only rules as a `## Learned` section. The
-  text stays code; what was learned about it becomes data.
-- `AGENT_GUIDE.md`, the human's own schema document.
+  reach: an image skill keeps a `LEARNED.md` overlay in the knowledge base,
+  which stays append-only. The text stays code; what was learned about it
+  becomes data.
+- The `reflect` skill's own instructions. It keeps the old narrow bound
+  (description and `## Learned`): the procedure for changing skills is the one
+  skill a reflection should not be rewriting.
+- `AGENT_GUIDE.md`, `memory/CLAUDE.md` and every wiki page.
 - Everything in ADR 0007. Two of this system's load-bearing behaviours turned
   out not to be skill-shaped at all and now live in hooks. Those are guarantees,
   not config, and evolution must not reach them.
+- Capability. A skill is prose: nothing written here can add a tool, widen
+  `allowed_tools` or connect a server, whatever the prose says.
 
 **Edits, not just appends, are refused wholesale.** A reflection turn must use
 Write with the complete file. This is the KB-safe pattern anyway (the mount has
@@ -68,6 +76,28 @@ MUTABLE_FIELD = "description"
 
 EVOLUTION_LOG = "evolution.md"
 
+REFERENCES_DIR = "references"
+# Skills that ship in the image. A knowledge-base skill of the same name would
+# be shadowed by the image copy in `agent._skill_dirs`, so creating one makes
+# a skill nothing can reach.
+IMAGE_SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
+# The description is held in the system prompt on every turn; the body is read
+# whenever the skill fires. Both bounds are costs paid by ordinary turns, not
+# limits on what a reflection can think of.
+MAX_SKILL_DESCRIPTION_CHARS = 1200
+MAX_SKILL_BODY_CHARS = 16_000
+MAX_REFERENCE_CHARS = 24_000
+# Every skill is one more entry in every turn's system prompt.
+MAX_KB_SKILLS = 40
+_SKILL_NAME = re.compile(r"\A[a-z0-9][a-z0-9-]{1,40}\Z")
+_SKILL_KEYS = ["description", "name"]
+# Skills a reflection may still only describe and append to.
+NARROW_SKILLS = frozenset({"reflect"})
+# Zero-width and bidirectional controls: text that reads one way to a person
+# looking at the diff and another to the model that loads the skill. Refusing
+# them is hygiene, not a defence against an instruction written in plain sight.
+_INVISIBLE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+
 # Reflection is a short, tightly-scoped errand, and a bounded budget is itself
 # a safety property: a turn that starts wandering hits the wall before it can do
 # much, and the max_turns signal records that it did. Measured rather than
@@ -84,13 +114,29 @@ class Change:
     path: str
     described: bool  # the description was rewritten
     learned: int  # lines appended under ## Learned
+    rewrote: bool = False  # the text above ## Learned changed
+    created: bool = False  # the file did not exist before
+
+    def _file(self) -> str:
+        """`references/x.md` for a reference file, '' for the skill itself."""
+        path = Path(self.path)
+        if path.parent.name == REFERENCES_DIR:
+            return f"{REFERENCES_DIR}/{path.name}"
+        return ""
 
     def summary(self) -> str:
         bits = []
-        if self.described:
-            bits.append("rewrote description")
-        if self.learned:
-            bits.append(f"appended {self.learned} line(s) under ## Learned")
+        if file := self._file():
+            bits.append(f"{'added' if self.created else 'rewrote'} {file}")
+        elif self.created:
+            bits.append("created the skill")
+        else:
+            if self.described:
+                bits.append("rewrote description")
+            if self.rewrote:
+                bits.append("rewrote its instructions")
+            if self.learned:
+                bits.append(f"appended {self.learned} line(s) under ## Learned")
         return f"{self.skill}: {' and '.join(bits) or 'no effective change'}"
 
 
@@ -262,6 +308,134 @@ def bounded_skill_edit(current: str, proposed: str) -> str | None:
     return None
 
 
+def _name_of(fields: list[tuple[str, list[str]]]) -> str:
+    block = _block_of(fields, "name")
+    if not block:
+        return ""
+    return block[0].split(":", 1)[1].strip().strip("\"'")
+
+
+def evolvable_skill_edit(current: str | None, proposed: str, skill: str) -> str | None:
+    """Return why this SKILL.md may not be written, or None if it may.
+
+    The wide bound: any description and any instructions, for a skill that
+    exists (`current`) or one that does not yet (None). What it holds on to is
+    what keeps a skill a skill - reachable, evolvable again, and cheap enough
+    to load - rather than what keeps a change small. Pure, like the narrow
+    bound it replaces for every skill but `reflect`.
+    """
+    if _INVISIBLE.search(proposed):
+        return (
+            "the file contains zero-width or bidirectional control characters; "
+            "write it in plain text"
+        )
+    new_fm, new_body = _split_frontmatter(proposed)
+    if new_fm is None:
+        return (
+            "a skill must open with a `---` frontmatter block holding `name` "
+            "and `description`; the proposed file has none or leaves it "
+            "unterminated"
+        )
+    fields = _fields(new_fm)
+    # The set, not the order: the store sorts frontmatter keys, so a skill
+    # written `name` then `description` reads back the other way round.
+    keys = sorted(key for key, _ in fields)
+    if keys != _SKILL_KEYS:
+        return (
+            "a skill has exactly two frontmatter keys, `name` and "
+            f"`description`, and nothing else (proposed {keys}). A third key "
+            "would also lock the skill out of later improvement"
+        )
+    if _name_of(fields) != skill:
+        return (
+            f"`name:` must be `{skill}`, the name of the directory the skill "
+            f"lives in (proposed `{_name_of(fields)}`)"
+        )
+    description = description_of(proposed)
+    if not description:
+        return (
+            "the description is empty. It is the only thing that decides "
+            "whether the skill is reached at all: say what it does, when to "
+            "use it, and the words a person would actually type"
+        )
+    if len(description) > MAX_SKILL_DESCRIPTION_CHARS:
+        return (
+            f"the description is {len(description)} characters; the limit is "
+            f"{MAX_SKILL_DESCRIPTION_CHARS}, because every description is held "
+            "in the system prompt of every turn"
+        )
+    if not new_body.strip():
+        return "the skill has a description and no instructions"
+    if len(new_body) > MAX_SKILL_BODY_CHARS:
+        return (
+            f"the instructions are {len(new_body)} characters; the limit is "
+            f"{MAX_SKILL_BODY_CHARS}, because the whole body is read every "
+            f"time the skill fires. Move detail into `{REFERENCES_DIR}/<topic>.md` "
+            "beside the skill and name each file at the step that needs it"
+        )
+    if current is None:
+        if not _SKILL_NAME.match(skill):
+            return (
+                f"`{skill}` is not a usable skill name: lowercase letters, "
+                "digits and hyphens, 2 to 41 characters, starting with a "
+                "letter or digit"
+            )
+        return None
+    _, cur_body = _split_frontmatter(current)
+    if description == description_of(current) and cur_body.rstrip(
+        "\n"
+    ) == new_body.rstrip("\n"):
+        return "this rewrite changes nothing; do not write the file back unchanged"
+    return None
+
+
+def bounded_reference_edit(current: str | None, proposed: str) -> str | None:
+    """Return why this reference file may not be written, or None if it may."""
+    if _INVISIBLE.search(proposed):
+        return (
+            "the file contains zero-width or bidirectional control characters; "
+            "write it in plain text"
+        )
+    if not proposed.strip():
+        return "a reference file may not be empty"
+    if len(proposed) > MAX_REFERENCE_CHARS:
+        return (
+            f"the file is {len(proposed)} characters; the limit for one "
+            f"reference is {MAX_REFERENCE_CHARS}. Split it by the step that "
+            "reads it"
+        )
+    if current is not None and current.rstrip("\n") == proposed.rstrip("\n"):
+        return "this rewrite changes nothing; do not write the file back unchanged"
+    return None
+
+
+def check_edit(path: Path, current: str | None, proposed: str) -> str | None:
+    """The bound for whichever kind of skill file `path` is.
+
+    One door for the write guard and for the re-check of a paused
+    reflection's edits (`agent._verify_reflection_edits`), so the two can
+    never disagree about what an intact edit looks like. `current` is None
+    for a file that does not exist yet.
+    """
+    skill = skill_of(path)
+    if path.name == OVERLAY_FILE:
+        if current is None:
+            return (
+                "a skill with no overlay does not get one from a reflection; "
+                "file a bead if it needs one"
+            )
+        return bounded_overlay_edit(current, proposed)
+    if path.parent.name == REFERENCES_DIR:
+        if skill in NARROW_SKILLS:
+            return f"the `{skill}` skill's reference files are not yours to change"
+        return bounded_reference_edit(current, proposed)
+    if skill in NARROW_SKILLS:
+        if current is None:
+            return f"the `{skill}` skill cannot be created by a reflection"
+        return bounded_skill_edit(current, proposed)
+    return evolvable_skill_edit(current, proposed, skill)
+
+
 def _block_of(fields: list[tuple[str, list[str]]], key: str) -> list[str]:
     for k, block in fields:
         if k == key:
@@ -269,26 +443,42 @@ def _block_of(fields: list[tuple[str, list[str]]], key: str) -> list[str]:
     return []
 
 
-def describe_edit(current: str, proposed: str, path: Path) -> Change:
+def describe_edit(current: str | None, proposed: str, path: Path) -> Change:
     """What an already-approved edit actually did. Call only after the bound passes.
 
-    Works for both shapes. An overlay has no frontmatter, so it can never be
-    `described`; its directory is named for the skill it belongs to, which is
-    why `path.parent.name` identifies the skill either way and the rest of the
-    Change/merge/log chain needs to know nothing about the distinction.
+    Works for all three shapes. An overlay or a reference has no frontmatter,
+    so it can never be `described`. `current` is None for a file that did not
+    exist. `skill_of` names the skill whichever file of it this is, which is
+    why the rest of the Change/merge/log chain needs to know nothing about the
+    distinction.
     """
+    skill = skill_of(path)
+    if current is None or path.parent.name == REFERENCES_DIR:
+        return Change(
+            skill=skill,
+            path=str(path),
+            described=False,
+            learned=0,
+            rewrote=current is not None,
+            created=current is None,
+        )
     cur_fm, cur_body = _split_frontmatter(current)
     new_fm, new_body = _split_frontmatter(proposed)
-    cur_learned = _trimmed(_learned_split(cur_body)[1])
-    new_learned = _trimmed(_learned_split(new_body)[1])
+    cur_head, cur_learned = _learned_split(cur_body)
+    new_head, new_learned = _learned_split(new_body)
     return Change(
-        skill=path.parent.name,
+        skill=skill,
         path=str(path),
         described=_block_of(_fields(cur_fm or []), MUTABLE_FIELD)
         != _block_of(_fields(new_fm or []), MUTABLE_FIELD),
         # Non-blank only: the blank line after the heading is layout, not an
         # entry, and "appended 2 lines" for one bullet reads as a lie in the log.
-        learned=_nonblank(new_learned) - _nonblank(cur_learned),
+        # Never negative: a rewrite that folds lessons into the instructions
+        # removes entries, and that is reported as the rewrite it is.
+        learned=max(
+            0, _nonblank(_trimmed(new_learned)) - _nonblank(_trimmed(cur_learned))
+        ),
+        rewrote=cur_head.rstrip("\n") != new_head.rstrip("\n"),
     )
 
 
@@ -313,6 +503,9 @@ def merge(changes: list[Change]) -> list[Change]:
                 path=change.path,
                 described=prior.described or change.described,
                 learned=prior.learned + change.learned,
+                rewrote=prior.rewrote or change.rewrote,
+                # Created stays created however often it is then rewritten.
+                created=prior.created,
             )
         else:
             out[change.path] = change
@@ -325,23 +518,70 @@ def merge(changes: list[Change]) -> list[Change]:
 def mutable_skill_path(path_str: str) -> Path | None:
     """Return the resolved path if it is a writable skill file, else None.
 
-    Two shapes qualify, both under the knowledge base's own `skills/` directory:
-    a KB skill's `SKILL.md`, and the `LEARNED.md` overlay belonging to a skill
-    that ships in the image. The image tree itself is still excluded by
-    construction - it lives in the container filesystem and never matches this.
-    The overlay is the supported way in, not a hole in that: the skill's text
-    stays code, and only what was learned about it becomes editable data.
+    Three shapes qualify, each at exactly one depth under the knowledge base's
+    own `skills/` directory: `<skill>/SKILL.md`, the `<skill>/LEARNED.md`
+    overlay belonging to a skill that ships in the image, and a markdown file
+    in `<skill>/references/`. Nothing else under `skills/` does - not its
+    `GUIDE.md`, not the seeding state file, not a file nested any deeper. The
+    image tree itself is excluded by construction: it lives in the container
+    filesystem and never matches this.
     """
     try:
         path = Path(path_str).resolve()
+        skills_root = (kb.workspace_root() / "skills").resolve()
+        parts = path.relative_to(skills_root).parts
     except (OSError, ValueError):
         return None
-    skills_root = (kb.workspace_root() / "skills").resolve()
-    if path.name not in (SKILL_FILE, OVERLAY_FILE):
+    if len(parts) == 2 and parts[1] in (SKILL_FILE, OVERLAY_FILE):  # noqa: PLR2004
+        return path
+    if (
+        len(parts) == 3  # noqa: PLR2004
+        and parts[1] == REFERENCES_DIR
+        and path.suffix == ".md"
+        # A reference named like a skill would be counted as one by
+        # signals._skill_from_path and judged as an overlay by check_edit.
+        and path.name not in (SKILL_FILE, OVERLAY_FILE)
+    ):
+        return path
+    return None
+
+
+def _kb_skill_count() -> int:
+    try:
+        root = kb.workspace_root() / "skills"
+        return sum(1 for p in root.iterdir() if (p / SKILL_FILE).is_file())
+    except OSError:
+        return 0
+
+
+def _creation_refusal(path: Path, skill: str) -> str | None:
+    """Why a file that does not exist yet may not be created here, or None.
+
+    The checks that need the filesystem, kept out of the pure bounds.
+    """
+    if path.name == SKILL_FILE:
+        if (IMAGE_SKILLS_DIR / skill).is_dir():
+            return (
+                f"`{skill}` is a skill that ships with the app, and that copy "
+                "would hide one created here. Append what you learned to "
+                f"{kb.workspace_root()}/skills/{skill}/{OVERLAY_FILE} instead"
+            )
+        if _kb_skill_count() >= MAX_KB_SKILLS:
+            return (
+                f"the knowledge base already holds {MAX_KB_SKILLS} skills, and "
+                "every one is an entry in every turn's system prompt. Improve "
+                "the closest existing skill instead of adding another"
+            )
         return None
-    if skills_root not in path.parents:
-        return None
-    return path
+    if (
+        path.parent.name == REFERENCES_DIR
+        and not (path.parent.parent / SKILL_FILE).is_file()
+    ):
+        return (
+            "a reference file belongs to a skill, and this one has no "
+            f"{SKILL_FILE} yet. Write the skill first, then its references"
+        )
+    return None
 
 
 _REFUSED_TOOLS = {"Edit", "MultiEdit", "NotebookEdit"}
@@ -408,9 +648,10 @@ def write_guard_for(turn: Any, user_slug: str = "") -> Any:
                 )
                 return _deny_write(
                     turn,
-                    f"reflection may only write {SKILL_FILE} or {OVERLAY_FILE} "
-                    f"files inside the knowledge base at "
-                    f"{kb.workspace_root()}/skills/. A skill shipped in the "
+                    f"reflection may only write one skill's {SKILL_FILE}, a "
+                    f"markdown file in its {REFERENCES_DIR}/ directory, or a "
+                    f"{OVERLAY_FILE} overlay, each directly under "
+                    f"{kb.workspace_root()}/skills/<skill>/. A skill shipped in the "
                     "image is code, reviewed and deployed like code, and an "
                     "edit to it would vanish on the next deploy - but its "
                     "lessons are not out of reach: append them to "
@@ -419,43 +660,36 @@ def write_guard_for(turn: Any, user_slug: str = "") -> Any:
                     f"belongs to the human. {elsewhere}",
                 )
 
-            try:
-                current = path.read_text(encoding="utf-8")
-            except OSError:
+            skill = skill_of(path)
+            already = getattr(turn, "evolving_skill", None)
+            if already and already != skill:
                 return _deny_write(
                     turn,
-                    f"{path} does not exist yet. Reflection improves existing "
-                    "skills; it does not create new ones, and it does not "
-                    "create an overlay for a skill that has none. File a bead "
-                    "if that is what is needed.",
+                    f"One skill per reflection, and this one has already "
+                    f"changed `{already}`. A second skill is a second "
+                    "reflection: file a bead describing what you would change "
+                    f"about `{skill}` and why.",
                 )
 
+            current: str | None
+            try:
+                current = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                current = None
+            except OSError as exc:
+                return _deny_write(turn, f"{path} could not be read ({exc}).")
+
             proposed = tool_input.get("content") or ""
-            overlay = path.name == OVERLAY_FILE
-            reason = (
-                bounded_overlay_edit(current, proposed)
-                if overlay
-                else bounded_skill_edit(current, proposed)
-            )
+            reason = check_edit(path, current, proposed)
+            if reason is None and current is None:
+                reason = _creation_refusal(path, skill)
             if reason:
-                allowed = (
-                    "You may append entries under the `## Learned` heading. "
-                    "Nothing else - an overlay has no description to rewrite."
-                    if overlay
-                    else "You may rewrite the `description:` frontmatter field "
-                    "and append entries under a `## Learned` heading. Nothing "
-                    "else."
-                )
-                return _deny_write(
-                    turn,
-                    f"Refused: {reason}.\n\n{allowed} If the skill needs a "
-                    "deeper change than that, say so and file a bead for a "
-                    "human - that is a successful outcome of reflecting, not a "
-                    "failure.",
-                )
+                return _deny_write(turn, f"Refused: {reason}.\n\n{_allowed(path)}")
 
             change = describe_edit(current, proposed, path)
             turn.evolved.append(change)
+            turn.evolving_skill = skill
+            _proposed_of(turn)[str(path)] = proposed
             # The file as it was before this reflection first touched it: what
             # a change record restores. First write wins, so a second write to
             # the same file does not move the point an undo returns to.
@@ -469,6 +703,33 @@ def write_guard_for(turn: Any, user_slug: str = "") -> Any:
     return guard
 
 
+def _allowed(path: Path) -> str:
+    """What a refused write could have been instead. See ADR 0007: a bare
+    denial is what drives an agent into inventing a workaround."""
+    if path.name == OVERLAY_FILE:
+        return (
+            "You may append entries under the `## Learned` heading. Nothing "
+            "else - an overlay has no description to rewrite."
+        )
+    if skill_of(path) in NARROW_SKILLS:
+        return (
+            "For this skill you may rewrite the `description:` frontmatter "
+            "field and append entries under a `## Learned` heading. Nothing "
+            "else. If it needs a deeper change, file a bead for a human - "
+            "that is a successful outcome of reflecting, not a failure."
+        )
+    if path.parent.name == REFERENCES_DIR:
+        return (
+            "A reference is a plain markdown file beside the skill you are "
+            "changing, read at the step that names it."
+        )
+    return (
+        "You may write one skill's whole SKILL.md: a `---` block holding "
+        "exactly `name` and `description`, then its instructions. Read the "
+        "file as it is stored before you rewrite it."
+    )
+
+
 def _before_of(turn: Any) -> dict[str, str | None]:
     """`turn.skill_before`, created on first use so a bare test double works."""
     before = getattr(turn, "skill_before", None)
@@ -476,6 +737,29 @@ def _before_of(turn: Any) -> dict[str, str | None]:
         before = {}
         turn.skill_before = before
     return before
+
+
+def _proposed_of(turn: Any) -> dict[str, str]:
+    proposed = getattr(turn, "skill_proposed", None)
+    if proposed is None:
+        proposed = {}
+        turn.skill_proposed = proposed
+    return proposed
+
+
+def landed_whole(proposed: str, current: str) -> bool:
+    """Whether the file on disk holds all of the last write that was approved.
+
+    The narrow bound caught a write cut off halfway for free: the text above
+    `## Learned` had to be byte-identical, so a truncated file failed it. The
+    wide bound allows any instructions, so a truncated skill is still a valid
+    skill and has to be caught by comparing against what was sent. Bodies
+    only, and ignoring whitespace: the store rewrites the frontmatter block
+    and settles trailing newlines, and neither is a torn write.
+    """
+    sent = " ".join(_split_frontmatter(proposed)[1].split())
+    held = " ".join(_split_frontmatter(current)[1].split())
+    return sent == held
 
 
 def _deny_write(turn: Any, reason: str) -> dict[str, Any]:
@@ -670,7 +954,7 @@ def finalise_changes(
         if current == original:
             continue
         skill = skill_of(path)
-        real.append(describe_edit(original or "", current, path))
+        real.append(describe_edit(original, current, path))
         by_skill.setdefault(skill, []).append(
             {"path": path_str, "before": original, "after_sha": kb.body_sha(current)}
         )
@@ -685,7 +969,7 @@ def finalise_changes(
 
     records: list[dict[str, Any]] = []
     for skill, files in by_skill.items():
-        summary = "; ".join(c.summary() for c in merge(real) if c.skill == skill)
+        summary = _one_summary(skill, [c for c in merge(real) if c.skill == skill])
         record = {
             "id": uuid.uuid4().hex,
             "skill": skill,
@@ -701,6 +985,56 @@ def finalise_changes(
             continue
         records.append({**record, "shown": shown[skill]})
     return records
+
+
+def _prune_empty_dirs(path: Path) -> None:
+    """Remove the directories a removed file leaves empty, up to `skills/`.
+
+    Undoing a created skill should leave no `skills/<name>/` behind: an empty
+    directory is still a row in the wiki's tree. `rmdir` refuses a directory
+    that holds anything, which is the whole safety of this.
+    """
+    root = (kb.workspace_root() / "skills").resolve()
+    parent = path.parent
+    while parent != root and root in parent.parents:
+        try:
+            parent.rmdir()
+        except OSError:
+            return
+        parent = parent.parent
+
+
+def _one_summary(skill: str, changes: list[Change]) -> str:
+    """One line for everything a reflection did to one skill's files."""
+    prefix = f"{skill}: "
+    parts = [c.summary().removeprefix(prefix) for c in changes]
+    return prefix + " and ".join(parts)
+
+
+def restore_before(turn: Any) -> int:
+    """Put back every file this reflection touched, exactly as it found it.
+
+    For a reflection whose edits cannot be kept: a write cut off partway, so
+    what is on the mount is neither the old skill nor the new one. A file the
+    reflection created is removed - `git reset --hard` to its savepoint would
+    not do that, since a file made after a savepoint is untracked. Returns how
+    many files were put back; a failure is logged and the rest still restored.
+    """
+    restored = 0
+    for path_str, before in _before_of(turn).items():
+        path = mutable_skill_path(path_str)
+        if path is None:
+            continue
+        try:
+            if before is None:
+                path.unlink(missing_ok=True)
+                _prune_empty_dirs(path)
+            else:
+                path.write_text(before, encoding="utf-8")
+            restored += 1
+        except OSError:
+            log.exception("could not restore %s after a failed reflection", path)
+    return restored
 
 
 def save_change(record: dict[str, Any]) -> bool:
@@ -779,6 +1113,7 @@ def undo_change(change_id: str, by: str = "") -> tuple[str, dict[str, Any] | Non
         for path, original in targets:
             if original is None:
                 path.unlink()
+                _prune_empty_dirs(path)
             else:
                 path.write_text(original, encoding="utf-8")
     except OSError:
@@ -833,35 +1168,48 @@ human waiting, and the knowledge base is not what you are here to change.
    other way.
 
 4. Check what has already been rejected. A bead noted REJECTED PROPOSAL carries
-   a change that was made and then reverted by the human. Do not propose it
-   again; propose something different or nothing.
+   a change that was made and then reverted or undone by the human. Do not
+   propose it again; propose something different or nothing.
 
-5. If a skill is genuinely at fault, make exactly one bounded change to it:
-   rewrite its `description:` frontmatter, or append an entry under a
-   `## Learned` heading, or both. Write the whole file with the Write tool.
-   You may not change anything else, and attempts will be refused.
+5. If a skill is genuinely at fault - or a skill that should exist does not -
+   change ONE skill. Write whole files with the Write tool; `Edit` is refused.
+   In order of preference:
 
-   Prefer the description when the skill failed to trigger - it is the only
-   routing signal that exists before a skill loads. Prefer `## Learned` when
-   the skill triggered but its guidance was wrong.
+   - Fix its `description:` when the skill did not trigger. The description
+     is the only routing signal that exists before a skill loads: what it
+     does, when to use it, and the words a person would actually type.
+   - Rewrite its instructions when the skill triggered and misled, or left
+     out the step that mattered. Read the file as it is stored first and keep
+     what still works. Fold any `## Learned` entries the rewrite absorbs into
+     the body rather than leaving them to pile up.
+   - Create a new skill only when no existing one could reasonably hold the
+     procedure: `skills/<name>/SKILL.md`, opening with a `---` block holding
+     exactly `name` (the directory's name) and `description`. A new skill
+     costs every later turn a line of its system prompt, so one that
+     duplicates another is worse than none.
 
-   A skill that ships in the image has no editable SKILL.md here, but it does
-   have an overlay: `skills/<skill>/LEARNED.md` in the knowledge base, which
-   the skill reads when it loads. Append the lesson there instead. The overlay
-   has no description to rewrite, so appending is the only move it offers.
+   Write what to do next time, not what happened this time: no dates, bead
+   ids or accounts of the incident in the instructions. Keep SKILL.md short
+   and put detail that only one step needs in `references/<topic>.md` beside
+   it, named at that step. A skill cannot ship a script or grant itself a
+   tool: every check it describes must be doable by reading and searching.
 
-   You cannot remove a `## Learned` entry and do not need to: every append
-   files a bead asking an ordinary turn to prune the section. To
-   revise something already recorded, append an entry saying it supersedes the
-   earlier one. A later entry beats an earlier one.
+   Two exceptions keep the old, narrower rule - a description rewrite and an
+   append under `## Learned`, nothing else. A skill that ships with the app
+   has no editable SKILL.md here; append to its overlay,
+   `skills/<skill>/LEARNED.md`, which it reads when it loads. And the
+   `reflect` skill's own instructions are not yours to rewrite.
+
+   Each change you make is shown to the household with its diff and an Undo
+   button. An undo comes back to you as a REJECTED bead (step 4).
 
 6. Close or note the beads you acted on, so the next reflection does not redo
    this. File a bead for anything else you noticed but could not fix within the
-   remit; a change too deep to make here is exactly what a human should see.
+   remit; a change you cannot make here is exactly what a human should see.
 
-Change at most one skill. A small, reversible, well-explained edit beats a
-thorough one. You have a limited turn budget: spend it on the decision, not on
-exploring the knowledge base.
+Change at most one skill, and nothing at all when nothing is warranted. You
+have a limited turn budget: spend it on the decision, not on exploring the
+knowledge base.
 
 --- Outcome rates so far ---
 
@@ -964,15 +1312,17 @@ def _overlay_consolidation_body(skill: str, path: str) -> str:
 def _consolidation_body(skill: str, path: str) -> str:
     return (
         f"A reflection turn appended to the `## Learned` section of `{path}`.\n\n"
-        "That section is append-only by design, so it can only grow, and it "
-        "loads with the skill every time the skill is used. This bead is the "
+        "Lessons are added there one at a time, so the section tends only to "
+        "grow, and it loads with the skill every time the skill is used. This "
+        "bead is the "
         "job of folding what it has learned back into the skill body and "
         "removing the entries that have been absorbed.\n\n"
-        "**Reflection cannot do this itself.** Deciding which lessons belong in "
-        "the body means rewriting the body, which is precisely the power the "
-        "self-evolution remit withholds (see docs/decisions/0008). An ordinary "
-        "turn has full write access to knowledge-base skills and a human in the "
-        "conversation, which is what this needs.\n\n"
+        "A later reflection may do this when it next rewrites the skill, but "
+        "nothing makes it: reflection runs when a turn went wrong or was worth "
+        "reviewing, not because a section grew. An ordinary turn has full "
+        "write access to knowledge-base skills and a human in the "
+        "conversation, so this is filed as work rather than left to chance "
+        "(see docs/decisions/0008).\n\n"
         "How to do it:\n\n"
         f"1. Read `{path}` and its `## Learned` entries.\n"
         "2. For each entry, decide: is this durable guidance that belongs in "
