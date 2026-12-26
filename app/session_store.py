@@ -712,6 +712,23 @@ class PostgresSessionStore:
         return sum(1 for r in rows if r["changed"])
 
     @_retry_read
+    @_retry_read
+    async def reviews_since(self, seconds: float) -> int:
+        """How many review turns were recorded in the last `seconds`.
+
+        The daily cap in agent.review_turn reads this. From the ledger, not a
+        counter in memory, so a deploy does not hand out a fresh allowance.
+        """
+        async with self._conn() as conn:
+            return await conn.fetchval(
+                """
+                SELECT count(*) FROM turn_outcomes
+                WHERE  kind = 'review'
+                  AND  recorded_at > now() - make_interval(secs => $1)
+                """,
+                float(seconds),
+            )
+
     async def reflect_skips_since_reflection(self) -> int:
         """Reflections Jev's answer skipped since a reflection turn last ran.
 

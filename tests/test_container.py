@@ -44,6 +44,12 @@ async def main():
     hit = [r for r in rows if r['skill'] == 'lint'][0]
     assert hit['turns'] == 2, hit
     assert hit['reverted'] == 1, hit
+    # The daily cap on reviews is this count, and only a real Postgres can
+    # say whether the interval arithmetic is right.
+    before = await s.reviews_since(86400.0)
+    await s.record_turn_outcome('led-3', 'r@dev', 'ok', None, [], kind='review')
+    assert await s.reviews_since(86400.0) == before + 1
+    assert await s.reviews_since(0.0) == 0
     await s.close()
 
 asyncio.run(main())

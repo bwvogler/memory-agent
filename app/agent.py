@@ -50,6 +50,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from anthropic import AsyncAnthropic
 from anthropic.types import TextBlock as AnthropicTextBlock
@@ -81,6 +82,9 @@ from .turns import (
     registry,
     spawn,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 log = logging.getLogger(__name__)
 
@@ -1008,11 +1012,15 @@ async def run_reflection(
             # Counted before the turn starts, from the same ledger the prompt
             # is built from, so the guard and the evidence the agent was shown
             # cannot disagree.
-            no_skill_failures = await signals.no_skill_failures()
+            # A review looks at one turn that went well, so it owes nobody
+            # an account of failures it was never shown.
+            no_skill_failures = 0 if turn.review else await signals.no_skill_failures()
 
-            prompt = evolve.reflection_prompt(
-                await signals.evidence_summary(), trigger_detail
-            )
+            evidence = await signals.evidence_summary()
+            if turn.review:
+                prompt = evolve.review_prompt(evidence, trigger_detail)
+            else:
+                prompt = evolve.reflection_prompt(evidence, trigger_detail)
             if resume:
                 prompt = f"{resume_note(kept or [])}\n\n{prompt}"
             async for message in query(
@@ -1097,6 +1105,7 @@ async def run_reflection(
                 summary=[c.summary() for c in evolve.merge(turn.evolved)],
                 guide_gap=turn.guide_gap_filed,
                 trace=reflection_trace(turn),
+                review=turn.review,
             )
             # One card per changed skill, each with its own Undo. After the
             # status line, so the line that says what happened comes first.
@@ -1400,6 +1409,19 @@ def defer_reflection(
     notify_instance_change()
 
 
+REVIEW_TRIGGER = "review "
+
+
+def _all_reviews(triggers: list[str]) -> bool:
+    """Whether a pending reflection is nothing but reviews.
+
+    A review folded in with a signal or a flag is part of that reflection:
+    it runs on the reflection prompt, with the review's digest as one of the
+    things that started it.
+    """
+    return bool(triggers) and all(t.startswith(REVIEW_TRIGGER) for t in triggers)
+
+
 def instance_free_for_reflection() -> bool:
     """Whether a reflection may take the instance right now.
 
@@ -1438,6 +1460,7 @@ async def start_pending_reflection() -> str | None:
         trigger_detail="\n\n---\n\n".join(record.get("details") or []),
         resume=record.get("session_id"),
         kept=record.get("kept") or [],
+        review=_all_reviews(record.get("triggers") or []),
     )
     if started is None:
         # Refused (another reflection is running): put it back, folded into
@@ -1460,34 +1483,32 @@ async def start_pending_reflection() -> str | None:
 TRACE_MAX_CHARS = 8000
 
 
-def reflection_trace(turn: Turn) -> dict:
-    """What a reflection turn did, compact enough to keep in the conversation.
+def _steps_and_text(pairs: Iterable[tuple[str, str]]) -> tuple[list[dict], str]:
+    """A turn's tool steps, in order, and everything it said.
 
-    Built from the turn's own private event buffer, which the registry evicts -
-    this is the copy that survives. Steps are tool calls with whether each
-    succeeded; `text` is what the agent said, which for a reflection is its
-    reasoning about the evidence. Over budget, the oldest steps go first and
-    `truncated` says so rather than leaving a silently shorter list.
+    From (kind, data) pairs, so the same reading serves a reflection's private
+    buffer (`reflection_trace`) and a conversation turn's rows from Postgres
+    (`turn_digest`). A step is one tool call with whether it worked.
     """
     steps: dict[str, dict] = {}
     deltas: list[str] = []
     whole: list[str] = []
-    for event in turn.events:
-        if event.kind == "text_delta":
-            deltas.append(event.data)
+    for kind, raw in pairs:
+        if kind == "text_delta":
+            deltas.append(raw)
             continue
-        if event.kind == "text":
-            whole.append(event.data)
+        if kind == "text":
+            whole.append(raw)
             continue
-        if event.kind not in ("tool_use", "tool_result"):
+        if kind not in ("tool_use", "tool_result"):
             continue
         try:
-            data = json.loads(event.data)
+            data = json.loads(raw)
         except (TypeError, ValueError):
             continue
         tool_id = data.get("id") or f"anon-{len(steps)}"
         step = steps.setdefault(tool_id, {"name": "", "detail": "", "ok": None})
-        if event.kind == "tool_use":
+        if kind == "tool_use":
             step["name"] = data.get("name") or step["name"]
             step["detail"] = data.get("detail") or step["detail"]
         else:
@@ -1497,7 +1518,19 @@ def reflection_trace(turn: Turn) -> dict:
     # `text` repeats what the deltas already streamed, so it is only the
     # fallback for a run that produced no deltas at all.
     said = ("".join(deltas) if deltas else "\n\n".join(whole)).strip()
-    ordered = [s for s in steps.values() if s["name"]]
+    return [s for s in steps.values() if s["name"]], said
+
+
+def reflection_trace(turn: Turn) -> dict:
+    """What a reflection turn did, compact enough to keep in the conversation.
+
+    Built from the turn's own private event buffer, which the registry evicts -
+    this is the copy that survives. Steps are tool calls with whether each
+    succeeded; `text` is what the agent said, which for a reflection is its
+    reasoning about the evidence. Over budget, the oldest steps go first and
+    `truncated` says so rather than leaving a silently shorter list.
+    """
+    ordered, said = _steps_and_text((e.kind, e.data) for e in turn.events)
     truncated = False
     if len(said) > TRACE_MAX_CHARS // 2:
         said = said[-(TRACE_MAX_CHARS // 2) :]
@@ -1506,6 +1539,63 @@ def reflection_trace(turn: Turn) -> dict:
         ordered.pop(0)
         truncated = True
     return {"steps": ordered, "text": said, "truncated": truncated}
+
+
+# What a review is given of the turn it reviews. A digest, not a transcript:
+# it rides in the prompt of a turn nobody asked for.
+DIGEST_MAX_CHARS = 8000
+_DIGEST_MESSAGE_CHARS = 1500
+_DIGEST_STEP_CHARS = 200
+_DIGEST_REPLY_CHARS = 2500
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def turn_digest(events: list[dict]) -> str:
+    """One conversation turn as a review can read it: asked, done, answered.
+
+    From the durable log's rows for that turn. Every part is bounded and the
+    whole is bounded again, dropping the oldest steps first and saying how
+    many went - the end of a long turn is where it found what worked. Empty
+    when there is nothing to review.
+    """
+    asked = []
+    for event in events:
+        if event.get("kind") != "user_message":
+            continue
+        try:
+            text = json.loads(event.get("data") or "{}").get("text") or ""
+        except (TypeError, ValueError):
+            continue
+        if text:
+            asked.append(f"- {_clip(text, _DIGEST_MESSAGE_CHARS)}")
+    steps, said = _steps_and_text(
+        (str(e.get("kind") or ""), str(e.get("data") or "")) for e in events
+    )
+    if not asked or not (steps or said):
+        return ""
+    lines = []
+    for step in steps:
+        if step["ok"] is False:
+            state = f"FAILED: {_clip(step.get('error') or '', _DIGEST_STEP_CHARS)}"
+        else:
+            state = "ok"
+        detail = _clip(step["detail"], _DIGEST_STEP_CHARS)
+        lines.append(f"- {step['name']} {detail} - {state}".replace("  ", " "))
+    reply = said[-_DIGEST_REPLY_CHARS:]
+    head = "What was asked, in order:\n" + "\n".join(asked)
+    tail = "What it replied (the end, if long):\n" + reply
+    dropped = 0
+    budget = DIGEST_MAX_CHARS - len(head) - len(tail) - 120
+    while lines and sum(len(line) + 1 for line in lines) > budget:
+        lines.pop(0)
+        dropped += 1
+    omitted = f"({dropped} earlier step(s) omitted)\n" if dropped else ""
+    done = f"What it did ({len(steps)} tool calls):\n{omitted}" + "\n".join(lines)
+    return f"{head}\n\n{done}\n\n{tail}"
 
 
 async def _settle_reflection(turn: Turn) -> None:
@@ -2052,6 +2142,57 @@ async def _run_turn(
         if turn.conversation_id:
             await announce(turn.conversation_id, "signal", turn_id=turn.id, beads=filed)
         await reflect_on(turn, user_slug, filed)
+    else:
+        await review_turn(turn, user_slug)
+
+
+async def review_turn(turn: Turn, user_slug: str) -> str | None:
+    """Offer a turn that went well to a review, if it is worth one.
+
+    The other half of learning: `reflect_on` starts from a signal, and a
+    signal is a failure. This starts from a success - a long turn, one that
+    recovered from a failed step, one a person steered partway - and asks
+    whether it worked out anything a skill should hold (`evolve.REVIEW_PROMPT`).
+
+    Bounded three ways, because nobody asked for this turn: the heuristic
+    passes few turns, `REVIEW_MAX_PER_DAY` caps how many run, and the review
+    is a reflection in every other respect - one skill, shown, undoable,
+    paused by a waiting message. Never the Jev gate: that question is about
+    a failure, and this is not one. Returns the review's turn id if one
+    started now, and never raises - it runs after the client has its `done`.
+    """
+    try:
+        reason = signals.worth_reviewing(turn)
+        if reason is None or config.review_max_per_day <= 0:
+            return None
+        assert turn.conversation_id  # noqa: S101 - worth_reviewing requires one
+        recent = await signals.reviews_today()
+        if recent is None or recent >= config.review_max_per_day:
+            return None
+        events = await conversations.turn_events(turn.conversation_id, turn.id)
+        digest = turn_digest(events)
+        if not digest:
+            return None
+        detail = evolve.review_detail(reason, digest)
+        trigger = f"{REVIEW_TRIGGER}{turn.id}"
+        origin = (turn.conversation_id, turn.id)
+        # No await between this check and maybe_reflect's begin(): a message
+        # that arrived during the awaits above holds the instance or the
+        # queue, and the review waits behind it like any reflection.
+        if instance_free_for_reflection():
+            started = await maybe_reflect(
+                user_slug,
+                trigger=trigger,
+                origin=origin,
+                trigger_detail=detail,
+                review=True,
+            )
+            if started:
+                return started
+        defer_reflection(user_slug, trigger, detail, origins=[origin])
+    except Exception:
+        log.exception("could not offer turn %s for review", turn.id)
+    return None
 
 
 async def reflect_on_flag(
@@ -2368,6 +2509,7 @@ async def maybe_reflect(
     resume: str | None = None,
     kept: list[str] | None = None,
     merged_decisions: list[str] | None = None,
+    review: bool = False,
 ) -> str | None:
     """Start a reflection turn if it is safe to, otherwise skip it quietly.
 
@@ -2409,6 +2551,7 @@ async def maybe_reflect(
             )
         return None
     turn.reflection = True
+    turn.review = review
     turn.gate_decision = decision
     turn.origin = origin
     turn.extra_origins = list(extra_origins or [])
@@ -2461,6 +2604,7 @@ async def maybe_reflect(
             turn_id=each[1],
             state="resumed" if resume else "started",
             reflection_id=turn.id,
+            review=review,
         )
     return turn.id
 

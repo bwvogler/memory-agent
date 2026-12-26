@@ -215,6 +215,12 @@ class Turn:
     # thing a later Revert consults to mark a proposal rejected.
     reflection: bool = False
     evolved: list = field(default_factory=list)
+    # A reflection started to look at a turn that went well, rather than by
+    # a signal or a person (agent.review_turn).
+    review: bool = False
+    # How many tool calls the turn made, subagents' included. Read by
+    # signals.worth_reviewing: a long turn is where a procedure was worked out.
+    tool_calls: int = 0
     # The one skill this reflection has changed. The evolution guard sets it
     # at the first accepted write and refuses a write to any other skill.
     evolving_skill: str | None = None
@@ -277,7 +283,15 @@ class Turn:
 
     @property
     def kind(self) -> str:
-        """Which of the three ways a turn starts this one is, for the cost ledger."""
+        """Which way this turn started, for the cost ledger.
+
+        A review is a reflection in every other respect (`reflection` is True
+        for it too) and its own kind here: its spend is a choice with a cap of
+        its own, and the Jev backstop counts `reflection` rows to decide when
+        a reflection on failures last ran.
+        """
+        if self.review:
+            return "review"
         if self.reflection:
             return "reflection"
         return "chat" if self.conversation_id else "mcp"

@@ -2128,23 +2128,28 @@ function settleQueued(queueId, label, offerResend) {
 }
 
 function reflectionText(d) {
+  // A review is a reflection on a turn that went well (agent.review_turn):
+  // same machinery, different question, so it says which it is.
+  const what = d.review ? 'Review' : 'Reflection';
   switch (d.state) {
-    case 'started': return 'Reflecting on this turn…';
-    case 'waiting': return 'Reflection waiting' + (d.reason ? ': ' + d.reason : '…');
-    case 'skipped': return 'Reflection skipped' + (d.reason ? ': ' + d.reason : '');
+    case 'started':
+      return d.review ? 'Reviewing this turn for something worth keeping…'
+        : 'Reflecting on this turn…';
+    case 'waiting': return what + ' waiting' + (d.reason ? ': ' + d.reason : '…');
+    case 'skipped': return what + ' skipped' + (d.reason ? ': ' + d.reason : '');
     // A message paused it (agent.preempt_reflection); what it had already
     // changed is kept, and it carries on once nothing is waiting.
     case 'paused':
-      return 'Reflection paused for a message'
+      return what + ' paused for a message'
         + (d.summary && d.summary.length ? ' — kept: ' + d.summary.join('; ') : '')
         + '; it will carry on later';
-    case 'resumed': return 'Reflection resumed…';
-    case 'failed': return 'Reflection failed' + (d.error ? ': ' + d.error : '');
+    case 'resumed': return what + ' resumed…';
+    case 'failed': return what + ' failed' + (d.error ? ': ' + d.error : '');
     case 'done':
-      if (d.summary && d.summary.length) return 'Reflection changed ' + d.summary.join('; ');
-      if (d.guide_gap) return 'Reflection: no skill change; filed a guide-gap bead for a human';
-      return 'Reflection: no changes';
-    default: return 'Reflection: ' + String(d.state || '');
+      if (d.summary && d.summary.length) return what + ' changed ' + d.summary.join('; ');
+      if (d.guide_gap) return what + ': no skill change; filed a guide-gap bead for a human';
+      return d.review ? 'Review: nothing worth keeping' : 'Reflection: no changes';
+    default: return what + ': ' + String(d.state || '');
   }
 }
 

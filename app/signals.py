@@ -306,6 +306,7 @@ def observe_message(turn: Turn, message: object) -> None:
         if isinstance(message, AssistantMessage):
             for block in message.content:
                 if isinstance(block, ToolUseBlock):
+                    turn.tool_calls += 1
                     turn.skills |= skills_from_tool_use(block.name, block.input or {})
 
         elif isinstance(message, ResultMessage):
@@ -338,6 +339,59 @@ def _outcome(turn: Turn) -> str:
     if turn.terminal_reason == OUTCOME_MAX_TURNS:
         return OUTCOME_MAX_TURNS
     return OUTCOME_OK
+
+
+# A turn this long worked something out. Deliberately high: most turns are a
+# read and an answer, and a review costs a whole agent turn. A starting
+# point, not a fitted value - `/api/costs` reports what reviews spend and
+# evolution.md what they bought.
+REVIEW_MIN_TOOL_CALLS = 8
+REVIEW_WINDOW_SECONDS = 24 * 3600.0
+
+
+def worth_reviewing(turn: Turn) -> str | None:
+    """Why a turn that went well deserves a second look, or None.
+
+    Reflection used to start only from a signal, and a signal is a failure:
+    a turn that found a good way to do something taught the skills nothing.
+    This picks the successes most likely to hold a reusable procedure, by
+    three signs that need no model to read: the turn was long, it met a
+    failed tool call and finished anyway, or a person added a message
+    partway through (most often a correction). Pure, and only ever about a
+    person's own chat turn - an `/mcp` turn has no conversation to report
+    to, and a reflection reviewing a reflection would never stop.
+    """
+    if turn.reflection or not turn.conversation_id or turn.human_label:
+        return None
+    if turn.state is not TurnState.DONE or _outcome(turn) != OUTCOME_OK:
+        return None
+    reasons = []
+    if turn.tool_calls >= REVIEW_MIN_TOOL_CALLS:
+        reasons.append(f"it took {turn.tool_calls} tool calls")
+    if turn.tool_failures:
+        tools = ", ".join(sorted(set(turn.tool_failures)))
+        reasons.append(f"it recovered from a failed {tools}")
+    if turn.injected_by:
+        reasons.append("someone added a message partway through")
+    return " and ".join(reasons) or None
+
+
+async def reviews_today() -> int | None:
+    """Review turns recorded in the last 24 hours, or None if unknown.
+
+    None, not 0, when the ledger cannot say: the caller treats "cannot count"
+    as "do not review", since an uncounted review is an uncapped one.
+    """
+    # Looked up rather than declared on the Protocol: it is the one method
+    # here a store may lack and still be a complete ledger for signals.
+    count = getattr(_store, "reviews_since", None)
+    if count is None:
+        return None
+    try:
+        return int(await count(REVIEW_WINDOW_SECONDS) or 0)
+    except Exception:
+        log.exception("could not count recent reviews")
+        return None
 
 
 def _skill_list(turn: Turn) -> str:
