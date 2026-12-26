@@ -884,8 +884,8 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 
 /* The header: a tonal band that says what this is and where it stands. */
 .prose .plan-hero {
-  padding: 24px 28px; margin-bottom: 28px;
-  border-radius: var(--md-sys-shape-corner-extra-large);
+  padding: 20px 24px; margin-bottom: 28px;
+  border-radius: var(--md-sys-shape-corner-large);
   background: var(--md-sys-color-primary-container);
   color: var(--md-sys-color-on-primary-container);
 }
@@ -902,8 +902,11 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
   font: var(--md-sys-typescale-label-medium);
 }
 .plan-status::first-letter { text-transform: uppercase; }
-.prose .plan-title { font: var(--md-sys-typescale-headline-medium); margin: 0; overflow-wrap: anywhere; }
-.prose .plan-lede { margin: 8px 0 0; font: var(--md-sys-typescale-body-medium); opacity: .85; }
+.prose .plan-title {
+  font: var(--md-sys-typescale-headline-medium);
+  margin: 0; overflow-wrap: anywhere; text-wrap: balance;
+}
+.prose .plan-lede { margin: 6px 0 0; font: var(--md-sys-typescale-body-medium); }
 /* Decided: the band steps back to a neutral surface, and the status chip
    carries the outcome instead. */
 .plan-card.decided .plan-hero {
@@ -939,6 +942,13 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 }
 .plan-body > ol > li:last-child::after { display: none; }
 .prose .plan-body > ol > li > ul, .prose .plan-body > ol > li > ol { margin: 6px 0 0; }
+/* Even step rhythm: a loose list's paragraphs must not add to the step gap. */
+.prose .plan-body li > p { margin-bottom: 0; }
+.prose .plan-body li > p + p, .prose .plan-body li > pre { margin-top: .6em; }
+.prose .plan-body li > pre { margin-bottom: 0; }
+.plan-body > ol > li::before { transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard); }
+/* An editor opened near the pinned decision bar is scrolled clear of it. */
+.prose .plan-comment-edit, .prose .plan-comment { scroll-margin: 24px 0 180px; }
 
 /* A commentable block: quiet until pointed at, then a soft band with the
    comment button at its right edge. Room on the right keeps the button off
@@ -951,22 +961,31 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 /* A nested step reaches back to its parent's edge, so every comment button
    lines up in one column. */
 .prose .plan-block .plan-block { margin-right: -44px; }
-.plan-card:not(.decided) .plan-block:hover:not(:has(.plan-block:hover)) {
-  background: color-mix(in srgb, var(--md-sys-color-primary) 6%, transparent);
-}
 .plan-comment-add {
   position: absolute; top: 0; right: 4px; width: 32px; height: 32px;
   display: inline-flex; align-items: center; justify-content: center;
   border: 0; border-radius: var(--md-sys-shape-corner-full); cursor: pointer;
   background: transparent; color: var(--md-sys-color-on-surface-variant);
-  opacity: .35;
+  opacity: .75;
   transition: opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 .plan-comment-add .icon { width: 18px; height: 18px; }
-.plan-block:hover > .plan-comment-add, .plan-comment-add:focus-visible { opacity: 1; color: var(--md-sys-color-primary); }
-.plan-comment-add:hover { background: var(--md-sys-color-secondary-container); }
+/* With a mouse the buttons stay out of the way until a block is pointed at
+   (the innermost one only), so the plan reads as prose and not as a column
+   of icons. Touch has no hover, so there they are always shown, and larger. */
+@media (hover: hover) and (pointer: fine) {
+  .plan-comment-add { opacity: 0; }
+  .plan-block:hover:not(:has(.plan-block:hover)) > .plan-comment-add,
+  .plan-comment-add:focus-visible { opacity: 1; color: var(--md-sys-color-primary); }
+  .plan-comment-add:hover { background: var(--md-sys-color-secondary-container); }
+  .plan-card:not(.decided) .plan-body > ol > li:hover::before {
+    background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary);
+  }
+}
+@media (pointer: coarse) {
+  .plan-comment-add { width: 44px; height: 44px; top: -6px; right: -2px; }
+}
 .plan-comment-add[hidden] { display: none; }
-@media (pointer: coarse) { .plan-comment-add { opacity: .7; } }
 
 /* A saved comment: a small tonal note pinned under its step. */
 .plan-comment-slot:empty { display: none; }
@@ -1017,8 +1036,8 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 /* The decision bar: stays at the foot of the pane while the plan scrolls
    behind it, so Approve is never a scroll away. */
 .prose .plan-footer {
-  margin-top: 28px; padding: 14px 16px;
-  border-radius: var(--md-sys-shape-corner-extra-large);
+  margin-top: 28px; padding: 12px;
+  border-radius: var(--md-sys-shape-corner-large);
   background: var(--md-sys-color-surface-container-high);
   box-shadow: 0 1px 3px rgb(0 0 0 / .12), 0 6px 16px rgb(0 0 0 / .10);
 }
@@ -1051,6 +1070,13 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 .prose .plan-card .actions button.allow:hover:not(:disabled) {
   background: color-mix(in srgb, var(--md-sys-color-on-primary) 8%, var(--md-sys-color-primary));
 }
+/* The overall note is one line until it is used, so the pinned bar costs
+   the plan as little of the pane as it can. */
+.prose .plan-footer > textarea {
+  height: 44px; min-height: 44px; resize: none;
+  transition: height var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+.prose .plan-footer > textarea:focus, .prose .plan-footer > textarea:not(:placeholder-shown) { height: 92px; }
 /* Sticky only where the pane is tall enough to spare the room; on a phone
    the bar would cover a third of the plan it is about. */
 @media (min-width: 821px) and (min-height: 600px) {

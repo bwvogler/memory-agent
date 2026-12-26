@@ -134,3 +134,15 @@ status, the top-level steps drawn as a numbered track, and a decision bar
 that stays at the foot of the pane on a large screen (it scrolls with the
 plan on a phone, where it would cover a third of it). The header is a `div`
 because `app.css` styles the bare `header` element as the app bar.
+
+### What a critique of the page changed
+
+Looked at in light and dark, desktop and phone, with a longer plan than the
+first screenshots used. Dark mode needed nothing: every colour is a role.
+Four things did. The pinned decision bar hid a comment editor opened near
+the foot of the pane, so the editor now scrolls clear of it and the overall
+note is one line until used. A comment button on every block read as a
+column of icons, so with a mouse they appear on the innermost block pointed
+at, and on touch they stay visible at 44px. A loose list's paragraph margins
+made step gaps uneven. And the header's corners were rounder than the pane
+that holds it.

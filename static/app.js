@@ -2162,7 +2162,7 @@ function buildPlanCard(d) {
   hero.appendChild(eyebrow);
   hero.appendChild(el('h1', 'plan-title', d.title || 'Proposed plan'));
   hero.appendChild(el('p', 'plan-lede',
-    'Nothing has changed yet. Comment on any step, then approve it or send it back.'));
+    'Nothing has changed yet. Comment on any part, then approve it or send it back.'));
   box.appendChild(hero);
 
   const body = el('div', 'body plan-body');
@@ -2187,7 +2187,7 @@ function buildPlanCard(d) {
   card.chipStatus = chipStatus;
   const footer = el('div', 'plan-footer');
   const note = document.createElement('textarea');
-  note.rows = 2;
+  note.rows = 1;
   note.placeholder = 'Anything else to change or keep in mind? (optional)';
   note.setAttribute('aria-label', 'Overall comment on the plan');
   const msg = el('div', 'plan-msg');
@@ -2281,6 +2281,9 @@ function buildPlanCard(d) {
         }
         showNote(); refresh();
       };
+      // The decision bar is pinned over the foot of the pane, so an editor
+      // opened near it has to be brought clear (scroll-margin in app.css).
+      requestAnimationFrame(() => form.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
       // Ctrl/Cmd+Enter saves, as in most comment boxes; plain Enter is a
       // new line, since a comment is often more than one.
       ta.addEventListener('keydown', (e) => {
