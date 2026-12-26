@@ -69,7 +69,17 @@ from claude_agent_sdk.types import (
     ToolUseBlock,
 )
 
-from . import decide, evolve, guards, interact, kb, mcp_catalog, search, signals
+from . import (
+    decide,
+    evolve,
+    guards,
+    interact,
+    kb,
+    mcp_catalog,
+    plans,
+    search,
+    signals,
+)
 from .auth import display_name_for
 from .config import config
 from .conversations import conversations
@@ -1660,6 +1670,7 @@ def reflection_trace(turn: Turn) -> dict:
 # it rides in the prompt of a turn nobody asked for.
 DIGEST_MAX_CHARS = 8000
 _DIGEST_MESSAGE_CHARS = 1500
+_DIGEST_PLAN_CHARS = 1500
 _DIGEST_STEP_CHARS = 200
 _DIGEST_REPLY_CHARS = 2500
 
@@ -1669,24 +1680,71 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def turn_digest(events: list[dict]) -> str:
+def _plan_refs(events: list[dict]) -> list[str]:
+    """The plan each message in a turn decided, if any, in order."""
+    refs = []
+    for event in events:
+        if event.get("kind") != "user_message":
+            continue
+        try:
+            ref = json.loads(event.get("data") or "{}").get("plan_ref")
+        except (TypeError, ValueError):
+            continue
+        if ref and ref not in refs:
+            refs.append(str(ref))
+    return refs
+
+
+async def _decided_plans(conversation_id: str, events: list[dict]) -> dict[str, str]:
+    """The text of every plan a message in this turn decided, by plan id.
+
+    An approval's own message is one line - "Approved the plan X." - and the
+    plan it approved belongs to an earlier turn's events, so a digest built
+    from this turn alone would not say what was asked. Never raises: a plan
+    that cannot be read leaves the digest as it was, not the review unrun.
+    """
+    found: dict[str, str] = {}
+    for ref in _plan_refs(events):
+        try:
+            plan, _resolution = await plans.state(conversation_id, ref)
+        except Exception:
+            log.exception("could not read plan %s for a review", ref)
+            continue
+        text = str((plan or {}).get("plan") or "").strip()
+        if text:
+            found[ref] = text
+    return found
+
+
+def turn_digest(events: list[dict], decided: dict[str, str] | None = None) -> str:
     """One conversation turn as a review can read it: asked, done, answered.
 
     From the durable log's rows for that turn. Every part is bounded and the
     whole is bounded again, dropping the oldest steps first and saying how
     many went - the end of a long turn is where it found what worked. Empty
     when there is nothing to review.
+
+    `decided` is `_decided_plans`: a message that approved a plan is followed
+    by that plan, since the steps below it were laid out there beforehand and
+    a review asked "did this take many steps to find its way" must know.
     """
     asked = []
     for event in events:
         if event.get("kind") != "user_message":
             continue
         try:
-            text = json.loads(event.get("data") or "{}").get("text") or ""
+            payload = json.loads(event.get("data") or "{}")
         except (TypeError, ValueError):
             continue
+        text = payload.get("text") or ""
         if text:
             asked.append(f"- {_clip(text, _DIGEST_MESSAGE_CHARS)}")
+        plan = (decided or {}).get(str(payload.get("plan_ref") or ""))
+        if text and plan:
+            asked.append(
+                "  The plan that message is about, written and shown before "
+                "this turn began: " + _clip(plan, _DIGEST_PLAN_CHARS)
+            )
     steps, said = _steps_and_text(
         (str(e.get("kind") or ""), str(e.get("data") or "")) for e in events
     )
@@ -2285,7 +2343,7 @@ async def review_turn(turn: Turn, user_slug: str) -> str | None:
         if recent is None or recent >= config.review_max_per_day:
             return None
         events = await conversations.turn_events(turn.conversation_id, turn.id)
-        digest = turn_digest(events)
+        digest = turn_digest(events, await _decided_plans(turn.conversation_id, events))
         if not digest:
             return None
         detail = evolve.review_detail(reason, digest)

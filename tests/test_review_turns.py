@@ -135,6 +135,41 @@ def test_a_digest_is_bounded_and_says_what_it_dropped():
     assert "What it did (400 tool calls)" in digest
 
 
+def _approval_events() -> list[dict]:
+    """What `_launch` writes for an approved plan, then the work."""
+
+    def row(kind, **data):
+        return {"kind": kind, "data": json.dumps(data)}
+
+    return [
+        row("user_message", text="Approved the plan “Tidy trips”.", plan_ref="p1"),
+        row("tool_use", id="a", name="Write", detail="wiki/trips/lisbon.md"),
+        row("tool_result", id="a", ok=True),
+        {"kind": "text_delta", "data": "Done."},
+    ]
+
+
+def test_a_digest_of_an_approved_plan_says_what_the_plan_was():
+    """The approval is one line and the plan belongs to an earlier turn, so
+    without this the review cannot tell what was asked - or that the steps
+    it is judging were laid out beforehand."""
+    plan = "1. Move each trip under wiki/trips/.\n2. Rebuild the index."
+    digest = agent.turn_digest(_approval_events(), {"p1": plan})
+    assert "- Approved the plan “Tidy trips”." in digest
+    assert "1. Move each trip under wiki/trips/. 2. Rebuild the index." in digest
+    assert digest.index("Rebuild the index") < digest.index("What it did")
+
+    assert "Rebuild the index" not in agent.turn_digest(_approval_events())
+    # Another plan's text is not this message's.
+    assert "Rebuild" not in agent.turn_digest(_approval_events(), {"p2": plan})
+
+
+def test_a_long_plan_is_clipped_in_the_digest():
+    digest = agent.turn_digest(_approval_events(), {"p1": "step " * 2000})
+    assert len(digest) <= agent.DIGEST_MAX_CHARS
+    assert "…" in digest
+
+
 def test_a_turn_with_nothing_to_show_has_no_digest():
     assert agent.turn_digest([]) == ""
     assert agent.turn_digest(_events()[:1]) == ""
@@ -204,6 +239,43 @@ def test_a_long_turn_starts_a_review_with_its_digest(review):
     assert kwargs["origin"] == ("c1", "t1")
     assert "it took 12 tool calls" in kwargs["trigger_detail"]
     assert "Plan the trip to Lisbon" in kwargs["trigger_detail"]
+
+
+def test_a_review_of_an_approved_plan_is_handed_the_plan(review, monkeypatch):
+    """Through review_turn: the plan is read from the durable log by the id
+    the approval's message carries."""
+    asked = []
+
+    async def turn_events(_conversation_id, _turn_id):
+        return _approval_events()
+
+    async def state(conversation_id, plan_id):
+        asked.append((conversation_id, plan_id))
+        return {"plan_id": plan_id, "plan": "Move each trip, then reindex."}, None
+
+    monkeypatch.setattr(agent.conversations, "turn_events", turn_events)
+    monkeypatch.setattr(agent.plans, "state", state)
+
+    assert asyncio.run(agent.review_turn(_turn(tool_calls=12), "brian")) == "r1"
+    assert asked == [("c1", "p1")]
+    ((_slug, kwargs),) = review.started
+    assert "Move each trip, then reindex." in kwargs["trigger_detail"]
+
+
+def test_a_plan_that_cannot_be_read_does_not_stop_the_review(review, monkeypatch):
+    async def turn_events(_conversation_id, _turn_id):
+        return _approval_events()
+
+    async def broken(*_a, **_k):
+        msg = "the session store is away"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(agent.conversations, "turn_events", turn_events)
+    monkeypatch.setattr(agent.plans, "state", broken)
+
+    assert asyncio.run(agent.review_turn(_turn(tool_calls=12), "brian")) == "r1"
+    ((_slug, kwargs),) = review.started
+    assert "Approved the plan" in kwargs["trigger_detail"]
 
 
 def test_an_ordinary_turn_starts_nothing_and_reads_nothing(review, monkeypatch):
