@@ -563,7 +563,8 @@ the work twice. `plan_resolved` is appended when the decision's message
 *starts* (`_record_decision` in `_launch`), not when it is queued: a queued
 approval that is cancelled, dropped or lost to a restart hands the plan back
 instead of leaving one that says approved and did nothing. And in plan mode
-the only shell command allowed is a single `bd` (`guards.plan_mode_shell_ok`),
+the only shell command allowed is a single `bd` (`guards.plan_mode_shell_ok`,
+an allowlist of characters - three blocklists each had a hole),
 read-only or not, because the CLI approves some shell commands ahead of any
 permission card and `mv` on a wiki page is an edit the guard would never see. It is this app's own tool rather than the
 CLI's `permission_mode="plan"` because that could not be measured headlessly

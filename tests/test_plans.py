@@ -222,6 +222,16 @@ def _shell(turn: Turn | None, command: str) -> dict:
         "bd create $'\\'' ; rm a #'",
         "bd create $'\\''\nrm a #'",
         "bd=1 rm a",
+        # Inside double quotes the shell removes a backslash-newline, so
+        # `$`, backslash, newline, `(` is a substitution.
+        'bd show "$\\\n(touch pwned)"',
+        'bd show "${x:=\\$(touch pwned)}" "${x@P}"',
+        'bd show "$HOME"',
+        'bd create "a\\"; rm a"',
+        # bd's own file output.
+        "bd export -o /mnt/kb/memory/wiki/page.md",
+        "bd export --output=/mnt/kb/memory/wiki/page.md",
+        "bd list -o/mnt/kb/memory/wiki/page.md",
         "bd list & rm a",
         "bd show $HOME",
         "bd show ~/x",
@@ -248,6 +258,9 @@ def test_a_plan_mode_turn_runs_no_shell_but_bd(command):
         'bd create "move a -> b; then (c) | d" -p 2',
         'bd create "Title" \\\n  --description="line one\nline two" \\\n  -p 2',
         "bd create 'Move `wiki/a.md` and $(x)' -p 2",
+        "bd create --title='costs $5 \\ more' -p 2",
+        "bd update kb-1 --status deferred",
+        'bd close kb-1 --reason "done; see #4"',
     ],
 )
 def test_a_plan_mode_turn_may_still_file_a_bead(command):

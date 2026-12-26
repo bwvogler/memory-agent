@@ -349,7 +349,9 @@ _PLAN_MODE_SHELL = (
     "run is a single plain `bd` command. Put the title and description in "
     "quotes; outside quotes only letters, digits, spaces and - _ = . , : / "
     "@ + are allowed, so no pipe, redirect, chaining, # or $. Inside double "
-    "quotes, no backtick or $( ). Use Read, Glob and Grep to look at files. "
+    "quotes, no $, backtick or backslash: use single quotes for text that "
+    "has one. No bd export, backup or -o. Use Read, Glob and Grep to look "
+    "at files. "
     "Anything that would change something belongs in the plan: call "
     "mcp__ask__propose_plan, then end the turn."
 )
@@ -364,10 +366,13 @@ _BARE = frozenset(
 )
 
 
+_BD_WRITES_FILES = frozenset({"export", "backup", "import", "init", "restore"})
+
+
 def _one_plain_command(command: str) -> bool:
     """Whether the shell would read this as one simple command with nothing
     expanded: outside quotes only `_BARE` characters and a backslash-newline
-    continuation; inside double quotes no backtick and no `$(`; single
+    continuation; inside double quotes no `$`, backtick or backslash; single
     quotes hold anything. Unbalanced quotes are refused."""
     quote = ""
     i = 0
@@ -377,11 +382,12 @@ def _one_plain_command(command: str) -> bool:
             if ch == "'":
                 quote = ""
         elif quote == '"':
-            if ch == "\\":
-                i += 1
-            elif ch == "`" or command.startswith("$(", i):
+            # Nothing the shell acts on inside double quotes, the backslash
+            # included: `$`, backslash, newline, `(` is `$(` to the shell
+            # once it has removed the continuation.
+            if ch in "$`\\":
                 return False
-            elif ch == '"':
+            if ch == '"':
                 quote = ""
         elif ch in "'\"":
             quote = ch
@@ -406,7 +412,14 @@ def plan_mode_shell_ok(command: str) -> bool:
         tokens = list(lexer)
     except ValueError:
         return False
-    return bool(tokens) and tokens[0] == "bd"
+    if not tokens or tokens[0] != "bd":
+        return False
+    # `bd` itself can write a file where it is pointed (`bd export -o
+    # <path>`), which on the mount would replace a wiki page.
+    return not any(
+        token in _BD_WRITES_FILES or token.startswith(("-o", "--output"))
+        for token in tokens[1:]
+    )
 
 
 def plan_guard_for(turn: Any = None) -> Any:

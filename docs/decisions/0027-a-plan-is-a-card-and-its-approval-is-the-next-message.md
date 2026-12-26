@@ -183,8 +183,15 @@ quoting. `guards._one_plain_command` now names what may appear outside
 quotes (letters, digits, spaces and `- _ = . , : / @ +`, plus a
 backslash-newline continuation) and refuses everything else, so the
 question is no longer whether every dangerous character was thought of.
-Inside double quotes a backtick and `$(` are refused; single quotes hold
-anything. A differential fuzz ran every accepted command of 120,000 random
+Inside double quotes `$`, a backtick and a backslash are all refused;
+single quotes hold anything. (The first allowlist looked for `$(` there, and
+the next review split it with a backslash-newline, which the shell removes.
+Looking for a pattern inside a string the shell rewrites was the blocklist
+mistake again, one level in.) `bd export`, `backup`, `import`, `init`,
+`restore` and any `-o`/`--output` are refused too, since `bd` can itself
+write a file where it is pointed. A differential fuzz ran every accepted command of 120,000 random
 ones under bash and sh with stub binaries: each ran `bd` once and created
-no file. The cost is that `'it'\''s'` is refused; the refusal says to
-quote instead.
+no file. A random fuzz did not find the backslash-newline case; a directed
+input did, so a clean fuzz is evidence and not proof. The cost is that
+`'it'\''s'` and `"say \"hi\""` are refused; the refusal says to use
+single quotes instead.
