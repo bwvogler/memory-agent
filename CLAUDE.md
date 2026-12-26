@@ -41,6 +41,9 @@ the TigerFS workspace.
 - `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas) plus example wiki folders; editable in the KB
 - `static/` — web UI (chat at `/`, wiki view at `/kb`); `view.js` is the
   directory-index renderer, kept pure so a browser check can call it directly
+- `static/voice.js` and `voice/stub_service.py` — the Voice tab and the
+  stand-in for the household voice service it talks to; the stub is outside
+  the image (`docs/decisions/0028`)
 
 ## Key design decisions
 
@@ -1342,6 +1345,38 @@ now renders uploaded documents too, not just agent-written wiki pages — see
 docs/decisions/0016, including the reload-resume bug that first cut of this
 shipped with (`onerror` clearing the same localStorage marker a page reload
 needs intact) and the fix (clear only on an authoritative `done`/`failed`).
+
+**Audio never passes through this app, and the Voice tab is built against a
+stand-in for the service that will take it.** Issue #63 is recording a
+discussion, talking to the agent by voice, and teaching the system who is
+speaking. The inference belongs on household hardware, so the page sends
+audio straight to a voice service paired per device, and `static/voice.js` -
+the page's whole side of that - contains no call to `/api/`. A passive
+discussion sends the agent nothing because the module has no code that could.
+
+What exists is the first step only: the Text | Voice switch, pairing,
+Discussion in Passive, pause, Stop, review with corrections and undo, and
+Discard. Talk, recap, Save and remembered voices are not built.
+`voice/stub_service.py` has **no speech model**: it counts and discards audio
+and answers from a fixed script, and the page says so on screen
+(`/capabilities` reports `stub`). It exists to pin the contract -
+`tests/test_voice_stub.py` - before any model is chosen.
+
+Four rules to keep. The microphone opens from a press of Start or Resume and
+nothing else: a reload, a dropped stream and a lost device all end in
+`interrupted`, microphone off, waiting. A chunk is numbered and kept until
+acknowledged, the ack comes after every segment revision that chunk caused,
+and a repeat is acknowledged and not counted. A gap is recorded by the
+service's clock, including when the stream just closes, since the page may be
+gone. And a correction is stored beside what the machine said, never over it,
+so reprocessing cannot undo it and `null` takes it back cleanly.
+
+It ships dark: the switch appears only on a device that opened the app with
+`?voice=1`. Whether a hosted page can reach a machine on a home network at
+all is the issue's first spike and is unmeasured, as is everything involving
+a real voice. `voice/` is linted and typed alongside `app/` (CI and the commit
+hook name it) and is not copied into the image. See `docs/decisions/0028`,
+whose "Open" list is the decisions still to make.
 
 **The page names its scripts and stylesheet by their contents.** `index()`
 serves `index.html` through `main._stamped_index`, which adds `?v=<hash>` to

@@ -3135,11 +3135,73 @@ function openConversation(id) {
 
   es = new EventSource('/api/conversations/' + id + '/events');
   wireStreamHandlers(es);
+  if (window.Voice) Voice.conversationChanged();
 }
 
 conversationPicker.addEventListener('change', () => {
   if (conversationPicker.value) openConversation(conversationPicker.value);
 });
+
+// --- Text | Voice ---------------------------------------------------------
+//
+// The Voice view (static/voice.js, ADR 0028) takes the chat log's place in
+// this pane and hides the composer. Both are hidden, never emptied, so the
+// draft, the log and the open conversation are exactly as they were on the
+// way back. Nothing here appears until this device has turned Voice on.
+const chatModes = document.getElementById('chat-modes');
+const modeTabs = { text: document.getElementById('mode-text'), voice: document.getElementById('mode-voice') };
+const voicePanel = document.getElementById('voice');
+const composer = document.getElementById('composer');
+
+function setChatView(view) {
+  const voice = view === 'voice';
+  for (const [name, tab] of Object.entries(modeTabs)) {
+    const on = name === view;
+    tab.setAttribute('aria-selected', String(on));
+    tab.tabIndex = on ? 0 : -1;
+  }
+  voicePanel.hidden = !voice;
+  chatLog.hidden = voice;
+  composer.hidden = voice;
+  // A hidden element loses its scroll position; put the log back where a
+  // reader who was following it expects.
+  if (!voice) scroll();
+}
+
+// While a recording is open the conversation it started in stays open:
+// ending or discarding it comes first.
+function lockConversation(locked) {
+  conversationPicker.disabled = locked;
+  newChatBtn.disabled = locked;
+  const why = locked ? 'Stop or discard the recording to change conversation' : '';
+  conversationPicker.title = why || 'Conversations';
+  newChatBtn.title = why || 'New chat';
+}
+
+function initVoice() {
+  if (!window.Voice) return;
+  const on = Voice.init({
+    panel: voicePanel,
+    indicator: document.getElementById('rec-indicator'),
+    conversation: () => ({
+      id: activeConversationId,
+      title: conversationPicker.selectedOptions[0] ? conversationPicker.selectedOptions[0].textContent : '',
+    }),
+    onLock: lockConversation,
+    showVoice: () => { setChatView('voice'); goToPane('chat'); },
+  });
+  if (!on) return;
+  chatModes.hidden = false;
+  for (const [name, tab] of Object.entries(modeTabs)) {
+    tab.addEventListener('click', () => setChatView(name));
+    tab.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const other = name === 'text' ? 'voice' : 'text';
+      setChatView(other);
+      modeTabs[other].focus();
+    });
+  }
+}
 
 newChatBtn.addEventListener('click', async () => {
   const res = await fetch('/api/conversations', { method: 'POST' });
@@ -3203,6 +3265,7 @@ async function boot() {
     }
   }
   if (target) openConversation(target);
+  initVoice();
 
   // Chat is the pane you came for; land there rather than on the tree, which
   // is what an unscrolled carousel would otherwise show. No smooth-scroll -

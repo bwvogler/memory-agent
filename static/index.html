@@ -23,6 +23,9 @@
     <span class="dot" id="health" title="knowledge base mount"></span>
   </span>
   <h1>memory-agent</h1>
+  <!-- Filled in by voice.js. In the app bar because a recording has to be
+       visible, and stoppable, from whichever pane is on screen. -->
+  <div class="rec-indicator" id="rec-indicator" hidden></div>
   <span class="who" id="who">…</span>
 </header>
 
@@ -51,8 +54,14 @@
       </div>
       <button class="new-chat icon-btn" id="new-chat" type="button" title="New chat" aria-label="New chat"><span class="icon-slot" data-icon="edit_square"></span></button>
     </div>
+    <!-- Shown only on a device that has turned Voice on (voice.js). -->
+    <div class="chat-modes" id="chat-modes" role="tablist" aria-label="Text or voice" hidden>
+      <button id="mode-text" role="tab" type="button" aria-selected="true" aria-controls="log">Text</button>
+      <button id="mode-voice" role="tab" type="button" aria-selected="false" aria-controls="voice" tabindex="-1">Voice</button>
+    </div>
     <div class="chat-log" id="log"></div>
-    <div class="composer">
+    <div class="voice" id="voice" role="tabpanel" aria-labelledby="mode-voice" hidden></div>
+    <div class="composer" id="composer">
       <form id="form">
         <div class="viewer-context" id="viewer-context" hidden></div>
         <div class="img-previews" id="previews"></div>
@@ -81,6 +90,7 @@
 
 <script src="/static/vendor/marked.min.js"></script>
 <script src="/static/view.js"></script>
+<script src="/static/voice.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

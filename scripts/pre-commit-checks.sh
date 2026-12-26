@@ -58,10 +58,10 @@ git diff --quiet || log "note: unstaged changes present, so this checked the wor
 # No --fix. An auto-fixing hook commits something other than what was staged and
 # reviewed, and the second commit to correct it is cheaper than that surprise.
 log "ruff check"
-uvx "ruff@$RUFF" check app tests
+uvx "ruff@$RUFF" check app tests voice
 log "ruff format --check"
-uvx "ruff@$RUFF" format --check app tests
+uvx "ruff@$RUFF" format --check app tests voice
 # Whole-project: types are not a per-file property, so checking only the staged
 # files would miss every error a change causes somewhere else.
 log "ty check"
-uvx "ty@$TY" check app tests --python .venv
+uvx "ty@$TY" check app tests voice --python .venv

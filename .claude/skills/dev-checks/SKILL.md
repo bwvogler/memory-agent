@@ -69,9 +69,9 @@ redirected it yet — order between `bd init` and this script doesn't matter.
 ## Lint and types
 
 ```sh
-ruff check app tests
-ruff format app tests
-ty check app tests --python .venv
+ruff check app tests voice
+ruff format app tests voice
+ty check app tests voice --python .venv
 ```
 
 `pyproject.toml` selects ruff's `ALL` and opts out with a reason written next
