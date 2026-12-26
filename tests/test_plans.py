@@ -231,7 +231,19 @@ def _shell(turn: Turn | None, command: str) -> dict:
         # bd's own file output.
         "bd export -o /mnt/kb/memory/wiki/page.md",
         "bd export --output=/mnt/kb/memory/wiki/page.md",
-        "bd list -o/mnt/kb/memory/wiki/page.md",
+        # A continuation the shell removes must not hide a verb or a flag.
+        "bd ex\\\nport -\\\no p.md",
+        "bd list \\\n-C/mnt/kb/memory",
+        # Verbs that write a file or a directory where they are pointed.
+        "bd -C /mnt/kb/memory setup cursor",
+        "bd setup -qo wiki-page.md",
+        "bd --profile list",
+        "bd worktree create /mnt/kb/memory/x",
+        "bd dolt set data-dir /mnt/kb/memory/d",
+        "bd list --db /mnt/kb/memory/x.db",
+        "bd list -qC /mnt/kb/memory",
+        "bd init",
+        "bd",
         "bd list & rm a",
         "bd show $HOME",
         "bd show ~/x",
@@ -260,6 +272,10 @@ def test_a_plan_mode_turn_runs_no_shell_but_bd(command):
         "bd create 'Move `wiki/a.md` and $(x)' -p 2",
         "bd create --title='costs $5 \\ more' -p 2",
         "bd update kb-1 --status deferred",
+        "bd search import",
+        "bd label add kb-1 backup",
+        "bd dep add kb-1 kb-2",
+        "bd show kb-1 --json",
         'bd close kb-1 --reason "done; see #4"',
     ],
 )

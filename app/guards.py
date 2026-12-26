@@ -350,8 +350,10 @@ _PLAN_MODE_SHELL = (
     "quotes; outside quotes only letters, digits, spaces and - _ = . , : / "
     "@ + are allowed, so no pipe, redirect, chaining, # or $. Inside double "
     "quotes, no $, backtick or backslash: use single quotes for text that "
-    "has one. No bd export, backup or -o. Use Read, Glob and Grep to look "
-    "at files. "
+    "has one. The verb must come straight after bd and be one that reads "
+    "or writes the ledger only (create, q, update, close, note, dep, label, "
+    "show, list, ready, search, ...), with no -C, --db or --profile. Use "
+    "Read, Glob and Grep to look at files. "
     "Anything that would change something belongs in the plan: call "
     "mcp__ask__propose_plan, then end the turn."
 )
@@ -366,15 +368,33 @@ _BARE = frozenset(
 )
 
 
-_BD_WRITES_FILES = frozenset({"export", "backup", "import", "init", "restore"})
+# The `bd` verbs a plan-mode turn may run: the ones that read the ledger or
+# write only to it. Named, not excluded - `bd` has verbs that write a file
+# or a directory where they are pointed (`export -o`, `setup`, `worktree`,
+# `backup`, `dolt set data-dir`), and a list of those would be a fourth
+# blocklist. Checked against `bd <verb> --help` on the pinned 1.2.2: none of
+# these takes an output path.
+_BD_PLAN_VERBS = frozenset(
+    {
+        "blocked", "children", "close", "comment", "comments", "count",
+        "create", "defer", "dep", "label", "list", "note", "prime", "q",
+        "query", "ready", "reopen", "search", "show", "stale", "status",
+        "undefer", "update",
+    }
+)  # fmt: skip
+# Global flags that move `bd` somewhere else or make it write a file.
+_BD_PLAN_FLAGS = ("--db", "--directory", "--global", "--profile")
 
 
-def _one_plain_command(command: str) -> bool:
-    """Whether the shell would read this as one simple command with nothing
-    expanded: outside quotes only `_BARE` characters and a backslash-newline
-    continuation; inside double quotes no `$`, backtick or backslash; single
-    quotes hold anything. Unbalanced quotes are refused."""
+def _plain_command(command: str) -> str | None:
+    """The command as the shell will read it, if it is one simple command
+    with nothing expanded; else None. Outside quotes only `_BARE` characters
+    and a backslash-newline continuation, which the shell removes and so
+    this does too - the tokens checked must be the arguments `bd` gets.
+    Inside double quotes no `$`, backtick or backslash; single quotes hold
+    anything. Unbalanced quotes are refused."""
     quote = ""
+    out: list[str] = []
     i = 0
     while i < len(command):
         ch = command[i]
@@ -386,40 +406,45 @@ def _one_plain_command(command: str) -> bool:
             # included: `$`, backslash, newline, `(` is `$(` to the shell
             # once it has removed the continuation.
             if ch in "$`\\":
-                return False
+                return None
             if ch == '"':
                 quote = ""
         elif ch in "'\"":
             quote = ch
         elif command.startswith("\\\n", i):
-            i += 1
+            i += 2
+            continue
         elif ch not in _BARE:
-            return False
+            return None
+        out.append(ch)
         i += 1
-    return not quote
+    return None if quote else "".join(out)
 
 
 def plan_mode_shell_ok(command: str) -> bool:
-    """Whether a plan-mode turn may run this: one `bd` command and nothing
-    else. `bd list; mv a b` is not a `bd` command, and neither is anything
-    the checks above cannot read with certainty."""
-    if not _one_plain_command(command):
+    """Whether a plan-mode turn may run this: one `bd` command, with a verb
+    from `_BD_PLAN_VERBS` straight after `bd`, and nothing else. `bd list;
+    mv a b` is not a `bd` command, and neither is anything the checks above
+    cannot read with certainty."""
+    plain = _plain_command(command)
+    if plain is None:
         return False
     try:
-        lexer = shlex.shlex(command, posix=True)
+        lexer = shlex.shlex(plain, posix=True)
         lexer.whitespace_split = True
         lexer.commenters = ""
         tokens = list(lexer)
     except ValueError:
         return False
-    if not tokens or tokens[0] != "bd":
+    if len(tokens) < 2 or tokens[0] != "bd" or tokens[1] not in _BD_PLAN_VERBS:  # noqa: PLR2004
         return False
-    # `bd` itself can write a file where it is pointed (`bd export -o
-    # <path>`), which on the mount would replace a wiki page.
-    return not any(
-        token in _BD_WRITES_FILES or token.startswith(("-o", "--output"))
-        for token in tokens[1:]
-    )
+    for token in tokens[2:]:
+        if token.startswith(_BD_PLAN_FLAGS):
+            return False
+        # `-C <dir>`, alone or in a cluster of short flags such as `-qC`.
+        if token.startswith("-") and not token.startswith("--") and "C" in token:
+            return False
+    return True
 
 
 def plan_guard_for(turn: Any = None) -> Any:

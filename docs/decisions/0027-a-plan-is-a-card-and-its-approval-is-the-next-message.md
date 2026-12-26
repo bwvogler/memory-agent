@@ -187,9 +187,18 @@ Inside double quotes `$`, a backtick and a backslash are all refused;
 single quotes hold anything. (The first allowlist looked for `$(` there, and
 the next review split it with a backslash-newline, which the shell removes.
 Looking for a pattern inside a string the shell rewrites was the blocklist
-mistake again, one level in.) `bd export`, `backup`, `import`, `init`,
-`restore` and any `-o`/`--output` are refused too, since `bd` can itself
-write a file where it is pointed. A differential fuzz ran every accepted command of 120,000 random
+mistake again, one level in.)
+
+`bd` can itself write a file or a directory where it is pointed (`export
+-o`, `setup`, `worktree`, `dolt set data-dir`), so the verb is an allowlist
+too: `guards._BD_PLAN_VERBS`, the ones that read the ledger or write only to
+it, checked against `bd <verb> --help` on the pinned 1.2.2. The verb must be
+the word straight after `bd`, and `-C`, `--db`, `--global` and `--profile`
+are refused. The tokens checked are the arguments `bd` receives: the scanner
+removes each backslash-newline as the shell does before tokenising, because
+`ex\`+newline+`port` is `export` to the shell and was not to `shlex`. A
+`bd` upgrade that gives one of these verbs an output flag would reopen this,
+which is one more reason the pin is exact. A differential fuzz ran every accepted command of 120,000 random
 ones under bash and sh with stub binaries: each ran `bd` once and created
 no file. A random fuzz did not find the backslash-newline case; a directed
 input did, so a clean fuzz is evidence and not proof. The cost is that
