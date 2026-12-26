@@ -564,3 +564,64 @@ def test_the_reflect_skill_is_never_offered_as_unread(workspace):
     (workspace / "skills" / "reflect").mkdir()
     (workspace / "skills" / "reflect" / "SKILL.md").write_text(SKILL, encoding="utf-8")
     assert set(evolve.kb_skill_ages()) == {"lint"}
+
+
+# --- the third review: the two calls that hand the carry over ---------------------
+#
+# The tests above call `_pause_reflection` with `resume` already filled in, so
+# the line in `run_reflection` that passes it could be removed with every one
+# of them passing. These go in through `maybe_reflect`, as a resume does.
+
+
+def _resumed_then_paused(reg, monkeypatch, *, during_setup: bool):
+    """A reflection resumed with a session, summaries and a skill, then paused
+    before its first SDK message. Returns the pending record it leaves."""
+    _quiet(monkeypatch)
+    in_setup = asyncio.Event()
+
+    async def slow_savepoint(*_a, **_k):
+        in_setup.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(agent.kb, "create_savepoint", slow_savepoint)
+
+    async def go():
+        rid = await agent.maybe_reflect(
+            "a",
+            "signal kb-1",
+            resume="s1",
+            kept=["lint: rewrote"],
+            evolving_skill="lint",
+        )
+        turn = reg.get(rid)
+        assert turn is not None
+        if during_setup:
+            await asyncio.wait_for(in_setup.wait(), timeout=2)
+            assert turn.task is not None
+        else:
+            # maybe_reflect awaited nothing after spawn(), so its task has
+            # not taken a step: this pause is the `_put_back` path.
+            assert turn.task is None
+        assert agent.preempt_reflection(turn) is True
+        for _ in range(200):
+            if turn.finished:
+                break
+            await asyncio.sleep(0.01)
+        return turn
+
+    turn = asyncio.run(go())
+    assert turn.finished
+    assert turn.terminal_reason == agent.signals.OUTCOME_PREEMPTED
+    record = agent.load_pending_reflection()
+    assert record is not None
+    return record
+
+
+@pytest.mark.parametrize("during_setup", [True, False])
+def test_a_resumed_reflection_paused_before_its_first_message_keeps_its_carry(
+    reg, monkeypatch, during_setup
+):
+    record = _resumed_then_paused(reg, monkeypatch, during_setup=during_setup)
+    assert record["session_id"] == "s1"
+    assert record["kept"] == ["lint: rewrote"]
+    assert record["skill"] == "lint"
