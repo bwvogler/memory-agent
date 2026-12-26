@@ -2150,11 +2150,20 @@ function planQuote(block) {
 }
 
 function buildPlanCard(d) {
-  const box = el('div', 'plan-card');
-  const head = el('div', 'plan-head');
-  head.appendChild(el('span', 'plan-tag', 'Plan'));
-  head.appendChild(el('span', 'q', d.title || 'Proposed plan'));
-  box.appendChild(head);
+  const box = el('article', 'plan-card');
+  // Laid out as a page, like any other in this pane: a header that says
+  // what this is and where it stands, then the plan as prose.
+  // A div, not <header>: app.css styles the bare element as the app bar.
+  const hero = el('div', 'plan-hero');
+  const eyebrow = el('div', 'plan-eyebrow');
+  eyebrow.appendChild(el('span', 'plan-tag', 'Plan'));
+  const status = el('span', 'plan-status verdict', 'waiting for your review');
+  eyebrow.appendChild(status);
+  hero.appendChild(eyebrow);
+  hero.appendChild(el('h1', 'plan-title', d.title || 'Proposed plan'));
+  hero.appendChild(el('p', 'plan-lede',
+    'Nothing has changed yet. Comment on any step, then approve it or send it back.'));
+  box.appendChild(hero);
 
   const body = el('div', 'body plan-body');
   renderMarkdownInto(body, d.plan || '');
@@ -2181,8 +2190,8 @@ function buildPlanCard(d) {
   note.rows = 2;
   note.placeholder = 'Anything else to change or keep in mind? (optional)';
   note.setAttribute('aria-label', 'Overall comment on the plan');
-  const status = el('div', 'verdict');
-  status.hidden = true;
+  const msg = el('div', 'plan-msg');
+  msg.hidden = true;
   const actions = el('div', 'actions');
   const discard = el('button', 'deny', 'Discard');
   const revise = el('button', '', 'Send comments');
@@ -2291,8 +2300,8 @@ function buildPlanCard(d) {
   const decide = async (decision) => {
     if (card.decided) return;
     for (const b of [discard, revise, approve]) b.disabled = true;
-    status.hidden = false;
-    status.textContent = 'sending…';
+    msg.hidden = false;
+    msg.textContent = 'sending…';
     let detail = '';
     let ok = false;
     try {
@@ -2318,7 +2327,7 @@ function buildPlanCard(d) {
       // clicked as for everyone else watching.
       return;
     }
-    status.textContent = detail || 'could not send that';
+    msg.textContent = detail || 'could not send that';
     if (!card.decided) {
       discard.disabled = approve.disabled = false;
       refresh();
@@ -2332,9 +2341,9 @@ function buildPlanCard(d) {
   actions.appendChild(revise);
   actions.appendChild(approve);
   footer.appendChild(note);
+  footer.appendChild(msg);
   footer.appendChild(actions);
   box.appendChild(footer);
-  box.appendChild(status);
   card.status = status;
   refresh();
   return card;
@@ -2358,8 +2367,8 @@ function resolvePlanCard(d) {
     .forEach((n) => n.remove());
   let note = PLAN_VERDICTS[d.decision] || d.decision || 'decided';
   if (d.actor && d.actor !== myEmail) note += ` (by ${displayNameFor(d.actor)})`;
-  card.status.hidden = false;
   card.status.textContent = note;
+  card.status.dataset.decision = d.decision || '';
   card.chip.classList.add('decided');
   card.chipStatus.textContent = note;
 }

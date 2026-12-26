@@ -124,3 +124,13 @@ has no URL for a plan, so Back and a reload return to the wiki page.
 
 Checked the same way as the card: a stubbed headless browser, desktop and
 phone.
+
+### The plan is laid out as a page
+
+In the pane the plan had kept its chat-card look: a bordered box inside the
+article column. It is now a page like the others there, with three things a
+wiki page does not have: a tonal header carrying the title and the plan's
+status, the top-level steps drawn as a numbered track, and a decision bar
+that stays at the foot of the pane on a large screen (it scrolls with the
+plan on a phone, where it would cover a third of it). The header is a `div`
+because `app.css` styles the bare `header` element as the app bar.
