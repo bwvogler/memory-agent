@@ -1,0 +1,318 @@
+"""What the first review of the wider remit found, pinned.
+
+Each test here is one defect a reviewer reproduced or read out of the code in
+PR #60. They are together because they share a shape: the new behaviour was
+right on the path that was tested and wrong one step to the side of it - a
+pause, a failure, a reflection nobody started from a chat.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import inspect
+import os
+import time
+import types
+
+import pytest
+
+from app import agent, auth, evolve, kb, main
+from app.session_store import PostgresSessionStore
+from app.turns import Registry
+
+SKILL = """\
+---
+name: lint
+description: >
+  Check the wiki for defects.
+---
+
+# Linting the wiki
+
+Read every page and look for contradictions.
+"""
+
+BRIAN = auth.Identity(email="brian@e.com", subject="s")
+
+REWRITTEN = SKILL.replace(
+    "Read every page and look for contradictions.",
+    "Read the pages changed this week, then their neighbours.",
+)
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    fake = types.SimpleNamespace(
+        work_dir=str(work), kb_mount=str(tmp_path / "mnt"), max_edit_bytes=10_000
+    )
+    monkeypatch.setattr(kb, "config", fake)
+    monkeypatch.setattr(evolve, "config", fake)
+    root = tmp_path / "mnt" / "memory"
+    (root / "skills" / "lint").mkdir(parents=True)
+    (root / "skills" / "lint" / "SKILL.md").write_text(SKILL, encoding="utf-8")
+    return root
+
+
+class _Turn:
+    id = "r1"
+
+    def __init__(self, **extra):
+        self.evolved, self.guard_denials, self.guide_gap_filed = [], [], False
+        self.skill_before, self.skill_proposed = {}, {}
+        self.evolving_skill, self.retire = None, None
+        for key, value in extra.items():
+            setattr(self, key, value)
+
+
+def _write(turn, path, content, last_used=None):
+    out = asyncio.run(
+        evolve.write_guard_for(turn, "a", last_used)(
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(path), "content": content},
+            },
+            None,
+            None,
+        )
+    )
+    if out == {}:
+        return ""
+    return out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+# --- a change nobody would be shown keeps the old bound ---------------------------
+
+
+def test_a_reflection_with_no_conversation_keeps_the_narrow_remit(workspace):
+    """`/mcp` reflect, POST /api/reflect and a signal from an /mcp turn have no
+    conversation, so no card and no Undo button: the wide remit's whole
+    justification is missing, and so is the wide remit."""
+    path = workspace / "skills" / "lint" / "SKILL.md"
+    unseen = _Turn(wide_remit=False)
+
+    assert "no conversation to show" in _write(unseen, path, REWRITTEN)
+    new = workspace / "skills" / "trips" / "SKILL.md"
+    created = SKILL.replace("name: lint", "name: trips")
+    assert "no conversation to show" in _write(unseen, new, created)
+    ref = workspace / "skills" / "lint" / "references" / "detail.md"
+    assert "no conversation to show" in _write(unseen, ref, "# Detail\n")
+
+    # What it could always do, it still can.
+    described = SKILL.replace("Check the wiki", "Check the whole wiki")
+    assert _write(unseen, path, described) == ""
+    # And the same writes are allowed once there is somewhere to show them.
+    assert _write(_Turn(wide_remit=True), path, REWRITTEN) == ""
+
+
+def test_a_reflection_with_no_conversation_cannot_retire(workspace):
+    path = workspace / "skills" / "mine" / "SKILL.md"
+    path.parent.mkdir()
+    path.write_text(SKILL.replace("name: lint", "name: mine"), encoding="utf-8")
+    then = time.time() - 60 * 86400
+    os.utime(path, (then, then))
+
+    async def unread():
+        return {}
+
+    said = _write(_Turn(wide_remit=False), path, "retired: unused", unread)
+    assert "no conversation to show" in said
+    assert _write(_Turn(wide_remit=True), path, "retired: unused", unread).startswith(
+        "Recorded"
+    )
+
+
+def test_a_real_turn_is_narrow_until_a_conversation_is_known():
+    """The default has to be the safe one: a Turn nobody marked is not shown."""
+    turn = Registry().begin(user_email="reflection@a", interactive=False)
+    assert evolve.wide_remit(turn) is False
+
+
+def test_the_log_does_not_promise_a_button_that_was_never_drawn(workspace):
+    turn = _Turn()
+    path = workspace / "skills" / "lint" / "SKILL.md"
+    assert _write(turn, path, REWRITTEN) == ""
+    path.write_text(REWRITTEN, encoding="utf-8")
+    records = evolve.finalise_changes(turn, "mcp", "a", [])
+    asyncio.run(evolve.log_changes(turn.evolved, "reflect-r1", "mcp", records))
+    log = (workspace / "evolution.md").read_text(encoding="utf-8")
+    assert "Undo button" not in log
+    assert "/api/skills/changes/" in log
+
+
+# --- a skill named like a directory the bound special-cases -----------------------
+
+
+def test_a_skill_cannot_be_named_references(workspace):
+    """Its SKILL.md would be judged as a reference file, which is checked for
+    almost nothing: a third frontmatter key, a wrong name, any length."""
+    assert (
+        evolve.mutable_skill_path(str(workspace / "skills" / "references" / "SKILL.md"))
+        is None
+    )
+    loose = "---\nname: other\nallowed-tools: Bash\n---\n\n" + "x" * 20_000 + "\n"
+    said = _write(_Turn(), workspace / "skills" / "references" / "SKILL.md", loose)
+    assert "may only write" in said
+
+
+# --- the pending reflection, across a pause ---------------------------------------
+
+
+def test_a_review_folded_with_a_flag_is_still_not_a_review_after_a_pause():
+    """A started reflection carries its triggers as one joined string, and a
+    pause handed that string back whole: 'review t1, flag kb-9' starts with
+    'review ', so the flag's reflection resumed on the review prompt."""
+    agent.defer_reflection("a", "review t1")
+    agent.defer_reflection("a", "flag kb-9", "the answer was wrong")
+    record = agent.load_pending_reflection()
+    assert record is not None
+    joined = agent.TRIGGER_SEP.join(record["triggers"])
+
+    # What _pause_reflection and _put_back do with the trigger they were run on.
+    agent._save_pending(None)
+    agent.defer_reflection("a", joined, session_id="s1", paused=True)
+
+    record = agent.load_pending_reflection()
+    assert record is not None
+    assert record["triggers"] == ["review t1", "flag kb-9"]
+    assert agent._all_reviews(record["triggers"]) is False
+
+
+def test_one_skill_per_reflection_survives_a_pause(monkeypatch):
+    """The resumed half is a new Turn. Without the skill carried across, it
+    was free to change a second one."""
+    agent.defer_reflection(
+        "a", "signal kb-1", session_id="s1", paused=True, skill="lint"
+    )
+    record = agent.load_pending_reflection()
+    assert record is not None
+    assert record["skill"] == "lint"
+
+    seen = {}
+
+    async def fake_maybe_reflect(_slug, **kwargs):
+        seen.update(kwargs)
+        return "r2"
+
+    monkeypatch.setattr(agent, "maybe_reflect", fake_maybe_reflect)
+    assert asyncio.run(agent.start_pending_reflection()) == "r2"
+    assert seen["evolving_skill"] == "lint"
+
+
+def test_a_resumed_reflection_is_refused_a_second_skill(workspace):
+    resumed = _Turn(evolving_skill="lint")
+    other = workspace / "skills" / "trips" / "SKILL.md"
+    said = _write(resumed, other, SKILL.replace("name: lint", "name: trips"))
+    assert "One skill per reflection" in said
+
+
+# --- a failed reflection's accounting cannot be cancelled -------------------------
+
+
+def test_a_failed_reflection_is_not_pausable_while_it_accounts_for_its_write(
+    workspace, monkeypatch
+):
+    """A message arriving mid-salvage cancelled the task, the cancel passed
+    `except Exception`, and the rewritten skill stayed with no record."""
+    turn = Registry().begin(user_email="reflection@a", interactive=False)
+    turn.reflection = True
+    turn.pausable = True
+    turn.skill_before = {"x": "y"}
+    pausable_during = []
+
+    async def verify(_turn):
+        pausable_during.append(turn.pausable)
+        return [], True
+
+    monkeypatch.setattr(agent, "_verify_reflection_edits", verify)
+    asyncio.run(agent._salvage_reflection_edits(turn, "a", "test", logged=False))
+    assert pausable_during == [False]
+
+
+# --- an undo a later revert would silently reverse --------------------------------
+
+
+def test_the_revert_preview_names_skill_undos_it_would_bring_back(workspace):
+    turn = _Turn()
+    path = workspace / "skills" / "lint" / "SKILL.md"
+    assert _write(turn, path, REWRITTEN) == ""
+    path.write_text(REWRITTEN, encoding="utf-8")
+    (record,) = evolve.finalise_changes(turn, "signal", "a", [("c1", "t1")])
+    turn_started = time.time() + 1  # a chat turn starts after the change...
+    assert evolve.undone_since(turn_started) == []  # ...nothing undone yet
+
+    stored = evolve.load_change(record["id"])
+    assert stored is not None
+    stored["undone_at"] = turn_started + 5  # ...and the undo comes after that
+    stored["undone_by"] = "Brian"
+    assert evolve.save_change(stored)
+
+    (entry,) = evolve.undone_since(turn_started)
+    assert entry == {
+        "skill": "lint",
+        "summary": "lint: rewrote its instructions",
+        "by": "Brian",
+    }
+    # A turn that started after the undo does not undo the undo.
+    assert evolve.undone_since(turn_started + 10) == []
+    # Nor does one that started before the change itself: reverting that
+    # removes the change too, and its savepoint is already in the list shown.
+    assert evolve.undone_since(stored["saved_at"] - 10) == []
+
+
+def test_the_revert_preview_route_carries_them(workspace, monkeypatch):
+    turn = types.SimpleNamespace(started_at=0.0)
+
+    async def load(_turn_id):
+        return turn
+
+    monkeypatch.setattr(main, "_load_turn", load)
+    monkeypatch.setattr(main.kb, "edits_since", lambda _at: [])
+    monkeypatch.setattr(main.evolve, "undone_since", lambda _at: [{"skill": "lint"}])
+    out = asyncio.run(main.revert_preview("t1", BRIAN))
+    assert out == {"edits": [], "skill_undos": [{"skill": "lint"}]}
+
+
+# --- reads that must retry, and a reflection that must see the skills -------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["reviews_since", "reflect_skips_since_reflection", "skill_signal_summary"],
+)
+def test_ledger_reads_retry_exactly_once(name):
+    """A decorator belongs to the def under it. One method inserted between a
+    decorator and its def left the first wrapped twice and the second not at
+    all, and nothing in the fast tier noticed either."""
+    method = getattr(PostgresSessionStore, name)
+    depth = 0
+    while hasattr(method, "__wrapped__"):
+        method = method.__wrapped__
+        depth += 1
+    assert depth == 1, f"{name} is wrapped {depth} time(s)"
+
+
+def test_use_is_counted_from_ordinary_turns_only():
+    """The fast tier cannot run the query; it can pin that the filter is there.
+    The container tier asserts what it does."""
+    source = inspect.getsource(PostgresSessionStore.skill_signal_summary)
+    assert "NOT IN ('reflection', 'review')" in source
+
+
+def test_a_reflection_is_told_which_skills_exist(monkeypatch, tmp_path):
+    """Both prompts tell it to check the existing skills before adding one.
+    `_read_skills` had one caller, and it was not the reflection's prompt."""
+    monkeypatch.setattr(agent, "_read_skills", lambda: "--- Your skills ---\n- lint")
+    monkeypatch.setattr(agent.kb, "scratch_dir_for", lambda _slug: tmp_path)
+    monkeypatch.setattr(
+        agent,
+        "config",
+        dataclasses.replace(agent.config, work_dir=str(tmp_path)),
+    )
+    turn = Registry().begin(user_email="reflection@a", interactive=False)
+    options = agent._reflection_options("a", turn, "")
+    prompt = options.system_prompt
+    assert isinstance(prompt, dict)
+    assert "--- Your skills ---" in str(prompt.get("append"))

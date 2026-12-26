@@ -48,6 +48,15 @@ async def main():
     # that works, and what a retirement is refused on.
     import time
     assert abs(time.time() - hit['last_used']) < 3600, hit
+    # A reflection or review opening a SKILL.md to judge it is not the skill
+    # being used: counted, one look made an unread skill "used today" and
+    # refused its retirement for another 30 days.
+    for n, kind in enumerate(('reflection', 'review')):
+        await s.record_turn_outcome(
+            f'led-r{n}', 'r@dev', 'ok', None, ['lint', 'only-judged'], kind=kind)
+    rows = {r['skill']: r for r in await s.skill_signal_summary()}
+    assert rows['lint']['turns'] == 2, rows['lint']
+    assert 'only-judged' not in rows, rows
     # The daily cap on reviews is this count, and only a real Postgres can
     # say whether the interval arithmetic is right.
     before = await s.reviews_since(86400.0)

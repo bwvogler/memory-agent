@@ -1090,7 +1090,7 @@ async def stop_turn(turn_id: str, identity: CurrentUser) -> dict[str, Any]:  # n
 
 @app.get("/api/turns/{turn_id}/revert-preview")
 async def revert_preview(turn_id: str, identity: CurrentUser) -> dict[str, Any]:  # noqa: ARG001
-    """Hand edits a revert of this turn would also roll back.
+    """Hand edits and skill-change undos a revert of this turn would roll back.
 
     Asked by the Revert button before it reverts. It has to be the server's
     answer: an edit is logged in whichever conversation its editor had open,
@@ -1100,7 +1100,12 @@ async def revert_preview(turn_id: str, identity: CurrentUser) -> dict[str, Any]:
     turn = await _load_turn(turn_id)
     if not turn:
         raise HTTPException(404, "no such turn")
-    return {"edits": await asyncio.to_thread(kb.edits_since, turn.started_at)}
+    return {
+        "edits": await asyncio.to_thread(kb.edits_since, turn.started_at),
+        # The other write that takes no savepoint: a skill change undone since
+        # this turn started comes back with the reset.
+        "skill_undos": await asyncio.to_thread(evolve.undone_since, turn.started_at),
+    }
 
 
 _SAVEPOINT_KINDS = (

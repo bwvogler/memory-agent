@@ -956,6 +956,10 @@ def _reflection_options(
                 for p in (
                     f"You have a knowledge base mounted at {config.kb_mount}, "
                     f"with your skills under {kb.workspace_root()}/skills/.",
+                    # The same listing an ordinary turn gets. Both prompts
+                    # tell a reflection to check the existing skills before
+                    # adding one, and without this it has only their names.
+                    _read_skills(),
                     "Write files whole and end them with a newline. The store "
                     "adds a missing trailing newline, so a `Write verification "
                     "failed ... expected N-1` message is a FALSE ALARM and your "
@@ -1021,6 +1025,7 @@ async def run_reflection(
     session with `resume` and the summaries in `kept`.
     """
     savepoint = f"reflect-{turn.id}"
+    turn.wide_remit = bool(_origins(turn))
     logged = False
     turn.reflection = True
     turn.prompt = f"[reflection: {trigger}]"
@@ -1053,6 +1058,8 @@ async def run_reflection(
                 prompt = evolve.review_prompt(evidence, trigger_detail)
             else:
                 prompt = evolve.reflection_prompt(evidence, trigger_detail)
+            if not turn.wide_remit:
+                prompt = f"{prompt}\n\nNote: {evolve.NOT_SHOWN}."
             if resume:
                 prompt = f"{resume_note(kept or [])}\n\n{prompt}"
             async for message in query(
@@ -1169,6 +1176,10 @@ async def _salvage_reflection_edits(
     finished, and a stalled mount (the likeliest reason a reflection timed
     out) must not hold the instance for a second time.
     """
+    # Not pausable from here on. A message arriving now would cancel this
+    # task, and the cancel passes `except Exception` below: the write would
+    # stay with no record, no card and no restore.
+    turn.pausable = False
     if logged or not turn.skill_before:
         return
     try:
@@ -1277,9 +1288,9 @@ async def _verify_reflection_edits(turn: Turn) -> tuple[list[evolve.Change], boo
         if current == original:
             continue
         sent = turn.skill_proposed.get(path_str)
-        if evolve.check_edit(path, original, current) is not None or (
-            sent is not None and not evolve.landed_whole(sent, current)
-        ):
+        if evolve.check_edit(
+            path, original, current, wide=evolve.wide_remit(turn)
+        ) is not None or (sent is not None and not evolve.landed_whole(sent, current)):
             log.warning("paused reflection %s left %s malformed", turn.id, path)
             return [], False
         kept.append(evolve.describe_edit(original, current, path))
@@ -1332,6 +1343,9 @@ async def _pause_reflection(
         kept=[c.summary() for c in evolve.merge(kept)],
         paused=True,
         decisions=_decisions(turn),
+        # Not for a reflection that restarts from scratch: its edit was
+        # rolled back, so it has changed nothing yet.
+        skill=turn.evolving_skill if session_id else None,
     )
     turn.terminal_reason = signals.OUTCOME_PREEMPTED
     turn.append("status", "paused")
@@ -1405,12 +1419,19 @@ def defer_reflection(
     kept: list[str] | None = None,
     paused: bool = False,
     decisions: list[str] | None = None,
+    skill: str | None = None,
 ) -> None:
     """Fold a reflection that cannot start now into the pending one.
 
     Triggers, flag notes and origins accumulate. A paused reflection's
     session wins the slot, since resuming it is the cheaper path; one that
     was merely waiting never had a session to give.
+
+    `trigger` may be several joined by `TRIGGER_SEP`, which is how a started
+    reflection carries them: they are stored apart again, or a review folded
+    with a flag would read as one trigger starting "review " and resume as a
+    review. `skill` is the one skill a paused reflection has already changed,
+    so its resumed half cannot change a second.
     """
     record = load_pending_reflection() or {
         "user_slug": user_slug,
@@ -1422,8 +1443,9 @@ def defer_reflection(
         "pauses": 0,
         "decisions": [],
     }
-    if trigger and trigger not in record["triggers"]:
-        record["triggers"].append(trigger)
+    for one in trigger.split(TRIGGER_SEP):
+        if one and one not in record["triggers"]:
+            record["triggers"].append(one)
     if trigger_detail and trigger_detail not in record["details"]:
         record["details"].append(trigger_detail)
     for origin in origins or []:
@@ -1437,11 +1459,13 @@ def defer_reflection(
         record["session_id"] = session_id
         record["kept"] = list(kept or [])
         record["pauses"] += 1
+        record["skill"] = skill or record.get("skill")
     _save_pending(record)
     notify_instance_change()
 
 
 REVIEW_TRIGGER = "review "
+TRIGGER_SEP = ", "
 
 
 def _all_reviews(triggers: list[str]) -> bool:
@@ -1484,7 +1508,7 @@ async def start_pending_reflection() -> str | None:
     decisions = list(record.get("decisions") or [])
     started = await maybe_reflect(
         record["user_slug"],
-        trigger=", ".join(record.get("triggers") or []) or "deferred",
+        trigger=TRIGGER_SEP.join(record.get("triggers") or []) or "deferred",
         decision=decisions[0] if decisions else None,
         merged_decisions=decisions[1:],
         origin=origins[0] if origins else None,
@@ -1493,6 +1517,7 @@ async def start_pending_reflection() -> str | None:
         resume=record.get("session_id"),
         kept=record.get("kept") or [],
         review=_all_reviews(record.get("triggers") or []),
+        evolving_skill=record.get("skill"),
     )
     if started is None:
         # Refused (another reflection is running): put it back, folded into
@@ -1502,7 +1527,7 @@ async def start_pending_reflection() -> str | None:
         if fresh is not None:
             defer_reflection(
                 fresh["user_slug"],
-                ", ".join(fresh.get("triggers") or []),
+                TRIGGER_SEP.join(fresh.get("triggers") or []),
                 "\n\n---\n\n".join(fresh.get("details") or []),
                 origins=[tuple(o) for o in fresh.get("origins") or []],
                 decisions=fresh.get("decisions") or [],
@@ -2542,6 +2567,7 @@ async def maybe_reflect(
     kept: list[str] | None = None,
     merged_decisions: list[str] | None = None,
     review: bool = False,
+    evolving_skill: str | None = None,
 ) -> str | None:
     """Start a reflection turn if it is safe to, otherwise skip it quietly.
 
@@ -2584,6 +2610,9 @@ async def maybe_reflect(
         return None
     turn.reflection = True
     turn.review = review
+    # One skill per reflection has to hold across a pause: the resumed half
+    # is a new Turn, and would otherwise be free to change a second skill.
+    turn.evolving_skill = evolving_skill
     turn.gate_decision = decision
     turn.origin = origin
     turn.extra_origins = list(extra_origins or [])
@@ -2600,6 +2629,7 @@ async def maybe_reflect(
             kept=kept,
             paused=True,
             decisions=_decisions(turn),
+            skill=turn.evolving_skill,
         )
         turn.terminal_reason = signals.OUTCOME_PREEMPTED
         turn.finish(TurnState.DONE)

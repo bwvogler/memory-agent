@@ -359,7 +359,12 @@ its own.
 - **A wider remit** (`evolve.check_edit`, `evolvable_skill_edit`). For a
   knowledge-base skill: any description and any instructions, markdown files
   in its `references/`, and creating a skill that does not exist. **One skill
-  per reflection**, enforced at the first accepted write. What is still
+  per reflection**, enforced at the first accepted write and carried across a
+  pause, since the resumed half is a new turn. **Only where the change will
+  be shown**: a reflection that no conversation started (`/mcp` `reflect`,
+  `POST /api/reflect`, a signal from an `/mcp` turn) has nowhere to put a
+  card, so it keeps the narrow bound this ADR began with
+  (`evolve.wide_remit`). What is still
   refused is what would make the result unreachable, unevolvable or expensive
   on every later turn: frontmatter other than `name` and `description` (as a
   set), a `name` that is not the directory's, an empty or over-long
@@ -377,7 +382,9 @@ its own.
   `retired-skills/<name>/` when the reflection finishes. It is the one change
   that removes guidance, so it has a floor in code: not a skill the image or
   the seeder ships, and only one that nobody has changed and no turn has read
-  in 30 days, refused outright when the ledger cannot say.
+  in 30 days, refused outright when the ledger cannot say. "Read" means by an
+  ordinary turn: a reflection or review opening the file to judge it is left
+  out of the count, or one look would renew the 30 days every time.
 - **No unrecorded change.** A reflection that timed out or raised after a
   write used to leave it in place with no log entry. Each exit now records
   what landed or puts it back.
@@ -434,6 +441,15 @@ prompted a change and keeping the change only if it does better (`kb-56n`).
   30 days, 40 skills, 16,000 characters: chosen, not fitted.
 - **Undo is not offered for skill files an ordinary chat turn writes.** Those
   are covered by that turn's Revert, as before.
+- **A later Revert can bring an undone change back.** An undo takes no
+  savepoint, so reverting a turn that started between the change and its undo
+  resets the skill to the changed text, while the card still says "undone".
+  The Revert button now names these beforehand, as it names hand edits
+  (`evolve.undone_since`); it does not prevent it.
+- **The manual paths cannot exercise the wide remit.** `/mcp` `reflect` and
+  `POST /api/reflect` are how a reflection is started by hand, and both are
+  narrow for want of a conversation. The wide remit is reached only from a
+  chat turn's signal, a flag, or a review.
 
 ### Note on verification
 
@@ -450,6 +466,11 @@ the bound compares the set); a skill is created, rewritten, retired and each
 step undone through the mount, including that removing a file and its
 directory works there and that a file's `mtime` is its write time;
 `reviews_since` and `last_used` against real Postgres.
+
+A review of the pull request found nine defects in the first cut, each one
+step to the side of a tested path: a pause, a failure, a reflection nobody
+started from a chat. `tests/test_review_findings.py` pins them, and fourteen
+of its sixteen tests fail with the fixes removed.
 
 Reasoned, not measured: **no reflection or review under this remit has run
 against a real model.** `tests/test_live_turn.py`'s remit test was rewritten

@@ -1192,18 +1192,32 @@ function markSkillChangeUndone(changeId, by) {
 // should hear that before it happens rather than find out afterwards.
 async function confirmRevert(turnId) {
   let edits;
+  let undos;
   try {
     const res = await fetch('/api/turns/' + turnId + '/revert-preview', { cache: 'no-store' });
     if (!res.ok) throw new Error(String(res.status));
-    edits = (await res.json()).edits || [];
+    const body = await res.json();
+    edits = body.edits || [];
+    undos = body.skill_undos || [];
   } catch {
     return confirm('Could not check whether reverting this turn would also roll back '
       + 'hand edits to the wiki. Revert anyway?');
   }
-  if (!edits.length) return true;
-  const lines = edits.map((e) => e.path + ' (' + (e.actor === myEmail ? 'you' : displayNameFor(e.actor)) + ')');
-  return confirm('Reverting this turn also rolls back hand edits made since it started:\n\n'
-    + Array.from(new Set(lines)).join('\n') + '\n\nRevert anyway?');
+  if (!edits.length && !undos.length) return true;
+  const parts = [];
+  if (edits.length) {
+    const lines = edits.map((e) => e.path + ' (' + (e.actor === myEmail ? 'you' : displayNameFor(e.actor)) + ')');
+    parts.push('Reverting this turn also rolls back hand edits made since it started:\n\n'
+      + Array.from(new Set(lines)).join('\n'));
+  }
+  if (undos.length) {
+    // An undo takes no savepoint, so the reset puts the skill back as the
+    // agent's change left it - while its card goes on saying "undone".
+    const lines = undos.map((u) => u.summary || u.skill);
+    parts.push('It also brings back skill changes that were undone since it started:\n\n'
+      + Array.from(new Set(lines)).join('\n'));
+  }
+  return confirm(parts.join('\n\n') + '\n\nRevert anyway?');
 }
 
 function pathToKbUrl(path) {

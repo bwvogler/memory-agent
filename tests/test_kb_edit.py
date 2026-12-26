@@ -590,7 +590,7 @@ def test_the_revert_preview_names_edits_logged_in_any_conversation(app_state):
 
     preview = asyncio.run(main.revert_preview(turn.id, BRIAN))
 
-    assert preview == {"edits": [{"path": "soup.md", "actor": "brian@e.com"}]}
+    assert preview["edits"] == [{"path": "soup.md", "actor": "brian@e.com"}]
 
 
 def test_the_revert_preview_for_an_unknown_turn_is_a_404(app_state):

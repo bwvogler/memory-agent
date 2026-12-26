@@ -990,7 +990,13 @@ each change is shown and undone alone.** A reflection turn may change ONE
 knowledge-base skill: rewrite its description and its instructions, add
 markdown files in its `references/`, create it if it does not exist, or retire
 it. `app/evolve.py` enforces that as a `PreToolUse` hook over the whole
-proposed file (`check_edit`), never by instruction. Out of reach, as before:
+proposed file (`check_edit`), never by instruction. **Only a reflection a
+conversation started gets that remit** (`evolve.wide_remit`, set from
+`_origins(turn)` in `run_reflection`): `/mcp` `reflect`, `POST /api/reflect`
+and a signal from an `/mcp` turn have nowhere to show a card, so they keep
+the old narrow bound, and the real `Turn` defaults to narrow. One skill per
+reflection is carried across a pause in the pending record, because the
+resumed half is a new `Turn`. Out of reach, as before:
 image skills, `AGENT_GUIDE.md`, `memory/CLAUDE.md`, wiki pages, `Edit` itself,
 and capability - a skill is prose and cannot add a tool.
 
@@ -1006,7 +1012,10 @@ undo a conflict. The reflection's conversation gets a `skill_change` card
 `POST /api/skills/changes/{id}/undo` restores those files only if each still
 holds what the change left - newest first, or a 409. An undo files the same
 `REJECTED self-edit` bead a Revert does. It runs outside the turn system and
-takes no savepoint, for the reason a hand edit does not (ADR 0026).
+takes no savepoint, for the reason a hand edit does not (ADR 0026) - and with
+the same cost: reverting a turn that started before the undo brings the
+change back, so `revert-preview` returns `skill_undos`
+(`evolve.undone_since`) and the Revert button names them.
 
 What the wide bound (`evolvable_skill_edit`) still refuses is whatever would
 make a skill unreachable or unevolvable: frontmatter other than `name` and
@@ -1046,7 +1055,10 @@ hygiene; what bounds an injection is the remit and the Undo.
 with a message saying it was recorded, so the marker never lands, and the
 files move to `memory/retired-skills/<name>/` when the reflection finishes.
 Refused for a skill the image or the seeder ships, for one changed or read in
-the last 30 days, and outright when the ledger cannot say. The evidence block
+the last 30 days, and outright when the ledger cannot say. "Read" is by an
+ordinary turn: `skill_signal_summary` leaves out `reflection` and `review`
+rows, since one of those opening a `SKILL.md` to judge it made an unread
+skill "used today" and renewed the 30 days on every look. The evidence block
 lists knowledge-base skills no recorded turn has read, which are otherwise
 invisible there. `GET /api/skills` shows every skill's tier, usage and recent
 changes.

@@ -435,6 +435,12 @@ class PostgresSessionStore:
         `last_used` is the epoch time of the latest turn that read the skill -
         a number rather than a timestamp so the row stays plain JSON. It is
         what tells a skill nothing reaches any more from one that works.
+
+        Reflection and review turns are left out. One of them opening a
+        SKILL.md to judge it is not the skill being used, and counting it made
+        a skill nothing reads look "used today" after a single look - which
+        also refused its retirement for another 30 days, every time. A row
+        from before `kind` existed is counted as a chat turn.
         """
         async with self._conn() as conn:
             rows = await conn.fetch(
@@ -448,6 +454,7 @@ class PostgresSessionStore:
                        extract(epoch FROM max(o.recorded_at))::float8  AS last_used
                 FROM   turn_skill_uses u
                 JOIN   turn_outcomes o ON o.turn_id = u.turn_id
+                WHERE  coalesce(o.kind, 'chat') NOT IN ('reflection', 'review')
                 GROUP  BY u.skill
                 ORDER  BY reverted DESC, turns DESC
                 """
@@ -717,7 +724,6 @@ class PostgresSessionStore:
         return sum(1 for r in rows if r["changed"])
 
     @_retry_read
-    @_retry_read
     async def reviews_since(self, seconds: float) -> int:
         """How many review turns were recorded in the last `seconds`.
 
@@ -734,6 +740,7 @@ class PostgresSessionStore:
                 float(seconds),
             )
 
+    @_retry_read
     async def reflect_skips_since_reflection(self) -> int:
         """Reflections Jev's answer skipped since a reflection turn last ran.
 

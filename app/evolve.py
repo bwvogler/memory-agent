@@ -428,15 +428,45 @@ def bounded_reference_edit(current: str | None, proposed: str) -> str | None:
     return None
 
 
-def check_edit(path: Path, current: str | None, proposed: str) -> str | None:
+NOT_SHOWN = (
+    "this reflection has no conversation to show a change in, so it keeps to "
+    "the narrow remit: reword a description, or append a lesson under "
+    f"`{LEARNED_HEADING}`. A bigger change is one a person should be able to "
+    "see and undo from the chat; file a bead describing it"
+)
+
+
+def wide_remit(turn: Any) -> bool:
+    """Whether this reflection's changes will be shown to someone.
+
+    The wide remit is allowed because each change gets a card with its diff
+    and an Undo in the conversation that started the reflection. A reflection
+    with no conversation (`/mcp`, `POST /api/reflect`, a signal from an `/mcp`
+    turn) has nowhere to put that card, so it keeps the bound from before
+    there was one. A real Turn always carries the field and defaults to
+    narrow; only a test double without it is treated as wide.
+    """
+    return bool(getattr(turn, "wide_remit", True))
+
+
+def check_edit(
+    path: Path, current: str | None, proposed: str, *, wide: bool = True
+) -> str | None:
     """The bound for whichever kind of skill file `path` is.
 
     One door for the write guard and for the re-check of a paused
     reflection's edits (`agent._verify_reflection_edits`), so the two can
     never disagree about what an intact edit looks like. `current` is None
-    for a file that does not exist yet.
+    for a file that does not exist yet. `wide` is `wide_remit(turn)`.
     """
     skill = skill_of(path)
+    if not wide and path.name != OVERLAY_FILE:
+        if current is None or path.name != SKILL_FILE:
+            return NOT_SHOWN
+        reason = bounded_skill_edit(current, proposed)
+        # Said with the reason, or the refusal contradicts the prompt's rules
+        # without explaining why they do not apply here.
+        return f"{reason}. That is the bound because {NOT_SHOWN}" if reason else None
     if path.name == OVERLAY_FILE:
         if current is None:
             return (
@@ -551,6 +581,10 @@ def mutable_skill_path(path_str: str) -> Path | None:
         skills_root = (kb.workspace_root() / "skills").resolve()
         parts = path.relative_to(skills_root).parts
     except (OSError, ValueError):
+        return None
+    if parts and parts[0] == REFERENCES_DIR:
+        # A skill named `references` would have its SKILL.md judged as a
+        # reference file by check_edit, which checks almost nothing.
         return None
     if len(parts) == 2 and parts[1] in (SKILL_FILE, OVERLAY_FILE):  # noqa: PLR2004
         return path
@@ -717,6 +751,8 @@ def write_guard_for(
             proposed = tool_input.get("content") or ""
             why = is_retirement(proposed) if path.name == SKILL_FILE else None
             if why is not None:
+                if not wide_remit(turn):
+                    return _deny_write(turn, f"Refused: {NOT_SHOWN}.")
                 refusal = await _retirement_refusal(
                     turn, path, skill, current, last_used
                 )
@@ -735,7 +771,7 @@ def write_guard_for(
                     "finishes, and shown to the household with an Undo. That "
                     "is this reflection's one change - write nothing else.",
                 )
-            reason = check_edit(path, current, proposed)
+            reason = check_edit(path, current, proposed, wide=wide_remit(turn))
             if reason is None and current is None:
                 reason = _creation_refusal(path, skill)
             if reason:
@@ -953,9 +989,15 @@ async def log_changes(
         if change_id := ids.get(change.skill):
             line += f" - change `{change_id}`"
         entry.append(line)
+    shown = any(r.get("origins") for r in records or [])
+    how = (
+        "its Undo button in the chat, or `POST /api/skills/changes/<id>/undo`"
+        if shown
+        # No conversation started this reflection, so no card was drawn.
+        else "`POST /api/skills/changes/<id>/undo` (no chat shows this one)"
+    )
     undo = (
-        "To undo one change: its Undo button in the chat, or "
-        "`POST /api/skills/changes/<id>/undo`. That restores only that skill "
+        f"To undo one change: {how}. That restores only that skill "
         "and marks the proposal rejected so it is not proposed again."
         if ids
         else "These changes have no undo of their own."
@@ -1369,6 +1411,47 @@ def recent_changes(limit: int = 20) -> list[dict[str, Any]]:
         )
     out.sort(key=lambda r: r.get("saved_at") or 0, reverse=True)
     return out
+
+
+def undone_since(started_at: float) -> list[dict[str, str]]:
+    """Skill changes undone after `started_at`, oldest first.
+
+    What a revert of a turn that started then would bring back. An undo runs
+    outside the turn system and takes no savepoint, so a later workspace-wide
+    reset to a point before it restores the skill as the reflection left it -
+    while the record, the card and the REJECTED bead all go on saying it was
+    undone. The Revert button names these the way it names hand edits
+    (`kb.edits_since`), so the person hears it before rather than after.
+    """
+    found: list[tuple[float, dict[str, str]]] = []
+    try:
+        paths = list(_changes_dir().glob("*.json"))
+    except OSError:
+        return []
+    for path in paths:
+        record = load_change(path.stem)
+        if record is None:
+            continue
+        try:
+            undone_at = float(record.get("undone_at") or 0.0)
+            saved_at = float(record.get("saved_at") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        # A change made after the turn started is undone by the revert either
+        # way: its own savepoint is in the list the Revert already shows.
+        if undone_at < started_at or saved_at >= started_at:
+            continue
+        found.append(
+            (
+                undone_at,
+                {
+                    "skill": str(record.get("skill") or ""),
+                    "summary": str(record.get("summary") or ""),
+                    "by": str(record.get("undone_by") or ""),
+                },
+            )
+        )
+    return [entry for _at, entry in sorted(found, key=lambda pair: pair[0])]
 
 
 def announcement(record: dict[str, Any]) -> dict[str, Any]:

@@ -224,6 +224,10 @@ class Turn:
     # The one skill this reflection has changed. The evolution guard sets it
     # at the first accepted write and refuses a write to any other skill.
     evolving_skill: str | None = None
+    # Whether this reflection's changes have a conversation to be shown in.
+    # Set by agent.run_reflection; without one it keeps the narrow remit
+    # (evolve.wide_remit).
+    wide_remit: bool = False
     # (skill, reason) once this reflection has asked to retire a skill. The
     # move happens when it finishes (evolve.finalise_changes), never sooner.
     retire: tuple[str, str] | None = None
