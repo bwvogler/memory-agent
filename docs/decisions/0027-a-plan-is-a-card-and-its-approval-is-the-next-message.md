@@ -172,3 +172,19 @@ without a turn clears the mark.
 message sent with the chip off while a plan-mode turn ran in the same
 conversation was injected and silently could not write. It now waits for a
 turn of its own.
+
+### The shell rule is an allowlist, after a blocklist failed twice
+
+"A single `bd`" was first enforced by refusing operators, and a review
+walked three things through it: a `#`, which the tokeniser dropped as a
+comment along with the `; rm a` behind it; an apostrophe inside a comment,
+which the quote scanner read as opening a quote; and bash's `$'...'`
+quoting. `guards._one_plain_command` now names what may appear outside
+quotes (letters, digits, spaces and `- _ = . , : / @ +`, plus a
+backslash-newline continuation) and refuses everything else, so the
+question is no longer whether every dangerous character was thought of.
+Inside double quotes a backtick and `$(` are refused; single quotes hold
+anything. A differential fuzz ran every accepted command of 120,000 random
+ones under bash and sh with stub binaries: each ran `bd` once and created
+no file. The cost is that `'it'\''s'` is refused; the refusal says to
+quote instead.

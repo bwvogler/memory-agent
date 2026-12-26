@@ -346,21 +346,29 @@ _PLAN_MODE = (
 
 _PLAN_MODE_SHELL = (
     "Refused: this turn is in plan mode, and the only shell command it may "
-    "run is a single `bd` command: no pipe, redirect, chaining, backtick or "
-    "$( ) outside single quotes. Use "
-    "Read, Glob and Grep to look at files. Anything that would change "
-    "something belongs in the plan: call mcp__ask__propose_plan, then end "
-    "the turn."
+    "run is a single plain `bd` command. Put the title and description in "
+    "quotes; outside quotes only letters, digits, spaces and - _ = . , : / "
+    "@ + are allowed, so no pipe, redirect, chaining, # or $. Inside double "
+    "quotes, no backtick or $( ). Use Read, Glob and Grep to look at files. "
+    "Anything that would change something belongs in the plan: call "
+    "mcp__ask__propose_plan, then end the turn."
 )
 
-_SHELL_OPERATORS = frozenset(";&|<>()")
+# Outside quotes a plan-mode `bd` command may hold only these. An allowlist,
+# not a list of operators to refuse: the first version was a blocklist, and a
+# review walked `#` (a comment hiding `; rm a` from the tokeniser), `$'...'`
+# and an apostrophe inside a comment straight through it. Anything a
+# description needs - punctuation, a line break - goes inside quotes.
+_BARE = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 \t-_=.,:/@+"
+)
 
 
-def _unquoted_hazard(command: str) -> bool:
-    """Whether the command has a newline outside quotes (a second command)
-    or a substitution the shell would run: a backtick or `$(` anywhere but
-    inside single quotes. A quoted newline is a bead description with a line
-    break, and backslash-newline is a continuation; both are one command."""
+def _one_plain_command(command: str) -> bool:
+    """Whether the shell would read this as one simple command with nothing
+    expanded: outside quotes only `_BARE` characters and a backslash-newline
+    continuation; inside double quotes no backtick and no `$(`; single
+    quotes hold anything. Unbalanced quotes are refused."""
     quote = ""
     i = 0
     while i < len(command):
@@ -368,36 +376,37 @@ def _unquoted_hazard(command: str) -> bool:
         if quote == "'":
             if ch == "'":
                 quote = ""
-        elif ch == "\\":
-            i += 1  # the next character is literal, a newline included
-        elif ch == "`" or command.startswith("$(", i):
-            return True
         elif quote == '"':
-            if ch == '"':
+            if ch == "\\":
+                i += 1
+            elif ch == "`" or command.startswith("$(", i):
+                return False
+            elif ch == '"':
                 quote = ""
         elif ch in "'\"":
             quote = ch
-        elif ch == "\n":
-            return True
+        elif command.startswith("\\\n", i):
+            i += 1
+        elif ch not in _BARE:
+            return False
         i += 1
-    return False
+    return not quote
 
 
 def plan_mode_shell_ok(command: str) -> bool:
     """Whether a plan-mode turn may run this: one `bd` command and nothing
-    else. Unquoted operators and any command substitution are refused, so
-    `bd list; mv a b` is not a `bd` command. Unparseable is refused."""
-    if _unquoted_hazard(command):
+    else. `bd list; mv a b` is not a `bd` command, and neither is anything
+    the checks above cannot read with certainty."""
+    if not _one_plain_command(command):
         return False
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer = shlex.shlex(command, posix=True)
         lexer.whitespace_split = True
+        lexer.commenters = ""
         tokens = list(lexer)
     except ValueError:
         return False
-    if not tokens or tokens[0] != "bd":
-        return False
-    return not any(set(token) <= _SHELL_OPERATORS for token in tokens)
+    return bool(tokens) and tokens[0] == "bd"
 
 
 def plan_guard_for(turn: Any = None) -> Any:
