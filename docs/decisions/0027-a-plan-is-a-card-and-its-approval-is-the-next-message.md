@@ -104,3 +104,23 @@ carries an approved plan out faithfully is untested - as is the claim that
 the two CLI plan tools are harmless to disallow. A `--live` test that sends a
 plan-mode message, asserts a `plan` event and no write, approves it and
 asserts the write, is the missing check.
+
+## Amendments
+
+### The plan is read in the centre pane
+
+The first cut drew the whole plan inside the chat column, capped at 60% of
+the viewport - the narrowest place on the page for the longest thing a turn
+produces. The chat now holds a one-line chip with the plan's title and
+status, and the plan itself opens in the centre pane with its comment
+controls and buttons.
+
+A plan that has just arrived opens there on its own, as an agent write does,
+with the Article-tab dot on a phone and never over an unsaved hand edit. A
+replayed one does not: the open is deferred and requires the plan's turn to
+be still running, so a reload does not keep replacing the page someone
+opened with an old undecided plan. The chip is always the way back. The pane
+has no URL for a plan, so Back and a reload return to the wiki page.
+
+Checked the same way as the card: a stubbed headless browser, desktop and
+phone.

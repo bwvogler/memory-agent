@@ -564,6 +564,14 @@ where this was written, and `EnterPlanMode`/`ExitPlanMode` are disallowed so
 there is one path. No real agent turn has exercised any of it. See
 `docs/decisions/0027`.
 
+The plan is read in the centre pane, not in chat: the chat holds a one-line
+chip (`.plan-chip`) and `openPlan` in `static/app.js` moves the card's own
+node into the pane, so comments typed before navigating away are still on it.
+A plan that has just arrived opens there by itself; a replayed one does not
+(the check is deferred 400 ms and requires its turn to be still running), or
+every reload would take the pane away from the page someone opened. The card
+posts to the conversation it was built in, since it can outlive a switch.
+
 **The same server carries `mcp__ask__locate_user`, which asks the person's
 device where it is.** Same future, different answerer: a `locate` event draws a
 card (Share / Not now / Always on this device), the browser reads

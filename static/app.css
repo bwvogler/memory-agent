@@ -854,7 +854,7 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 /* --- a proposed plan: read it, comment on a step, approve --------------- */
 
 .plan-card {
-  align-self: stretch; margin: 8px 0; padding: 16px;
+  margin: 0; padding: 20px 24px;
   border: 1px solid var(--md-sys-color-primary);
   border-radius: var(--md-sys-shape-corner-medium);
   background: var(--md-sys-color-surface-container-lowest);
@@ -868,11 +868,29 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
   padding: 2px 8px; border-radius: var(--md-sys-shape-corner-full); flex: none;
 }
 .msg-plan-note { align-self: flex-end; margin-top: 4px; width: fit-content; }
-/* The card is the surface; the bubble styling `.msg .body` brings is dropped. */
-.msg .plan-card .plan-body, .plan-body {
-  max-height: 60vh; overflow: auto; padding: 0 4px 0 0;
-  background: none; border-radius: 0;
+/* Read in the centre pane, at the pane's own width and scroll. */
+.plan-body { padding: 0; background: none; border-radius: 0; }
+.plan-body > :first-child { margin-top: 0; }
+/* The chat's pointer to a plan: one line, opens it in the reading pane. */
+.plan-chip {
+  align-self: stretch; margin: 8px 0; padding: 10px 12px; cursor: pointer;
+  display: flex; align-items: center; gap: 8px; text-align: left;
+  border: 1px solid var(--md-sys-color-primary);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
 }
+.plan-chip:hover { background: var(--state-hover); }
+.plan-chip-title {
+  flex: 1; min-width: 0; font: var(--md-sys-typescale-title-small);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.plan-chip-status {
+  flex: none; font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-primary);
+}
+.plan-chip.decided { border-color: var(--md-sys-color-outline-variant); }
+.plan-chip.decided .plan-chip-status { color: var(--md-sys-color-on-surface-variant); }
 /* Room on the right for the comment button, which sits in the block's
    first line and so never covers the words it is about. */
 .plan-block { position: relative; padding-right: 40px; }

@@ -2160,7 +2160,22 @@ function buildPlanCard(d) {
   renderMarkdownInto(body, d.plan || '');
   box.appendChild(body);
 
-  const card = { box, comments: [], decided: false };
+  // The conversation is captured now: the card can still be on screen in the
+  // reading pane after the chat has moved to another conversation.
+  const card = { box, comments: [], decided: false, planId: d.plan_id,
+                 conversationId: activeConversationId };
+
+  // What the chat shows: the plan itself is read in the centre pane, where
+  // there is room for it, and this is the way back to it.
+  const chip = el('button', 'plan-chip');
+  chip.type = 'button';
+  chip.appendChild(el('span', 'plan-tag', 'Plan'));
+  chip.appendChild(el('span', 'plan-chip-title', d.title || 'Proposed plan'));
+  const chipStatus = el('span', 'plan-chip-status', 'waiting for you');
+  chip.appendChild(chipStatus);
+  chip.onclick = () => { openPlan(d.plan_id); goToArticleOnMobile(); };
+  card.chip = chip;
+  card.chipStatus = chipStatus;
   const footer = el('div', 'plan-footer');
   const note = document.createElement('textarea');
   note.rows = 2;
@@ -2281,7 +2296,7 @@ function buildPlanCard(d) {
     let detail = '';
     let ok = false;
     try {
-      const r = await fetch('/api/conversations/' + activeConversationId + '/plans/' + d.plan_id, {
+      const r = await fetch('/api/conversations/' + card.conversationId + '/plans/' + d.plan_id, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2345,6 +2360,25 @@ function resolvePlanCard(d) {
   if (d.actor && d.actor !== myEmail) note += ` (by ${displayNameFor(d.actor)})`;
   card.status.hidden = false;
   card.status.textContent = note;
+  card.chip.classList.add('decided');
+  card.chipStatus.textContent = note;
+}
+
+// Show a plan in the centre pane. The card's own node is moved there, not
+// rebuilt, so comments typed before navigating away are still on it.
+function openPlan(planId) {
+  const card = planCards.get(planId);
+  if (!card || !leaveEditor()) return;
+  ++paneSeq; // an article still loading must not land on top of the plan
+  currentPane = { kind: 'plan', planId, filePath: null };
+  renderViewerContextChip();
+  clearPendingSelection();
+  setActiveTreeLink(null);
+  updateEditButton();
+  const prose = el('div', 'prose');
+  prose.appendChild(card.box);
+  content.innerHTML = '';
+  content.appendChild(prose);
 }
 
 // --- the two round-trips back into the running turn -------------------
@@ -2775,8 +2809,22 @@ function wireStreamHandlers(stream) {
     const d = parse(e); if (!d || !d.plan_id || planCards.has(d.plan_id)) return;
     const card = buildPlanCard(d);
     planCards.set(d.plan_id, card);
-    if (turnUI && turnUI.msg && turnUI.turnId === d.turn_id) insertTop(card.box);
-    else { chatLog.appendChild(card.box); scroll(); }
+    const live = turnUI && turnUI.msg && turnUI.turnId === d.turn_id;
+    if (live) insertTop(card.chip);
+    else { chatLog.appendChild(card.chip); scroll(); }
+    // A plan that just arrived follows itself into the reading pane, as an
+    // agent write does. Deferred and re-checked so a replayed conversation
+    // does not: there the turn's end and any decision follow in the same
+    // burst, and a reload must not keep taking the pane away from the page
+    // someone opened. The chip is always the way in.
+    const ui = turnUI;
+    setTimeout(() => {
+      if (!live || ui !== turnUI || ui.finished || card.decided) return;
+      if (planCards.get(d.plan_id) !== card) return;
+      markArticleDot();
+      if (editorDirty()) return;
+      openPlan(d.plan_id);
+    }, 400);
   });
   stream.addEventListener('plan_resolved', (e) => {
     const d = parse(e); if (d) resolvePlanCard(d);
@@ -2916,6 +2964,8 @@ function openConversation(id) {
   lastYouBubble = null;
   editCards = new Map();
   planCards = new Map();
+  // A plan left in the reading pane belongs to the conversation being left.
+  if (currentPane && currentPane.kind === 'plan') openKbPath('', { push: false });
   chatLog.innerHTML = '';
   stopBtn.hidden = true;
   setConversationUrlParam(id);
