@@ -1992,11 +1992,13 @@ async def service_worker() -> FileResponse:
 class _RevalidatingStaticFiles(StaticFiles):
     """Same gap as `index()` above, for every file under `/static/*`.
 
-    Nothing here is content-hashed (ADR 0016), so a plain URL like
-    `/static/app.js` never changes across a deploy - only `no-cache`
-    (revalidate every time) guarantees a new deploy is what the next load
-    actually sees, rather than whatever a browser's heuristic cache already
-    decided was still fresh.
+    No file here is renamed by its contents (ADR 0016), so `/static/app.js`
+    is the same path across a deploy, and `no-cache` (revalidate every time)
+    is what keeps a browser's heuristic cache from deciding an old copy is
+    still fresh. It proved not to be enough by itself, which is why the page
+    also asks for its scripts and stylesheet with `?v=<hash>`
+    (`_stamped_index`); this header still covers everything the page does
+    not name that way.
     """
 
     def file_response(
