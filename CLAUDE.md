@@ -1112,7 +1112,8 @@ would not do that, since a file created after a savepoint is untracked.
 so a turn that worked out a good procedure taught the skills nothing.
 `agent.review_turn` runs after a chat turn that filed no signal;
 `signals.worth_reviewing` passes the few worth it without asking a model (8+
-tool calls, a failed tool call recovered from, a message added partway). A
+tool calls, a failed tool call recovered from, a message added partway), and
+never a plan-mode turn, which reads at length and has shown nothing to work. A
 review is a reflection with `Turn.review` set: its own prompt
 (`evolve.REVIEW_PROMPT`, whose expected answer is "nothing worth keeping"),
 its own `review` kind in the cost ledger, and no Jev gate. It is a whole agent

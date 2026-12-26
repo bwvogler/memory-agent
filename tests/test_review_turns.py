@@ -70,6 +70,8 @@ def test_a_turn_someone_steered_is_worth_a_review():
         {"conversation_id": None},
         # A reflection reviewing a reflection would never stop.
         {"reflection": True},
+        # Plan mode: it read a lot and has shown nothing to work yet.
+        {"plan_mode": True},
     ],
 )
 def test_only_a_persons_own_clean_turn_is_reviewed(changes):

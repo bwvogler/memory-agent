@@ -361,8 +361,15 @@ def worth_reviewing(turn: Turn) -> str | None:
     partway through (most often a correction). Pure, and only ever about a
     person's own chat turn - an `/mcp` turn has no conversation to report
     to, and a reflection reviewing a reflection would never stop.
+
+    Never a plan-mode turn (`app/plans.py`). It read a great deal and wrote
+    nothing, so it passes the length test easily while holding no procedure
+    that has been shown to work - and a review started behind a plan would
+    take the instance just as the person goes to approve it.
     """
     if turn.reflection or not turn.conversation_id or turn.human_label:
+        return None
+    if turn.plan_mode:
         return None
     if turn.state is not TurnState.DONE or _outcome(turn) != OUTCOME_OK:
         return None
