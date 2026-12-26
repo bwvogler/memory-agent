@@ -851,6 +851,121 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 .resolved .actions { display: none; }
 .ask.locate .actions { flex-wrap: wrap; }
 .verdict { font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant); margin-top: 8px; }
+/* --- a proposed plan: read it, comment on a step, approve --------------- */
+
+.plan-card {
+  align-self: stretch; margin: 8px 0; padding: 16px;
+  border: 1px solid var(--md-sys-color-primary);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-lowest);
+}
+.plan-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+.plan-head .q { font: var(--md-sys-typescale-title-medium); overflow-wrap: anywhere; }
+.plan-tag, .msg-plan-note {
+  font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-on-secondary-container);
+  background: var(--md-sys-color-secondary-container);
+  padding: 2px 8px; border-radius: var(--md-sys-shape-corner-full); flex: none;
+}
+.msg-plan-note { align-self: flex-end; margin-top: 4px; width: fit-content; }
+/* The card is the surface; the bubble styling `.msg .body` brings is dropped. */
+.msg .plan-card .plan-body, .plan-body {
+  max-height: 60vh; overflow: auto; padding: 0 4px 0 0;
+  background: none; border-radius: 0;
+}
+/* Room on the right for the comment button, which sits in the block's
+   first line and so never covers the words it is about. */
+.plan-block { position: relative; padding-right: 40px; }
+/* A nested step reaches back to its parent's edge, so every comment button
+   lines up in one column. */
+.plan-block .plan-block { margin-right: -40px; }
+.plan-comment-add {
+  position: absolute; top: -4px; right: 0; width: 32px; height: 32px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--md-sys-shape-corner-full); cursor: pointer;
+  background: transparent; color: var(--md-sys-color-on-surface-variant);
+  opacity: .55;
+}
+.plan-comment-add .icon { width: 18px; height: 18px; }
+.plan-block:hover > .plan-comment-add, .plan-comment-add:focus-visible { opacity: 1; }
+.plan-comment-add:hover { background: var(--state-hover); color: var(--md-sys-color-primary); }
+.plan-comment-add[hidden] { display: none; }
+.plan-comment-slot:empty { display: none; }
+.plan-comment-slot { margin: 4px 0 8px; }
+.plan-comment {
+  display: flex; align-items: flex-start; gap: 4px;
+  border-left: 3px solid var(--md-sys-color-tertiary);
+  background: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+  border-radius: var(--md-sys-shape-corner-extra-small);
+}
+.plan-comment-text {
+  flex: 1; min-width: 0; padding: 8px 12px; text-align: left; cursor: pointer;
+  border: 0; background: transparent; color: inherit;
+  font: var(--md-sys-typescale-body-medium);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.plan-card.decided .plan-comment-text { cursor: default; }
+.plan-comment-remove {
+  width: 32px; height: 32px; flex: none; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--md-sys-shape-corner-full);
+  background: transparent; color: inherit;
+}
+.plan-comment-remove .icon { width: 18px; height: 18px; }
+.plan-comment-remove:hover { background: var(--state-hover); }
+.plan-card textarea {
+  display: block; width: 100%; box-sizing: border-box; resize: vertical;
+  min-height: 0; max-height: none; padding: 8px 12px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface);
+  font: var(--md-sys-typescale-body-large);
+}
+.plan-card textarea:focus { outline: 2px solid var(--md-sys-color-primary); outline-offset: -1px; }
+.plan-footer { margin-top: 16px; }
+.plan-card .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; justify-content: flex-end; }
+.plan-card .actions button {
+  height: 40px; padding: 0 24px; cursor: pointer;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: transparent; color: var(--md-sys-color-primary);
+  font: var(--md-sys-typescale-label-large);
+}
+.plan-card .actions button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--md-sys-color-primary) 8%, transparent);
+}
+.plan-card .actions button:disabled { color: var(--md-sys-color-on-surface); opacity: .38; cursor: default; }
+.plan-card .actions button.allow {
+  background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); border-color: transparent;
+}
+.plan-card .actions button.allow:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--md-sys-color-on-primary) 8%, var(--md-sys-color-primary));
+}
+.plan-card .actions button.deny:hover:not(:disabled) {
+  color: var(--md-sys-color-error); border-color: var(--md-sys-color-error);
+  background: color-mix(in srgb, var(--md-sys-color-error) 8%, transparent);
+}
+/* Decided: still readable - it is what the next turn is carrying out - but
+   no longer the thing asking for a click. */
+.plan-card.decided { border-color: var(--md-sys-color-outline-variant); }
+.plan-card.decided .plan-footer { display: none; }
+.plan-card.decided .plan-block { padding-right: 0; }
+
+/* The composer's plan-mode switch: a filter chip, selected when on. */
+.plan-toggle {
+  flex: none; align-self: center; height: 32px; padding: 0 12px; cursor: pointer;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-small);
+  background: transparent; color: var(--md-sys-color-on-surface-variant);
+  font: var(--md-sys-typescale-label-large);
+}
+.plan-toggle:hover { background: var(--state-hover); }
+.plan-toggle.on {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container); border-color: transparent;
+}
+
 /* A text button: present on every finished turn, so the quietest kind. */
 .revert {
   height: 32px; margin-top: 4px; padding: 0 12px; cursor: pointer;

@@ -21,6 +21,9 @@ the TigerFS workspace.
   about its own skills, enforced as a hook, plus the evolution log
 - `app/interact.py` — the round-trips to the human (a question tool, a
   permission callback) and the hooks that report tool results and subagents
+- `app/plans.py` — plan mode: the `propose_plan` tool, and turning a person's
+  decision on a plan into the conversation's next message
+  (`docs/decisions/0027`)
 - `app/outbox.py` — messages accepted while the instance was busy, started by
   `main._drain_outbox` the moment it frees (amendment to `docs/decisions/0017`)
 - `app/conversations.py` — the durable, household-shared event log a
@@ -534,6 +537,32 @@ The two timeouts resolve in **opposite** directions, which is the part to
 preserve. An unanswered question returns text telling the agent to proceed and
 say that it did; an unanswered permission request is denied. A stalled turn is
 the worse failure for the first, and a wasted turn budget for the second.
+
+**A plan is a card, and approving it is the next message, not an answer into
+a running turn.** The `Plan` chip in the composer sends a message in plan
+mode: `Turn.plan_mode` is set, `guards.plan_guard_for` refuses every
+file-editing tool for the whole turn, and the agent ends it by calling
+`mcp__ask__propose_plan` (`app/plans.py`), which appends a `plan` event and
+returns at once. Nothing waits on a future, on purpose: reading a plan takes
+minutes, a waiting turn holds the whole instance, and neither direction of a
+timeout suits a plan someone is halfway through. So `POST
+/api/conversations/{id}/plans/{plan_id}` reads the plan from the durable log
+and makes the decision a message through `main._submit`, the path a typed one
+takes - an ordinary turn for `approve`, another plan-mode turn for `revise`,
+nothing for `reject` - with the plan text as a model-only `Pending.note`, so
+it works after a restart and does not depend on `resume`. The executed work
+is its own turn with its own savepoint.
+
+Three things to keep. `plan_mode` is also set by `propose_plan` itself, so a
+plan volunteered mid-turn cannot then be carried out anyway. A plan-mode
+message or a decision is never injected into a turn that may write
+(`Pending.injectable`, with `Pending.joins` for the one exception). And the
+check that a plan is undecided has no `await` before `decided_plans.add`, or
+two approvals start the work twice. It is this app's own tool rather than the
+CLI's `permission_mode="plan"` because that could not be measured headlessly
+where this was written, and `EnterPlanMode`/`ExitPlanMode` are disallowed so
+there is one path. No real agent turn has exercised any of it. See
+`docs/decisions/0027`.
 
 **The same server carries `mcp__ask__locate_user`, which asks the person's
 device where it is.** Same future, different answerer: a `locate` event draws a

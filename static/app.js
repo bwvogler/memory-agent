@@ -15,6 +15,7 @@ const form = document.getElementById('form');
 const input = document.getElementById('input');
 const send = document.getElementById('send');
 const hint = document.getElementById('hint');
+const planToggle = document.getElementById('plan-toggle');
 const previews = document.getElementById('previews');
 const viewerContextBox = document.getElementById('viewer-context');
 const filepicker = document.getElementById('filepicker');
@@ -2104,6 +2105,248 @@ function reflectionTrace(turnId, trace) {
   box.appendChild(d);
 }
 
+// --- plans: read, comment on, approve ------------------------------------
+//
+// A plan is a card in the conversation (`plan` event, app/plans.py), and
+// unlike a question it is not answered into a running turn: the decision is
+// posted to the conversation and becomes its next message, so a plan can be
+// approved after its turn ended, after a reload, or by someone else. That is
+// why these cards are keyed by plan id for the whole conversation rather
+// than living in `turnUI.forms`, and why only a `plan_resolved` event - not
+// the click - closes one.
+
+let planCards = new Map();  // plan_id -> the card's state
+let planMode = false;       // whether the next message is sent in plan mode
+
+function setPlanMode(on) {
+  planMode = !!on;
+  planToggle.setAttribute('aria-pressed', planMode ? 'true' : 'false');
+  planToggle.classList.toggle('on', planMode);
+  input.placeholder = planMode ? 'Describe what to plan…' : 'Ask, or tell it something…';
+}
+
+// The parts of a rendered plan a comment can attach to: each list item, and
+// each other top-level block. Plans are mostly lists, and "this step" is
+// what people want to point at.
+function planBlocks(body) {
+  const blocks = [];
+  for (const child of body.children) {
+    if (child.tagName === 'UL' || child.tagName === 'OL') {
+      blocks.push(...child.querySelectorAll('li'));
+    } else {
+      blocks.push(child);
+    }
+  }
+  return blocks;
+}
+
+// A block's own words, for the quote a comment carries. Nested lists are
+// left out - their items are blocks of their own.
+function planQuote(block) {
+  const copy = block.cloneNode(true);
+  copy.querySelectorAll('ul, ol').forEach((n) => n.remove());
+  const text = copy.textContent.replace(/\s+/g, ' ').trim();
+  return text.length > 300 ? text.slice(0, 299) + '…' : text;
+}
+
+function buildPlanCard(d) {
+  const box = el('div', 'plan-card');
+  const head = el('div', 'plan-head');
+  head.appendChild(el('span', 'plan-tag', 'Plan'));
+  head.appendChild(el('span', 'q', d.title || 'Proposed plan'));
+  box.appendChild(head);
+
+  const body = el('div', 'body plan-body');
+  renderMarkdownInto(body, d.plan || '');
+  box.appendChild(body);
+
+  const card = { box, comments: [], decided: false };
+  const footer = el('div', 'plan-footer');
+  const note = document.createElement('textarea');
+  note.rows = 2;
+  note.placeholder = 'Anything else to change or keep in mind? (optional)';
+  note.setAttribute('aria-label', 'Overall comment on the plan');
+  const status = el('div', 'verdict');
+  status.hidden = true;
+  const actions = el('div', 'actions');
+  const discard = el('button', 'deny', 'Discard');
+  const revise = el('button', '', 'Send comments');
+  const approve = el('button', 'allow', 'Approve');
+  discard.type = revise.type = approve.type = 'button';
+
+  const refresh = () => {
+    const has = card.comments.length > 0 || note.value.trim() !== '';
+    revise.disabled = !has;
+    revise.textContent = card.comments.length
+      ? 'Send ' + card.comments.length + (card.comments.length === 1 ? ' comment' : ' comments')
+      : 'Send comments';
+    approve.textContent = has ? 'Approve with notes' : 'Approve';
+  };
+  note.addEventListener('input', refresh);
+
+  // One comment per block: a button that opens an editor under the block,
+  // which becomes a note you can click to edit or remove.
+  for (const block of planBlocks(body)) {
+    const quote = planQuote(block);
+    if (!quote) continue;
+    block.classList.add('plan-block');
+    const add = el('button', 'plan-comment-add');
+    add.type = 'button';
+    add.title = 'Comment on this';
+    add.setAttribute('aria-label', 'Comment on: ' + quote.slice(0, 80));
+    add.appendChild(icon('chat'));
+    const slot = el('div', 'plan-comment-slot');
+    // Inside a list item, so it stays with its step; after any other block.
+    if (block.tagName === 'LI') {
+      const nested = block.querySelector(':scope > ul, :scope > ol');
+      block.insertBefore(slot, nested);
+      block.insertBefore(add, block.firstChild);
+    } else {
+      block.after(slot);
+      block.appendChild(add);
+    }
+    let entry = null;
+
+    const showNote = () => {
+      slot.replaceChildren();
+      if (!entry) { add.hidden = false; return; }
+      add.hidden = true;
+      const saved = el('div', 'plan-comment');
+      const text = el('button', 'plan-comment-text', entry.text);
+      text.type = 'button';
+      text.title = 'Edit this comment';
+      text.onclick = () => { if (!card.decided) edit(); };
+      const remove = el('button', 'plan-comment-remove');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', 'Remove this comment');
+      remove.appendChild(icon('close'));
+      remove.onclick = () => {
+        card.comments = card.comments.filter((c) => c !== entry);
+        entry = null;
+        showNote(); refresh();
+      };
+      saved.appendChild(text);
+      saved.appendChild(remove);
+      slot.appendChild(saved);
+    };
+
+    const edit = () => {
+      add.hidden = true;
+      slot.replaceChildren();
+      const form = el('div', 'plan-comment-edit');
+      const ta = document.createElement('textarea');
+      ta.rows = 2;
+      ta.placeholder = 'What should change here?';
+      ta.setAttribute('aria-label', 'Comment');
+      ta.value = entry ? entry.text : '';
+      const row = el('div', 'actions');
+      const cancel = el('button', '', 'Cancel');
+      const save = el('button', 'allow', 'Add comment');
+      cancel.type = save.type = 'button';
+      cancel.onclick = showNote;
+      save.onclick = () => {
+        const value = ta.value.trim();
+        if (!value) {
+          if (entry) card.comments = card.comments.filter((c) => c !== entry);
+          entry = null;
+        } else if (entry) {
+          entry.text = value;
+        } else {
+          entry = { quote, text: value };
+          card.comments.push(entry);
+        }
+        showNote(); refresh();
+      };
+      // Ctrl/Cmd+Enter saves, as in most comment boxes; plain Enter is a
+      // new line, since a comment is often more than one.
+      ta.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); save.click(); }
+        if (e.key === 'Escape') { e.preventDefault(); showNote(); }
+      });
+      row.appendChild(cancel);
+      row.appendChild(save);
+      form.appendChild(ta);
+      form.appendChild(row);
+      slot.appendChild(form);
+      ta.focus();
+    };
+    add.onclick = edit;
+  }
+
+  const decide = async (decision) => {
+    if (card.decided) return;
+    for (const b of [discard, revise, approve]) b.disabled = true;
+    status.hidden = false;
+    status.textContent = 'sending…';
+    let detail = '';
+    let ok = false;
+    try {
+      const r = await fetch('/api/conversations/' + activeConversationId + '/plans/' + d.plan_id, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          decision,
+          comments: card.comments.map((c) => ({ quote: c.quote, text: c.text })),
+          note: note.value.trim(),
+        }),
+      });
+      ok = r.ok;
+      if (!ok) { try { detail = (await r.json()).detail || ''; } catch {} }
+    } catch {
+      detail = 'could not reach the server';
+    }
+    if (ok) {
+      // Approving is leaving plan mode, as it is in Claude Code: the next
+      // thing typed is an ordinary message unless the toggle is set again.
+      if (decision === 'approve') setPlanMode(false);
+      // The card itself closes on `plan_resolved`, the same for whoever
+      // clicked as for everyone else watching.
+      return;
+    }
+    status.textContent = detail || 'could not send that';
+    if (!card.decided) {
+      discard.disabled = approve.disabled = false;
+      refresh();
+    }
+  };
+  discard.onclick = () => decide('reject');
+  revise.onclick = () => decide('revise');
+  approve.onclick = () => decide('approve');
+
+  actions.appendChild(discard);
+  actions.appendChild(revise);
+  actions.appendChild(approve);
+  footer.appendChild(note);
+  footer.appendChild(actions);
+  box.appendChild(footer);
+  box.appendChild(status);
+  card.status = status;
+  refresh();
+  return card;
+}
+
+const PLAN_VERDICTS = {
+  approve: 'approved',
+  revise: 'changes requested',
+  reject: 'discarded',
+  superseded: 'replaced by a newer plan',
+};
+
+function resolvePlanCard(d) {
+  const card = planCards.get(d.plan_id);
+  if (!card || card.decided) return;
+  card.decided = true;
+  card.box.classList.add('decided');
+  // Open editors and the add buttons go; saved comments stay, read-only, so
+  // the card still shows what was said about which step.
+  card.box.querySelectorAll('.plan-comment-add, .plan-comment-edit, .plan-comment-remove')
+    .forEach((n) => n.remove());
+  let note = PLAN_VERDICTS[d.decision] || d.decision || 'decided';
+  if (d.actor && d.actor !== myEmail) note += ` (by ${displayNameFor(d.actor)})`;
+  card.status.hidden = false;
+  card.status.textContent = note;
+}
+
 // --- the two round-trips back into the running turn -------------------
 //
 // Both post to the turn that is still executing, and both are disabled by
@@ -2285,11 +2528,17 @@ function wireStreamHandlers(stream) {
     const isNewTurn = !turnUI || turnUI.turnId !== d.turn_id;
     const { wrap, body } = addMessage(isMe ? 'you' : 'them', isMe ? 'me' : 'other',
                                        isMe ? null : displayNameFor(d.actor));
-    if (d.text) {
+    if (d.text && d.plan_ref) {
+      // A decision on a plan: the server composed it from the comments, with
+      // each commented passage as a blockquote. Through the same sanitizer
+      // as everything else rendered here.
+      renderMarkdownInto(body, d.text);
+    } else if (d.text) {
       const p = document.createElement('p');
       p.textContent = d.text;
       body.appendChild(p);
     }
+    if (d.plan && !d.plan_ref) body.appendChild(el('div', 'msg-plan-note', 'sent in plan mode'));
     // Images are never persisted server-side (only sent as base64 content
     // blocks), so unlike a file attachment there is nothing to re-render
     // after a reload — see docs/decisions/0017.
@@ -2519,6 +2768,20 @@ function wireStreamHandlers(stream) {
     insertTop(box);
   });
 
+  // A plan the agent proposed (mcp__ask__propose_plan). Never collapsed,
+  // for the reason a question is not - and it outlives its turn, so a
+  // replayed one is still live until a `plan_resolved` says otherwise.
+  stream.addEventListener('plan', (e) => {
+    const d = parse(e); if (!d || !d.plan_id || planCards.has(d.plan_id)) return;
+    const card = buildPlanCard(d);
+    planCards.set(d.plan_id, card);
+    if (turnUI && turnUI.msg && turnUI.turnId === d.turn_id) insertTop(card.box);
+    else { chatLog.appendChild(card.box); scroll(); }
+  });
+  stream.addEventListener('plan_resolved', (e) => {
+    const d = parse(e); if (d) resolvePlanCard(d);
+  });
+
   stream.addEventListener('answered', (e) =>
     closeForm(e, 'nobody answered in time; the agent carried on', () => 'answered'));
   stream.addEventListener('located', (e) => {
@@ -2652,6 +2915,7 @@ function openConversation(id) {
   turnUI = null;
   lastYouBubble = null;
   editCards = new Map();
+  planCards = new Map();
   chatLog.innerHTML = '';
   stopBtn.hidden = true;
   setConversationUrlParam(id);
@@ -2795,6 +3059,11 @@ if (window.visualViewport) {
 // to the bottom on focus, same as any other reason to autoscroll.
 input.addEventListener('focus', scroll);
 
+// Plan mode: the next message starts a read-only turn that ends with a plan
+// to approve (app/plans.py). Kept for this page only, and off by default -
+// a reload should never leave someone in a mode they cannot see they chose.
+planToggle.addEventListener('click', () => { setPlanMode(!planMode); input.focus(); });
+
 // What's currently open, plus a captured highlight if there is one.
 // `pendingSelection` (see the selectionchange listener above) rather than a
 // live window.getSelection() read: clicking into the composer's <textarea>
@@ -2833,6 +3102,7 @@ form.addEventListener('submit', async (e) => {
         images: images.map(i => ({ media_type: i.mediaType, data: i.base64 })),
         files: files.map(f => ({ name: f.name, data: f.base64 })),
         ...(context ? { context } : {}),
+        ...(planMode ? { plan: true } : {}),
       }),
     });
     if (res.ok) {

@@ -313,6 +313,58 @@ def workspace_guard_for(turn: Any = None) -> Any:
     return guard
 
 
+# --- the plan-mode guard ----------------------------------------------------
+#
+# A plan-mode turn (app/plans.py) may read anything and write nothing. The
+# message says so and the model mostly complies, which is the kind of rule
+# this file exists for: "mostly" is not what someone who asked to see a plan
+# first was promised. So every file-editing tool is refused for the whole
+# turn - anywhere, scratch included, because "read-only" with exceptions is a
+# thing a person has to remember.
+#
+# What it does not cover, stated rather than implied: `bd` still runs (a bead
+# is not a wiki change, and the Stop guard above may demand one), and a tool
+# outside `allowed_tools` still reaches a person as a permission card - a
+# plan may need a web page read, and the card is where that is decided.
+
+_PLAN_MODE = (
+    "Refused: this turn is in plan mode, so nothing may be written - {tool} "
+    "is off until a person has approved a plan. Put the change in the plan "
+    "instead: call mcp__ask__propose_plan with the whole plan as markdown, "
+    "then end the turn. If you have already proposed one, stop here; their "
+    "decision arrives as the next message."
+)
+
+
+def plan_guard_for(turn: Any = None) -> Any:
+    """Build the PreToolUse hook that keeps a plan-mode turn read-only."""
+
+    async def guard(
+        input_data: Mapping[str, Any],
+        _tool_use_id: str | None,
+        _context: Any,
+    ) -> SyncHookJSONOutput:
+        try:
+            if turn is None or not turn.plan_mode:
+                return {}
+            tool = input_data.get("tool_name")
+            if tool not in _FILE_WRITE_TOOLS:
+                return {}
+            turn.guard_denials.append(str(tool))
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": _PLAN_MODE.format(tool=tool),
+                }
+            }
+        except Exception:  # a broken guard must not break the turn
+            log.exception("plan guard failed; allowing the call through")
+            return {}
+
+    return guard
+
+
 # --- the deferred-work guard ----------------------------------------------
 #
 # The failure this exists for, observed verbatim: asked to write a page and

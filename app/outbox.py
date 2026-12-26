@@ -51,14 +51,38 @@ class Pending:
     # only when the message becomes a turn, since staging needs a turn id.
     decoded: list[tuple[str, bytes]] = field(default_factory=list, repr=False)
     viewer_context: dict[str, str] | None = None
+    # Sent in plan mode: the turn this starts is read-only (app/plans.py).
+    plan: bool = False
+    # Text for the model only, in front of the prompt - a plan decision
+    # carries the plan it is about here. Never drawn, and behind the prompt
+    # in `turn.prompt` (agent.with_edit_note).
+    note: str = ""
+    # The plan this message decides, if it is a decision.
+    plan_ref: str = ""
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     queued_at: float = field(default_factory=time.time)
 
     @property
     def injectable(self) -> bool:
         """Whether this can join a running turn. Attachments need a turn id
-        of their own to be staged under - the same rule as live injection."""
-        return not self.decoded
+        of their own to be staged under - the same rule as live injection.
+        A plan-mode message or a plan decision needs a turn of its own too:
+        plan mode is a property of the whole turn, and an approval's work
+        gets its own savepoint."""
+        return not (self.decoded or self.plan or self.note)
+
+    def joins(self, running: Any) -> bool:
+        """Whether this may be injected into `running`. The one case
+        `injectable` is too strict for: a further plan-mode message while a
+        plan-mode turn is already at work is more of the same turn."""
+        if self.injectable:
+            return True
+        return bool(
+            self.plan
+            and not self.decoded
+            and not self.note
+            and getattr(running, "plan_mode", False)
+        )
 
     def file_names(self) -> list[str]:
         return [name for name, _ in self.decoded]

@@ -146,7 +146,7 @@ def test_an_empty_catalog_leaves_the_turn_exactly_as_it_was(isolated, monkeypatc
     opts = agent._options("alice", None, "", turn)
 
     assert _server_names(opts) == {"ask", "wiki"}
-    assert opts.disallowed_tools == ["AskUserQuestion"]
+    assert opts.disallowed_tools == ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]
 
 
 # --- resolution --------------------------------------------------------------
