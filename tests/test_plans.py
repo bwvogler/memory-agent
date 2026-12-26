@@ -183,10 +183,58 @@ def test_a_plan_mode_turn_cannot_write_anywhere(tool):
     assert turn.guard_denials == [tool], "our own refusal is not a deployment defect"
 
 
-@pytest.mark.parametrize("tool", ["Read", "Grep", "Glob", "Bash", "mcp__wiki__search"])
+@pytest.mark.parametrize("tool", ["Read", "Grep", "Glob", "mcp__wiki__search"])
 def test_a_plan_mode_turn_can_still_look(tool):
     turn = Turn(id="t", user_email="b@e.com", plan_mode=True)
     assert _call(turn, tool) == {}
+
+
+def _shell(turn: Turn | None, command: str) -> dict:
+    hook = guards.plan_guard_for(turn)
+    payload = {"tool_name": "Bash", "tool_input": {"command": command}}
+    return asyncio.run(hook(payload, None, None))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "mv /mnt/kb/memory/wiki/a.md /mnt/kb/memory/wiki/b.md",
+        "sed -i s/a/b/ /mnt/kb/memory/wiki/a.md",
+        "cp notes.md /mnt/kb/memory/wiki/a.md",
+        "ls /mnt/kb/memory",
+        "bd list; mv a b",
+        "bd list && rm a",
+        "bd show kb-1 | tee /mnt/kb/memory/x.md",
+        "bd list > /mnt/kb/memory/x.md",
+        'bd create "$(cat /mnt/kb/memory/x.md)"',
+        "bd create `rm a`",
+        "bd list\nrm a",
+        'bd "unterminated',
+        "bdx",
+        "",
+    ],
+)
+def test_a_plan_mode_turn_runs_no_shell_but_bd(command):
+    # The CLI approves some shell commands itself, ahead of any permission
+    # card, so "it would have prompted" is not a rule a plan can rest on.
+    turn = Turn(id="t", user_email="b@e.com", plan_mode=True)
+    result = _shell(turn, command)
+    assert _refused(result)
+    assert "bd" in result["hookSpecificOutput"]["permissionDecisionReason"]
+    assert turn.guard_denials == ["Bash"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["bd ready", "  bd prime", 'bd create "move a -> b; then (c) | d" -p 2'],
+)
+def test_a_plan_mode_turn_may_still_file_a_bead(command):
+    turn = Turn(id="t", user_email="b@e.com", plan_mode=True)
+    assert _shell(turn, command) == {}
+
+
+def test_an_ordinary_turn_keeps_its_shell():
+    assert _shell(Turn(id="t", user_email="b@e.com"), "ls /mnt/kb/memory") == {}
 
 
 def test_an_ordinary_turn_is_untouched_by_the_plan_guard():
@@ -275,6 +323,37 @@ def test_a_further_plan_mode_message_joins_a_turn_already_planning(reg, launched
         return json.loads(bytes(answer.body))
 
     assert asyncio.run(go())["injected"] is True
+
+
+def test_an_ordinary_message_never_joins_a_turn_that_may_not_write(reg, launched):
+    # The other direction: joined, it would be read-only without saying so.
+    async def go():
+        running = await _conversation_turn(reg)
+        running.plan_mode = True
+        answer = await _post("c1", {"message": "add oat milk to the list"})
+        return running, json.loads(bytes(answer.body))
+
+    running, answer = asyncio.run(go())
+    assert answer.get("queued")
+    assert running.inbox is not None
+    assert running.inbox.empty()
+
+
+def test_a_queued_plain_message_does_not_follow_a_plan_mode_turn_in(reg, launched):
+    async def go():
+        reg.begin(user_email=LAURA.email, conversation_id="other", actor_email="l")
+        await _post("c1", {"message": "plan the move", "plan": True})
+        await _post("c1", {"message": "add oat milk to the list"})
+        running = reg.running()
+        assert running is not None
+        running.finish(TurnState.DONE)
+        await main._dispatch_outbox()
+        await asyncio.sleep(0)
+
+    asyncio.run(go())
+    (started,) = launched
+    assert started["turn"].plan_mode is True
+    assert [q.prompt for q in main.outbox] == ["add oat milk to the list"]
 
 
 def test_only_a_plain_message_is_injectable():
@@ -414,10 +493,78 @@ def test_an_approval_while_the_instance_is_busy_waits_its_turn(reg, launched):
     result = asyncio.run(go())
     assert result["queued"] is True
     assert launched == []
-    assert _data("c1", "plan_resolved")[-1]["decision"] == "approve"
+    assert _data("c1", "plan_resolved") == [], "queued is not yet decided"
     (queued,) = list(main.outbox)
     assert queued.plan_ref
     assert "1. Write" in queued.note
+
+
+def test_a_queued_approval_is_recorded_when_it_starts(reg, launched):
+    async def go():
+        plan_id = await _proposed(reg)
+        other = reg.begin(
+            user_email=LAURA.email, conversation_id="other", actor_email="l"
+        )
+        await _decide(plan_id, {"decision": "approve"})
+        with pytest.raises(HTTPException) as twice:
+            await _decide(plan_id, {"decision": "approve"}, LAURA)
+        other.finish(TurnState.DONE)
+        await main._dispatch_outbox()
+        await asyncio.sleep(0)
+        return twice.value
+
+    twice = asyncio.run(go())
+    assert twice.status_code == 409
+    assert "queued" in twice.detail
+    assert len(launched) == 1, "one approval, one turn"
+    (resolved,) = _data("c1", "plan_resolved")
+    assert resolved["decision"] == "approve"
+    assert resolved["actor"] == BRIAN.email
+
+
+def test_cancelling_a_queued_approval_hands_the_plan_back(reg, launched):
+    # It used to read "approved", do nothing, and refuse a second approval.
+    async def go():
+        plan_id = await _proposed(reg)
+        reg.begin(user_email=LAURA.email, conversation_id="other", actor_email="l")
+        first = await _decide(plan_id, {"decision": "approve"})
+        await main.cancel_queued("c1", first["queue_id"], BRIAN)
+        resolved_after_cancel = _data("c1", "plan_resolved")
+        again = await _decide(plan_id, {"decision": "approve"}, LAURA)
+        return resolved_after_cancel, again
+
+    resolved_after_cancel, again = asyncio.run(go())
+    assert resolved_after_cancel == []
+    assert again["queued"] is True
+    (queued,) = list(main.outbox)
+    assert queued.actor_email == LAURA.email
+
+
+def test_a_queued_approval_that_cannot_start_hands_the_plan_back(
+    reg, launched, monkeypatch
+):
+    async def go():
+        plan_id = await _proposed(reg)
+        other = reg.begin(
+            user_email=LAURA.email, conversation_id="other", actor_email="l"
+        )
+        await _decide(plan_id, {"decision": "approve"})
+
+        async def boom(turn, conv, item):
+            turn.finish(TurnState.ERROR, error="no")
+            raise HTTPException(500, "no")
+
+        monkeypatch.setattr(main, "_launch", boom)
+        other.finish(TurnState.DONE)
+        await main._dispatch_outbox()
+        conv = conversations.get("c1")
+        assert conv is not None
+        return plan_id, conv
+
+    plan_id, conv = asyncio.run(go())
+    assert _data("c1", "queue_dropped")
+    assert plan_id not in conv.decided_plans
+    assert _data("c1", "plan_resolved") == []
 
 
 def test_a_decision_that_could_not_be_sent_leaves_the_plan_open(reg, launched):

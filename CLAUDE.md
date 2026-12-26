@@ -553,12 +553,19 @@ nothing for `reject` - with the plan text as a model-only `Pending.note`, so
 it works after a restart and does not depend on `resume`. The executed work
 is its own turn with its own savepoint.
 
-Three things to keep. `plan_mode` is also set by `propose_plan` itself, so a
+Five things to keep. `plan_mode` is also set by `propose_plan` itself, so a
 plan volunteered mid-turn cannot then be carried out anyway. A plan-mode
-message or a decision is never injected into a turn that may write
-(`Pending.injectable`, with `Pending.joins` for the one exception). And the
-check that a plan is undecided has no `await` before `decided_plans.add`, or
-two approvals start the work twice. It is this app's own tool rather than the
+message or a decision is never injected into a turn that may write, and an
+ordinary message is never injected into one that may not, where it would be
+read-only without saying so (`Pending.joins`). The check that a plan is
+undecided has no `await` before `decided_plans.add`, or two approvals start
+the work twice. `plan_resolved` is appended when the decision's message
+*starts* (`_record_decision` in `_launch`), not when it is queued: a queued
+approval that is cancelled, dropped or lost to a restart hands the plan back
+instead of leaving one that says approved and did nothing. And in plan mode
+the only shell command allowed is a single `bd` (`guards.plan_mode_shell_ok`),
+read-only or not, because the CLI approves some shell commands ahead of any
+permission card and `mv` on a wiki page is an edit the guard would never see. It is this app's own tool rather than the
 CLI's `permission_mode="plan"` because that could not be measured headlessly
 where this was written, and `EnterPlanMode`/`ExitPlanMode` are disallowed so
 there is one path. No real agent turn has exercised any of it. See

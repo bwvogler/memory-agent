@@ -2319,6 +2319,7 @@ function buildPlanCard(d) {
       });
       ok = r.ok;
       if (!ok) { try { detail = (await r.json()).detail || ''; } catch {} }
+      else { try { card.pendingQueue = (await r.json()).queue_id || null; } catch {} }
     } catch {
       detail = 'could not reach the server';
     }
@@ -2327,7 +2328,12 @@ function buildPlanCard(d) {
       // thing typed is an ordinary message unless the toggle is set again.
       if (decision === 'approve') setPlanMode(false);
       // The card itself closes on `plan_resolved`, the same for whoever
-      // clicked as for everyone else watching.
+      // clicked as for everyone else watching. A decision that had to queue
+      // is not one yet: it is recorded when its message starts, and
+      // cancelling that message in the chat hands the plan back.
+      if (card.pendingQueue && !card.decided) {
+        msg.textContent = 'Queued - this is sent when the agent is free. Cancel it in the chat to change your mind.';
+      }
       return;
     }
     msg.textContent = detail || 'could not send that';
@@ -2335,6 +2341,12 @@ function buildPlanCard(d) {
       discard.disabled = approve.disabled = false;
       refresh();
     }
+  };
+  card.reopen = () => {
+    discard.disabled = approve.disabled = false;
+    refresh();
+    msg.hidden = false;
+    msg.textContent = 'That was not sent, so the plan is still waiting for you.';
   };
   discard.onclick = () => decide('reject');
   revise.onclick = () => decide('revise');
@@ -2374,6 +2386,16 @@ function resolvePlanCard(d) {
   card.status.dataset.decision = d.decision || '';
   card.chip.classList.add('decided');
   card.chipStatus.textContent = note;
+}
+
+// A decision that was queued and then cancelled or dropped never happened:
+// give its plan back to be decided again.
+function reopenPlanFor(queueId) {
+  for (const card of planCards.values()) {
+    if (card.pendingQueue !== queueId || card.decided) continue;
+    card.pendingQueue = null;
+    card.reopen();
+  }
 }
 
 // Show a plan in the centre pane. The card's own node is moved there, not
@@ -2624,10 +2646,12 @@ function wireStreamHandlers(stream) {
   });
   stream.addEventListener('queue_cancelled', (e) => {
     const d = parse(e); if (!d || !d.queue_id) return;
+    reopenPlanFor(d.queue_id);
     settleQueued(d.queue_id, 'Cancelled' + (d.by && d.by !== myEmail ? ' by ' + displayNameFor(d.by) : ''), false);
   });
   stream.addEventListener('queue_dropped', (e) => {
     const d = parse(e); if (!d || !d.queue_id) return;
+    reopenPlanFor(d.queue_id);
     settleQueued(d.queue_id, 'Not sent' + (d.reason ? ' — ' + d.reason : ''), true);
   });
 

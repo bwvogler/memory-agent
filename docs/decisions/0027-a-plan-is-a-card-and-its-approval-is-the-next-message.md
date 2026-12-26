@@ -146,3 +146,29 @@ column of icons, so with a mouse they appear on the innermost block pointed
 at, and on touch they stay visible at 44px. A loose list's paragraph margins
 made step gaps uneven. And the header's corners were rounder than the pane
 that holds it.
+
+### Three things a review of the pull request found
+
+**Plan mode refused four edit tools and left the shell to the CLI.** The
+record above said a tool outside `allowed_tools` "still reaches a person as
+a permission card". For Bash that is not this app's to promise: CLAUDE.md
+already records that the CLI approves some commands itself, ahead of the
+callback. So a plan-mode turn now runs no shell command but a single `bd`,
+with no pipe, redirect, chaining or substitution, whether or not the command
+would have changed anything. Whether the pinned CLI would in fact have
+auto-approved `mv` under `acceptEdits` was not measured, and no longer needs
+to be.
+
+**A queued decision was recorded as made.** `plan_resolved` was appended as
+soon as the message was accepted, including when it only joined the queue.
+Cancelled there, dropped by a failed start, or lost to a restart, it left a
+plan that read "approved", had done nothing, and refused a second approval.
+The event is now appended when the message gets its turn. Until then the
+plan is held by the in-memory `decided_plans` mark (a second decision
+answers 409, saying one is queued), and each way a queued message can end
+without a turn clears the mark.
+
+**An ordinary message joined a plan-mode turn.** The rule was one-way. A
+message sent with the chip off while a plan-mode turn ran in the same
+conversation was injected and silently could not write. It now waits for a
+turn of its own.

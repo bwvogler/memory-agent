@@ -47,6 +47,7 @@ import json
 import logging
 import os
 import re
+import shlex
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -326,6 +327,13 @@ def workspace_guard_for(turn: Any = None) -> Any:
 # is not a wiki change, and the Stop guard above may demand one), and a tool
 # outside `allowed_tools` still reaches a person as a permission card - a
 # plan may need a web page read, and the card is where that is decided.
+#
+# Every other shell command is refused, read-only or not. "It would reach a
+# permission card" is not something to rest on for Bash: the CLI approves
+# some commands itself, ahead of `can_use_tool`, and where that line falls
+# is the CLI's to move. `mv` or `sed -i` on a wiki page would be an edit
+# this guard never saw. Read, Glob and Grep cover what a plan needs to look
+# at, so the cost is nothing a plan-mode turn should miss.
 
 _PLAN_MODE = (
     "Refused: this turn is in plan mode, so nothing may be written - {tool} "
@@ -334,6 +342,34 @@ _PLAN_MODE = (
     "then end the turn. If you have already proposed one, stop here; their "
     "decision arrives as the next message."
 )
+
+
+_PLAN_MODE_SHELL = (
+    "Refused: this turn is in plan mode, and the only shell command it may "
+    "run is a single `bd` command, with no pipe, redirect or chaining. Use "
+    "Read, Glob and Grep to look at files. Anything that would change "
+    "something belongs in the plan: call mcp__ask__propose_plan, then end "
+    "the turn."
+)
+
+_SHELL_OPERATORS = frozenset(";&|<>()")
+
+
+def plan_mode_shell_ok(command: str) -> bool:
+    """Whether a plan-mode turn may run this: one `bd` command and nothing
+    else. Unquoted operators and any command substitution are refused, so
+    `bd list; mv a b` is not a `bd` command. Unparseable is refused."""
+    if "`" in command or "$(" in command or "\n" in command:
+        return False
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if not tokens or tokens[0] != "bd":
+        return False
+    return not any(set(token) <= _SHELL_OPERATORS for token in tokens)
 
 
 def plan_guard_for(turn: Any = None) -> Any:
@@ -348,14 +384,21 @@ def plan_guard_for(turn: Any = None) -> Any:
             if turn is None or not turn.plan_mode:
                 return {}
             tool = input_data.get("tool_name")
-            if tool not in _FILE_WRITE_TOOLS:
+            if tool == "Bash":
+                command = str((input_data.get("tool_input") or {}).get("command", ""))
+                if plan_mode_shell_ok(command):
+                    return {}
+                reason = _PLAN_MODE_SHELL
+            elif tool in _FILE_WRITE_TOOLS:
+                reason = _PLAN_MODE.format(tool=tool)
+            else:
                 return {}
             turn.guard_denials.append(str(tool))
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "deny",
-                    "permissionDecisionReason": _PLAN_MODE.format(tool=tool),
+                    "permissionDecisionReason": reason,
                 }
             }
         except Exception:  # a broken guard must not break the turn

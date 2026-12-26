@@ -613,6 +613,22 @@ async def _submit(conv: Any, item: Pending) -> JSONResponse:
     return await _enqueue(conv, item, running)
 
 
+def _record_decision(conv: Any, item: Pending) -> None:
+    """Append the `plan_resolved` a decision carries, now that the message
+    making it has a turn. Synchronous: it sits beside the user_message."""
+    if not item.resolution:
+        return
+    conv.append(plans.RESOLVED_KIND, item.resolution, actor=item.actor_email)
+    if item.plan_ref in conv.open_plans:
+        conv.open_plans.remove(item.plan_ref)
+
+
+def _reopen_plan(conv: Any, item: Pending) -> None:
+    """A queued decision that will never start leaves its plan undecided."""
+    if item.resolution:
+        conv.decided_plans.discard(item.plan_ref)
+
+
 def _plan_marks(item: Pending) -> dict[str, Any]:
     """What a `user_message` event says about plan mode, if anything - so
     the bubble can show that a message asked for a plan or decided one."""
@@ -759,6 +775,7 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
             turn_id=turn.id,
             actor=item.actor_email,
         )
+        _record_decision(conv, item)
         # After the append, bounded by its seq: a queued message is told about
         # edits made while it waited, and nothing it sent is what clears them.
         # Never raises, so it cannot strand the turn.
@@ -888,12 +905,13 @@ async def _dispatch_outbox() -> None:
                     queue_id=item.id, reason=f"it could not be started: {detail}"
                 ),
             )
+            _reopen_plan(conv, item)
             continue
         # Taken only now. Left in the outbox while _launch awaited, they kept
         # post_message's `queued_here` true, so a message sent meanwhile was
         # queued behind them instead of injected ahead of them; it is taken
         # here too, in order.
-        for follower in outbox.take_injectable(item.conversation_id):
+        for follower in outbox.take_injectable(item.conversation_id, turn):
             conv.append(
                 "queue_started",
                 interact.json_event(queue_id=follower.id, turn_id=turn.id),
@@ -918,6 +936,7 @@ async def cancel_queued(
         raise HTTPException(409, "that message has already started or was cancelled")
     outbox.cancel(queue_id)
     conv = await conversations.get_or_load(conversation_id)
+    _reopen_plan(conv, item)
     conv.append(
         "queue_cancelled",
         interact.json_event(queue_id=queue_id, by=identity.email),
@@ -1380,9 +1399,19 @@ async def decide_plan(
         raise HTTPException(404, "no such plan")
     # No await between this check and the add: two approvals of one plan
     # must not both start its work.
-    if resolution is not None or plan_id in conv.decided_plans:
+    if resolution is not None:
         raise HTTPException(409, "that plan has already been decided")
+    if plan_id in conv.decided_plans:
+        raise HTTPException(
+            409, "a decision on that plan is already queued; cancel it to change it"
+        )
     conv.decided_plans.add(plan_id)
+    resolved = interact.json_event(
+        plan_id=plan_id,
+        decision=decision["decision"],
+        actor=identity.email,
+        comments=len(decision["comments"]) + bool(decision["note"]),
+    )
 
     sent: dict[str, Any] = {}
     try:
@@ -1398,26 +1427,21 @@ async def decide_plan(
                     plan=decision["decision"] == plans.REVISE,
                     note=note,
                     plan_ref=plan_id,
+                    # Appended by `_launch` when this message gets its turn,
+                    # which is now unless it had to queue.
+                    resolution=resolved,
                 ),
             )
             sent = json.loads(bytes(response.body))
+        else:
+            conv.append(plans.RESOLVED_KIND, resolved, actor=identity.email)
+            if plan_id in conv.open_plans:
+                conv.open_plans.remove(plan_id)
     except BaseException:
         # Nothing was started (a full queue, say), so the plan is still open.
         conv.decided_plans.discard(plan_id)
         raise
 
-    conv.append(
-        plans.RESOLVED_KIND,
-        interact.json_event(
-            plan_id=plan_id,
-            decision=decision["decision"],
-            actor=identity.email,
-            comments=len(decision["comments"]) + bool(decision["note"]),
-        ),
-        actor=identity.email,
-    )
-    if plan_id in conv.open_plans:
-        conv.open_plans.remove(plan_id)
     await conversations.flush_one(conversation_id)
     return {"plan_id": plan_id, "decision": decision["decision"], **sent}
 
