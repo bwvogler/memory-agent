@@ -32,6 +32,7 @@ from . import (
     kbview,
     mcp_catalog,
     mcp_server,
+    plans,
     search,
     signals,
 )
@@ -566,7 +567,15 @@ async def post_message(
         images=images,
         decoded=decoded,
         viewer_context=viewer_context,
+        plan=bool(body.get("plan")),
     )
+    return await _submit(conv, item)
+
+
+async def _submit(conv: Any, item: Pending) -> JSONResponse:
+    """Inject, start or queue one message. `post_message`'s three answers,
+    shared with a plan decision (`decide_plan`), which is a message too."""
+    conversation_id = item.conversation_id
     running = registry.running()
     # Never overtake: a message already queued for this conversation (one
     # with attachments, say) goes before this one, so this one queues too.
@@ -577,7 +586,7 @@ async def post_message(
         and running.conversation_id == conversation_id
         and running.inbox is not None
         and not running.inbox_closed
-        and item.injectable
+        and item.joins(running)
         and not queued_here
     ):
         event = _inject(running, conv, item)
@@ -588,10 +597,10 @@ async def post_message(
     if running is None and not len(outbox):
         try:
             turn = registry.begin(
-                user_email=identity.email,
+                user_email=item.actor_email,
                 interactive=True,
                 conversation_id=conversation_id,
-                actor_email=identity.email,
+                actor_email=item.actor_email,
             )
         except TurnInProgressError as exc:  # pragma: no cover - no await above
             running = exc.running
@@ -602,6 +611,33 @@ async def post_message(
             )
 
     return await _enqueue(conv, item, running)
+
+
+def _record_decision(conv: Any, item: Pending) -> None:
+    """Append the `plan_resolved` a decision carries, now that the message
+    making it has a turn. Synchronous: it sits beside the user_message."""
+    if not item.resolution:
+        return
+    conv.append(plans.RESOLVED_KIND, item.resolution, actor=item.actor_email)
+    if item.plan_ref in conv.open_plans:
+        conv.open_plans.remove(item.plan_ref)
+
+
+def _reopen_plan(conv: Any, item: Pending) -> None:
+    """A queued decision that will never start leaves its plan undecided."""
+    if item.resolution:
+        conv.decided_plans.discard(item.plan_ref)
+
+
+def _plan_marks(item: Pending) -> dict[str, Any]:
+    """What a `user_message` event says about plan mode, if anything - so
+    the bubble can show that a message asked for a plan or decided one."""
+    marks: dict[str, Any] = {}
+    if item.plan:
+        marks["plan"] = True
+    if item.plan_ref:
+        marks["plan_ref"] = item.plan_ref
+    return marks
 
 
 def _inject(running: Turn, conv: Any, item: Pending) -> Any:
@@ -618,6 +654,7 @@ def _inject(running: Turn, conv: Any, item: Pending) -> Any:
             images=bool(item.images),
             turn_id=running.id,
             actor=item.actor_email,
+            **_plan_marks(item),
         ),
         turn_id=running.id,
         actor=item.actor_email,
@@ -724,6 +761,8 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
     # other conversation is queued behind it - until a restart. So any failure
     # in between ends the turn here and tells the conversation so.
     try:
+        # Before anything the agent could do: the guard reads this.
+        turn.plan_mode = item.plan
         message = conv.append(
             "user_message",
             interact.json_event(
@@ -731,10 +770,12 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
                 images=bool(item.images),
                 turn_id=turn.id,
                 actor=item.actor_email,
+                **_plan_marks(item),
             ),
             turn_id=turn.id,
             actor=item.actor_email,
         )
+        _record_decision(conv, item)
         # After the append, bounded by its seq: a queued message is told about
         # edits made while it waited, and nothing it sent is what clears them.
         # Never raises, so it cannot strand the turn.
@@ -742,6 +783,13 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
             await conversations.unseen_edits(
                 item.conversation_id, before_seq=message.seq
             )
+        )
+        # Model-only text, in front of the request: the plan a decision is
+        # about, then the plan-mode contract, then news of hand edits.
+        note = "\n\n".join(
+            part
+            for part in (item.note, plans.PLAN_MODE_NOTE if item.plan else "", note)
+            if part
         )
         for path in staged:
             turn.append(
@@ -857,12 +905,13 @@ async def _dispatch_outbox() -> None:
                     queue_id=item.id, reason=f"it could not be started: {detail}"
                 ),
             )
+            _reopen_plan(conv, item)
             continue
         # Taken only now. Left in the outbox while _launch awaited, they kept
         # post_message's `queued_here` true, so a message sent meanwhile was
         # queued behind them instead of injected ahead of them; it is taken
         # here too, in order.
-        for follower in outbox.take_injectable(item.conversation_id):
+        for follower in outbox.take_injectable(item.conversation_id, turn):
             conv.append(
                 "queue_started",
                 interact.json_event(queue_id=follower.id, turn_id=turn.id),
@@ -887,6 +936,7 @@ async def cancel_queued(
         raise HTTPException(409, "that message has already started or was cancelled")
     outbox.cancel(queue_id)
     conv = await conversations.get_or_load(conversation_id)
+    _reopen_plan(conv, item)
     conv.append(
         "queue_cancelled",
         interact.json_event(queue_id=queue_id, by=identity.email),
@@ -1316,6 +1366,84 @@ async def decide_permission(
     if not turn.resolve(request_id, answer):
         raise HTTPException(409, "that request is not waiting for a decision")
     return {"decided": request_id, "decision": decision}
+
+
+@app.post("/api/conversations/{conversation_id}/plans/{plan_id}")
+async def decide_plan(
+    conversation_id: str, plan_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Approve a proposed plan, ask for changes to it, or discard it.
+
+    Not a round-trip into a running turn like `/answer`: the turn that
+    proposed the plan has usually finished, possibly before a restart. The
+    plan is read from the conversation's durable log, and an approval or a
+    request for changes becomes the conversation's next MESSAGE - started,
+    queued or refused exactly as a typed one would be. See app/plans.py.
+
+    Any household member may decide any plan, as with a question (ADR 0017).
+    409 for a plan already decided, which is ordinary: two people, two tabs.
+    """
+    if not plans.PLAN_ID.match(plan_id):
+        raise HTTPException(404, "no such plan")
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "expected a JSON object")
+    try:
+        decision = plans.parse_decision(body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    conv = await conversations.get_or_load(conversation_id)
+    plan, resolution = await plans.state(conversation_id, plan_id)
+    if plan is None:
+        raise HTTPException(404, "no such plan")
+    # No await between this check and the add: two approvals of one plan
+    # must not both start its work.
+    if resolution is not None:
+        raise HTTPException(409, "that plan has already been decided")
+    if plan_id in conv.decided_plans:
+        raise HTTPException(
+            409, "a decision on that plan is already queued; cancel it to change it"
+        )
+    conv.decided_plans.add(plan_id)
+    resolved = interact.json_event(
+        plan_id=plan_id,
+        decision=decision["decision"],
+        actor=identity.email,
+        comments=len(decision["comments"]) + bool(decision["note"]),
+    )
+
+    sent: dict[str, Any] = {}
+    try:
+        if decision["decision"] != plans.REJECT:
+            text, note = plans.decision_message(plan, decision)
+            response = await _submit(
+                conv,
+                Pending(
+                    conversation_id=conversation_id,
+                    actor_email=identity.email,
+                    user_slug=identity.slug,
+                    prompt=text,
+                    plan=decision["decision"] == plans.REVISE,
+                    note=note,
+                    plan_ref=plan_id,
+                    # Appended by `_launch` when this message gets its turn,
+                    # which is now unless it had to queue.
+                    resolution=resolved,
+                ),
+            )
+            sent = json.loads(bytes(response.body))
+        else:
+            conv.append(plans.RESOLVED_KIND, resolved, actor=identity.email)
+            if plan_id in conv.open_plans:
+                conv.open_plans.remove(plan_id)
+    except BaseException:
+        # Nothing was started (a full queue, say), so the plan is still open.
+        conv.decided_plans.discard(plan_id)
+        raise
+
+    await conversations.flush_one(conversation_id)
+    return {"plan_id": plan_id, "decision": decision["decision"], **sent}
 
 
 @app.post("/api/reflect")

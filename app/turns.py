@@ -176,6 +176,12 @@ class Turn:
     # a property of the CALLER, not of the deployment.
     interactive: bool = True
 
+    # Plan mode (app/plans.py): this turn may read but not write. Set when
+    # its message was sent in plan mode, and by `plans.propose` the moment a
+    # plan is shown - `guards.plan_guard_for` is the reader. It is never
+    # cleared: an approval starts a turn of its own.
+    plan_mode: bool = False
+
     # Signal capture (app/signals.py). The prompt is kept because the revert
     # handler needs it long after run_turn has returned, and skills because
     # attributing a revert to anything requires knowing what the turn read.
