@@ -2,7 +2,7 @@
 view:
   v: 1
   layout: cards
-  fields: [area, raised_by, last, revisit]
+  fields: [area, last, revisit]
   labels:
     area: About
     raised_by: Raised by
