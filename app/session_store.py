@@ -938,6 +938,26 @@ class PostgresSessionStore:
         return [dict(r) for r in rows]
 
     @_retry_read
+    async def read_events_of_kinds(
+        self, conversation_id: str, kinds: list[str], *, mentioning: str
+    ) -> list[dict]:
+        """Events of a few kinds whose payload mentions one id, in order.
+
+        For `conversations.events_of_kinds`: finding one plan and its
+        resolution without replaying a whole conversation to do it.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                "SELECT seq, kind, data FROM conversation_events "
+                "WHERE conversation_id = $1 AND kind = ANY($2::text[]) "
+                "AND position($3 in data) > 0 ORDER BY seq ASC",
+                conversation_id,
+                kinds,
+                mentioning,
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
     async def read_conversation_events(
         self, conversation_id: str, after_seq: int = 0
     ) -> list[dict]:

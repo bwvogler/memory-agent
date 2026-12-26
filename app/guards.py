@@ -47,6 +47,7 @@ import json
 import logging
 import os
 import re
+import shlex
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -308,6 +309,176 @@ def workspace_guard_for(turn: Any = None) -> Any:
             }
         except Exception:  # a broken guard must not break the turn
             log.exception("workspace guard failed; allowing the edit through")
+            return {}
+
+    return guard
+
+
+# --- the plan-mode guard ----------------------------------------------------
+#
+# A plan-mode turn (app/plans.py) may read anything and write nothing. The
+# message says so and the model mostly complies, which is the kind of rule
+# this file exists for: "mostly" is not what someone who asked to see a plan
+# first was promised. So every file-editing tool is refused for the whole
+# turn - anywhere, scratch included, because "read-only" with exceptions is a
+# thing a person has to remember.
+#
+# What it does not cover, stated rather than implied: `bd` still runs (a bead
+# is not a wiki change, and the Stop guard above may demand one), and a tool
+# outside `allowed_tools` still reaches a person as a permission card - a
+# plan may need a web page read, and the card is where that is decided.
+#
+# Every other shell command is refused, read-only or not. "It would reach a
+# permission card" is not something to rest on for Bash: the CLI approves
+# some commands itself, ahead of `can_use_tool`, and where that line falls
+# is the CLI's to move. `mv` or `sed -i` on a wiki page would be an edit
+# this guard never saw. Read, Glob and Grep cover what a plan needs to look
+# at, so the cost is nothing a plan-mode turn should miss.
+
+_PLAN_MODE = (
+    "Refused: this turn is in plan mode, so nothing may be written - {tool} "
+    "is off until a person has approved a plan. Put the change in the plan "
+    "instead: call mcp__ask__propose_plan with the whole plan as markdown, "
+    "then end the turn. If you have already proposed one, stop here; their "
+    "decision arrives as the next message."
+)
+
+
+_PLAN_MODE_SHELL = (
+    "Refused: this turn is in plan mode, and the only shell command it may "
+    "run is a single plain `bd` command. Put the title and description in "
+    "quotes; outside quotes only letters, digits, spaces and - _ = . , : / "
+    "@ + are allowed, so no pipe, redirect, chaining, # or $. Inside double "
+    "quotes, no $, backtick or backslash: use single quotes for text that "
+    "has one. The verb must come straight after bd and be one that reads "
+    "or writes the ledger only (create, q, update, close, note, dep, label, "
+    "show, list, ready, search, ...), with no -C, --db, --repo or --profile. "
+    "Use Read, Glob and Grep to look at files. "
+    "Anything that would change something belongs in the plan: call "
+    "mcp__ask__propose_plan, then end the turn."
+)
+
+# Outside quotes a plan-mode `bd` command may hold only these. An allowlist,
+# not a list of operators to refuse: the first version was a blocklist, and a
+# review walked `#` (a comment hiding `; rm a` from the tokeniser), `$'...'`
+# and an apostrophe inside a comment straight through it. Anything a
+# description needs - punctuation, a line break - goes inside quotes.
+_BARE = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 \t-_=.,:/@+"
+)
+
+
+# The `bd` verbs a plan-mode turn may run: the ones that read the ledger or
+# write only to it. Named, not excluded - `bd` has verbs that write a file
+# or a directory where they are pointed (`export -o`, `setup`, `worktree`,
+# `backup`, `dolt set data-dir`), and a list of those would be a fourth
+# blocklist. Checked against `bd <verb> --help` on the pinned 1.2.2: none of
+# these takes an output path.
+_BD_PLAN_VERBS = frozenset(
+    {
+        "blocked", "children", "close", "comment", "comments", "count",
+        "create", "defer", "dep", "label", "list", "note", "prime", "q",
+        "query", "ready", "reopen", "search", "show", "stale", "status",
+        "undefer", "update",
+    }
+)  # fmt: skip
+# Flags that move `bd` somewhere else or make it write a file. `--repo` is
+# `create`'s: pointed at a path, it makes a `.beads` directory there.
+_BD_PLAN_FLAGS = ("--db", "--directory", "--global", "--profile", "--repo")
+# `-C <dir>`, alone or behind other short flags (`-qC`). Letters only before
+# the C, so a description that opens with a markdown bullet is not a flag.
+_BD_SHORT_C = re.compile(r"-[A-Za-z]*C")
+
+
+def _plain_command(command: str) -> str | None:
+    """The command as the shell will read it, if it is one simple command
+    with nothing expanded; else None. Outside quotes only `_BARE` characters
+    and a backslash-newline continuation, which the shell removes and so
+    this does too - the tokens checked must be the arguments `bd` gets.
+    Inside double quotes no `$`, backtick or backslash; single quotes hold
+    anything. Unbalanced quotes are refused."""
+    quote = ""
+    out: list[str] = []
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+        elif quote == '"':
+            # Nothing the shell acts on inside double quotes, the backslash
+            # included: `$`, backslash, newline, `(` is `$(` to the shell
+            # once it has removed the continuation.
+            if ch in "$`\\":
+                return None
+            if ch == '"':
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        elif command.startswith("\\\n", i):
+            i += 2
+            continue
+        elif ch not in _BARE:
+            return None
+        out.append(ch)
+        i += 1
+    return None if quote else "".join(out)
+
+
+def plan_mode_shell_ok(command: str) -> bool:
+    """Whether a plan-mode turn may run this: one `bd` command, with a verb
+    from `_BD_PLAN_VERBS` straight after `bd`, and nothing else. `bd list;
+    mv a b` is not a `bd` command, and neither is anything the checks above
+    cannot read with certainty."""
+    plain = _plain_command(command)
+    if plain is None:
+        return False
+    try:
+        lexer = shlex.shlex(plain, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if len(tokens) < 2 or tokens[0] != "bd" or tokens[1] not in _BD_PLAN_VERBS:  # noqa: PLR2004
+        return False
+    return not any(
+        token.startswith(_BD_PLAN_FLAGS) or _BD_SHORT_C.match(token)
+        for token in tokens[2:]
+    )
+
+
+def plan_guard_for(turn: Any = None) -> Any:
+    """Build the PreToolUse hook that keeps a plan-mode turn read-only."""
+
+    async def guard(
+        input_data: Mapping[str, Any],
+        _tool_use_id: str | None,
+        _context: Any,
+    ) -> SyncHookJSONOutput:
+        try:
+            if turn is None or not turn.plan_mode:
+                return {}
+            tool = input_data.get("tool_name")
+            if tool == "Bash":
+                command = str((input_data.get("tool_input") or {}).get("command", ""))
+                if plan_mode_shell_ok(command):
+                    return {}
+                reason = _PLAN_MODE_SHELL
+            elif tool in _FILE_WRITE_TOOLS:
+                reason = _PLAN_MODE.format(tool=tool)
+            else:
+                return {}
+            turn.guard_denials.append(str(tool))
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }
+        except Exception:  # a broken guard must not break the turn
+            log.exception("plan guard failed; allowing the call through")
             return {}
 
     return guard

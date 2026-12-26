@@ -67,6 +67,11 @@ class Conversation:
     events: deque[ConvEvent] = field(
         default_factory=lambda: deque(maxlen=EVENT_BUFFER_MAX)
     )
+    # Plans proposed here that nobody has decided yet, and plans a decision
+    # is being recorded for - app/plans.py. In memory only: both are derived
+    # caches of the event log, which is what a restart reads instead.
+    open_plans: list[str] = field(default_factory=list, repr=False)
+    decided_plans: set[str] = field(default_factory=set, repr=False)
     _pending: list[ConvEvent] = field(default_factory=list, repr=False)
     _flush_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _waiters: list[asyncio.Event] = field(default_factory=list, repr=False)
@@ -277,6 +282,36 @@ class ConversationRegistry:
             log.exception("could not read hand edits for %s", conversation_id)
             return pending_edits(buffered)
         return pending_edits((r["kind"], r["data"]) for r in rows)
+
+    async def events_of_kinds(
+        self, conversation_id: str, kinds: tuple[str, ...], *, mentioning: str
+    ) -> list[tuple[str, str]]:
+        """This conversation's events of `kinds` whose data mentions a string.
+
+        The in-memory tail answers when it holds the conversation's whole
+        history or already has a match; otherwise the store does, after a
+        flush so it has seen what the tail has. That is enough for the one
+        caller (`app/plans.py`): a plan's resolution always follows the plan,
+        so a tail that holds the plan holds everything about it. Never
+        raises - an unreadable store reads as "nothing found".
+        """
+        conv = await self.get_or_load(conversation_id)
+        buffered = [
+            (e.kind, e.data)
+            for e in conv.events
+            if e.kind in kinds and mentioning in e.data
+        ]
+        if buffered or conv.earliest_buffered_seq == 0 or self._store is None:
+            return buffered
+        try:
+            await conv.flush(self._store, touch=False)
+            rows = await self._store.read_events_of_kinds(
+                conversation_id, list(kinds), mentioning=mentioning
+            )
+        except Exception:
+            log.exception("could not read %s events for %s", kinds, conversation_id)
+            return buffered
+        return [(r["kind"], r["data"]) for r in rows]
 
     async def flush_all(self) -> None:
         for conv in list(self._conversations.values()):
