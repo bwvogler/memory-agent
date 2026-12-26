@@ -34,7 +34,7 @@ the TigerFS workspace.
   a key (`docs/decisions/0022`)
 - `app/config.py` — all config read from environment variables
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
-- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect); editable in the KB
+- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas) plus example wiki folders; editable in the KB
 - `static/` — web UI (chat at `/`, wiki view at `/kb`); `view.js` is the
   directory-index renderer, kept pure so a browser check can call it directly
 
@@ -273,7 +273,7 @@ this whole mechanism exists to end, so `tests/test_skill_listing.py` asserts
 every shipped skill actually offers one.
 
 **Bootstrap skills.** `bootstrap/skills/` contains example skills (ingest, lint,
-reflect, views) seeded into `memory/skills/` at startup. They live in the KB so
+reflect, views, ideas) seeded into `memory/skills/` at startup. They live in the KB so
 the human can edit and improve them over time. `app/mcp_server.py` and the
 `kb-lint` subagent also name them by path directly, which is the same mechanism
 applied to one caller rather than to the prompt.
@@ -318,6 +318,30 @@ two-level nesting under `skills/` was an unexercised seeding path until now
 (`_seed_tree`'s `mkdir(parents=True)` is the whole of it), and it is covered in
 both the fast and container tiers, because a reference that silently failed to
 seed reads as the agent ignoring an instruction.
+
+**The agent has a place to think about the household, and it is files, not
+code.** `wiki/ideas/` is seeded with a `GUIDE.md`, a `VIEW.md` and a notebook,
+and the `ideas` skill is the procedure: note a dated observation when someone
+says something about how home life is going, turn a few into a hypothesis page
+when asked what it has noticed, put each to the household once, and record the
+answer. Nothing in `app/` knows the folder exists. That is the design for this
+first version, taken deliberately: whether the observations are any good is
+the open question, and it is cheaper to answer with a skill than with a new
+turn kind.
+
+Three things it relies on. Ordinary turns reach it through one subsection of
+`skills/kb-curator/SKILL.md`, in the image, because the seeded
+`kb-curator/LEARNED.md` and `wiki/GUIDE.md` are files a household has usually
+edited and the seeder will not replace those. An idea's "confidence" is `seen`,
+a count of observations, since nothing here could justify a decimal. And the
+rules on what may be written about people live in the folder's `GUIDE.md`
+rather than a guard: routines and arrangements, never a verdict on a person,
+and nothing that is private to one member, which a shared wiki cannot keep.
+
+What it does not have: a scheduler, so an idea only develops when someone
+talks to the agent, and a `trying` idea's review date is a bead; and any
+enforcement, so the tone rules are a prompt and nothing more. No real turn has
+used it yet.
 
 **Task state lives in beads.** `bd` (pinned in the Dockerfile) keeps a
 dependency-aware issue graph per user at `$WORK_DIR/{user_slug}/.beads`, on the
