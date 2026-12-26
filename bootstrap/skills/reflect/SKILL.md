@@ -142,6 +142,18 @@ fires. Detail only one step needs goes in `references/<topic>.md` beside the
 skill, named at that step. A skill cannot ship a script or grant a tool: every
 check it describes has to be doable by reading and searching.
 
+**Retire a skill that nothing reads.** The evidence you are handed lists the
+knowledge-base skills no recorded turn has read. One that has sat unread for
+a long time is costing every turn a line of its prompt and paying nothing
+back. First ask whether its description is why - a skill nobody reaches is
+usually a skill described in words nobody types, and that is a description to
+fix. If it simply is not needed, write `retired: <one line saying why>` as the
+whole content of its SKILL.md. The write is answered with a refusal saying it
+was recorded; that is the expected answer, and the skill is moved to
+`retired-skills/` when you finish. Only a skill that did not ship with the
+app, and that nobody has read or changed in 30 days, can be retired; anything
+else is refused with the reason.
+
 ### The two files that stay append-only
 
 **A skill that ships with the app keeps its lessons next door.** `kb-curator`

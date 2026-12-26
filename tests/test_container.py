@@ -44,6 +44,10 @@ async def main():
     hit = [r for r in rows if r['skill'] == 'lint'][0]
     assert hit['turns'] == 2, hit
     assert hit['reverted'] == 1, hit
+    # A plain number, recent: what tells a skill nothing reaches from one
+    # that works, and what a retirement is refused on.
+    import time
+    assert abs(time.time() - hit['last_used']) < 3600, hit
     # The daily cap on reviews is this count, and only a real Postgres can
     # say whether the interval arithmetic is right.
     before = await s.reviews_since(86400.0)
@@ -166,7 +170,53 @@ try:
         fail("undoing a created skill left its files on the mount")
     if home.exists():
         fail("undoing a created skill left an empty directory in the wiki")
+
+    # Retiring: a move made of writes and removals, and a floor that reads a
+    # file's mtime off the mount.
+    third = Reflection("ct-retire")
+    asyncio.run(write(third, skill, sent))
+    asyncio.run(write(third, ref, "# Detail\\n\\nThe long part.\\n"))
+    evolve.finalise_changes(third, "container", "dev")
+    import time
+    age = time.time() - skill.stat().st_mtime
+    if not -5 < age < 300:
+        fail(f"the mount's mtime for a file just written is {age:.0f}s old")
+
+    async def unread():
+        return {}
+
+    async def retire(turn):
+        return await evolve.write_guard_for(turn, "dev", unread)(
+            {"tool_name": "Write",
+             "tool_input": {"file_path": str(skill), "content": "retired: unused"}},
+            None, None)
+
+    fourth = Reflection("ct-too-soon")
+    said = asyncio.run(retire(fourth))["hookSpecificOutput"]["permissionDecisionReason"]
+    if "too soon" not in said:
+        fail(f"a skill written a moment ago was not refused retirement: {said}")
+
+    evolve.RETIRE_UNUSED_DAYS = 0
+    said = asyncio.run(retire(fourth))["hookSpecificOutput"]["permissionDecisionReason"]
+    if not said.startswith("Recorded"):
+        fail(f"retirement refused: {said}")
+    (gone,) = evolve.finalise_changes(fourth, "container", "dev")
+    archive = Path("/mnt/kb/memory") / evolve.RETIRED_DIR / "ct-probe"
+    if home.exists() or not (archive / "SKILL.md").exists():
+        fail("retiring did not move the skill to the archive")
+    if not (archive / "references" / "detail.md").exists():
+        fail("retiring left the skill's reference behind")
+    if evolve.undo_change(gone["id"])[0] != evolve.UNDO_DONE:
+        fail("the retirement could not be undone")
+    if not skill.exists() or not ref.exists() or archive.exists():
+        fail("undoing a retirement did not put the skill back and clear the archive")
 finally:
+    import shutil
+    shutil.rmtree("/mnt/kb/memory/retired-skills/ct-probe", ignore_errors=True)
+    try:
+        Path("/mnt/kb/memory/retired-skills").rmdir()
+    except OSError:
+        pass
     for path in (ref, skill):
         path.unlink(missing_ok=True)
     for path in (ref.parent, home):
@@ -177,7 +227,7 @@ finally:
 """
 
 
-def test_a_skill_is_created_rewritten_and_undone_on_the_real_store(stack):
+def test_a_skill_is_created_rewritten_retired_and_undone_on_the_real_store(stack):
     """What the fast tier assumes about the mount and cannot check.
 
     A change record compares the file as it reads back, so everything here

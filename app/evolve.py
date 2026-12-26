@@ -57,10 +57,13 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import kb
 from .config import config
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 log = logging.getLogger(__name__)
 
@@ -91,6 +94,19 @@ MAX_REFERENCE_CHARS = 24_000
 MAX_KB_SKILLS = 40
 _SKILL_NAME = re.compile(r"\A[a-z0-9][a-z0-9-]{1,40}\Z")
 _SKILL_KEYS = ["description", "name"]
+# Skills this deployment seeds into every knowledge base. Like image skills
+# they are ours to maintain, so a reflection may improve one and never retire
+# it: the seeder would only put it back.
+BOOTSTRAP_SKILLS_DIR = Path(__file__).resolve().parent.parent / "bootstrap" / "skills"
+# Where a retired skill goes. In the wiki, so it is searchable, covered by
+# savepoints and restorable by anyone; outside `skills/`, so it is no longer
+# listed in any turn's system prompt.
+RETIRED_DIR = "retired-skills"
+RETIRE_PREFIX = "retired:"
+MAX_RETIRE_REASON_CHARS = 300
+# How long a skill must have gone unread AND unchanged before it can be
+# retired. A starting point, not a fitted value.
+RETIRE_UNUSED_DAYS = 30
 # Skills a reflection may still only describe and append to.
 NARROW_SKILLS = frozenset({"reflect"})
 # Zero-width and bidirectional controls: text that reads one way to a person
@@ -116,6 +132,7 @@ class Change:
     learned: int  # lines appended under ## Learned
     rewrote: bool = False  # the text above ## Learned changed
     created: bool = False  # the file did not exist before
+    retired: bool = False  # the skill was moved out of skills/
 
     def _file(self) -> str:
         """`references/x.md` for a reference file, '' for the skill itself."""
@@ -126,6 +143,8 @@ class Change:
 
     def summary(self) -> str:
         bits = []
+        if self.retired:
+            return f"{self.skill}: retired"
         if file := self._file():
             bits.append(f"{'added' if self.created else 'rewrote'} {file}")
         elif self.created:
@@ -506,6 +525,7 @@ def merge(changes: list[Change]) -> list[Change]:
                 rewrote=prior.rewrote or change.rewrote,
                 # Created stays created however often it is then rewritten.
                 created=prior.created,
+                retired=prior.retired or change.retired,
             )
         else:
             out[change.path] = change
@@ -593,7 +613,11 @@ _WRITE_WHOLE = (
 )
 
 
-def write_guard_for(turn: Any, user_slug: str = "") -> Any:
+def write_guard_for(
+    turn: Any,
+    user_slug: str = "",
+    last_used: Callable[[], Awaitable[dict[str, float] | None]] | None = None,
+) -> Any:
     """Build the PreToolUse hook enforcing the remit, recording what it allows.
 
     A closure over the turn because the accepted changes have to survive into
@@ -604,6 +628,11 @@ def write_guard_for(turn: Any, user_slug: str = "") -> Any:
     only way it can, that the fix it found is not skill-shaped. Optional so a
     unit test can build the guard without a ledger; the one production call
     site passes it.
+
+    `last_used` answers "when did a turn last read each skill" for the one
+    decision that needs it, a retirement. Passed in rather than imported:
+    the ledger lives behind `signals`, which this module must not depend on.
+    Without it no skill can be retired, which is the safe way round.
     """
 
     async def guard(
@@ -662,6 +691,12 @@ def write_guard_for(turn: Any, user_slug: str = "") -> Any:
 
             skill = skill_of(path)
             already = getattr(turn, "evolving_skill", None)
+            if getattr(turn, "retire", None):
+                return _deny_write(
+                    turn,
+                    f"This reflection has already retired `{already}`, and that "
+                    "is its one change. Nothing more can be written.",
+                )
             if already and already != skill:
                 return _deny_write(
                     turn,
@@ -680,6 +715,26 @@ def write_guard_for(turn: Any, user_slug: str = "") -> Any:
                 return _deny_write(turn, f"{path} could not be read ({exc}).")
 
             proposed = tool_input.get("content") or ""
+            why = is_retirement(proposed) if path.name == SKILL_FILE else None
+            if why is not None:
+                refusal = await _retirement_refusal(
+                    turn, path, skill, current, last_used
+                )
+                if refusal:
+                    return _deny_write(turn, f"Refused: {refusal}.")
+                turn.retire = (skill, why)
+                turn.evolving_skill = skill
+                # Denied on purpose. The marker is a request, not content: if
+                # it landed, the skill would be a one-line file until this
+                # reflection finished, and a reflection that died first would
+                # leave it that way.
+                return _deny_write(
+                    turn,
+                    f"Recorded, and deliberately not written: `{skill}` will "
+                    f"be moved to {RETIRED_DIR}/{skill}/ when this reflection "
+                    "finishes, and shown to the household with an Undo. That "
+                    "is this reflection's one change - write nothing else.",
+                )
             reason = check_edit(path, current, proposed)
             if reason is None and current is None:
                 reason = _creation_refusal(path, skill)
@@ -701,6 +756,93 @@ def write_guard_for(turn: Any, user_slug: str = "") -> Any:
             return {}
 
     return guard
+
+
+def is_retirement(text: str) -> str | None:
+    """The reason, if this whole file is a request to retire the skill.
+
+    One line, `retired: <why>`, and nothing else. A marker rather than a tool
+    because a reflection has no tool that removes anything, and should not:
+    this way retiring goes through the same guard, the same one-skill rule
+    and the same record as every other change.
+    """
+    stripped = text.strip()
+    if "\n" in stripped or not stripped.lower().startswith(RETIRE_PREFIX):
+        return None
+    why = stripped[len(RETIRE_PREFIX) :].strip()
+    if not why or len(why) > MAX_RETIRE_REASON_CHARS or _INVISIBLE.search(why):
+        return None
+    return why
+
+
+def shipped_skill(skill: str) -> bool:
+    """Whether this deployment ships the skill, in the image or as a seed."""
+    return (IMAGE_SKILLS_DIR / skill).is_dir() or (
+        BOOTSTRAP_SKILLS_DIR / skill
+    ).is_dir()
+
+
+def _retirement_floor(
+    turn: Any, path: Path, skill: str, current: str | None, now: float
+) -> str | None:
+    """The part of the floor under a retirement that needs no ledger."""
+    if current is None:
+        return f"there is no `{skill}` skill to retire"
+    if shipped_skill(skill) or skill in NARROW_SKILLS:
+        return (
+            f"`{skill}` ships with the app and cannot be retired here. If it "
+            "should go, file a bead labelled `image` saying why"
+        )
+    if _before_of(turn):
+        return (
+            "this reflection has already written to a skill. Improve it or "
+            "retire it, not both"
+        )
+    try:
+        changed = path.stat().st_mtime
+    except OSError:
+        return f"could not read when `{skill}` last changed"
+    if now - changed < RETIRE_UNUSED_DAYS * 86400:
+        return (
+            f"`{skill}` was written or changed in the last {RETIRE_UNUSED_DAYS} "
+            "days, which is too soon to call it unused. If it does not "
+            "trigger, fix its description"
+        )
+    return None
+
+
+async def _retirement_refusal(
+    turn: Any,
+    path: Path,
+    skill: str,
+    current: str | None,
+    last_used: Callable[[], Awaitable[dict[str, float] | None]] | None,
+) -> str | None:
+    """Why this skill may not be retired, or None if it may.
+
+    Retiring is the one change here that removes guidance, so it is the one
+    with a floor the model cannot argue past: only a skill this deployment
+    does not ship, that this reflection has not just edited, and that the
+    ledger shows no turn has read - and nobody has changed - in
+    `RETIRE_UNUSED_DAYS`. A skill that is used and fails is a skill to
+    rewrite. A skill written last week has had no chance to be used.
+    """
+    now = time.time()
+    refusal = _retirement_floor(turn, path, skill, current, now)
+    if refusal:
+        return refusal
+    used = await last_used() if last_used else None
+    if used is None:
+        return (
+            "the ledger cannot say when this skill was last used, and a skill "
+            "is retired on evidence that it is not"
+        )
+    if now - used.get(skill, 0.0) < RETIRE_UNUSED_DAYS * 86400:
+        return (
+            f"a turn read `{skill}` in the last {RETIRE_UNUSED_DAYS} days. A "
+            "skill that is used and goes wrong is one to rewrite, not retire"
+        )
+    return None
 
 
 def _allowed(path: Path) -> str:
@@ -936,6 +1078,9 @@ def finalise_changes(
     a change, it just has no button.
     """
     before = dict(getattr(turn, "skill_before", None) or {})
+    retire = getattr(turn, "retire", None)
+    if retire and not before:
+        return _retire(turn, retire[0], retire[1], trigger, user_slug, origins)
     if not before:
         return []
     real: list[Change] = []
@@ -987,14 +1132,133 @@ def finalise_changes(
     return records
 
 
-def _prune_empty_dirs(path: Path) -> None:
+def kb_skill_ages() -> dict[str, float]:
+    """Every skill the knowledge base holds, with when its file last changed.
+
+    Not the image's: those are listed by the ledger when they are used and
+    are nobody's to retire. A knowledge-base directory that shadows an image
+    skill (kb-curator's holds only an overlay) has no SKILL.md and is skipped
+    by that alone.
+    """
+    out: dict[str, float] = {}
+    try:
+        children = sorted((kb.workspace_root() / "skills").iterdir())
+    except OSError:
+        return out
+    for child in children:
+        try:
+            out[child.name] = (child / SKILL_FILE).stat().st_mtime
+        except OSError:
+            continue
+    return out
+
+
+def _retire(
+    turn: Any,
+    skill: str,
+    why: str,
+    trigger: str,
+    user_slug: str,
+    origins: list[tuple[str, str]] | None,
+) -> list[dict[str, Any]]:
+    """Move one skill out of `skills/`, and record it like any other change.
+
+    Copied to `retired-skills/<skill>/` first and removed second, SKILL.md
+    last, so a failure partway leaves a skill that is still listed rather
+    than one that has half gone. Only the files a reflection could have
+    written are moved (SKILL.md, references); anything else a person put in
+    the directory stays where it is. The record holds each file's text, so
+    Undo puts the skill back even if the archive copy has since been edited
+    or removed.
+    """
+    home = kb.workspace_root() / "skills" / skill
+    archive = kb.workspace_root() / RETIRED_DIR / skill
+    files: list[dict[str, Any]] = []
+    try:
+        sources = sorted(
+            p
+            for p in home.rglob("*")
+            if p.is_file() and mutable_skill_path(str(p)) is not None
+        )
+        texts = {p: p.read_text(encoding="utf-8") for p in sources}
+        kept: dict[Path, tuple[Path, str]] = {}
+        for src, text in texts.items():
+            dest = archive / src.relative_to(home)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text, encoding="utf-8")
+            kept[src] = (dest, kb.body_sha(dest.read_text(encoding="utf-8")))
+        for src in sorted(texts, key=lambda p: (p.name == SKILL_FILE, str(p))):
+            src.unlink()
+            _prune_empty_dirs(src)
+            files.append(
+                {
+                    "path": str(src),
+                    "before": texts[src],
+                    "after_sha": None,
+                    "archive": str(kept[src][0]),
+                    "archive_sha": kept[src][1],
+                }
+            )
+    except OSError:
+        log.exception("could not finish retiring skill %s", skill)
+    if not files:
+        turn.evolved = []
+        return []
+    skill_file = home / SKILL_FILE
+    turn.evolved = [
+        Change(
+            skill=skill, path=str(skill_file), described=False, learned=0, retired=True
+        )
+    ]
+    record = {
+        "id": uuid.uuid4().hex,
+        "skill": skill,
+        "summary": f"{skill}: retired ({why})",
+        "retired": True,
+        "reflection_id": getattr(turn, "id", ""),
+        "trigger": trigger,
+        "user_slug": user_slug,
+        "saved_at": time.time(),
+        "origins": [list(o) for o in origins or []],
+        "files": files,
+    }
+    if not save_change(record):
+        return []
+    shown = [
+        {
+            "path": _rel(Path(entry["path"])),
+            "created": False,
+            **kb.body_diff(entry["before"], "", _rel(Path(entry["path"]))),
+        }
+        for entry in files
+        if Path(entry["path"]).name == SKILL_FILE
+    ]
+    return [{**record, "shown": shown}]
+
+
+def _retired_copy(entry: dict[str, Any]) -> Path | None:
+    """The archive file a retirement made, if it is still exactly that."""
+    raw = entry.get("archive")
+    if not raw:
+        return None
+    try:
+        path = Path(str(raw)).resolve()
+        path.relative_to((kb.workspace_root() / RETIRED_DIR).resolve())
+        if kb.body_sha(path.read_text(encoding="utf-8")) != entry.get("archive_sha"):
+            return None
+    except (OSError, ValueError):
+        return None
+    return path
+
+
+def _prune_empty_dirs(path: Path, top: str = "skills") -> None:
     """Remove the directories a removed file leaves empty, up to `skills/`.
 
     Undoing a created skill should leave no `skills/<name>/` behind: an empty
     directory is still a row in the wiki's tree. `rmdir` refuses a directory
     that holds anything, which is the whole safety of this.
     """
-    root = (kb.workspace_root() / "skills").resolve()
+    root = (kb.workspace_root() / top).resolve()
     parent = path.parent
     while parent != root and root in parent.parents:
         try:
@@ -1067,6 +1331,46 @@ def load_change(change_id: str) -> dict[str, Any] | None:
     return record if isinstance(record, dict) else None
 
 
+def recent_changes(limit: int = 20) -> list[dict[str, Any]]:
+    """The newest change records, without the file text each one holds.
+
+    For `GET /api/skills`: what the agent has done to its skills lately and
+    which of it can still be undone from a button. `undoable` is only "not
+    undone yet" - whether the skill has moved on since is answered when the
+    undo is tried, by the files themselves.
+    """
+    out: list[dict[str, Any]] = []
+    try:
+        paths = sorted(
+            _changes_dir().glob("*.json"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return out
+    for path in paths:
+        if len(out) >= limit:
+            break
+        record = load_change(path.stem)
+        if record is None:
+            continue
+        out.append(
+            {
+                "id": record.get("id"),
+                "skill": record.get("skill"),
+                "summary": record.get("summary"),
+                "trigger": record.get("trigger"),
+                "saved_at": record.get("saved_at"),
+                "retired": bool(record.get("retired")),
+                "undone_at": record.get("undone_at"),
+                "undone_by": record.get("undone_by"),
+                "undoable": not record.get("undone_at"),
+            }
+        )
+    out.sort(key=lambda r: r.get("saved_at") or 0, reverse=True)
+    return out
+
+
 def announcement(record: dict[str, Any]) -> dict[str, Any]:
     """What a conversation is told about one change: enough to draw its card."""
     return {
@@ -1075,6 +1379,7 @@ def announcement(record: dict[str, Any]) -> dict[str, Any]:
         "summary": record["summary"],
         "reflection_id": record.get("reflection_id") or "",
         "files": record.get("shown") or [],
+        "retired": bool(record.get("retired")),
         "undoable": True,
     }
 
@@ -1082,7 +1387,8 @@ def announcement(record: dict[str, Any]) -> dict[str, Any]:
 def undo_change(change_id: str, by: str = "") -> tuple[str, dict[str, Any] | None]:
     """Put one skill back as it was before one change. Returns (status, record).
 
-    Only if every file still holds what that change left there. A skill
+    Only if every file still holds what that change left there - or, for a
+    retirement, is still absent. A skill
     changed again since - by a later reflection, a turn, or a person - is a
     conflict: writing the old text over it would silently discard whatever
     came after, and there is no merge here. Checked for every file before any
@@ -1102,6 +1408,13 @@ def undo_change(change_id: str, by: str = "") -> tuple[str, dict[str, Any] | Non
         path = mutable_skill_path(str(entry.get("path") or ""))
         if path is None:
             return UNDO_CONFLICT, record
+        if entry.get("after_sha") is None:
+            # A retirement left this file absent. One there now is a skill
+            # somebody has since made under the same name.
+            if path.exists():
+                return UNDO_CONFLICT, record
+            targets.append((path, entry.get("before")))
+            continue
         try:
             current = path.read_text(encoding="utf-8")
         except OSError:
@@ -1115,7 +1428,15 @@ def undo_change(change_id: str, by: str = "") -> tuple[str, dict[str, Any] | Non
                 path.unlink()
                 _prune_empty_dirs(path)
             else:
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(original, encoding="utf-8")
+        # The skill is back; its archive copy would now be a second, stale
+        # one. Removed only if it is still what the retirement wrote.
+        for entry in files:
+            copy = _retired_copy(entry)
+            if copy is not None:
+                copy.unlink(missing_ok=True)
+                _prune_empty_dirs(copy, RETIRED_DIR)
     except OSError:
         log.exception("could not undo change %s", change_id)
         return UNDO_FAILED, record
@@ -1213,6 +1534,12 @@ preference:
   exactly `name` (the directory's name) and `description`. A new skill costs
   every later turn a line of its system prompt, so one that duplicates
   another is worse than none.
+
+- Retire a skill that nothing reads any more: write `retired: <one line
+  saying why>` as the WHOLE content of its SKILL.md. Only for a skill that
+  did not ship with the app and that no turn has read, and nobody has
+  changed, in 30 days. It is moved to `retired-skills/`, not deleted, and the
+  write itself is answered with a refusal saying it was recorded.
 
 Write what to do next time, not what happened this time: no dates, bead ids or
 accounts of the incident in the instructions. Keep SKILL.md short and put

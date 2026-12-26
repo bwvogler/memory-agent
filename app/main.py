@@ -1342,6 +1342,31 @@ async def reflect(identity: CurrentUser) -> JSONResponse:
     return JSONResponse({"turn_id": turn.id}, status_code=202)
 
 
+@app.get("/api/skills", dependencies=AUTHENTICATED)
+async def skills_overview() -> dict[str, Any]:
+    """What the agent's skills are, how each is doing, and what changed lately.
+
+    The page a person would want before trusting an agent that rewrites its
+    own instructions without asking: every skill a turn is offered and where
+    it came from, the turns that read it by outcome with when it was last
+    read, and the recent changes with whether each can still be undone.
+    `usage` is null for a skill no recorded turn has read - not zeros, which
+    would say the ledger looked and found nothing when there may be no ledger.
+    """
+    listed = await asyncio.to_thread(agent.skill_inventory)
+    usage: dict[str, dict] = {}
+    if store:
+        try:
+            usage = {str(r["skill"]): r for r in await store.skill_signal_summary()}
+        except Exception:
+            log.exception("could not read skill usage")
+    return {
+        "skills": [{**skill, "usage": usage.get(skill["name"])} for skill in listed],
+        "changes": await asyncio.to_thread(evolve.recent_changes),
+        "ledger": "ready" if store else "unconfigured",
+    }
+
+
 @app.post("/api/skills/changes/{change_id}/undo")
 async def skill_change_undo(change_id: str, identity: CurrentUser) -> dict[str, Any]:
     """Put one skill back as it was before one self-edit, and nothing else.

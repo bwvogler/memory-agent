@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import time
 import types
 
 import pytest
@@ -519,3 +521,228 @@ def test_a_created_skill_is_one_change_and_undo_removes_it(workspace, monkeypatc
     assert evolve.undo_change(card["change_id"])[0] == evolve.UNDO_DONE
     assert not path.exists()
     assert not ref.exists()
+
+
+# --- retiring a skill nothing reads ---------------------------------------------
+#
+# The one change that removes guidance, so the one with a floor the model
+# cannot argue past: not shipped, not just edited, unread and unchanged for
+# RETIRE_UNUSED_DAYS, and only when a ledger can say so.
+
+
+def _aged(path, days=60):
+    then = time.time() - days * 86400
+    os.utime(path, (then, then))
+
+
+def _custom_skill(workspace, name="mine", days=60):
+    path = workspace / "skills" / name / "SKILL.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(SKILL.replace("name: lint", f"name: {name}"), encoding="utf-8")
+    ref = path.parent / "references" / "detail.md"
+    ref.parent.mkdir()
+    ref.write_text("# Detail\n", encoding="utf-8")
+    _aged(path, days)
+    return path, ref
+
+
+def _retire_write(turn, path, used, content="retired: nothing has read it in months"):
+    async def last_used():
+        return used
+
+    guard = evolve.write_guard_for(turn, "a", last_used)
+    out = asyncio.run(
+        guard(
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(path), "content": content},
+            },
+            None,
+            None,
+        )
+    )
+    return out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_an_unused_skill_is_retired_to_the_archive_and_undo_brings_it_back(workspace):
+    path, ref = _custom_skill(workspace)
+    original = path.read_text(encoding="utf-8")
+    turn = _Turn()
+
+    said = _retire_write(turn, path, used={})
+    # Answered with a refusal on purpose: the marker never lands, so a
+    # reflection that died here would leave the skill exactly as it was.
+    assert said.startswith("Recorded, and deliberately not written")
+    assert path.read_text(encoding="utf-8") == original
+
+    (record,) = evolve.finalise_changes(turn, "manual", "brian", [("c1", "t1")])
+    assert record["summary"] == "mine: retired (nothing has read it in months)"
+    assert [c.summary() for c in turn.evolved] == ["mine: retired"]
+    assert not path.parent.exists()
+    archive = workspace / evolve.RETIRED_DIR / "mine"
+    assert (archive / "SKILL.md").read_text(encoding="utf-8") == original
+    assert (archive / "references" / "detail.md").exists()
+
+    assert evolve.undo_change(record["id"])[0] == evolve.UNDO_DONE
+    assert path.read_text(encoding="utf-8") == original
+    assert ref.read_text(encoding="utf-8") == "# Detail\n"
+    assert not archive.exists()
+
+
+@pytest.mark.parametrize(
+    ("days", "read_days_ago", "ledger", "expected"),
+    [
+        # Written last week: it has had no chance to be used.
+        (7, None, True, "too soon to call it unused"),
+        # Read yesterday: a skill that is used and fails is one to rewrite.
+        (60, 1, True, "one to rewrite, not retire"),
+        # No ledger: "cannot count" is not "never used".
+        (60, None, False, "the ledger cannot say"),
+    ],
+)
+def test_a_skill_is_retired_only_on_evidence_that_it_is_unused(
+    workspace, days, read_days_ago, ledger, expected
+):
+    path, _ref = _custom_skill(workspace, days=days)
+    used = None
+    if ledger:
+        used = {"mine": time.time() - read_days_ago * 86400} if read_days_ago else {}
+    turn = _Turn()
+    assert expected in _retire_write(turn, path, used)
+    assert evolve.finalise_changes(turn, "manual", "brian") == []
+    assert path.exists()
+
+
+def test_a_skill_the_app_ships_is_never_retired(workspace):
+    """The seeder would only put a bootstrap skill back, and an image skill
+    is not in the knowledge base to move."""
+    path = workspace / "skills" / "lint" / "SKILL.md"
+    _aged(path)
+    assert "ships with the app" in _retire_write(_Turn(), path, used={})
+
+
+def test_a_reflection_improves_a_skill_or_retires_it_not_both(workspace):
+    path, _ref = _custom_skill(workspace)
+    turn = _Turn()
+    improved = path.read_text(encoding="utf-8").replace("Check the", "Check all the")
+    assert _approve(turn, path, improved) == {}
+    path.write_text(improved, encoding="utf-8")
+    _aged(path)
+    assert "not both" in _retire_write(turn, path, used={})
+
+    # And the other way round: once retired, nothing more is written.
+    other, _ = _custom_skill(workspace, name="other")
+    turn = _Turn()
+    assert _retire_write(turn, other, used={}).startswith("Recorded")
+    out = _approve(turn, other, improved.replace("name: mine", "name: other"))
+    assert "already retired" in out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["retired:", "retired: a\nb", "Retired because unused", "retired: " + "x" * 400],
+)
+def test_only_the_exact_marker_is_a_retirement(content):
+    assert evolve.is_retirement(content) is None
+
+
+def test_undoing_a_retirement_refuses_once_the_name_is_taken_again(workspace):
+    path, _ref = _custom_skill(workspace)
+    turn = _Turn()
+    _retire_write(turn, path, used={})
+    (record,) = evolve.finalise_changes(turn, "manual", "brian")
+    path.parent.mkdir(parents=True)
+    path.write_text("somebody's new skill\n", encoding="utf-8")
+
+    assert evolve.undo_change(record["id"])[0] == evolve.UNDO_CONFLICT
+    assert path.read_text(encoding="utf-8") == "somebody's new skill\n"
+
+
+def test_an_edited_archive_copy_survives_the_undo(workspace):
+    """The record puts the skill back from its own copy of the text; a person
+    who has since edited the archived file keeps their edit."""
+    path, _ref = _custom_skill(workspace)
+    turn = _Turn()
+    _retire_write(turn, path, used={})
+    (record,) = evolve.finalise_changes(turn, "manual", "brian")
+    copy = workspace / evolve.RETIRED_DIR / "mine" / "SKILL.md"
+    copy.write_text("notes a person added\n", encoding="utf-8")
+
+    assert evolve.undo_change(record["id"])[0] == evolve.UNDO_DONE
+    assert path.exists()
+    assert copy.read_text(encoding="utf-8") == "notes a person added\n"
+
+
+# --- what a person can see --------------------------------------------------------
+
+
+def test_recent_changes_lists_what_happened_without_the_file_text(workspace):
+    _turn, _path, (record,) = _changed(workspace)
+    evolve.undo_change(record["id"], "Brian")
+    (listed,) = evolve.recent_changes()
+    assert listed["id"] == record["id"]
+    assert listed["summary"] == "lint: rewrote description"
+    assert listed["undoable"] is False
+    assert listed["undone_by"] == "Brian"
+    assert "files" not in listed
+
+
+def test_the_skills_overview_says_unknown_rather_than_zero(route, monkeypatch):
+    """`usage: null` for a skill no recorded turn has read. Zeros would say
+    the ledger looked and found nothing when there may be no ledger at all."""
+    monkeypatch.setattr(main, "store", None)
+    monkeypatch.setattr(main.agent.kb, "is_mounted", lambda: True)
+    out = asyncio.run(main.skills_overview())
+    assert out["ledger"] == "unconfigured"
+    by_name = {s["name"]: s for s in out["skills"]}
+    assert by_name["lint"]["tier"] == "seeded"
+    assert by_name["lint"]["usage"] is None
+    assert by_name["kb-curator"]["tier"] == "image"
+    assert out["changes"] == []
+
+
+def test_the_evidence_names_the_skills_nothing_reads(monkeypatch):
+    """A skill no turn has read joins no row in the ledger, so without the
+    list from disk it is invisible to exactly the reflection that should be
+    asking whether to fix its description or retire it."""
+
+    class Store:
+        async def turn_totals(self):
+            return {"turns": 4}
+
+        async def skill_signal_summary(self):
+            return [
+                {
+                    "skill": "ingest",
+                    "turns": 4,
+                    "reverted": 0,
+                    "errored": 0,
+                    "flagged": 0,
+                    "last_used": time.time() - 3 * 86400 - 60,
+                }
+            ]
+
+        async def no_skill_totals(self):
+            return {}
+
+    monkeypatch.setattr(signals, "_store", Store())
+    ages = {"ingest": time.time(), "trip-planning": time.time() - 45 * 86400 - 60}
+    text = asyncio.run(signals.evidence_summary(ages))
+
+    assert "ingest: used on 4 turn(s)" in text
+    assert "last used 3 day(s) ago" in text
+    assert "no recorded turn has read:" in text
+    assert "trip-planning: last changed 45 day(s) ago" in text
+    assert text.count("ingest") == 1
+
+    used = asyncio.run(signals.skill_last_used())
+    assert used is not None
+    assert set(used) == {"ingest"}
+    monkeypatch.setattr(signals, "_store", None)
+    assert asyncio.run(signals.skill_last_used()) is None
+
+
+def test_kb_skill_ages_lists_only_real_skills(workspace):
+    (workspace / "skills" / "kb-curator").mkdir()
+    (workspace / "skills" / "kb-curator" / "LEARNED.md").write_text("x\n")
+    assert set(evolve.kb_skill_ages()) == {"lint"}

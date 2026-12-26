@@ -32,6 +32,7 @@ become a second thing going wrong.
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import PurePosixPath
 from typing import Any, Protocol
 
@@ -865,13 +866,50 @@ def _first_line(text: str | None, limit: int) -> str:
     return _clip(text, limit)
 
 
-async def evidence_summary() -> str:
+def _ago(then: float | None, now: float) -> str:
+    if not then:
+        return "never"
+    days = int((now - then) // 86400)
+    if days <= 0:
+        return "today"
+    return f"{days} day(s) ago"
+
+
+async def skill_last_used() -> dict[str, float] | None:
+    """When each skill was last read by a turn, or None if nothing can say.
+
+    None is not "never used". A retirement is refused when the ledger cannot
+    show a skill is unused (`evolve._retirement_refusal`), so the two must
+    not be confused: an unreachable store would otherwise make every skill
+    look abandoned.
+    """
+    if not _store:
+        return None
+    try:
+        rows = await _store.skill_signal_summary()
+    except Exception:
+        log.exception("could not read when skills were last used")
+        return None
+    return {
+        str(row.get("skill")): float(row.get("last_used") or 0.0)
+        for row in rows
+        if row.get("skill")
+    }
+
+
+async def evidence_summary(kb_skills: dict[str, float] | None = None) -> str:
     """Outcome rates, as text a reflection prompt can carry.
 
     Injected rather than fetched: a reflection turn holds `Bash(bd:*)` and
     nothing else, so it cannot call `GET /api/signals` however clearly it is
     told to. An instruction the agent has no tool to follow does not merely
     fail, it burns turns being retried.
+
+    `kb_skills` is every skill the knowledge base holds, with when its file
+    last changed. A skill no turn has read joins no row in the ledger, so
+    without the list it is invisible here in exactly the way a turn that read
+    no skill once was - and it is the one a reflection should be asking
+    whether to fix the description of, or retire.
     """
     if not _store:
         return ""
@@ -883,6 +921,7 @@ async def evidence_summary() -> str:
         log.exception("could not summarise signal evidence")
         return ""
 
+    now = time.time()
     lines = [
         f"Turns recorded: {totals.get('turns', 0)} "
         f"(reverted {totals.get('reverted', 0)}, "
@@ -893,7 +932,8 @@ async def evidence_summary() -> str:
     lines.extend(
         f"  {row.get('skill')}: used on {row.get('turns')} turn(s), "
         f"reverted {row.get('reverted')}, errored {row.get('errored')}, "
-        f"flagged {row.get('flagged', 0)}"
+        f"flagged {row.get('flagged', 0)}, "
+        f"last used {_ago(row.get('last_used'), now)}"
         for row in rows
     )
     # Named separately because it appears in none of the per-skill rows above:
@@ -907,6 +947,14 @@ async def evidence_summary() -> str:
         f"max_turns {no_skill.get('max_turns', 0)}, "
         f"flagged {no_skill.get('flagged', 0)}"
     )
+    used = {str(row.get("skill")) for row in rows}
+    unread = sorted(name for name in (kb_skills or {}) if name not in used)
+    if unread:
+        lines.append("Skills in the knowledge base that no recorded turn has read:")
+        lines.extend(
+            f"  {name}: last changed {_ago((kb_skills or {}).get(name), now)}"
+            for name in unread
+        )
     return "\n".join(lines)
 
 

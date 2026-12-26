@@ -431,6 +431,10 @@ class PostgresSessionStore:
 
         `reverted` alone says nothing: a skill loaded on every turn is present
         in every revert. `turns` is what makes the rate meaningful.
+
+        `last_used` is the epoch time of the latest turn that read the skill -
+        a number rather than a timestamp so the row stays plain JSON. It is
+        what tells a skill nothing reaches any more from one that works.
         """
         async with self._conn() as conn:
             rows = await conn.fetch(
@@ -440,7 +444,8 @@ class PostgresSessionStore:
                        count(*) FILTER (WHERE o.outcome = 'reverted')  AS reverted,
                        count(*) FILTER (WHERE o.outcome = 'error')     AS errored,
                        count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns,
-                       count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged
+                       count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged,
+                       extract(epoch FROM max(o.recorded_at))::float8  AS last_used
                 FROM   turn_skill_uses u
                 JOIN   turn_outcomes o ON o.turn_id = u.turn_id
                 GROUP  BY u.skill

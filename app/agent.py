@@ -131,6 +131,32 @@ def _skill_dirs() -> list[Path]:
     return [found[name] for name in sorted(found)]
 
 
+def skill_inventory() -> list[dict[str, str]]:
+    """Every skill a turn is offered, with where it comes from.
+
+    `image` ships in the container and cannot be changed here. `seeded` is a
+    knowledge-base skill this deployment put there and still maintains.
+    `kb` is one a person or a reflection made, which is also the only tier a
+    reflection may retire.
+    """
+    out = []
+    for directory in _skill_dirs():
+        if directory.parent == SKILLS_DIR:
+            tier = "image"
+        elif evolve.shipped_skill(directory.name):
+            tier = "seeded"
+        else:
+            tier = "kb"
+        out.append(
+            {
+                "name": directory.name,
+                "tier": tier,
+                "description": _skill_description(directory / "SKILL.md") or "",
+            }
+        )
+    return out
+
+
 def _read_skills() -> str:
     """List every skill and where to read it, for the system prompt.
 
@@ -946,7 +972,11 @@ def _reflection_options(
             "PreToolUse": [
                 HookMatcher(matcher="Bash", hooks=[guards.kb_write_guard_for(turn)]),
                 HookMatcher(hooks=[guards.workspace_guard_for(turn)]),
-                HookMatcher(hooks=[evolve.write_guard_for(turn, user_slug)]),
+                HookMatcher(
+                    hooks=[
+                        evolve.write_guard_for(turn, user_slug, signals.skill_last_used)
+                    ]
+                ),
             ],
             # Not the ordinary deferred-work Stop guard: reflection has no
             # "defer the work" failure mode, and filing a bead is one of its
@@ -1016,7 +1046,9 @@ async def run_reflection(
             # an account of failures it was never shown.
             no_skill_failures = 0 if turn.review else await signals.no_skill_failures()
 
-            evidence = await signals.evidence_summary()
+            evidence = await signals.evidence_summary(
+                await asyncio.to_thread(evolve.kb_skill_ages)
+            )
             if turn.review:
                 prompt = evolve.review_prompt(evidence, trigger_detail)
             else:

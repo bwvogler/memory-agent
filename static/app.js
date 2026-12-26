@@ -1121,12 +1121,19 @@ function buildSkillChangeCard(d) {
   const card = el('div', 'edit-card skill-change');
   const files = d.files || [];
   const head = el('div', 'edit-head');
-  head.appendChild(document.createTextNode('The agent changed its skill '));
-  const link = el('a', '', d.skill || 'a skill');
-  link.href = '#';
-  const first = files.length ? files[0].path : '';
-  link.onclick = (e) => { e.preventDefault(); if (first) { openKbPath(first); goToArticleOnMobile(); } };
-  head.appendChild(link);
+  if (d.retired) {
+    // Moved out of skills/, so there is no file at the old path to open: the
+    // name is text, and the diff below is the whole skill as it was.
+    head.appendChild(document.createTextNode(
+      'The agent retired its skill ' + (d.skill || '') + ' (moved to retired-skills/)'));
+  } else {
+    head.appendChild(document.createTextNode('The agent changed its skill '));
+    const link = el('a', '', d.skill || 'a skill');
+    link.href = '#';
+    const first = files.length ? files[0].path : '';
+    link.onclick = (e) => { e.preventDefault(); if (first) { openKbPath(first); goToArticleOnMobile(); } };
+    head.appendChild(link);
+  }
   const added = files.reduce((n, f) => n + (f.added || 0), 0);
   const removed = files.reduce((n, f) => n + (f.removed || 0), 0);
   head.appendChild(el('span', 'edit-counts', '+' + added + ' −' + removed));
@@ -1134,9 +1141,9 @@ function buildSkillChangeCard(d) {
   if (d.summary) card.appendChild(el('div', 'skill-summary', d.summary));
 
   for (const f of files) {
-    const label = files.length > 1 || f.created
-      ? (f.created ? 'New file: ' : 'Changes to ') + f.path
-      : 'Show changes';
+    let label = 'Show changes';
+    if (d.retired) label = 'Show the skill as it was';
+    else if (files.length > 1 || f.created) label = (f.created ? 'New file: ' : 'Changes to ') + f.path;
     card.appendChild(diffDetails(f, label));
   }
 

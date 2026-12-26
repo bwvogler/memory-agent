@@ -224,6 +224,9 @@ class Turn:
     # The one skill this reflection has changed. The evolution guard sets it
     # at the first accepted write and refuses a write to any other skill.
     evolving_skill: str | None = None
+    # (skill, reason) once this reflection has asked to retire a skill. The
+    # move happens when it finishes (evolve.finalise_changes), never sooner.
+    retire: tuple[str, str] | None = None
     # Each skill file as it was before this reflection first wrote it (None
     # for one that did not exist), keyed by absolute path. The evolution
     # guard fills it; `evolve.finalise_changes` turns it into change records,
