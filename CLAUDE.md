@@ -996,7 +996,9 @@ conversation started gets that remit** (`evolve.wide_remit`, set from
 and a signal from an `/mcp` turn have nowhere to show a card, so they keep
 the old narrow bound, and the real `Turn` defaults to narrow. One skill per
 reflection is carried across a pause in the pending record, because the
-resumed half is a new `Turn`. Out of reach, as before:
+resumed half is a new `Turn` - and lifted when a new trigger is folded in
+beside it, since a flag about another skill would otherwise reach a prompt
+that could only file a bead. Out of reach, as before:
 image skills, `AGENT_GUIDE.md`, `memory/CLAUDE.md`, wiki pages, `Edit` itself,
 and capability - a skill is prose and cannot add a tool.
 
@@ -1056,9 +1058,11 @@ with a message saying it was recorded, so the marker never lands, and the
 files move to `memory/retired-skills/<name>/` when the reflection finishes.
 Refused for a skill the image or the seeder ships, for one changed or read in
 the last 30 days, and outright when the ledger cannot say. "Read" is by an
-ordinary turn: `skill_signal_summary` leaves out `reflection` and `review`
-rows, since one of those opening a `SKILL.md` to judge it made an unread
-skill "used today" and renewed the 30 days on every look. The evidence block
+ordinary turn: `skill_signal_summary`'s `last_used` leaves out `reflection`
+and `review` rows (that column only - the counts keep every kind, as
+`turn_totals` does), since one of those opening a `SKILL.md` to judge it made
+an unread skill "used today" and renewed the 30 days on every look. The
+evidence block
 lists knowledge-base skills no recorded turn has read, which are otherwise
 invisible there. `GET /api/skills` shows every skill's tier, usage and recent
 changes.

@@ -55,8 +55,11 @@ async def main():
         await s.record_turn_outcome(
             f'led-r{n}', 'r@dev', 'ok', None, ['lint', 'only-judged'], kind=kind)
     rows = {r['skill']: r for r in await s.skill_signal_summary()}
-    assert rows['lint']['turns'] == 2, rows['lint']
-    assert 'only-judged' not in rows, rows
+    # Only `last_used`: the counts keep every kind, as turn_totals does.
+    assert rows['lint']['turns'] == 4, rows['lint']
+    assert abs(time.time() - rows['lint']['last_used']) < 3600, rows['lint']
+    assert rows['only-judged']['turns'] == 2, rows
+    assert rows['only-judged']['last_used'] is None, rows
     # The daily cap on reviews is this count, and only a real Postgres can
     # say whether the interval arithmetic is right.
     before = await s.reviews_since(86400.0)

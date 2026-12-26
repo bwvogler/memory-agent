@@ -360,7 +360,8 @@ its own.
   knowledge-base skill: any description and any instructions, markdown files
   in its `references/`, and creating a skill that does not exist. **One skill
   per reflection**, enforced at the first accepted write and carried across a
-  pause, since the resumed half is a new turn. **Only where the change will
+  pause, since the resumed half is a new turn (and lifted if a new trigger is
+  folded in while it waits). **Only where the change will
   be shown**: a reflection that no conversation started (`/mcp` `reflect`,
   `POST /api/reflect`, a signal from an `/mcp` turn) has nowhere to put a
   card, so it keeps the narrow bound this ADR began with
@@ -469,12 +470,17 @@ directory works there and that a file's `mtime` is its write time;
 
 A review of the pull request found nine defects in the first cut, each one
 step to the side of a tested path: a pause, a failure, a reflection nobody
-started from a chat. `tests/test_review_findings.py` pins them, and fourteen
-of its sixteen tests fail with the fixes removed.
+started from a chat. A second review found seven more in the fixes, the
+sharpest being that the tests for two of them set a turn's state by hand, so
+the lines wiring a real reflection to the fix could be deleted with every
+test green. `tests/test_review_findings.py` pins both rounds, and each of
+those wiring lines now fails a test when removed.
 
 Reasoned, not measured: **no reflection or review under this remit has run
-against a real model.** `tests/test_live_turn.py`'s remit test was rewritten
-to the new invariants and not run. Whether a model handed `REVIEW_PROMPT`
+against a real model.** `tests/test_live_turn.py`'s remit test starts its
+reflection with `POST /api/reflect`, which has no conversation, so it is a
+test of the narrow remit and asserts that again. It was not run, and no live
+test of the wide remit exists. Whether a model handed `REVIEW_PROMPT`
 says "nothing worth keeping" as often as it should, and whether what it
 writes is any good, are unknown.
 

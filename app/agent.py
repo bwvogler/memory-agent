@@ -1101,7 +1101,15 @@ async def run_reflection(
         task = asyncio.current_task()
         if task is not None:
             task.uncancel()
-        await _pause_reflection(turn, user_slug, trigger, trigger_detail, logged=logged)
+        await _pause_reflection(
+            turn,
+            user_slug,
+            trigger,
+            trigger_detail,
+            logged=logged,
+            resume=resume,
+            resumed_kept=kept,
+        )
     except TimeoutError:
         log.warning(
             "reflection %s exceeded %.0fs and was abandoned",
@@ -1304,10 +1312,18 @@ async def _pause_reflection(
     trigger_detail: str,
     *,
     logged: bool,
+    resume: str | None = None,
+    resumed_kept: list[str] | None = None,
 ) -> None:
-    """Keep or undo a preempted reflection's work, and save it for later."""
+    """Keep or undo a preempted reflection's work, and save it for later.
+
+    `resume` and `resumed_kept` are what this turn was itself resumed with.
+    A turn only learns its session from the first SDK message, so a pause
+    during setup would otherwise save no session - and with it lose the
+    summaries and the one skill carried over from the first pause.
+    """
     kept, intact = await _verify_reflection_edits(turn)
-    session_id = turn.session_id
+    session_id = turn.session_id or resume
     if not intact:
         if turn.savepoint and not await kb.undo_to_savepoint(turn.savepoint):
             log.error("could not roll back paused reflection %s", turn.id)
@@ -1340,7 +1356,8 @@ async def _pause_reflection(
         trigger_detail,
         origins=_origins(turn),
         session_id=session_id,
-        kept=[c.summary() for c in evolve.merge(kept)],
+        kept=[c.summary() for c in evolve.merge(kept)]
+        or (list(resumed_kept or []) if session_id else []),
         paused=True,
         decisions=_decisions(turn),
         # Not for a reflection that restarts from scratch: its edit was
@@ -1431,7 +1448,8 @@ def defer_reflection(
     reflection carries them: they are stored apart again, or a review folded
     with a flag would read as one trigger starting "review " and resume as a
     review. `skill` is the one skill a paused reflection has already changed,
-    so its resumed half cannot change a second.
+    so its resumed half cannot change a second - unless a new trigger is
+    folded in beside it, which lifts that.
     """
     record = load_pending_reflection() or {
         "user_slug": user_slug,
@@ -1443,9 +1461,17 @@ def defer_reflection(
         "pauses": 0,
         "decisions": [],
     }
-    for one in trigger.split(TRIGGER_SEP):
-        if one and one not in record["triggers"]:
+    own = [one for one in trigger.split(TRIGGER_SEP) if one]
+    for one in own:
+        if one not in record["triggers"]:
             record["triggers"].append(one)
+            if not paused:
+                # Something new to reflect on, folded into a paused
+                # reflection. It is a second reflection's worth of work, so
+                # it is not held to the skill the first one already changed:
+                # a flag about another skill would reach a prompt that could
+                # do nothing about it.
+                record["skill"] = None
     if trigger_detail and trigger_detail not in record["details"]:
         record["details"].append(trigger_detail)
     for origin in origins or []:
@@ -1459,7 +1485,10 @@ def defer_reflection(
         record["session_id"] = session_id
         record["kept"] = list(kept or [])
         record["pauses"] += 1
-        record["skill"] = skill or record.get("skill")
+        # Only when the pending record is this reflection's alone. A flag
+        # that was already waiting behind it is owed a free hand too.
+        alone = set(record["triggers"]) <= set(own)
+        record["skill"] = (skill or record.get("skill")) if alone else None
     _save_pending(record)
     notify_instance_change()
 

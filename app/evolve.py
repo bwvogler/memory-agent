@@ -431,7 +431,7 @@ def bounded_reference_edit(current: str | None, proposed: str) -> str | None:
 NOT_SHOWN = (
     "this reflection has no conversation to show a change in, so it keeps to "
     "the narrow remit: reword a description, or append a lesson under "
-    f"`{LEARNED_HEADING}`. A bigger change is one a person should be able to "
+    "`## Learned`. A bigger change is one a person should be able to "
     "see and undo from the chat; file a bead describing it"
 )
 
@@ -775,7 +775,8 @@ def write_guard_for(
             if reason is None and current is None:
                 reason = _creation_refusal(path, skill)
             if reason:
-                return _deny_write(turn, f"Refused: {reason}.\n\n{_allowed(path)}")
+                hint = _allowed(path, wide=wide_remit(turn))
+                return _deny_write(turn, f"Refused: {reason}.\n\n{hint}")
 
             change = describe_edit(current, proposed, path)
             turn.evolved.append(change)
@@ -881,15 +882,25 @@ async def _retirement_refusal(
     return None
 
 
-def _allowed(path: Path) -> str:
+def _allowed(path: Path, *, wide: bool = True) -> str:
     """What a refused write could have been instead. See ADR 0007: a bare
-    denial is what drives an agent into inventing a workaround."""
+    denial is what drives an agent into inventing a workaround.
+
+    `wide` is `wide_remit(turn)`: a narrow reflection must not be offered the
+    write it was just refused as the alternative to it.
+    """
     if path.name == OVERLAY_FILE:
         return (
             "You may append entries under the `## Learned` heading. Nothing "
             "else - an overlay has no description to rewrite."
         )
-    if skill_of(path) in NARROW_SKILLS:
+    if not wide and path.name != SKILL_FILE:
+        return (
+            "In this reflection you may rewrite an existing skill's "
+            "`description:` and append entries under its `## Learned` "
+            "heading. Nothing else."
+        )
+    if not wide or skill_of(path) in NARROW_SKILLS:
         return (
             "For this skill you may rewrite the `description:` frontmatter "
             "field and append entries under a `## Learned` heading. Nothing "
@@ -1180,7 +1191,8 @@ def kb_skill_ages() -> dict[str, float]:
     Not the image's: those are listed by the ledger when they are used and
     are nobody's to retire. A knowledge-base directory that shadows an image
     skill (kb-curator's holds only an overlay) has no SKILL.md and is skipped
-    by that alone.
+    by that alone. `reflect` is left out too: only a reflection reads it, by
+    design, so it would sit in the "nothing reads this" list forever.
     """
     out: dict[str, float] = {}
     try:
@@ -1188,6 +1200,8 @@ def kb_skill_ages() -> dict[str, float]:
     except OSError:
         return out
     for child in children:
+        if child.name in NARROW_SKILLS:
+            continue
         try:
             out[child.name] = (child / SKILL_FILE).stat().st_mtime
         except OSError:

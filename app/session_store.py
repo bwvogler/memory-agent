@@ -436,11 +436,13 @@ class PostgresSessionStore:
         a number rather than a timestamp so the row stays plain JSON. It is
         what tells a skill nothing reaches any more from one that works.
 
-        Reflection and review turns are left out. One of them opening a
-        SKILL.md to judge it is not the skill being used, and counting it made
-        a skill nothing reads look "used today" after a single look - which
-        also refused its retirement for another 30 days, every time. A row
-        from before `kind` existed is counted as a chat turn.
+        `last_used` leaves reflection and review turns out, and is NULL for a
+        skill only they have read. One of them opening a SKILL.md to judge it
+        is not the skill being used, and counting it made a skill nothing
+        reads look "used today" after a single look - which also refused its
+        retirement for another 30 days, every time. Only that column: the
+        counts beside it keep every kind, as `turn_totals` does, so the two
+        share a denominator. A row from before `kind` existed counts as chat.
         """
         async with self._conn() as conn:
             rows = await conn.fetch(
@@ -451,10 +453,12 @@ class PostgresSessionStore:
                        count(*) FILTER (WHERE o.outcome = 'error')     AS errored,
                        count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns,
                        count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged,
-                       extract(epoch FROM max(o.recorded_at))::float8  AS last_used
+                       extract(epoch FROM max(o.recorded_at) FILTER (
+                           WHERE coalesce(o.kind, 'chat')
+                                 NOT IN ('reflection', 'review')
+                       ))::float8                                      AS last_used
                 FROM   turn_skill_uses u
                 JOIN   turn_outcomes o ON o.turn_id = u.turn_id
-                WHERE  coalesce(o.kind, 'chat') NOT IN ('reflection', 'review')
                 GROUP  BY u.skill
                 ORDER  BY reverted DESC, turns DESC
                 """

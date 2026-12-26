@@ -17,7 +17,7 @@ import types
 
 import pytest
 
-from app import agent, auth, evolve, kb, main
+from app import agent, auth, evolve, kb, main, signals
 from app.session_store import PostgresSessionStore
 from app.turns import Registry
 
@@ -295,10 +295,13 @@ def test_ledger_reads_retry_exactly_once(name):
 
 
 def test_use_is_counted_from_ordinary_turns_only():
-    """The fast tier cannot run the query; it can pin that the filter is there.
-    The container tier asserts what it does."""
+    """The fast tier cannot run the query; it can pin that the filter is there
+    and that it is on `last_used` alone. The container tier asserts what it
+    does."""
     source = inspect.getsource(PostgresSessionStore.skill_signal_summary)
     assert "NOT IN ('reflection', 'review')" in source
+    assert "FILTER (" in source
+    assert "WHERE  coalesce" not in source
 
 
 def test_a_reflection_is_told_which_skills_exist(monkeypatch, tmp_path):
@@ -316,3 +319,248 @@ def test_a_reflection_is_told_which_skills_exist(monkeypatch, tmp_path):
     prompt = options.system_prompt
     assert isinstance(prompt, dict)
     assert "--- Your skills ---" in str(prompt.get("append"))
+
+
+# --- the second review: the wiring, not only the parts ----------------------------
+#
+# The tests above set a Turn's state by hand, so the three lines that connect
+# a real reflection to the narrow remit and to the carried skill could each be
+# removed with the fast tier still green. These drive the real functions.
+
+
+def _quiet(monkeypatch):
+    async def ok(*_a, **_k):
+        return True
+
+    async def no(*_a, **_k):
+        return False
+
+    async def nothing(*_a, **_k):
+        return ""
+
+    async def zero(*_a, **_k):
+        return 0
+
+    async def no_beads(*_a, **_k):
+        return []
+
+    async def silent(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(agent, "announce", silent)
+    monkeypatch.setattr(agent, "_reflection_options", lambda *_a, **_k: None)
+    monkeypatch.setattr(agent, "_settle_reflection", nothing)
+    monkeypatch.setattr(agent.kb, "create_savepoint", ok)
+    monkeypatch.setattr(agent.kb, "ensure_beads", no)
+    monkeypatch.setattr(agent.kb, "export_backlog", nothing)
+    monkeypatch.setattr(agent.signals, "evidence_summary", nothing)
+    monkeypatch.setattr(agent.signals, "no_skill_failures", zero)
+    monkeypatch.setattr(agent.signals, "record_turn", no_beads)
+    monkeypatch.setattr(agent.evolve, "request_consolidation", nothing)
+
+
+def _run_reflection(workspace, monkeypatch, origin):
+    """One real run_reflection whose 'model' tries to rewrite lint's body."""
+    path = workspace / "skills" / "lint" / "SKILL.md"
+    seen: dict = {}
+
+    async def query(prompt, **_k):
+        seen["prompt"] = prompt
+        seen["refusal"] = await asyncio.to_thread(_write, turn, path, REWRITTEN)
+        return
+        yield  # pragma: no cover
+
+    _quiet(monkeypatch)
+    monkeypatch.setattr(agent, "spawn", lambda coro, **_kw: coro.close())
+    turn = Registry().begin(user_email="reflection@a", interactive=False)
+    turn.origin = origin
+    monkeypatch.setattr(agent, "query", query)
+    asyncio.run(asyncio.wait_for(agent.run_reflection(turn, "a", "test"), timeout=5))
+    return turn, seen
+
+
+def test_a_real_reflection_nobody_started_from_a_chat_runs_narrow(
+    workspace, monkeypatch
+):
+    turn, seen = _run_reflection(workspace, monkeypatch, origin=None)
+
+    assert turn.wide_remit is False
+    assert "no conversation to show" in seen["prompt"]
+    refusal = seen["refusal"]
+    assert "no conversation to show" in refusal
+    # The refusal names the heading, not the pattern that matches it...
+    assert "`## Learned`" in refusal
+    assert "re.compile" not in refusal
+    assert "re.compile" not in seen["prompt"]
+    # ...and does not offer the write it just refused as the alternative.
+    assert "whole SKILL.md" not in refusal
+    assert "rewrite the `description:`" in refusal
+
+
+def test_a_real_reflection_a_conversation_started_runs_wide(workspace, monkeypatch):
+    turn, seen = _run_reflection(workspace, monkeypatch, origin=("c1", "t1"))
+    assert turn.wide_remit is True
+    assert seen["refusal"] == ""
+    assert "no conversation to show" not in seen["prompt"]
+
+
+@pytest.mark.parametrize("wide", [True, False])
+def test_an_edit_is_rechecked_under_the_remit_it_was_made_under(workspace, wide):
+    """`_verify_reflection_edits` re-runs the bound on what landed. Checked
+    wide, a narrow reflection's body rewrite would pass as intact."""
+    path = workspace / "skills" / "lint" / "SKILL.md"
+    turn = Registry().begin(user_email="reflection@a", interactive=False)
+    turn.wide_remit = wide
+    turn.skill_before = {str(path): SKILL}
+    turn.evolved = [evolve.describe_edit(SKILL, REWRITTEN, path)]
+    path.write_text(REWRITTEN, encoding="utf-8")
+
+    _kept, intact = asyncio.run(agent._verify_reflection_edits(turn))
+    assert intact is wide
+
+
+@pytest.fixture
+def reg(monkeypatch):
+    fresh = Registry()
+    monkeypatch.setattr(agent, "registry", fresh)
+    return fresh
+
+
+def test_a_resumed_reflection_starts_already_holding_its_skill(reg, monkeypatch):
+    """Through the real maybe_reflect: the keyword has to reach the Turn."""
+    monkeypatch.setattr(agent, "spawn", lambda coro, **_kw: coro.close())
+    _quiet(monkeypatch)
+
+    rid = asyncio.run(
+        agent.maybe_reflect("a", "signal kb-1", resume="s1", evolving_skill="lint")
+    )
+    assert rid is not None
+    turn = reg.get(rid)
+    assert turn is not None
+    assert turn.evolving_skill == "lint"
+
+
+def _paused(monkeypatch, *, session_id, resume=None, resumed_kept=None):
+    async def intact(_turn):
+        return [], True
+
+    monkeypatch.setattr(agent, "_verify_reflection_edits", intact)
+    turn = Registry().begin(user_email="reflection@a", interactive=False)
+    turn.reflection = True
+    turn.evolving_skill = "lint"
+    turn.session_id = session_id
+    asyncio.run(
+        agent._pause_reflection(
+            turn,
+            "a",
+            "signal kb-1",
+            "",
+            logged=False,
+            resume=resume,
+            resumed_kept=resumed_kept,
+        )
+    )
+    record = agent.load_pending_reflection()
+    assert record is not None
+    return record
+
+
+def test_a_real_pause_saves_the_skill_it_changed(monkeypatch):
+    record = _paused(monkeypatch, session_id="s1")
+    assert record["skill"] == "lint"
+    assert record["session_id"] == "s1"
+
+
+def test_a_second_pause_during_setup_keeps_what_the_first_carried(monkeypatch):
+    """A resumed Turn has no session id until its first SDK message. Paused
+    again before that, it saved no session - and dropped the summaries and
+    the one skill carried over with it."""
+    record = _paused(
+        monkeypatch, session_id=None, resume="s1", resumed_kept=["lint: rewrote"]
+    )
+    assert record["session_id"] == "s1"
+    assert record["kept"] == ["lint: rewrote"]
+    assert record["skill"] == "lint"
+
+
+def test_a_reflection_that_never_had_a_session_carries_no_skill(monkeypatch):
+    """Nothing to resume means it starts from scratch, having changed nothing."""
+    record = _paused(monkeypatch, session_id=None)
+    assert record["session_id"] is None
+    assert record["skill"] is None
+
+
+def test_a_flag_folded_into_a_paused_reflection_is_not_held_to_its_skill():
+    """The flag is about some other skill. Held to the first one, its note
+    reached a prompt that could only file a bead about it."""
+    agent.defer_reflection(
+        "a", "signal kb-1", session_id="s1", paused=True, skill="lint"
+    )
+    agent.defer_reflection("a", "flag kb-9", "the trips answer was wrong")
+    record = agent.load_pending_reflection()
+    assert record is not None
+    assert record["skill"] is None
+    assert record["session_id"] == "s1"  # still resumed: only the limit lifts
+
+
+def test_a_flag_already_waiting_is_not_held_to_it_either():
+    """The other order: the flag arrives while the reflection runs, and the
+    pause folds the reflection into the flag's record."""
+    agent.defer_reflection("a", "flag kb-9", "the trips answer was wrong")
+    agent.defer_reflection(
+        "a", "signal kb-1", session_id="s1", paused=True, skill="lint"
+    )
+    record = agent.load_pending_reflection()
+    assert record is not None
+    assert record["skill"] is None
+
+
+def test_the_same_trigger_deferred_again_does_not_lift_the_limit():
+    agent.defer_reflection(
+        "a", "signal kb-1", session_id="s1", paused=True, skill="lint"
+    )
+    agent.defer_reflection("a", "signal kb-1")
+    record = agent.load_pending_reflection()
+    assert record is not None
+    assert record["skill"] == "lint"
+
+
+# --- what the evidence says about a skill only a reflection opens -----------------
+
+
+def test_a_skill_only_a_reflection_has_opened_is_still_listed_as_unread(monkeypatch):
+    """Its row keeps its counts - the denominator `turn_totals` shares - but
+    `last_used` is empty, and that is what "read" means for the unread list."""
+
+    class Store:
+        async def turn_totals(self):
+            return {"turns": 2}
+
+        async def skill_signal_summary(self):
+            return [
+                {
+                    "skill": "trips",
+                    "turns": 2,
+                    "reverted": 0,
+                    "errored": 0,
+                    "flagged": 0,
+                    "last_used": None,
+                }
+            ]
+
+        async def no_skill_totals(self):
+            return {}
+
+    monkeypatch.setattr(signals, "_store", Store())
+    text = asyncio.run(signals.evidence_summary({"trips": time.time() - 40 * 86400}))
+    assert "trips: used on 2 turn(s)" in text
+    assert "no recorded turn has read:" in text
+    assert "trips: last changed 40 day(s) ago" in text
+    assert asyncio.run(signals.skill_last_used()) == {"trips": 0.0}
+
+
+def test_the_reflect_skill_is_never_offered_as_unread(workspace):
+    """Only a reflection reads it, by design."""
+    (workspace / "skills" / "reflect").mkdir()
+    (workspace / "skills" / "reflect" / "SKILL.md").write_text(SKILL, encoding="utf-8")
+    assert set(evolve.kb_skill_ages()) == {"lint"}

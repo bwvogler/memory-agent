@@ -947,7 +947,9 @@ async def evidence_summary(kb_skills: dict[str, float] | None = None) -> str:
         f"max_turns {no_skill.get('max_turns', 0)}, "
         f"flagged {no_skill.get('flagged', 0)}"
     )
-    used = {str(row.get("skill")) for row in rows}
+    # By an ordinary turn: `last_used` is empty for a skill only a reflection
+    # or a review has opened, and that look is not use.
+    used = {str(row.get("skill")) for row in rows if row.get("last_used")}
     unread = sorted(name for name in (kb_skills or {}) if name not in used)
     if unread:
         lines.append("Skills in the knowledge base that no recorded turn has read:")
