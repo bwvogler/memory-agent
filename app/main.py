@@ -1956,12 +1956,12 @@ def _asset_stamp(url_path: str) -> str:
 def _stamped_index() -> str:
     """`index.html` with `?v=<hash>` on each script and stylesheet it loads.
 
-    `no-cache` (below) is a request to whoever holds a copy, and a proxy in
-    front of this app can be configured to ignore it: after a deploy a phone
-    got the new page with the previous stylesheet and script, so a button the
-    page had just gained was unstyled and did nothing. The page itself is
-    never held, so the URLs it names are where a deploy can force the issue -
-    a changed file has a URL nothing has seen before.
+    `no-cache` (below) is a request to whoever holds a copy, and it was not
+    enough: after a deploy Chrome on a phone showed the new page with the
+    previous stylesheet and script out of its own HTTP cache, so a button the
+    page had just gained was unstyled and did nothing. The page itself was
+    fresh, so the URLs it names are where a deploy can force the issue - a
+    changed file has a URL nothing has seen before.
     """
 
     def stamp(match: re.Match[str]) -> str:

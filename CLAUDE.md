@@ -1237,12 +1237,14 @@ needs intact) and the fix (clear only on an authoritative `done`/`failed`).
 **The page names its scripts and stylesheet by their contents.** `index()`
 serves `index.html` through `main._stamped_index`, which adds `?v=<hash>` to
 each `.css` and `.js` it loads. `Cache-Control: no-cache` was the whole
-defence and a proxy can ignore it: after the plan-mode deploy a phone behind
-Cloudflare got the new page with the previous `app.css` and `app.js`, so the
-new Plan button was unstyled and did nothing, and clearing site data on the
-phone changed nothing. Whether Cloudflare was the holder was not confirmed -
-`/static` is behind Access from outside - only that Fly served the new files.
-The font keeps its plain URL, since `app.css` fetches it by that.
+defence, and it is a request: after the plan-mode deploy Chrome on a phone
+showed the new page with the previous `app.css` and `app.js`, so the new Plan
+button was unstyled and did nothing. The holder was the browser's own HTTP
+cache - purging Cloudflare and clearing the site's cookies and data changed
+nothing, and deleting "cached images and files" fixed it. Why Chrome kept a
+`no-cache` response without revalidating was not found; the origin answered
+200 with the new file to every conditional request tried. The font keeps its
+plain URL, since `app.css` fetches it by that.
 
 **A chat link is normalised before it is followed, because the agent's paths
 drift.** The prompt once told it to use "the exact path you used in your tool
