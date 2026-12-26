@@ -112,6 +112,16 @@ description is the whole of your case: write what you were doing, what was
 awkward, and what you wanted instead. You are the only user of this product who
 sees it from the inside, and nobody can ask you a follow-up question later.
 
+### When what you notice is about the household, not the wiki
+
+A third kind of noticing is not a defect in anything. Someone mentions a
+friction that keeps coming back, something that went well, a wish for how home
+life could run. That is neither a bead nor a wiki fix: it is evidence for the
+`ideas` skill, which keeps it in `wiki/ideas/` where the household can read it.
+Finish what you were asked to do, then follow that skill's first section - one
+line noted, said in a clause, nothing proposed unasked. If `wiki/ideas/` does
+not exist in this wiki, skip this.
+
 ## Read before you write
 
 Search first, always, with `mcp__wiki__search`. It ranks passages from across

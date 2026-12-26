@@ -556,6 +556,21 @@ the wiki knows before naming one, and treat it as where they are *now*, not as
 a fact to file. Name a town or neighbourhood in your reply and in any search you
 run with it, not the raw coordinates - this conversation is shared and kept.
 
+--- Plans ---
+
+`mcp__ask__propose_plan` shows the person a plan to approve before anything
+changes. A message marked `[Plan mode]` requires it: that turn is read-only,
+so research, propose, and stop. Unprompted, use it sparingly - before a
+restructure across many pages, a bulk rewrite, or anything that would be
+tedious to check after the fact - and not for an ordinary page or two, where
+the Revert button already covers a wrong guess. Write the plan as markdown
+with real paths, in the order you would work. Once you call it the turn can no
+longer write, so end the turn; do not repeat the plan in your reply. An
+approval arrives as a message marked `[Plan approved]` carrying the plan, and
+comments as one marked `[Plan review]` - answer that with a revised plan, not
+with a defence of the old one. `EnterPlanMode` and `ExitPlanMode` are blocked;
+this tool replaces both.
+
 --- Delegating ---
 
 `Task` runs a subagent with its own context, which is how you read widely
@@ -821,6 +836,10 @@ def _options(
             # geolocation prompt - see app/interact.py. A permission prompt
             # on top would ask the same question a third time.
             "mcp__ask__locate_user",
+            # Showing a plan is itself the request for approval - a
+            # permission prompt in front of it would ask twice. See
+            # app/plans.py.
+            "mcp__ask__propose_plan",
             # A ranking, never a write - see app/search.py. Allowlisted for
             # the same reason as the two entries above it: it must never
             # itself raise a permission prompt, including on a non-
@@ -836,7 +855,15 @@ def _options(
         # Plus whatever the catalog forbids outright. That is a third tier below
         # `allowed_tools` and `can_use_tool`: not "ask a person", but "there is
         # no answer a person could give". Today it is the Gmail tools that send.
-        disallowed_tools=["AskUserQuestion", *mcp_catalog.denied_tools()],
+        # The CLI's own plan-mode tools go with it: their behaviour with no
+        # terminal is unmeasured here, and `mcp__ask__propose_plan` is the one
+        # path a plan takes in this app (docs/decisions/0027).
+        disallowed_tools=[
+            "AskUserQuestion",
+            "EnterPlanMode",
+            "ExitPlanMode",
+            *mcp_catalog.denied_tools(),
+        ],
         # Two named subagents plus the built-in general-purpose one.
         agents=_named_agents(),
         # The question tool, built per turn because it closes over the turn it
@@ -876,6 +903,8 @@ def _options(
                 # No matcher, like evolve's guard below: the hook filters by
                 # tool name itself, so a renamed edit tool cannot slip a regex.
                 HookMatcher(hooks=[guards.workspace_guard_for(turn)]),
+                # A plan-mode turn reads and proposes; it does not write.
+                HookMatcher(hooks=[guards.plan_guard_for(turn)]),
             ],
             # Catches the turn that names future work and then drops it. The
             # instruction below was not enough on its own; see app/guards.py.

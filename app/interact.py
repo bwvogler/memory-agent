@@ -57,6 +57,7 @@ from zoneinfo import ZoneInfo
 from claude_agent_sdk import create_sdk_mcp_server, tool
 from claude_agent_sdk.types import PermissionResultAllow, PermissionResultDeny
 
+from . import plans
 from .config import config
 from .kb import WORKSPACE_NAME
 
@@ -369,7 +370,48 @@ def ask_server_for(turn: Turn) -> McpSdkServerConfig:
     async def locate_user(args: dict[str, Any]) -> dict[str, Any]:
         return {"content": [{"type": "text", "text": await _locate(turn, args)}]}
 
-    return create_sdk_mcp_server("ask", tools=[ask_user, locate_user])
+    @tool(
+        "propose_plan",
+        "Show the person a plan for their approval before changing anything. "
+        "Required in plan mode; otherwise use it on your own judgement before "
+        "a change that is large, touches many pages, or would be tedious to "
+        "review after the fact. They can comment on any part of it, approve "
+        "it, or discard it. Calling this makes the rest of the turn "
+        "read-only: end the turn afterwards, and their decision arrives as "
+        "the next message.",
+        {
+            "type": "object",
+            "properties": {
+                "plan": {
+                    "type": "string",
+                    "description": "The whole plan, as markdown: what you "
+                    "would create or change, page by page with paths, in "
+                    "order, plus anything you are unsure of. Lists and short "
+                    "paragraphs - each block can be commented on separately.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "A few words naming the plan.",
+                },
+            },
+            "required": ["plan"],
+        },
+    )
+    async def propose_plan(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            text = plans.propose(turn, args)
+        except Exception:
+            # Said plainly rather than raised: a plan that silently failed to
+            # appear reads, to the agent, as one awaiting an answer.
+            log.exception("could not show a plan for turn %s", turn.id)
+            text = (
+                "The plan could not be shown. Say so in your reply, include "
+                "the plan there instead, and change nothing."
+            )
+            turn.plan_mode = True
+        return {"content": [{"type": "text", "text": text}]}
+
+    return create_sdk_mcp_server("ask", tools=[ask_user, locate_user, propose_plan])
 
 
 async def _ask(turn: Turn, args: Mapping[str, Any]) -> str:

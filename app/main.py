@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import os
@@ -21,7 +22,13 @@ from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 
 from . import (
@@ -33,6 +40,7 @@ from . import (
     kbview,
     mcp_catalog,
     mcp_server,
+    plans,
     search,
     signals,
 )
@@ -567,7 +575,15 @@ async def post_message(
         images=images,
         decoded=decoded,
         viewer_context=viewer_context,
+        plan=bool(body.get("plan")),
     )
+    return await _submit(conv, item)
+
+
+async def _submit(conv: Any, item: Pending) -> JSONResponse:
+    """Inject, start or queue one message. `post_message`'s three answers,
+    shared with a plan decision (`decide_plan`), which is a message too."""
+    conversation_id = item.conversation_id
     running = registry.running()
     # Never overtake: a message already queued for this conversation (one
     # with attachments, say) goes before this one, so this one queues too.
@@ -578,7 +594,7 @@ async def post_message(
         and running.conversation_id == conversation_id
         and running.inbox is not None
         and not running.inbox_closed
-        and item.injectable
+        and item.joins(running)
         and not queued_here
     ):
         event = _inject(running, conv, item)
@@ -589,10 +605,10 @@ async def post_message(
     if running is None and not len(outbox):
         try:
             turn = registry.begin(
-                user_email=identity.email,
+                user_email=item.actor_email,
                 interactive=True,
                 conversation_id=conversation_id,
-                actor_email=identity.email,
+                actor_email=item.actor_email,
             )
         except TurnInProgressError as exc:  # pragma: no cover - no await above
             running = exc.running
@@ -603,6 +619,33 @@ async def post_message(
             )
 
     return await _enqueue(conv, item, running)
+
+
+def _record_decision(conv: Any, item: Pending) -> None:
+    """Append the `plan_resolved` a decision carries, now that the message
+    making it has a turn. Synchronous: it sits beside the user_message."""
+    if not item.resolution:
+        return
+    conv.append(plans.RESOLVED_KIND, item.resolution, actor=item.actor_email)
+    if item.plan_ref in conv.open_plans:
+        conv.open_plans.remove(item.plan_ref)
+
+
+def _reopen_plan(conv: Any, item: Pending) -> None:
+    """A queued decision that will never start leaves its plan undecided."""
+    if item.resolution:
+        conv.decided_plans.discard(item.plan_ref)
+
+
+def _plan_marks(item: Pending) -> dict[str, Any]:
+    """What a `user_message` event says about plan mode, if anything - so
+    the bubble can show that a message asked for a plan or decided one."""
+    marks: dict[str, Any] = {}
+    if item.plan:
+        marks["plan"] = True
+    if item.plan_ref:
+        marks["plan_ref"] = item.plan_ref
+    return marks
 
 
 def _inject(running: Turn, conv: Any, item: Pending) -> Any:
@@ -619,6 +662,7 @@ def _inject(running: Turn, conv: Any, item: Pending) -> Any:
             images=bool(item.images),
             turn_id=running.id,
             actor=item.actor_email,
+            **_plan_marks(item),
         ),
         turn_id=running.id,
         actor=item.actor_email,
@@ -725,6 +769,8 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
     # other conversation is queued behind it - until a restart. So any failure
     # in between ends the turn here and tells the conversation so.
     try:
+        # Before anything the agent could do: the guard reads this.
+        turn.plan_mode = item.plan
         message = conv.append(
             "user_message",
             interact.json_event(
@@ -732,10 +778,12 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
                 images=bool(item.images),
                 turn_id=turn.id,
                 actor=item.actor_email,
+                **_plan_marks(item),
             ),
             turn_id=turn.id,
             actor=item.actor_email,
         )
+        _record_decision(conv, item)
         # After the append, bounded by its seq: a queued message is told about
         # edits made while it waited, and nothing it sent is what clears them.
         # Never raises, so it cannot strand the turn.
@@ -743,6 +791,13 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
             await conversations.unseen_edits(
                 item.conversation_id, before_seq=message.seq
             )
+        )
+        # Model-only text, in front of the request: the plan a decision is
+        # about, then the plan-mode contract, then news of hand edits.
+        note = "\n\n".join(
+            part
+            for part in (item.note, plans.PLAN_MODE_NOTE if item.plan else "", note)
+            if part
         )
         for path in staged:
             turn.append(
@@ -858,12 +913,13 @@ async def _dispatch_outbox() -> None:
                     queue_id=item.id, reason=f"it could not be started: {detail}"
                 ),
             )
+            _reopen_plan(conv, item)
             continue
         # Taken only now. Left in the outbox while _launch awaited, they kept
         # post_message's `queued_here` true, so a message sent meanwhile was
         # queued behind them instead of injected ahead of them; it is taken
         # here too, in order.
-        for follower in outbox.take_injectable(item.conversation_id):
+        for follower in outbox.take_injectable(item.conversation_id, turn):
             conv.append(
                 "queue_started",
                 interact.json_event(queue_id=follower.id, turn_id=turn.id),
@@ -888,6 +944,7 @@ async def cancel_queued(
         raise HTTPException(409, "that message has already started or was cancelled")
     outbox.cancel(queue_id)
     conv = await conversations.get_or_load(conversation_id)
+    _reopen_plan(conv, item)
     conv.append(
         "queue_cancelled",
         interact.json_event(queue_id=queue_id, by=identity.email),
@@ -1322,6 +1379,84 @@ async def decide_permission(
     if not turn.resolve(request_id, answer):
         raise HTTPException(409, "that request is not waiting for a decision")
     return {"decided": request_id, "decision": decision}
+
+
+@app.post("/api/conversations/{conversation_id}/plans/{plan_id}")
+async def decide_plan(
+    conversation_id: str, plan_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Approve a proposed plan, ask for changes to it, or discard it.
+
+    Not a round-trip into a running turn like `/answer`: the turn that
+    proposed the plan has usually finished, possibly before a restart. The
+    plan is read from the conversation's durable log, and an approval or a
+    request for changes becomes the conversation's next MESSAGE - started,
+    queued or refused exactly as a typed one would be. See app/plans.py.
+
+    Any household member may decide any plan, as with a question (ADR 0017).
+    409 for a plan already decided, which is ordinary: two people, two tabs.
+    """
+    if not plans.PLAN_ID.match(plan_id):
+        raise HTTPException(404, "no such plan")
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "expected a JSON object")
+    try:
+        decision = plans.parse_decision(body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    conv = await conversations.get_or_load(conversation_id)
+    plan, resolution = await plans.state(conversation_id, plan_id)
+    if plan is None:
+        raise HTTPException(404, "no such plan")
+    # No await between this check and the add: two approvals of one plan
+    # must not both start its work.
+    if resolution is not None:
+        raise HTTPException(409, "that plan has already been decided")
+    if plan_id in conv.decided_plans:
+        raise HTTPException(
+            409, "a decision on that plan is already queued; cancel it to change it"
+        )
+    conv.decided_plans.add(plan_id)
+    resolved = interact.json_event(
+        plan_id=plan_id,
+        decision=decision["decision"],
+        actor=identity.email,
+        comments=len(decision["comments"]) + bool(decision["note"]),
+    )
+
+    sent: dict[str, Any] = {}
+    try:
+        if decision["decision"] != plans.REJECT:
+            text, note = plans.decision_message(plan, decision)
+            response = await _submit(
+                conv,
+                Pending(
+                    conversation_id=conversation_id,
+                    actor_email=identity.email,
+                    user_slug=identity.slug,
+                    prompt=text,
+                    plan=decision["decision"] == plans.REVISE,
+                    note=note,
+                    plan_ref=plan_id,
+                    # Appended by `_launch` when this message gets its turn,
+                    # which is now unless it had to queue.
+                    resolution=resolved,
+                ),
+            )
+            sent = json.loads(bytes(response.body))
+        else:
+            conv.append(plans.RESOLVED_KIND, resolved, actor=identity.email)
+            if plan_id in conv.open_plans:
+                conv.open_plans.remove(plan_id)
+    except BaseException:
+        # Nothing was started (a full queue, say), so the plan is still open.
+        conv.decided_plans.discard(plan_id)
+        raise
+
+    await conversations.flush_one(conversation_id)
+    return {"plan_id": plan_id, "decision": decision["decision"], **sent}
 
 
 @app.post("/api/reflect")
@@ -1850,7 +1985,7 @@ def _sse_escape(text: str) -> str:
 @app.get("/kb", dependencies=AUTHENTICATED)
 @app.get("/kb/{path:path}", dependencies=AUTHENTICATED)
 @app.get("/c/{conversation_id}", dependencies=AUTHENTICATED)
-async def index() -> FileResponse:
+async def index() -> HTMLResponse:
     """The merged tree/renderer/chat page, at every URL that used to be two.
 
     `/` was unauthenticated when it was an empty shell whose every fetch was
@@ -1872,9 +2007,46 @@ async def index() -> FileResponse:
     default, so a browser falls back to a heuristic freshness window and can
     keep serving a pre-deploy copy of this page indefinitely.
     """
-    response = FileResponse(STATIC_DIR / "index.html")
-    response.headers["Cache-Control"] = "no-cache"
-    return response
+    return HTMLResponse(_stamped_index(), headers={"Cache-Control": "no-cache"})
+
+
+_STAMPED = re.compile(r'(href|src)="(/static/[^"?]+\.(?:css|js))"')
+_stamp_cache: dict[str, tuple[tuple[int, int], str]] = {}
+
+
+def _asset_stamp(url_path: str) -> str:
+    """A short hash of one static file's bytes, remembered until it changes."""
+    path = STATIC_DIR / url_path.removeprefix("/static/")
+    try:
+        stat = path.stat()
+        key = (stat.st_mtime_ns, stat.st_size)
+        cached = _stamp_cache.get(url_path)
+        if cached and cached[0] == key:
+            return cached[1]
+        stamp = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    except OSError:
+        return ""
+    _stamp_cache[url_path] = (key, stamp)
+    return stamp
+
+
+def _stamped_index() -> str:
+    """`index.html` with `?v=<hash>` on each script and stylesheet it loads.
+
+    `no-cache` (below) is a request to whoever holds a copy, and it was not
+    enough: after a deploy Chrome on a phone showed the new page with the
+    previous stylesheet and script out of its own HTTP cache, so a button the
+    page had just gained was unstyled and did nothing. The page itself was
+    fresh, so the URLs it names are where a deploy can force the issue - a
+    changed file has a URL nothing has seen before.
+    """
+
+    def stamp(match: re.Match[str]) -> str:
+        attr, url_path = match.group(1), match.group(2)
+        version = _asset_stamp(url_path)
+        return f'{attr}="{url_path}?v={version}"' if version else match.group(0)
+
+    return _STAMPED.sub(stamp, (STATIC_DIR / "index.html").read_text(encoding="utf-8"))
 
 
 @app.get("/sw.js")
@@ -1897,11 +2069,13 @@ async def service_worker() -> FileResponse:
 class _RevalidatingStaticFiles(StaticFiles):
     """Same gap as `index()` above, for every file under `/static/*`.
 
-    Nothing here is content-hashed (ADR 0016), so a plain URL like
-    `/static/app.js` never changes across a deploy - only `no-cache`
-    (revalidate every time) guarantees a new deploy is what the next load
-    actually sees, rather than whatever a browser's heuristic cache already
-    decided was still fresh.
+    No file here is renamed by its contents (ADR 0016), so `/static/app.js`
+    is the same path across a deploy, and `no-cache` (revalidate every time)
+    is what keeps a browser's heuristic cache from deciding an old copy is
+    still fresh. It proved not to be enough by itself, which is why the page
+    also asks for its scripts and stylesheet with `?v=<hash>`
+    (`_stamped_index`); this header still covers everything the page does
+    not name that way.
     """
 
     def file_response(

@@ -851,6 +851,257 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 .resolved .actions { display: none; }
 .ask.locate .actions { flex-wrap: wrap; }
 .verdict { font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant); margin-top: 8px; }
+/* --- a proposed plan: a page in the reading pane ------------------------ */
+
+.plan-tag, .msg-plan-note {
+  font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-on-secondary-container);
+  background: var(--md-sys-color-secondary-container);
+  padding: 2px 8px; border-radius: var(--md-sys-shape-corner-full); flex: none;
+}
+.msg-plan-note { align-self: flex-end; margin-top: 4px; width: fit-content; }
+
+/* The chat's pointer to a plan: one line, opens it in the reading pane. */
+.plan-chip {
+  align-self: stretch; margin: 8px 0; padding: 10px 12px; cursor: pointer;
+  display: flex; align-items: center; gap: 8px; text-align: left;
+  border: 1px solid var(--md-sys-color-primary);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
+}
+.plan-chip:hover { background: var(--state-hover); }
+.plan-chip-title {
+  flex: 1; min-width: 0; font: var(--md-sys-typescale-title-small);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.plan-chip-status {
+  flex: none; font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-primary);
+}
+.plan-chip.decided { border-color: var(--md-sys-color-outline-variant); }
+.plan-chip.decided .plan-chip-status { color: var(--md-sys-color-on-surface-variant); }
+
+/* The header: a tonal band that says what this is and where it stands. */
+.prose .plan-hero {
+  padding: 20px 24px; margin-bottom: 28px;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+.prose .plan-eyebrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.prose .plan-hero .plan-tag {
+  padding: 4px 12px; letter-spacing: .08em; text-transform: uppercase;
+  background: var(--md-sys-color-on-primary-container);
+  color: var(--md-sys-color-primary-container);
+}
+.prose .plan-status {
+  display: inline-block; margin: 0; padding: 4px 12px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid currentColor; color: inherit;
+  font: var(--md-sys-typescale-label-medium);
+}
+.plan-status::first-letter { text-transform: uppercase; }
+.prose .plan-title {
+  font: var(--md-sys-typescale-headline-medium);
+  margin: 0; overflow-wrap: anywhere; text-wrap: balance;
+}
+.prose .plan-lede { margin: 6px 0 0; font: var(--md-sys-typescale-body-medium); }
+/* Decided: the band steps back to a neutral surface, and the status chip
+   carries the outcome instead. */
+.plan-card.decided .plan-hero {
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+}
+.plan-card.decided .plan-lede { display: none; }
+.plan-card.decided .plan-status[data-decision="approve"] {
+  background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); border-color: transparent;
+}
+
+/* The plan itself: prose, with its top-level steps drawn as a numbered
+   track - a badge per step and a line joining them. */
+.prose .plan-body { padding: 0 4px; }
+.prose .plan-body > :first-child { margin-top: 0; }
+.prose .plan-body > ol { list-style: none; padding-left: 0; counter-reset: plan-step; margin: 1em 0 1.2em; }
+.prose .plan-body > ol > li {
+  counter-increment: plan-step; position: relative;
+  padding: 4px 44px 18px 48px; margin: 0;
+}
+.plan-body > ol > li::before {
+  content: counter(plan-step);
+  position: absolute; left: 0; top: 2px; width: 32px; height: 32px;
+  display: flex; align-items: center; justify-content: center;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  font: var(--md-sys-typescale-label-large);
+}
+.plan-body > ol > li::after {
+  content: ''; position: absolute; left: 15px; top: 38px; bottom: 2px; width: 2px;
+  border-radius: 1px; background: var(--md-sys-color-outline-variant);
+}
+.plan-body > ol > li:last-child::after { display: none; }
+.prose .plan-body > ol > li > ul, .prose .plan-body > ol > li > ol { margin: 6px 0 0; }
+/* Even step rhythm: a loose list's paragraphs must not add to the step gap. */
+.prose .plan-body li > p { margin-bottom: 0; }
+.prose .plan-body li > p + p, .prose .plan-body li > pre { margin-top: .6em; }
+.prose .plan-body li > pre { margin-bottom: 0; }
+.plan-body > ol > li::before { transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard); }
+/* An editor opened near the pinned decision bar is scrolled clear of it. */
+.prose .plan-comment-edit, .prose .plan-comment { scroll-margin: 24px 0 180px; }
+
+/* A commentable block: quiet until pointed at, then a soft band with the
+   comment button at its right edge. Room on the right keeps the button off
+   the words it is about. */
+.prose .plan-block {
+  position: relative; padding-right: 44px;
+  border-radius: var(--md-sys-shape-corner-small);
+  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+/* A nested step reaches back to its parent's edge, so every comment button
+   lines up in one column. */
+.prose .plan-block .plan-block { margin-right: -44px; }
+.plan-comment-add {
+  position: absolute; top: 0; right: 4px; width: 32px; height: 32px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--md-sys-shape-corner-full); cursor: pointer;
+  background: transparent; color: var(--md-sys-color-on-surface-variant);
+  opacity: .75;
+  transition: opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+.plan-comment-add .icon { width: 18px; height: 18px; }
+/* With a mouse the buttons stay out of the way until a block is pointed at
+   (the innermost one only), so the plan reads as prose and not as a column
+   of icons. Touch has no hover, so there they are always shown, and larger. */
+@media (hover: hover) and (pointer: fine) {
+  .plan-comment-add { opacity: 0; }
+  .plan-block:hover:not(:has(.plan-block:hover)) > .plan-comment-add,
+  .plan-comment-add:focus-visible { opacity: 1; color: var(--md-sys-color-primary); }
+  .plan-comment-add:hover { background: var(--md-sys-color-secondary-container); }
+  .plan-card:not(.decided) .plan-body > ol > li:hover::before {
+    background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary);
+  }
+}
+@media (pointer: coarse) {
+  .plan-comment-add { width: 44px; height: 44px; top: -6px; right: -2px; }
+}
+.plan-comment-add[hidden] { display: none; }
+
+/* A saved comment: a small tonal note pinned under its step. */
+.plan-comment-slot:empty { display: none; }
+.prose .plan-comment-slot { margin: 8px 0 10px; }
+.prose .plan-comment {
+  display: flex; align-items: flex-start; gap: 4px; padding: 2px 4px 2px 0;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+}
+.prose .plan-comment-text {
+  flex: 1; min-width: 0; padding: 10px 8px 10px 16px; text-align: left; cursor: pointer;
+  border: 0; background: transparent; color: inherit;
+  font: var(--md-sys-typescale-body-medium);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.prose .plan-comment-text::before {
+  content: 'Your comment'; display: block; margin-bottom: 2px;
+  font: var(--md-sys-typescale-label-small, var(--md-sys-typescale-label-medium)); opacity: .7;
+}
+.plan-card.decided .plan-comment-text { cursor: default; }
+.plan-card.decided .plan-comment-text::before { content: 'Comment'; }
+.plan-comment-remove {
+  width: 32px; height: 32px; margin-top: 4px; flex: none; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--md-sys-shape-corner-full);
+  background: transparent; color: inherit;
+}
+.plan-comment-remove .icon { width: 18px; height: 18px; }
+.plan-comment-remove:hover { background: var(--state-hover); }
+.prose .plan-comment-edit {
+  padding: 12px; border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container);
+}
+
+.prose .plan-card textarea {
+  display: block; width: 100%; box-sizing: border-box; resize: vertical;
+  min-height: 0; max-height: none; padding: 10px 14px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface);
+  font: var(--md-sys-typescale-body-large);
+}
+.prose .plan-card textarea:focus {
+  outline: 2px solid var(--md-sys-color-primary); outline-offset: -1px; border-color: transparent;
+}
+
+/* The decision bar: stays at the foot of the pane while the plan scrolls
+   behind it, so Approve is never a scroll away. */
+.prose .plan-footer {
+  margin-top: 28px; padding: 12px;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-high);
+  box-shadow: 0 1px 3px rgb(0 0 0 / .12), 0 6px 16px rgb(0 0 0 / .10);
+}
+.prose .plan-msg {
+  margin-top: 8px; font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-on-surface-variant);
+}
+.prose .plan-card .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; justify-content: flex-end; }
+.prose .plan-card .actions button {
+  height: 40px; padding: 0 24px; cursor: pointer;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: transparent; color: var(--md-sys-color-primary);
+  font: var(--md-sys-typescale-label-large);
+  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+.plan-card .actions button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--md-sys-color-primary) 8%, transparent);
+}
+.prose .plan-card .actions button:disabled { color: var(--md-sys-color-on-surface); opacity: .38; cursor: default; }
+/* Discard is a text button, pushed to the far side: the least likely click. */
+.prose .plan-footer .actions button.deny { border-color: transparent; margin-right: auto; padding: 0 12px; }
+.prose .plan-card .actions button.deny:hover:not(:disabled) {
+  color: var(--md-sys-color-error);
+  background: color-mix(in srgb, var(--md-sys-color-error) 8%, transparent);
+}
+.prose .plan-card .actions button.allow {
+  background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); border-color: transparent;
+}
+.prose .plan-card .actions button.allow:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--md-sys-color-on-primary) 8%, var(--md-sys-color-primary));
+}
+/* The overall note is one line until it is used, so the pinned bar costs
+   the plan as little of the pane as it can. */
+.prose .plan-footer > textarea {
+  height: 44px; min-height: 44px; resize: none;
+  transition: height var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+.prose .plan-footer > textarea:focus, .prose .plan-footer > textarea:not(:placeholder-shown) { height: 92px; }
+/* Sticky only where the pane is tall enough to spare the room; on a phone
+   the bar would cover a third of the plan it is about. */
+@media (min-width: 821px) and (min-height: 600px) {
+  .prose .plan-footer { position: sticky; bottom: 0; z-index: 1; }
+}
+.plan-card.decided .plan-footer { display: none; }
+.prose .plan-card.decided .plan-block { padding-right: 0; }
+.prose .plan-card.decided .plan-block .plan-block { margin-right: 0; }
+.prose .plan-card.decided .plan-body > ol > li { padding-right: 0; }
+
+/* The composer's plan-mode switch: a filter chip, selected when on. */
+.plan-toggle {
+  flex: none; align-self: center; height: 32px; padding: 0 12px; cursor: pointer;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-small);
+  background: transparent; color: var(--md-sys-color-on-surface-variant);
+  font: var(--md-sys-typescale-label-large);
+}
+.plan-toggle:hover { background: var(--state-hover); }
+.plan-toggle.on {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary); border-color: transparent;
+}
+.plan-toggle.on::before { content: "\2713\00a0"; }
+
 /* A text button: present on every finished turn, so the quietest kind. */
 .revert {
   height: 32px; margin-top: 4px; padding: 0 12px; cursor: pointer;

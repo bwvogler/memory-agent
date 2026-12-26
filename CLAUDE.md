@@ -22,6 +22,9 @@ the TigerFS workspace.
   per-change records that let one change be undone alone
 - `app/interact.py` — the round-trips to the human (a question tool, a
   permission callback) and the hooks that report tool results and subagents
+- `app/plans.py` — plan mode: the `propose_plan` tool, and turning a person's
+  decision on a plan into the conversation's next message
+  (`docs/decisions/0027`)
 - `app/outbox.py` — messages accepted while the instance was busy, started by
   `main._drain_outbox` the moment it frees (amendment to `docs/decisions/0017`)
 - `app/conversations.py` — the durable, household-shared event log a
@@ -35,7 +38,7 @@ the TigerFS workspace.
   a key (`docs/decisions/0022`)
 - `app/config.py` — all config read from environment variables
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
-- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect); editable in the KB
+- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas) plus example wiki folders; editable in the KB
 - `static/` — web UI (chat at `/`, wiki view at `/kb`); `view.js` is the
   directory-index renderer, kept pure so a browser check can call it directly
 
@@ -274,7 +277,7 @@ this whole mechanism exists to end, so `tests/test_skill_listing.py` asserts
 every shipped skill actually offers one.
 
 **Bootstrap skills.** `bootstrap/skills/` contains example skills (ingest, lint,
-reflect, views) seeded into `memory/skills/` at startup. They live in the KB so
+reflect, views, ideas) seeded into `memory/skills/` at startup. They live in the KB so
 the human can edit and improve them over time. `app/mcp_server.py` and the
 `kb-lint` subagent also name them by path directly, which is the same mechanism
 applied to one caller rather than to the prompt.
@@ -319,6 +322,32 @@ two-level nesting under `skills/` was an unexercised seeding path until now
 (`_seed_tree`'s `mkdir(parents=True)` is the whole of it), and it is covered in
 both the fast and container tiers, because a reference that silently failed to
 seed reads as the agent ignoring an instruction.
+
+**The agent has a place to think about the household, and it is files, not
+code.** `wiki/ideas/` is seeded with a `GUIDE.md`, a `VIEW.md` and a notebook,
+and the `ideas` skill is the procedure: note a dated observation when someone
+says something about how home life is going, turn a few into a hypothesis page
+when asked what it has noticed, put each to the household once, and record the
+answer. Nothing in `app/` knows the folder exists. That is the design for this
+first version, taken deliberately: whether the observations are any good is
+the open question, and it is cheaper to answer with a skill than with a new
+turn kind.
+
+Three things it relies on. Ordinary turns reach it through one subsection of
+`skills/kb-curator/SKILL.md`, in the image, because the seeded
+`kb-curator/LEARNED.md` and `wiki/GUIDE.md` are files a household has usually
+edited and the seeder will not replace those. An idea carries no score: a count of observations was tried and dropped
+before it shipped, because it measures who talks to the agent most. Its
+frontmatter says who raised it and when it was `last` noticed, and how much
+it matters is the household's answer. And the
+rules on what may be written about people live in the folder's `GUIDE.md`
+rather than a guard: routines and arrangements, never a verdict on a person,
+and nothing that is private to one member, which a shared wiki cannot keep.
+
+What it does not have: a scheduler, so an idea only develops when someone
+talks to the agent, and a `trying` idea's review date is a bead; and any
+enforcement, so the tone rules are a prompt and nothing more. No real turn has
+used it yet.
 
 **Task state lives in beads.** `bd` (pinned in the Dockerfile) keeps a
 dependency-aware issue graph per user at `$WORK_DIR/{user_slug}/.beads`, on the
@@ -535,6 +564,48 @@ The two timeouts resolve in **opposite** directions, which is the part to
 preserve. An unanswered question returns text telling the agent to proceed and
 say that it did; an unanswered permission request is denied. A stalled turn is
 the worse failure for the first, and a wasted turn budget for the second.
+
+**A plan is a card, and approving it is the next message, not an answer into
+a running turn.** The `Plan` chip in the composer sends a message in plan
+mode: `Turn.plan_mode` is set, `guards.plan_guard_for` refuses every
+file-editing tool for the whole turn, and the agent ends it by calling
+`mcp__ask__propose_plan` (`app/plans.py`), which appends a `plan` event and
+returns at once. Nothing waits on a future, on purpose: reading a plan takes
+minutes, a waiting turn holds the whole instance, and neither direction of a
+timeout suits a plan someone is halfway through. So `POST
+/api/conversations/{id}/plans/{plan_id}` reads the plan from the durable log
+and makes the decision a message through `main._submit`, the path a typed one
+takes - an ordinary turn for `approve`, another plan-mode turn for `revise`,
+nothing for `reject` - with the plan text as a model-only `Pending.note`, so
+it works after a restart and does not depend on `resume`. The executed work
+is its own turn with its own savepoint.
+
+Five things to keep. `plan_mode` is also set by `propose_plan` itself, so a
+plan volunteered mid-turn cannot then be carried out anyway. A plan-mode
+message or a decision is never injected into a turn that may write, and an
+ordinary message is never injected into one that may not, where it would be
+read-only without saying so (`Pending.joins`). The check that a plan is
+undecided has no `await` before `decided_plans.add`, or two approvals start
+the work twice. `plan_resolved` is appended when the decision's message
+*starts* (`_record_decision` in `_launch`), not when it is queued: a queued
+approval that is cancelled, dropped or lost to a restart hands the plan back
+instead of leaving one that says approved and did nothing. And in plan mode
+the only shell command allowed is a single `bd` (`guards.plan_mode_shell_ok`,
+an allowlist of characters - three blocklists each had a hole),
+read-only or not, because the CLI approves some shell commands ahead of any
+permission card and `mv` on a wiki page is an edit the guard would never see. It is this app's own tool rather than the
+CLI's `permission_mode="plan"` because that could not be measured headlessly
+where this was written, and `EnterPlanMode`/`ExitPlanMode` are disallowed so
+there is one path. No real agent turn has exercised any of it. See
+`docs/decisions/0027`.
+
+The plan is read in the centre pane, not in chat: the chat holds a one-line
+chip (`.plan-chip`) and `openPlan` in `static/app.js` moves the card's own
+node into the pane, so comments typed before navigating away are still on it.
+A plan that has just arrived opens there by itself; a replayed one does not
+(the check is deferred 400 ms and requires its turn to be still running), or
+every reload would take the pane away from the page someone opened. The card
+posts to the conversation it was built in, since it can outlive a switch.
 
 **The same server carries `mcp__ask__locate_user`, which asks the person's
 device where it is.** Same future, different answerer: a `locate` event draws a
@@ -1268,6 +1339,18 @@ now renders uploaded documents too, not just agent-written wiki pages — see
 docs/decisions/0016, including the reload-resume bug that first cut of this
 shipped with (`onerror` clearing the same localStorage marker a page reload
 needs intact) and the fix (clear only on an authoritative `done`/`failed`).
+
+**The page names its scripts and stylesheet by their contents.** `index()`
+serves `index.html` through `main._stamped_index`, which adds `?v=<hash>` to
+each `.css` and `.js` it loads. `Cache-Control: no-cache` was the whole
+defence, and it is a request: after the plan-mode deploy Chrome on a phone
+showed the new page with the previous `app.css` and `app.js`, so the new Plan
+button was unstyled and did nothing. The holder was the browser's own HTTP
+cache - purging Cloudflare and clearing the site's cookies and data changed
+nothing, and deleting "cached images and files" fixed it. Why Chrome kept a
+`no-cache` response without revalidating was not found; the origin answered
+200 with the new file to every conditional request tried. The font keeps its
+plain URL, since `app.css` fetches it by that.
 
 **A chat link is normalised before it is followed, because the agent's paths
 drift.** The prompt once told it to use "the exact path you used in your tool

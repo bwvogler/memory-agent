@@ -10,6 +10,12 @@ Group content by topic in a subdirectory (e.g. `wiki/recipes/`,
 subdirectory and write a `GUIDE.md` inside it describing the expected format,
 then note the new subdirectory here.
 
+`wiki/ideas/` is the one subdirectory that is the agent's own thinking rather
+than something the household told it: observations and hypotheses about how
+the household could run better, each put to the household to accept or drop.
+Its `GUIDE.md` has stricter rules than most on what may be written, and the
+`ideas` skill is the procedure.
+
 Before writing into an existing subdirectory, check whether it already has a
 `GUIDE.md` and follow its format. If it does not and you are creating
 structured content, ask the human how they would like it formatted, then write

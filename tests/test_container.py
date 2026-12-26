@@ -788,7 +788,7 @@ def test_a_directory_name_holding_like_wildcards_returns_only_its_own_children(
 def test_subdirectories_are_listed_so_a_folder_never_reports_itself_empty(
     dir_probe,
 ):
-    """`wiki/` holds one GUIDE.md and one subdirectory. Without `dirs` its
+    """`wiki/` holds one GUIDE.md and its subdirectories. Without `dirs` its
     index rendered "Nothing here yet." over a `recipes/` the reader could see
     in the tree beside it - the same lie as a filter, reached by omission.
     """
@@ -796,8 +796,8 @@ def test_subdirectories_are_listed_so_a_folder_never_reports_itself_empty(
         f"{dir_probe}/api/kb/dir", params={"path": "wiki"}, timeout=10
     ).json()
 
-    assert [d["name"] for d in body["dirs"]] == ["recipes"]
-    assert body["dirs"][0]["path"] == "wiki/recipes"
+    assert [d["name"] for d in body["dirs"]] == ["ideas", "recipes"]
+    assert [d["path"] for d in body["dirs"]] == ["wiki/ideas", "wiki/recipes"]
     assert [e["path"] for g in body["groups"] for e in g["entries"]] == []
 
 
