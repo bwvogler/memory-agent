@@ -437,7 +437,14 @@ class ConversationRegistry:
             # A question card closes when its message starts. This turn never
             # finished, so the card is open again - the fourth place a
             # conversation turn is closed, and the one with no Turn object.
-            card_id = await self._card_answered_by(conversation_id, turn_id)
+            try:
+                card_id = await self.card_answered_by(conversation_id, turn_id)
+            except Exception:
+                # Closing it now would leave the card answered for good: the
+                # turn would no longer be an orphan, so nothing would look
+                # again. Left open, the next startup retries both.
+                log.exception("could not read turn %s; left for next start", turn_id)
+                continue
             if card_id:
                 conv.append(
                     "questions_reopened",
@@ -460,20 +467,32 @@ class ConversationRegistry:
             closed.append(turn_id)
         return closed
 
-    async def _card_answered_by(self, conversation_id: str, turn_id: str) -> str:
-        """The question card whose answers this turn's message carried, or ""."""
-        if self._store is None:
-            return ""
-        try:
+    async def card_answered_by(self, conversation_id: str, turn_id: str) -> str:
+        """The question card whose answers this turn's message carried, or "".
+
+        Raises if the store cannot be read: "no card" and "could not tell"
+        lead to different things, and the caller decides which.
+        """
+        conv = await self.get_or_load(conversation_id)
+        # The tail first: it is all there is without a store, and it holds
+        # any turn this process started.
+        events = [
+            {"kind": e.kind, "data": e.data}
+            for e in conv.events
+            if e.kind == "user_message" and e.turn_id == turn_id
+        ]
+        if not events and self._store is not None:
+            await conv.flush(self._store, touch=False)
             events = await self._store.read_turn_events(conversation_id, turn_id)
-            for event in events:
-                if event.get("kind") != "user_message":
-                    continue
+        for event in events:
+            if event.get("kind") != "user_message":
+                continue
+            try:
                 card_id = json.loads(event.get("data") or "{}").get("card_ref")
-                if card_id:
-                    return str(card_id)
-        except Exception:
-            log.exception("could not look for a card answered by turn %s", turn_id)
+            except ValueError:
+                continue
+            if card_id:
+                return str(card_id)
         return ""
 
     async def close_orphaned_queued(self) -> list[str]:

@@ -1303,6 +1303,18 @@ async def _revert_holding(
     # If this was a reflection turn, the revert is also a rejection of the
     # self-edit it made. Recorded so the loop cannot re-propose it forever.
     await signals.note_rejected_proposals(turn, identity.slug)
+    # The answers a question card's turn wrote are gone and its question
+    # pages are back, so the card is open again - for this turn and for each
+    # later conversation turn the reset took with it.
+    undone = [(turn.conversation_id, turn.id)]
+    for name in later:
+        if name.startswith("turn-"):
+            facts = await conversations.turn_facts(name.removeprefix("turn-"))
+            if facts:
+                undone.append((facts["conversation_id"], facts["turn_id"]))
+    for conversation_id, undone_id in undone:
+        if conversation_id:
+            await questions.reopen_after_revert(conversation_id, undone_id)
     return {"reverted_to": savepoint, "signal_bead": bead_id}
 
 

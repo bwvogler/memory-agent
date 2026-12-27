@@ -30,6 +30,7 @@ A question left blank is not answered and not skipped: its page stays open.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import uuid
 from datetime import UTC, date, datetime
@@ -43,6 +44,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
     from app.turns import Turn
+
+log = logging.getLogger(__name__)
 
 CARD_KIND = "questions"
 RESOLVED_KIND = "questions_resolved"
@@ -222,11 +225,13 @@ async def state(conversation_id: str, card_id: str) -> tuple[dict | None, dict |
 
 
 # A turn can end DONE without having finished: stopped by a person, out of
-# model turns partway through ten answers, timed out, or paused. Each leaves
-# question pages open, so each hands the card back. A card sent again after
-# some answers landed is harmless: those pages are gone, and the agent is told
-# to check before writing.
-_UNFINISHED = frozenset({"stopped", "max_turns", "timeout", "preempted"})
+# model turns partway through ten answers, timed out, paused, or ended on an
+# error result. Each leaves question pages open, so the card is handed back
+# unless the turn ended one of these ways - an allowlist, because the CLI's
+# list of other endings is not ours to keep up with. A card sent again after
+# some answers landed is harmless: those pages are gone, and the agent is
+# told to check before writing.
+_FINISHED = frozenset({None, "completed"})
 
 
 def reopen(turn: Turn) -> None:
@@ -241,7 +246,11 @@ def reopen(turn: Turn) -> None:
     """
     if not turn.card_ref or not turn.conversation_id:
         return
-    if turn.state.value == "done" and turn.terminal_reason not in _UNFINISHED:
+    if (
+        turn.state.value == "done"
+        and turn.terminal_reason in _FINISHED
+        and not turn.result_error
+    ):
         return
     card_id, turn.card_ref = turn.card_ref, ""
     conv = conversations.get(turn.conversation_id)
@@ -295,6 +304,44 @@ _CLOSE_REFUSED = (
     "Not removed: {why}. This tool removes one answered question page, a "
     ".md file directly inside wiki/questions/, and nothing else."
 )
+
+
+async def reopen_after_revert(conversation_id: str, turn_id: str) -> str:
+    """Hand back the card a reverted turn answered. Returns its id, or "".
+
+    A revert puts the question pages back as `open` and takes the answers
+    away, so a card still reading "answered" would refuse the corrected
+    ones. Only if that turn is the *latest* to answer the card and the card
+    is still closed: a card answered again since by a turn that stands is
+    left alone. Never raises - the revert has already happened.
+    """
+    try:
+        card_id = await conversations.card_answered_by(conversation_id, turn_id)
+        if not card_id:
+            return ""
+        events = await conversations.events_of_kinds(
+            conversation_id,
+            ("user_message", RESOLVED_KIND, REOPENED_KIND),
+            mentioning=card_id,
+        )
+        answered_by = ""
+        for kind, data in events:
+            payload = json.loads(data) if kind == "user_message" else {}
+            if payload.get("card_ref") == card_id:
+                answered_by = str(payload.get("turn_id") or "")
+        if answered_by != turn_id or find(events, card_id)[1] is None:
+            return ""
+        conv = await conversations.get_or_load(conversation_id)
+        conv.decided_plans.discard(card_id)
+        conv.append(
+            REOPENED_KIND,
+            json.dumps({"card_id": card_id, "turn_id": turn_id, "reverted": True}),
+        )
+        await conversations.flush_one(conversation_id)
+    except Exception:
+        log.exception("could not reopen the card turn %s answered", turn_id)
+        return ""
+    return card_id
 
 
 def close(turn: Turn, args: Mapping[str, Any]) -> tuple[str, str]:

@@ -421,8 +421,12 @@ is **handed back if that turn does not finish** (`questions.reopen`, called
 at each of the three places a conversation turn is closed, with
 `Turn.card_ref`; and `conversations.close_orphaned_turns`, which reads the
 card off the orphan's `user_message` after a restart): failed, timed out,
-stopped or out of model turns, the turn has not written everything down, and
-a card still reading "answered" would refuse the resend.
+stopped, out of model turns or ended on an error result, the turn has not
+written everything down, and a card still reading "answered" would refuse
+the resend. "Finished" is an allowlist (`_FINISHED`), since the CLI's other
+endings are not ours to list. Reverting the turn that filed the answers
+hands the card back too (`questions.reopen_after_revert`), unless a later
+turn that stands answered it again.
 `questions_reopened` makes `find` read the card as unanswered again, and the
 client keeps what was typed. A skip or a refusal of a question that had no
 page is told to write one, because the page is the only memory of it. A

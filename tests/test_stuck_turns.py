@@ -302,6 +302,7 @@ class _OrphanStore:
         self.appended: list[tuple[str, list[dict]]] = []
         self.ended: list[tuple[str, str]] = []
         self.turn_events: list[dict] = []
+        self.unreadable = False
 
     async def unfinished_conversation_turns(self):
         return self.orphans
@@ -317,6 +318,8 @@ class _OrphanStore:
         self.ended.append((turn_id, state))
 
     async def read_turn_events(self, _conversation_id, _turn_id):
+        if self.unreadable:
+            raise TimeoutError
         return self.turn_events
 
 
@@ -354,6 +357,17 @@ def test_a_restart_hands_back_the_question_card_its_turn_was_answering():
     [(_, events)] = store.appended
     assert [e["kind"] for e in events] == ["questions_reopened", "turn_failed"]
     assert json.loads(events[0]["data"])["card_id"] == "abc123"
+
+
+def test_an_orphan_whose_events_cannot_be_read_is_left_for_the_next_start():
+    store = _OrphanStore([("conv-r", "t-dead")])
+    store.unreadable = True
+    registry = ConversationRegistry()
+    registry.attach_store(cast("PostgresSessionStore", store))
+
+    assert asyncio.run(registry.close_orphaned_turns()) == []
+    assert store.ended == []
+    assert store.appended == []
 
 
 def test_no_store_means_nothing_to_close():

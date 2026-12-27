@@ -92,7 +92,10 @@ answers where the rest of the knowledge lives.**
   answers failed or was stopped (`questions.reopen` hands it back). A third
   pass: a restart mid-turn and a turn out of model turns hand the card back
   too, and a skipped question may be removed once its month is up, since by
-  then it can have been asked again and answered.
+  then it can have been asked again and answered. A fourth: an error
+  result and a Revert hand the card back as well, and the Start button posts
+  its opener directly, so it no longer sends a half-typed draft, an
+  attachment or the Plan setting along with it.
 
 The procedure is the seeded `one-on-one` skill, and the rules on what may be
 asked are the folder's `GUIDE.md`. Ordinary turns reach the skill through a

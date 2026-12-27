@@ -498,6 +498,8 @@ def test_declining_a_question_with_no_page_asks_for_one_to_be_written(reg, launc
         (TurnState.DONE, "timeout", True),
         (TurnState.DONE, "completed", False),
         (TurnState.DONE, None, False),
+        (TurnState.DONE, "aborted_tools", True),
+        (TurnState.DONE, "something the CLI adds next year", True),
     ],
 )
 def test_a_card_is_handed_back_unless_its_turn_finished(
@@ -535,3 +537,61 @@ def test_find_reads_a_reopened_card_as_unanswered():
     assert questions.find([*events, ("questions_reopened", back)], "a")[1] is None
     again = [*events, ("questions_reopened", back), ("questions_resolved", done)]
     assert questions.find(again, "a")[1] == {"card_id": "a", "answered": 1}
+
+
+def test_a_turn_that_ended_on_an_error_result_hands_its_card_back(reg, launched):
+    async def go():
+        card_id = await _shown(reg)
+        await _answer(card_id, [MAYA])
+        await asyncio.sleep(0)
+        turn = launched[0]["turn"]
+        turn.terminal_reason = "completed"
+        turn.result_error = True
+        turn.finish(TurnState.DONE)
+        questions.reopen(turn)
+        return card_id
+
+    card_id = asyncio.run(go())
+    assert [e["card_id"] for e in _data("c1", "questions_reopened")] == [card_id]
+
+
+def test_reverting_the_turn_that_filed_a_cards_answers_hands_it_back(reg, launched):
+    async def go():
+        card_id = await _shown(reg)
+        await _answer(card_id, [MAYA])
+        await asyncio.sleep(0)
+        turn = launched[0]["turn"]
+        turn.finish(TurnState.DONE)
+        questions.reopen(turn)  # finished, so still answered
+        assert (await questions.state("c1", card_id))[1] is not None
+        other = await questions.reopen_after_revert("c1", "some-other-turn")
+        first = await questions.reopen_after_revert("c1", turn.id)
+        second = await questions.reopen_after_revert("c1", turn.id)
+        resolution = (await questions.state("c1", card_id))[1]
+        await _answer(card_id, [MAYA], LAURA)  # and it takes answers again
+        return card_id, other, first, second, resolution
+
+    card_id, other, first, second, resolution = asyncio.run(go())
+    assert other == ""
+    assert first == card_id
+    assert second == ""  # already open: one event, not two
+    assert resolution is None
+    (event,) = _data("c1", "questions_reopened")
+    assert event["reverted"] is True
+
+
+def test_a_revert_leaves_a_card_a_later_turn_answered_again(reg, launched):
+    async def go():
+        card_id = await _shown(reg)
+        await _answer(card_id, [MAYA])
+        await asyncio.sleep(0)
+        first = launched[0]["turn"]
+        first.finish(TurnState.ERROR)
+        questions.reopen(first)
+        await _answer(card_id, [MAYA], LAURA)
+        await asyncio.sleep(0)
+        launched[1]["turn"].finish(TurnState.DONE)
+        return await questions.reopen_after_revert("c1", first.id)
+
+    assert asyncio.run(go()) == ""
+    assert len(_data("c1", "questions_reopened")) == 1

@@ -2677,7 +2677,7 @@ function buildQuestionCard(d) {
   };
   // Undo `resolveQuestionCard`: the turn carrying the answers did not
   // finish, so what was typed is still here and can be sent again.
-  card.unresolve = () => {
+  card.unresolve = (reverted) => {
     card.decided = false;
     card.pendingQueue = null;
     box.classList.remove('decided');
@@ -2685,7 +2685,9 @@ function buildQuestionCard(d) {
     status.textContent = chipStatus.textContent = 'waiting for you';
     delete status.dataset.decision;
     chip.classList.remove('decided');
-    card.reopen('The agent did not finish with your answers, so they are here to send again.');
+    card.reopen(reverted
+      ? 'The turn that filed these was reverted, so they are here to change and send again.'
+      : 'The agent did not finish with your answers, so they are here to send again.');
   };
   actions.appendChild(send);
   footer.appendChild(msg);
@@ -3202,7 +3204,7 @@ function wireStreamHandlers(stream) {
   stream.addEventListener('questions_reopened', (e) => {
     const d = parse(e); if (!d) return;
     const card = planCards.get(d.card_id);
-    if (card && card.decided && card.unresolve) card.unresolve();
+    if (card && card.decided && card.unresolve) card.unresolve(d.reverted);
   });
   // The agent removed a page (an answered question). Only while its turn is
   // live: a replayed conversation must not refetch for every old deletion,
@@ -3410,12 +3412,32 @@ startOneOnOneBtn.addEventListener('click', async () => {
     oneOnOneLanding = false;
     updateOneOnOneBar();
     history.replaceState({}, '', pathToKbUrl(ONE_ON_ONE_PATH) + location.search);
-    input.value = ONE_ON_ONE_OPENER;
-    form.requestSubmit();
+    // Posted directly, not through the composer: that would send whatever
+    // draft, attachment or Plan setting it happened to hold along with it.
+    const context = buildViewerContext();
+    // A highlight belongs to the message someone is composing, not to this.
+    if (context) delete context.selection;
+    const sent = await fetch('/api/conversations/' + conversation_id + '/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: ONE_ON_ONE_OPENER,
+        ...(context ? { context } : {}),
+      }),
+    });
+    if (!sent.ok) {
+      let detail = '';
+      try { detail = (await sent.json()).detail || ''; } catch {}
+      throw new Error(detail || 'could not start the 1:1: ' + sent.status);
+    }
+    try { const d = await sent.json(); if (d.turn_id) sentTurns.add(d.turn_id); } catch {}
     if (MOBILE_QUERY.matches) goToPane('chat');
   } catch (err) {
+    // The bar may already be hidden (the conversation exists but its opener
+    // was refused), so say it where the person now is as well.
     oneOnOneNote.textContent = String(err.message || err);
     startOneOnOneBtn.disabled = false;
+    if (oneOnOneBar.hidden) input.value = input.value || ONE_ON_ONE_OPENER;
   }
 });
 
