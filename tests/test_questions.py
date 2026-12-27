@@ -355,3 +355,74 @@ def test_the_tool_is_offered_without_a_permission_prompt(tmp_path, monkeypatch):
     turn = Turn(id="t", user_email=BRIAN.email)
     opts = agent._options("someone", None, turn=turn)
     assert "mcp__ask__question_card" in opts.allowed_tools
+    assert "mcp__ask__close_question" in opts.allowed_tools
+
+
+# --- closing an answered question ---------------------------------------------
+
+
+@pytest.fixture
+def wiki(tmp_path, monkeypatch):
+    root = tmp_path / "memory"
+    folder = root / "wiki" / "questions"
+    folder.mkdir(parents=True)
+    for name in ("GUIDE.md", "VIEW.md", "who-is-maya.md"):
+        (folder / name).write_text("x")
+    (root / "wiki" / "recipes.md").write_text("x")
+    (tmp_path / "outside.md").write_text("x")
+    monkeypatch.setattr(questions.kb, "workspace_root", lambda: root)
+    return root
+
+
+def _turn(**kwargs: Any) -> Turn:
+    return Turn(id="t", user_email=BRIAN.email, **kwargs)
+
+
+def test_closing_removes_the_one_question_page(wiki):
+    said = questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})
+    assert said == "Removed wiki/questions/who-is-maya.md."
+    assert not (wiki / "wiki/questions/who-is-maya.md").exists()
+    again = questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})
+    assert "already gone" in again
+
+
+def test_closing_takes_the_absolute_path_the_file_tools_use(wiki):
+    page = wiki / "wiki/questions/who-is-maya.md"
+    assert questions.close(_turn(), {"page": str(page)}).startswith("Removed")
+    assert not page.exists()
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "",
+        "wiki/questions/GUIDE.md",
+        "wiki/questions/VIEW.md",
+        "wiki/recipes.md",
+        "wiki/questions/../recipes.md",
+        "wiki/questions/../../../outside.md",
+        "../outside.md",
+        "wiki/questions",
+        "wiki/questions/who-is-maya.md/..",
+    ],
+)
+def test_closing_removes_nothing_but_a_question_page(wiki, tmp_path, page):
+    before = sorted(p.name for p in tmp_path.rglob("*.md"))
+    said = questions.close(_turn(), {"page": page})
+    assert said.startswith("Not removed")
+    assert sorted(p.name for p in tmp_path.rglob("*.md")) == before
+
+
+def test_an_absolute_path_outside_the_folder_is_refused(wiki, tmp_path):
+    said = questions.close(_turn(), {"page": str(tmp_path / "outside.md")})
+    assert said.startswith("Not removed")
+    assert (tmp_path / "outside.md").exists()
+
+
+@pytest.mark.parametrize("kind", ["plan_mode", "reflection"])
+def test_a_turn_that_may_not_write_cannot_close_a_question(wiki, kind):
+    said = questions.close(
+        _turn(**{kind: True}), {"page": "wiki/questions/who-is-maya.md"}
+    )
+    assert said.startswith("Not removed")
+    assert (wiki / "wiki/questions/who-is-maya.md").exists()

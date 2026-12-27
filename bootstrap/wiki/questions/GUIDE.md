@@ -30,6 +30,7 @@ since: 2026-03-08
 | `about` | the people, places or things it concerns, lower case, as they are named elsewhere in the wiki |
 | `topic` | one word: `friends`, `family`, `kids`, `school`, `home`, `work`, `health`, `money`, `plans`; reuse ones already in use |
 | `since` | the date it first came up |
+| `skipped` | the date it was last skipped; only on a `skipped` page |
 
 Repeat every key whenever you rewrite the page. The store replaces frontmatter
 wholesale, so a key left out is a key deleted.
@@ -55,12 +56,13 @@ real page.
 | status | means |
 |---|---|
 | `open` | to be asked at the next 1:1 |
-| `skipped` | the person passed on it; leave it at least a month before asking again |
+| `skipped` | the person passed on it; leave it a month from its `skipped` date before asking again |
 | `never` | the household said not to ask. Only a person changes this |
 
 **An answered question is deleted.** Write the answer onto the page it belongs
 to - the person's page, the school's, an idea - link that page to whatever it
-mentions, and delete the question. The wiki's history keeps what was asked.
+mentions, and remove the question with `mcp__ask__close_question`. The
+wiki's history keeps what was asked.
 There is no log of past sessions here and there should not be one: what was
 learned is in the pages it was learned about.
 

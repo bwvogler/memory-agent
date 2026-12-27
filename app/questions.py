@@ -32,8 +32,10 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from app import kb
 from app.conversations import conversations
 
 if TYPE_CHECKING:
@@ -209,10 +211,53 @@ async def state(conversation_id: str, card_id: str) -> tuple[dict | None, dict |
     return find(events, card_id)
 
 
+# --- closing an answered question --------------------------------------------
+#
+# An answered question's page is deleted (wiki/questions/GUIDE.md), and the
+# agent has no way to delete a file: its only pre-approved shell is `bd`, so
+# an `rm` is a permission card at best and a denial when nobody is looking -
+# after which the page stays `open` and the same thing is asked next week.
+# This is that one deletion and nothing wider: a markdown page directly inside
+# wiki/questions/, never the folder's GUIDE.md or VIEW.md. It is inside the
+# turn's savepoint, so Revert brings the page back.
+
+QUESTIONS_DIR = "wiki/questions"
+_KEPT = {"GUIDE.md", "VIEW.md"}
+
+_CLOSE_REFUSED = (
+    "Not removed: {why}. This tool removes one answered question page, a "
+    ".md file directly inside wiki/questions/, and nothing else."
+)
+
+
+def close(turn: Turn, args: Mapping[str, Any]) -> str:
+    """Delete one question page. Never raises; says plainly what happened."""
+    if turn.plan_mode or turn.reflection:
+        return _CLOSE_REFUSED.format(why="this turn may not change the wiki")
+    raw = str(args.get("page") or "").strip()
+    root = kb.workspace_root().resolve()
+    folder = root / QUESTIONS_DIR
+    # Absolute, as the agent's file tools take it, or relative to the
+    # workspace, as a card's `page` usually is. Resolved before it is
+    # trusted, the same posture as kb.resolve_kb_path.
+    candidate = (Path(raw) if raw.startswith("/") else root / raw).resolve()
+    if not raw or candidate.parent != folder.resolve():
+        return _CLOSE_REFUSED.format(why="that path is not a page in wiki/questions/")
+    if candidate.suffix != ".md" or candidate.name in _KEPT:
+        return _CLOSE_REFUSED.format(why=f"{candidate.name} is not a question page")
+    try:
+        candidate.unlink()
+    except FileNotFoundError:
+        return f"{candidate.name} is already gone."
+    except OSError as exc:
+        return _CLOSE_REFUSED.format(why=f"the store refused ({exc})")
+    return f"Removed {QUESTIONS_DIR}/{candidate.name}."
+
+
 _SHOWN_AS = {SKIP: "(skip for now)", NEVER: "(please do not ask about this)"}
 _MEANS = {
     ANSWER: "answered",
-    SKIP: "skipped - set the page's status to skipped",
+    SKIP: "skipped - set the page's status to skipped and `skipped` to today",
     NEVER: "declined - set the page's status to never, and do not raise it again",
 }
 
@@ -250,7 +295,8 @@ def answers_message(
         "[Question card answered] The message answers a card of questions "
         "you showed. For each answered question, write the answer onto the "
         "wiki page it belongs to, link that page to what it mentions, and "
-        "delete the question page. Follow wiki/questions/GUIDE.md and the "
+        "then remove the question page with mcp__ask__close_question. "
+        "Follow wiki/questions/GUIDE.md and the "
         "one-on-one skill. Do not ask any of these again in this "
         "conversation. If you were running a 1:1, carry on with the "
         "open-ended part in chat once the answers are written down.\n\n"

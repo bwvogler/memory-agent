@@ -78,6 +78,14 @@ answers where the rest of the knowledge lives.**
   `Pending.plan_ref` and `resolution`, with a `resolution_kind` so the card
   closes on `questions_resolved` when the message actually starts.
 
+- **One narrow deletion.** `mcp__ask__close_question` removes a single
+  answered page directly inside `wiki/questions/` and nothing else. Without
+  it "the page is deleted" had no tool behind it: the agent's only
+  pre-approved shell is `bd`, so an `rm` is a permission card or a denial,
+  and an undeleted page is asked again. A review of this change found that,
+  along with a skipped question having no date of its own; a skipped page
+  now carries `skipped`.
+
 The procedure is the seeded `one-on-one` skill, and the rules on what may be
 asked are the folder's `GUIDE.md`. Ordinary turns reach the skill through a
 subsection of `skills/kb-curator/SKILL.md`, in the image, for the reason the

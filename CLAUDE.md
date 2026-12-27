@@ -403,6 +403,17 @@ stays plan-only, since `agent._decided_plans` follows it back to a plan, so a
 card's answers carry `card_ref`. In the client a card lives in `planCards`
 and opens in the centre pane through `openPlan`.
 
+**The agent can delete exactly one kind of file.** An answered question's
+page has to go, and nothing here could remove a file: the only pre-approved
+shell is `bd`, so `rm` is a permission card at best and a denial when nobody
+is watching, after which the page stays `open` and is asked again next week.
+`mcp__ask__close_question` (`questions.close`) unlinks one `.md` page directly
+inside `wiki/questions/`, never `GUIDE.md` or `VIEW.md`, resolving the path
+before trusting it and refusing in a plan-mode or reflection turn. It is
+inside the turn's savepoint, so Revert restores the page. A skipped page
+carries a `skipped` date, since `since` is when the question first came up
+and would bring a skip back the following week.
+
 The landing view and the card were checked in a headless browser against a
 stubbed API, on desktop and with a phone profile. No real turn has run the
 skill, called the tool or created the calendar event. See

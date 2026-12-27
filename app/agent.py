@@ -586,7 +586,10 @@ to answer when they like - who someone is, a date, which school. It is for the
 weekly 1:1's factual gaps, and the `one-on-one` skill says when. It returns at
 once, so end the turn; the answers arrive as a message marked
 `[Question card answered]`. For a single question this turn cannot go on
-without, use `mcp__ask__ask_user`.
+without, use `mcp__ask__ask_user`. `mcp__ask__close_question` removes one
+answered question page from `wiki/questions/` once its answer is written
+down elsewhere; it is the only way you delete a file, and it deletes nothing
+else.
 
 --- Delegating ---
 
@@ -860,6 +863,10 @@ def _options(
             # A form to fill in, not an action: nothing is written and
             # nothing leaves the app. See app/questions.py.
             "mcp__ask__question_card",
+            # One deletion, of one kind of page, inside the savepoint. Without
+            # it an answered question needs `rm`, which is a permission card
+            # or a denial. See app/questions.py.
+            "mcp__ask__close_question",
             # A ranking, never a write - see app/search.py. Allowlisted for
             # the same reason as the two entries above it: it must never
             # itself raise a permission prompt, including on a non-

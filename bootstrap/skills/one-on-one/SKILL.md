@@ -54,8 +54,9 @@ friend is costs more than waiting for the time they set aside.
 
 Before the first question, gather what there is to ask:
 
-- every `open` page in `wiki/questions/`, and any `skipped` one older than a
-  month;
+- every `open` page in `wiki/questions/`, and any `skipped` one whose
+  `skipped` date is more than a month ago (a skipped page with no such date
+  waits: give it today's and leave it);
 - stubs and thin pages about people and places - search for the stub line;
 - the next two weeks of the household calendar, if it is connected: names and
   places on it that have no page. Search for the calendar tools with
@@ -107,9 +108,14 @@ After the last answer, in this order:
 2. Once a stub has the basics for its kind, remove the stub line.
 3. What went well, and the one thing for next week, go through the `ideas`
    skill, as observations.
-4. Delete the question pages that were answered. Set `skipped` or `never` on
-   the others. Leave no record of the session itself: what was learned is now
-   in the pages.
+4. Remove each answered question page with `mcp__ask__close_question`, one
+   call per page, after its answer is written down - not before. That tool is
+   the only way to delete here; do not reach for the shell. If it is not
+   available, say which pages are answered and leave them. For a question
+   that was skipped, rewrite its page with `status: skipped` and
+   `skipped: <today>`; for one the person said not to ask about,
+   `status: never`. Repeat every other frontmatter key. Leave no record of
+   the session itself: what was learned is now in the pages.
 5. Finish with a short list of what changed, with a link to each page. If an
    answer contradicted something already written, say which page and what
    you did about it.

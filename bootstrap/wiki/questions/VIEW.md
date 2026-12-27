@@ -7,6 +7,7 @@ view:
     topic: Topic
     about: About
     since: Came up
+    skipped: Skipped on
   excerpt: true
   sort: [-since]
   group_by: status
@@ -23,7 +24,7 @@ view:
     about: nothing linked yet
   empty: Nothing to ask right now. Questions appear here when something comes up that the wiki cannot explain.
 page:
-  header: [status, topic, about, since]
+  header: [status, topic, about, since, skipped]
 ---
 # How this directory is displayed
 

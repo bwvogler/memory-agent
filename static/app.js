@@ -1239,8 +1239,12 @@ const oneOnOneNote = document.getElementById('one-on-one-note');
 const startOneOnOneBtn = document.getElementById('start-one-on-one');
 let oneOnOneLanding = location.pathname === ONE_ON_ONE_URL;
 
-function updateOneOnOneBar(path) {
-  oneOnOneBar.hidden = !(oneOnOneLanding && path === ONE_ON_ONE_PATH);
+// Read off `currentPane`, and called wherever that is assigned: the tree,
+// search and a card all change the pane without going through openKbPath,
+// and a bar left above some other page would start a 1:1 from the wrong view.
+function updateOneOnOneBar() {
+  oneOnOneBar.hidden = !(oneOnOneLanding && currentPane
+    && currentPane.kind === 'kbdir' && currentPane.path === ONE_ON_ONE_PATH);
 }
 
 function initialKbPathFromUrl() {
@@ -1278,7 +1282,6 @@ function parentDirOf(path) {
 // thing it changed instead of on the config that changed it.
 function openKbPath(path, opts) {
   if (path === null || path === undefined) return;
-  updateOneOnOneBar(path);
   const base = path.split('/').pop();
   if (base === 'GUIDE.md' || base === 'VIEW.md') {
     return openKbDir(parentDirOf(path), opts);
@@ -1313,6 +1316,7 @@ async function openKbFile(path, opts) {
   if (!leaveEditor()) return;
   const seq = ++paneSeq;
   currentPane = { kind: 'kb', path, filePath: path };
+  updateOneOnOneBar();
   renderViewerContextChip();
   clearPendingSelection();
   setActiveTreeLink(path);
@@ -1356,6 +1360,7 @@ async function openKbDir(path, opts) {
   const dir = (path || '').replace(/^\/+|\/+$/g, '');
   const seq = ++paneSeq;
   currentPane = { kind: 'kbdir', path: dir, filePath: null };
+  updateOneOnOneBar();
   renderViewerContextChip();
   clearPendingSelection();
   setActiveTreeLink(dir);
@@ -1419,6 +1424,7 @@ function extOf(name) {
 async function openUpload({ url, name }) {
   if (!leaveEditor()) return;
   currentPane = { kind: 'upload', url, name, filePath: null };
+  updateOneOnOneBar();
   renderViewerContextChip();
   clearPendingSelection();
   setActiveTreeLink(null);
@@ -2698,6 +2704,7 @@ function openPlan(planId) {
   if (!card || !leaveEditor()) return;
   ++paneSeq; // an article still loading must not land on top of the plan
   currentPane = { kind: 'plan', planId, filePath: null };
+  updateOneOnOneBar();
   renderViewerContextChip();
   clearPendingSelection();
   setActiveTreeLink(null);
@@ -3372,7 +3379,7 @@ startOneOnOneBtn.addEventListener('click', async () => {
     // The landing is over: a reload should show the folder, not offer to
     // start a second session.
     oneOnOneLanding = false;
-    updateOneOnOneBar(ONE_ON_ONE_PATH);
+    updateOneOnOneBar();
     history.replaceState({}, '', pathToKbUrl(ONE_ON_ONE_PATH) + location.search);
     input.value = ONE_ON_ONE_OPENER;
     form.requestSubmit();

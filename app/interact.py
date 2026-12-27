@@ -475,8 +475,37 @@ def ask_server_for(turn: Turn) -> McpSdkServerConfig:
             )
         return {"content": [{"type": "text", "text": text}]}
 
+    @tool(
+        "close_question",
+        "Remove one answered question page from wiki/questions/. Call it "
+        "after the answer has been written onto the page it belongs to - "
+        "never before, and never for a question that was skipped or "
+        "declined, whose page stays with a new status. It removes nothing "
+        "outside that folder.",
+        {
+            "type": "object",
+            "properties": {
+                "page": {
+                    "type": "string",
+                    "description": "Path of the question page, e.g. "
+                    "wiki/questions/who-is-maya.md.",
+                },
+            },
+            "required": ["page"],
+        },
+    )
+    async def close_question(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            # The mount is FUSE: an unlink is a database round trip.
+            text = await asyncio.to_thread(questions.close, turn, args)
+        except Exception:
+            log.exception("could not close a question for turn %s", turn.id)
+            text = "The page could not be removed. Say so in your reply."
+        return {"content": [{"type": "text", "text": text}]}
+
     return create_sdk_mcp_server(
-        "ask", tools=[ask_user, locate_user, propose_plan, question_card]
+        "ask",
+        tools=[ask_user, locate_user, propose_plan, question_card, close_question],
     )
 
 
