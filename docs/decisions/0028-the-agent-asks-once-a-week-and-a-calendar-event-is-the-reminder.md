@@ -89,7 +89,10 @@ answers where the rest of the knowledge lives.**
   a skip or refusal of a question with no page left no trace (the note now
   asks for a page to be written); the tree did not redraw after a removal
   (`kb_removed`); and a card stayed "answered" when the turn carrying its
-  answers failed or was stopped (`questions.reopen` hands it back).
+  answers failed or was stopped (`questions.reopen` hands it back). A third
+  pass: a restart mid-turn and a turn out of model turns hand the card back
+  too, and a skipped question may be removed once its month is up, since by
+  then it can have been asked again and answered.
 
 The procedure is the seeded `one-on-one` skill, and the rules on what may be
 asked are the folder's `GUIDE.md`. Ordinary turns reach the skill through a

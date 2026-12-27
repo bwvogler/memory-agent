@@ -118,7 +118,8 @@ After the last answer, in this order:
    had a page - one taken from the calendar, say - gets one now if it was
    skipped or declined, because the page is the only thing that remembers
    the answer was "not now" or "do not ask". The tool refuses to remove a
-   `skipped` or `never` page; that is deliberate. Leave no record of
+   `never` page, and a `skipped` one until a month after its `skipped` date,
+   which is when it may be asked again; that is deliberate. Leave no record of
    the session itself: what was learned is now in the pages.
 5. Finish with a short list of what changed, with a link to each page. If an
    answer contradicted something already written, say which page and what

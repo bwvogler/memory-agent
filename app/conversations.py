@@ -434,6 +434,16 @@ class ConversationRegistry:
         closed = []
         for conversation_id, turn_id in orphans:
             conv = await self.get_or_load(conversation_id)
+            # A question card closes when its message starts. This turn never
+            # finished, so the card is open again - the fourth place a
+            # conversation turn is closed, and the one with no Turn object.
+            card_id = await self._card_answered_by(conversation_id, turn_id)
+            if card_id:
+                conv.append(
+                    "questions_reopened",
+                    json.dumps({"card_id": card_id, "turn_id": turn_id}),
+                    turn_id=turn_id,
+                )
             conv.append(
                 "turn_failed",
                 json.dumps(
@@ -449,6 +459,22 @@ class ConversationRegistry:
             await conv.flush(self._store, touch=False)
             closed.append(turn_id)
         return closed
+
+    async def _card_answered_by(self, conversation_id: str, turn_id: str) -> str:
+        """The question card whose answers this turn's message carried, or ""."""
+        if self._store is None:
+            return ""
+        try:
+            events = await self._store.read_turn_events(conversation_id, turn_id)
+            for event in events:
+                if event.get("kind") != "user_message":
+                    continue
+                card_id = json.loads(event.get("data") or "{}").get("card_ref")
+                if card_id:
+                    return str(card_id)
+        except Exception:
+            log.exception("could not look for a card answered by turn %s", turn_id)
+        return ""
 
     async def close_orphaned_queued(self) -> list[str]:
         """Append `queue_dropped` to every message still queued at a restart.

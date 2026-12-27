@@ -410,16 +410,19 @@ is watching, after which the page stays `open` and is asked again next week.
 `mcp__ask__close_question` (`questions.close`) unlinks one `.md` page directly
 inside `wiki/questions/`, never `GUIDE.md` or `VIEW.md`, resolving the path
 before trusting it and refusing in a plan-mode or reflection turn. It is
-inside the turn's savepoint, so Revert restores the page. It refuses a page
-whose status is `skipped` or `never`: those are records the household left,
-and only their status may change. A successful removal appends `kb_removed`,
+inside the turn's savepoint, so Revert restores the page. It refuses a
+`never` page, and a `skipped` one until `SKIP_REST_DAYS` after its `skipped`
+date: those are records the household left, and a skipped question can only
+have been asked again, and so answered, once that month is up. A successful removal appends `kb_removed`,
 since a deletion has no `target` and the tree is otherwise loaded once.
 
 A card closes when its message starts, as a plan does, but unlike a plan it
 is **handed back if that turn does not finish** (`questions.reopen`, called
 at each of the three places a conversation turn is closed, with
-`Turn.card_ref`): failed, timed out or stopped, the turn has usually written
-nothing down, and a card still reading "answered" would refuse the resend.
+`Turn.card_ref`; and `conversations.close_orphaned_turns`, which reads the
+card off the orphan's `user_message` after a restart): failed, timed out,
+stopped or out of model turns, the turn has not written everything down, and
+a card still reading "answered" would refuse the resend.
 `questions_reopened` makes `find` read the card as unanswered again, and the
 client keeps what was typed. A skip or a refusal of a question that had no
 page is told to write one, because the page is the only memory of it. A

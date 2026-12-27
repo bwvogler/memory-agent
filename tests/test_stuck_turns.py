@@ -301,6 +301,7 @@ class _OrphanStore:
         self.orphans = orphans
         self.appended: list[tuple[str, list[dict]]] = []
         self.ended: list[tuple[str, str]] = []
+        self.turn_events: list[dict] = []
 
     async def unfinished_conversation_turns(self):
         return self.orphans
@@ -314,6 +315,9 @@ class _OrphanStore:
 
     async def finish_conversation_turn(self, turn_id, state):
         self.ended.append((turn_id, state))
+
+    async def read_turn_events(self, _conversation_id, _turn_id):
+        return self.turn_events
 
 
 def test_a_turn_orphaned_by_a_restart_is_closed_at_startup():
@@ -333,6 +337,23 @@ def test_a_turn_orphaned_by_a_restart_is_closed_at_startup():
     assert event["seq"] == 8
     assert event["kind"] == "turn_failed"
     assert json.loads(event["data"])["turn_id"] == "t-dead"
+
+
+def test_a_restart_hands_back_the_question_card_its_turn_was_answering():
+    store = _OrphanStore([("conv-r", "t-dead")])
+    message = {"text": "My answers", "turn_id": "t-dead", "card_ref": "abc123"}
+    store.turn_events = [
+        {"kind": "user_message", "data": json.dumps(message)},
+        {"kind": "questions_resolved", "data": json.dumps({"card_id": "abc123"})},
+    ]
+    registry = ConversationRegistry()
+    registry.attach_store(cast("PostgresSessionStore", store))
+
+    asyncio.run(registry.close_orphaned_turns())
+
+    [(_, events)] = store.appended
+    assert [e["kind"] for e in events] == ["questions_reopened", "turn_failed"]
+    assert json.loads(events[0]["data"])["card_id"] == "abc123"
 
 
 def test_no_store_means_nothing_to_close():

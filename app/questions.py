@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -220,6 +221,14 @@ async def state(conversation_id: str, card_id: str) -> tuple[dict | None, dict |
     return find(events, card_id)
 
 
+# A turn can end DONE without having finished: stopped by a person, out of
+# model turns partway through ten answers, timed out, or paused. Each leaves
+# question pages open, so each hands the card back. A card sent again after
+# some answers landed is harmless: those pages are gone, and the agent is told
+# to check before writing.
+_UNFINISHED = frozenset({"stopped", "max_turns", "timeout", "preempted"})
+
+
 def reopen(turn: Turn) -> None:
     """Hand a card back if the turn carrying its answers did not finish.
 
@@ -232,7 +241,7 @@ def reopen(turn: Turn) -> None:
     """
     if not turn.card_ref or not turn.conversation_id:
         return
-    if turn.state.value == "done" and turn.terminal_reason != "stopped":
+    if turn.state.value == "done" and turn.terminal_reason not in _UNFINISHED:
         return
     card_id, turn.card_ref = turn.card_ref, ""
     conv = conversations.get(turn.conversation_id)
@@ -255,6 +264,32 @@ QUESTIONS_DIR = "wiki/questions"
 _KEPT = {"GUIDE.md", "VIEW.md"}
 
 _KEEP_STATUS = re.compile(r"^status:\s*[\"']?(skipped|never)\b", re.MULTILINE)
+_SKIPPED_ON = re.compile(r"^skipped:\s*[\"']?(\d{4}-\d{2}-\d{2})", re.MULTILINE)
+# A skipped question may be asked again after a month (the folder's GUIDE),
+# and one that was then answered has to be removable. Before that it cannot
+# have been asked again, so it is a record.
+SKIP_REST_DAYS = 28
+
+
+def _record_kept(frontmatter: str) -> str:
+    """Why this page is a record to keep, or "" if it may be removed."""
+    kept = _KEEP_STATUS.search(frontmatter)
+    if not kept:
+        return ""
+    if kept.group(1) == "never":
+        return "is marked never, which only a person lifts"
+    on = _SKIPPED_ON.search(frontmatter)
+    try:
+        day = date.fromisoformat(on.group(1)) if on else None
+    except ValueError:
+        day = None
+    if day is not None and (datetime.now(UTC).date() - day).days >= SKIP_REST_DAYS:
+        return ""
+    return (
+        "was skipped less than a month ago (or carries no `skipped` date), "
+        "so it has not been asked again and is a record to keep"
+    )
+
 
 _CLOSE_REFUSED = (
     "Not removed: {why}. This tool removes one answered question page, a "
@@ -286,12 +321,9 @@ def close(turn: Turn, args: Mapping[str, Any]) -> tuple[str, str]:
         head = candidate.read_text(encoding="utf-8", errors="replace")[:2000]
         # A skipped or declined question is a record the household left, and
         # `never` is lifted only by a person. Only its status may change.
-        kept = _KEEP_STATUS.search(head.split("\n---", 1)[0])
+        kept = _record_kept(head.split("\n---", 1)[0])
         if kept:
-            why = (
-                f"{candidate.name} is marked {kept.group(1)}, which is a record "
-                "to keep; only an answered question is removed"
-            )
+            why = f"{candidate.name} {kept}; only an answered question is removed"
             return _CLOSE_REFUSED.format(why=why), ""
         candidate.unlink()
     except FileNotFoundError:
@@ -350,6 +382,8 @@ def answers_message(
         "you showed. For each answered question, write the answer onto the "
         "wiki page it belongs to, link that page to what it mentions, and "
         "then remove the question page with mcp__ask__close_question. "
+        "If a question's page is already gone, it was dealt with before: "
+        "check the page it was about instead of writing the answer twice. "
         "Follow wiki/questions/GUIDE.md and the "
         "one-on-one skill. Do not ask any of these again in this "
         "conversation. If you were running a 1:1, carry on with the "

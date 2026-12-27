@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import types
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -431,15 +432,38 @@ def test_a_turn_that_may_not_write_cannot_close_a_question(wiki, kind):
     assert (wiki / "wiki/questions/who-is-maya.md").exists()
 
 
-@pytest.mark.parametrize("status", ["never", "skipped", '"never"'])
-def test_a_skipped_or_declined_question_is_a_record_and_is_not_removed(wiki, status):
+def _days_ago(days: int) -> str:
+    return (datetime.now(UTC).date() - timedelta(days=days)).isoformat()
+
+
+@pytest.mark.parametrize(
+    "frontmatter",
+    [
+        "status: never",
+        'status: "never"',
+        f"skipped: {_days_ago(400)}\nstatus: never",
+        "status: skipped",
+        f"skipped: {_days_ago(6)}\nstatus: skipped",
+        "skipped: soon\nstatus: skipped",
+        "skipped: 2026-13-45\nstatus: skipped",
+    ],
+)
+def test_a_skipped_or_declined_question_is_a_record_and_is_not_removed(
+    wiki, frontmatter
+):
     page = wiki / "wiki/questions/who-is-maya.md"
-    page.write_text(f"---\nsince: 2026-03-08\nstatus: {status}\n---\n# Who?\n")
+    page.write_text(f"---\nsince: 2026-03-08\n{frontmatter}\n---\n# Who?\n")
     said, removed = questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})
     assert said.startswith("Not removed")
-    assert "record to keep" in said
     assert removed == ""
     assert page.exists()
+
+
+def test_a_skipped_question_asked_again_after_a_month_can_be_removed(wiki):
+    page = wiki / "wiki/questions/who-is-maya.md"
+    page.write_text(f"---\nskipped: {_days_ago(40)}\nstatus: skipped\n---\n# Who?\n")
+    assert questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})[1]
+    assert not page.exists()
 
 
 def test_a_status_word_in_the_body_does_not_protect_an_open_page(wiki):
@@ -470,6 +494,9 @@ def test_declining_a_question_with_no_page_asks_for_one_to_be_written(reg, launc
     [
         (TurnState.ERROR, None, True),
         (TurnState.DONE, "stopped", True),
+        (TurnState.DONE, "max_turns", True),
+        (TurnState.DONE, "timeout", True),
+        (TurnState.DONE, "completed", False),
         (TurnState.DONE, None, False),
     ],
 )
