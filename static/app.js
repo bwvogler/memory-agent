@@ -3096,7 +3096,11 @@ function setConversationUrlParam(id) {
 async function loadConversations() {
   try {
     const { conversations } = await (await fetch('/api/conversations')).json();
-    conversationPicker.innerHTML = '';
+    // A chat whose first message is still uploading is not in the list yet.
+    const listed = new Set(conversations.map((c) => c.id));
+    const kept = [...conversationPicker.querySelectorAll('option[data-used]')]
+      .filter((opt) => !listed.has(opt.value));
+    conversationPicker.replaceChildren(...kept);
     for (const c of conversations) {
       const opt = document.createElement('option');
       opt.value = c.id;
@@ -3120,6 +3124,7 @@ function markConversationUsed(id) {
   const opt = conversationOption(id);
   if (!opt || !('unused' in opt.dataset)) return;
   delete opt.dataset.unused;
+  opt.dataset.used = '';
   opt.textContent = 'This conversation';
 }
 // The only events that can be a conversation's first.
