@@ -307,7 +307,7 @@ One behaviour follows from the foreign key. If the store is down, the first
 message of a new chat is refused and goes back to the composer, where a
 message in an existing chat is still accepted and its events flushed later.
 
-Verified in the fast tier (`tests/test_unused_conversations.py`), and in a
-browser and with the sweep's own SQL against a local Postgres, with the agent
-stubbed. The two container tests were not run on the Docker stack: the image
-build cannot reach nodejs.org through this environment's proxy.
+Verified in the fast tier (`tests/test_unused_conversations.py`), in the
+container tier in CI (the sweep's SQL, and a chat listed only once something
+is said in it), and in a browser against a local Postgres with the agent
+stubbed.
