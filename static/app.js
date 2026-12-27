@@ -1701,7 +1701,7 @@ function addMessage(role, cls, who) {
 
 function freshTurnUI(turnId) {
   return {
-    turnId, finished: false,
+    turnId, finished: false, stopped: false,
     msg: null, working: null, tick: null,
     toolLines: new Map(),   // tool_use id -> its .tool div - turn-scoped: a
                              // tool_result can land long after its run closed
@@ -1739,6 +1739,12 @@ function updateStopButton() {
   stopBtn.hidden = !(turnUI && !turnUI.finished);
 }
 
+function formatElapsed(seconds) {
+  // Never negative, for a device whose clock is behind the server's.
+  const s = Math.max(0, Math.round(seconds));
+  return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+}
+
 // `startedAt` is the server's start time in ms: a page that joins partway, by
 // switching back or reloading, shows how long the turn has really been running.
 function startAgentBubble(startedAt) {
@@ -1771,9 +1777,7 @@ function startAgentBubble(startedAt) {
   turnUI.currentBody = msg.body;
   turnUI.currentRaw = '';
   const showElapsed = () => {
-    // Never negative, for a device whose clock is behind the server's.
-    const s = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
-    elapsed.textContent = s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+    elapsed.textContent = formatElapsed((Date.now() - startedAt) / 1000);
   };
   showElapsed();
   turnUI.tick = setInterval(showElapsed, 1000);
@@ -1909,6 +1913,12 @@ function finishTurn(d, failed) {
   if (turnUI.working) turnUI.working.remove();
   if (failed) {
     turnUI.msg.wrap.appendChild(el('div', 'body err', d.error || 'the turn failed'));
+  }
+  // Where the clock was. Turns stopped before `stopped` was sent say so only
+  // through their `status` event, and without a time.
+  if (d.stopped || turnUI.stopped) {
+    turnUI.msg.wrap.appendChild(el('div', 'stopped-note',
+      d.stopped ? 'Stopped after ' + formatElapsed(d.seconds) : 'Stopped'));
   }
   linkifyKbPaths(turnUI.msg.wrap);
   // Every turn is wrapped in a TigerFS savepoint, so reverting is atomic —
@@ -3008,6 +3018,9 @@ function wireStreamHandlers(stream) {
     const d = parse(e); if (d) markEditUndone(d.edit_id, d.actor);
   });
 
+  stream.addEventListener('status', (e) => {
+    if (e.data === 'stopped' && turnUI) turnUI.stopped = true;
+  });
   stream.addEventListener('turn_done', (e) => finishTurn(parse(e), false));
   stream.addEventListener('turn_failed', (e) => finishTurn(parse(e), true));
 
