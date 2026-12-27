@@ -272,7 +272,10 @@ transcript across `resume=`, so a path already offered is never repeated, and
 that is read back from the conversation's own `related` events rather than
 held in memory. **It says it is a ranking**, as every search result does.
 And **any failure is no note**: no search state, a 2s timeout, an exception -
-the turn runs as it did before, and only cancellation is let through.
+the turn runs as it did before, and only cancellation is let through. That
+timeout can land inside a conversation flush the lookup started, which is
+why `Conversation.flush` puts its batch back on a cancel and not only on an
+error: before that, the events were in neither the pending list nor Postgres.
 
 It has its own query, `search.candidates`, because a message is not a query.
 `websearch_to_tsquery` ANDs every word, so a sentence matches only a chunk
@@ -281,20 +284,31 @@ containing a unique marker finds nothing through `search.search` and finds
 the page through `candidates`. That statement ORs the message's lexemes and
 ranks by how many distinct ones a chunk holds. The lexemes are joined into a
 tsquery by string, so only alphanumeric ones are kept. It registers nothing
-with the reranker, so `search.observe_message` never labels it.
+with the reranker, so `search.observe_message` never labels it. Files that
+are never offered (skills, root files, `VIEW.md`) are left out *before*
+either half is ranked: `related.NEVER_OFFERED` is one regular expression,
+matched by Postgres there and by Python in `select`, so keep it to syntax
+both read alike. And the embedding call has its own one-second bound inside
+`candidates`, because Voyage's retry waits five and a rate-limited key would
+otherwise mean no candidates where no key would have found the lexical ones.
 
 The rule (`related.select`, pure) is agreement, and the reason is that the
 fused score cannot gate anything: it is built from ranks, so the best hit for
 "thanks, go ahead" scores what the best hit for a real question does. A chunk
-is offered when both halves put it in their own top ten. With no embedding
-key there is one half, and the chunk must hold half the message's words,
-between two and four. **A page near in meaning that shares no word is not
+is offered when both halves put it in their own top ten and it holds half the
+message's words, between two and four. With no embedding key there is one
+half and the same bar on words. The bar on words is part of the rule with a
+key too: the lexical half is an OR, so two top tens overlapping is only
+another rank test. **A page near in meaning that shares no word is not
 offered by default.** That needs `RELATED_MAX_DISTANCE`, which ships unset
 because no cosine distance has been fitted for this model on this wiki, and
 Voyage publishes none. Every message with candidates appends a `related`
 event, including one that offered nothing, and the candidates passed over are
 in it with their ranks and distances: that is the data a ceiling gets fitted
-from. Whether the agent went on to `Read` an offered path is derivable from
+from. The event is appended when the message is handed to the model
+(`related.record`, called from `agent._input_stream`), not when the pages
+were found (`related.find`), because the event is what uses a page up: a
+turn stopped or failed in between showed nobody the note. Whether the agent went on to `Read` an offered path is derivable from
 the same turn's `tool_use` events and is not computed anywhere.
 
 Two costs. With `VOYAGE_API_KEY` set, the text of every message of four

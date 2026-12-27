@@ -268,7 +268,8 @@ puts the result in front of the message as model-only text: the paths and
 headings of a few pages, and the nearest `GUIDE.md` above each. It rides
 where the hand-edit note of ADR 0026 rides - in front of the request for the
 model, behind it in `turn.prompt` - and every message that produced
-candidates appends a `related` event to the conversation.
+candidates appends a `related` event to the conversation when it is handed
+to the model.
 
 **This does not change what the tool is.** It is still a ranking and the
 note says so in the tool's own words. It carries no passage, only a path and
@@ -290,9 +291,9 @@ ones are kept.
 calibrated.** The fused score is `1/(60 + rank)` summed, so the top hit for
 any message scores the same as the top hit for any other; it orders and
 cannot gate. What is offered is a chunk both halves rank in their own top
-ten. With no embedding key there is one half, and the bar is the chunk
-holding half the message's distinct words, at least two and at most four. A
-message under four words is not searched for at all.
+ten, which also holds half the message's distinct words, at least two and at
+most four. With no embedding key there is one half and the same bar on
+words. A message under four words is not searched for at all.
 
 **A page that is near in meaning and shares no word is therefore not
 offered, and that is the case this feature most wanted.** Offering the
@@ -330,6 +331,49 @@ queries were. `RELATED_MAX_PAGES=0` turns the feature off.
 Up to two seconds may be added before a turn's first model call, and the
 turn timeout covers it. One row per message is added to the durable log.
 
+### What a review of the first cut changed
+
+The first cut was reviewed on its pull request before it merged, and five
+things in it were wrong. Each is recorded because the wrong version read as
+correct.
+
+1. **The two-second timeout could lose events from the durable log.** To
+   learn what was already offered, the lookup calls `events_of_kinds`, which
+   flushes the conversation before it reads. `Conversation.flush` took its
+   batch out of the pending list and put it back only on an error; a timeout
+   cancels, and a cancelled write left the batch in neither place. `flush`
+   now puts the batch back on any exit that did not write it. The write is
+   idempotent on `(conversation_id, seq)`, so a batch whose commit did land
+   is safe to send again. Stop cancelling a turn inside a flush had the same
+   hole before this feature existed.
+2. **A rate-limited embedding key meant no note at all.** `embed._call`
+   retries a 429 or a 5xx after five seconds, which outlasts the lookup, so
+   the lexical statement `candidates` falls back to was never reached: a
+   deployment with a key did worse than one without. The embedding call now
+   has its own one-second bound inside `candidates`.
+3. **A page was spent when it was found, not when it was sent.** The event
+   was appended by the lookup, ahead of the ledger setup and the CLI start,
+   so a turn stopped or failed there left "offered" in the log and the note
+   in no transcript. `find` now writes nothing and `record` appends the
+   event where `_input_stream` hands the message to the SDK.
+4. **With a key, the rule had no floor on shared words.** The lexical half
+   is an OR, so its top ten exists for any message sharing one word with the
+   wiki, and the dense top ten always exists: two top tens overlapping is a
+   rank test, which is the objection this amendment raises against the fused
+   score. The bar on words now applies in both modes.
+5. **Ranks were counted over files that can never be offered.** Skill files
+   and `AGENT_GUIDE.md` were dropped after ranking, having already taken
+   ranks from real pages, and a message in the wiki's own vocabulary is
+   nearest exactly those. The pattern for what is never offered is now one
+   regular expression, given to the statement and applied before either
+   half is ranked.
+
+Still true after it: a turn started without `resume`, because the session
+lookup failed, has no memory of earlier notes while the log says they were
+offered. And the fourth item narrows a weak test without making it a strong
+one - when ten or more chunks hold half of a chatty message's words, the
+overlap of two top tens is what decides again. A fitted distance is the fix.
+
 ### Note on verification
 
 Measured. Both statements ran against a real Postgres 16 with pgvector,
@@ -341,6 +385,15 @@ stopwords returns an empty list. In the container tier a message posted to
 the real app, with no embedding key, left a `related` event naming the
 seeded recipe its words came from and that folder's guide, on a turn that
 then failed on the placeholder key.
+
+The review's changes, measured the same way. In the container tier a
+pattern naming the marker page removes it from both statements, the pattern
+`app/related.py` really sends leaves no skill or root file in the results
+for a message in the wiki's own vocabulary, and the control holds: with no
+pattern those files do take ranks. The end-to-end message still leaves its
+event, now written at the send, on a turn that then fails on the placeholder
+key. The cancelled flush and the bounded embedding call are fast-tier tests
+against fakes, and each fails with its fix removed.
 
 Not measured. The dense half ran only against the container tier's fake
 embedder, which is close to lexical, so nothing here says what real Voyage

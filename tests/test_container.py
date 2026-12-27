@@ -1546,10 +1546,40 @@ async def main():
         c.path == B_PATH and c.dense_rank is None and c.distance is None
         for c in lexical_only
     )
+    # Leaving a path out is its own clause in both statements. Asked while
+    # the state is still lexical, then again below for the hybrid one.
+    without_bravo = '^search-probe/zzqx-bravo'
+    RESULT['lexical_leaves_out_what_it_is_told_to'] = not any(
+        c.path == B_PATH
+        for c in await search.candidates(sentence, never=without_bravo)
+    )
     search._state = 'hybrid'
+    RESULT['hybrid_leaves_out_what_it_is_told_to'] = not any(
+        c.path == B_PATH
+        for c in await search.candidates(sentence, never=without_bravo)
+    )
+
+    # The pattern app/related.py really sends is matched by Postgres here and
+    # by Python there. A message in the wiki's own vocabulary is nearest the
+    # seeded skills: the control is that they rank when nothing is left out.
+    import re
+    from app import related
+    never = re.compile(related.NEVER_OFFERED)
+    wiki_talk = 'how should a new source be ingested into the wiki as a page'
+    unfiltered = await search.candidates(wiki_talk)
+    filtered = await search.candidates(wiki_talk, never=related.NEVER_OFFERED)
+    RESULT['skills_hold_ranks_when_nothing_is_left_out'] = any(
+        never.search(c.path) for c in unfiltered
+    )
+    RESULT['never_offered_paths_hold_no_rank'] = not any(
+        never.search(c.path) for c in filtered
+    )
+    RESULT['an_ordinary_page_is_still_found'] = any(
+        c.path == B_PATH
+        for c in await search.candidates(sentence, never=related.NEVER_OFFERED)
+    )
 
     # The guide lookup reads the live table, so it needs no reindex pass.
-    from app import related
     (root / 'GUIDE.md').write_text('# Probe guide\\n\\nHow one is laid out.\\n')
     page = related.Page(B_PATH, '', 'both', bravo[0])
     RESULT['guides_found'] = await related._guides_for([page], frozenset())
@@ -1630,6 +1660,18 @@ def test_a_message_cannot_reach_the_text_search_cast_as_syntax(search_probe):
 
 def test_candidates_work_with_no_embedding_key(search_probe):
     assert search_probe["lexical_candidates_find_the_page"] is True
+
+
+def test_files_that_are_never_offered_are_left_out_before_anything_is_ranked(
+    search_probe,
+):
+    """The rule downstream is "in each half's top ten", so a skill file that
+    is filtered out afterwards has already taken a rank from a real page."""
+    assert search_probe["lexical_leaves_out_what_it_is_told_to"] is True
+    assert search_probe["hybrid_leaves_out_what_it_is_told_to"] is True
+    assert search_probe["skills_hold_ranks_when_nothing_is_left_out"] is True
+    assert search_probe["never_offered_paths_hold_no_rank"] is True
+    assert search_probe["an_ordinary_page_is_still_found"] is True
 
 
 def test_a_page_brings_its_folders_guide(search_probe):

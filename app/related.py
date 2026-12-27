@@ -18,7 +18,10 @@ Four rules, each of which a simpler version got wrong on paper:
    transcript across `resume=`. A path already offered is never offered
    again, and that is derived from this conversation's `related` events
    rather than kept in memory, so a restart loses nothing - the same move as
-   `conversations.unseen_edits`.
+   `conversations.unseen_edits`. The event is therefore written when the
+   message is handed to the model (`record`), not when the pages were found
+   (`find`): a turn that is stopped or fails in between never showed anyone
+   the note, and must not use the pages up.
 3. **A ranking, not a listing, and it says so** - ADR 0020's rule for the
    search tool, for the same reason. At most `RELATED_MAX_PAGES` pages, two
    to a folder so one busy directory cannot crowd out the rest.
@@ -31,11 +34,17 @@ What is offered is decided by `select`, which is pure. The fused score cannot
 gate anything - it is built from ranks, so the best hit for "thanks, go
 ahead" scores the same as the best hit for a real question. So the rule is
 agreement: a chunk both halves of the search put in their own top
-`AGREE_WITHIN`. With no embedding key there is one half, and the bar is
-higher instead (`needed`). A chunk only the dense half found is offered only
+`AGREE_WITHIN`, which also holds enough of the message's words (`needed`).
+The second part is not optional: the lexical half is an OR, so its top ten
+exists for any message sharing one word with the wiki, and two top tens
+overlapping is a rank test too. With no embedding key there is one half and
+the same bar on words. A chunk only the dense half found is offered only
 under `RELATED_MAX_DISTANCE`, which ships unset: no cosine distance has been
 fitted for this model on this wiki, and each `related` event records the
 distances it saw so that one can be.
+
+"Top ten" means the top ten of what can be offered. `NEVER_OFFERED` is given
+to the search, which leaves those files out before it ranks anything.
 
 Every message that produced candidates appends a `related` event, including
 one that offered nothing - the candidates passed over are the evidence for
@@ -84,10 +93,17 @@ HEADING_CHARS = 120
 TIMEOUT_SECONDS = 2.0
 
 GUIDE_NAME = "GUIDE.md"
-# A display spec, not something to read before answering.
-_NEVER_OFFERED_NAMES = frozenset({"VIEW.md"})
-# Skills are already listed in the system prompt, by name and path.
-_NEVER_OFFERED_ROOTS = frozenset({"skills", "retired-skills"})
+# Paths never offered, as ONE regular expression, because it is used twice:
+# by Postgres, so these files hold no rank in `search.candidates`, and here,
+# so `select` holds the same line whatever it is handed. Keep it to syntax
+# both read alike. In order:
+# - a file at the workspace root: AGENT_GUIDE.md, the memory file, the
+#   backlog, the evolution log - in the prompt already, or not a page;
+# - skills, which the system prompt already lists by name and path;
+# - VIEW.md, a display spec and not something to read before answering;
+# - anything under a dot-directory.
+NEVER_OFFERED = r"^[^/]*$|^(skills|retired-skills)/|(^|/)VIEW\.md$|(^|/)\."
+_NEVER = re.compile(NEVER_OFFERED)
 
 # Zero-width and bidirectional controls, as app/evolve.py strips them: a
 # heading is wiki text, and it is about to sit in a prompt.
@@ -130,28 +146,24 @@ def worth_asking(text: str) -> bool:
 
 
 def needed(terms: int) -> int:
-    """How many distinct words of the message a chunk must hold to be
-    offered on wording alone: half of them, at least two, at most four."""
+    """How many distinct words of the message a chunk must hold for its
+    wording to count: half of them, at least two, at most four."""
     return min(terms, max(2, min(4, math.ceil(terms / 2))))
 
 
 def _offerable(path: str) -> bool:
-    parts = PurePosixPath(path).parts
-    # A file at the workspace root is AGENT_GUIDE.md, the memory file, the
-    # backlog or the evolution log: in the prompt already, or not a page.
-    return (
-        len(parts) > 1
-        and parts[0] not in _NEVER_OFFERED_ROOTS
-        and parts[-1] not in _NEVER_OFFERED_NAMES
-        and not any(part.startswith(".") for part in parts)
-    )
+    return not _NEVER.search(path)
 
 
 def _why(c: Candidate, *, dense: bool, max_distance: float | None) -> str | None:
     """Why this chunk is offered, or None. The whole rule; see the docstring."""
-    worded = c.lexical_rank is not None and c.lexical_rank <= AGREE_WITHIN
+    worded = (
+        c.lexical_rank is not None
+        and c.lexical_rank <= AGREE_WITHIN
+        and c.matched >= needed(c.terms)
+    )
     if not dense:
-        return "wording" if worded and c.matched >= needed(c.terms) else None
+        return "wording" if worded else None
     near = c.dense_rank is not None and c.dense_rank <= AGREE_WITHIN
     if worded and near:
         return "both"
@@ -331,13 +343,22 @@ def event_payload(turn_id: str, offer: Offer, guides: list[str], terms: int) -> 
     )
 
 
-async def _note_for(turn: Turn, text: str, open_path: str) -> str:
+@dataclass(frozen=True)
+class Found:
+    """One lookup's result: the note for the model, and the event that says
+    what it offered. `note` is "" when the rule passed everything over."""
+
+    note: str
+    event: str
+
+
+async def _find(turn: Turn, text: str, open_path: str) -> Found | None:
     conversation_id = turn.conversation_id
     if conversation_id is None:
-        return ""
-    candidates = await search.candidates(text[:QUERY_CHARS])
+        return None
+    candidates = await search.candidates(text[:QUERY_CHARS], never=NEVER_OFFERED)
     if not candidates:
-        return ""
+        return None
     seen = offered_before(
         await conversations.events_of_kinds(conversation_id, (EVENT,), mentioning="")
     )
@@ -352,30 +373,44 @@ async def _note_for(turn: Turn, text: str, open_path: str) -> str:
     found = await _guides_for(offer.pages, seen | set(offer.guides))
     guides = [*offer.guides, *found][:MAX_GUIDES]
     if not (offer.pages or guides or offer.passed_over):
-        return ""
-    # No await from here to the return: a timeout must not land between the
-    # event that says a path was offered and the note that offers it.
-    turn.append(EVENT, event_payload(turn.id, offer, guides, candidates[0].terms))
-    return render_note(offer.pages, guides)
+        return None
+    return Found(
+        note=render_note(offer.pages, guides),
+        event=event_payload(turn.id, offer, guides, candidates[0].terms),
+    )
 
 
-async def note_for(
+async def find(
     turn: Turn, text: str, viewer_context: dict[str, str] | None = None
-) -> str:
-    """The note to put in front of one message, or "".
+) -> Found | None:
+    """What to put in front of one message, or None. Writes nothing.
 
     Never raises and never waits long: see rule 4 in the module docstring. A
     turn that is stopped while this runs is still stopped - cancellation is
-    the one thing let through.
+    the one thing let through. The caller puts `note` in front of the message
+    and calls `record` at the moment it hands that message to the model.
     """
     if config.related_max_pages <= 0 or not worth_asking(text):
-        return ""
+        return None
     open_path = str((viewer_context or {}).get("path") or "")
     try:
         async with asyncio.timeout(TIMEOUT_SECONDS):
-            return await _note_for(turn, text, open_path)
+            return await _find(turn, text, open_path)
     except TimeoutError:
         log.warning("related pages timed out; the message goes without them")
     except Exception:
         log.exception("could not look up related pages")
-    return ""
+    return None
+
+
+def record(turn: Turn, found: Found | None) -> None:
+    """Append the `related` event for a note that is now being sent.
+
+    Separate from `find` because the event is what makes a path "already
+    offered" for the rest of the conversation. Appended when the pages were
+    found, a turn stopped or failed during setup left the event in the log
+    and the note in no transcript, and the person asking again got nothing.
+    Synchronous, so nothing can land between this and the send beside it.
+    """
+    if found is not None:
+        turn.append(EVENT, found.event)

@@ -4,8 +4,9 @@
 module's four rules:
 
 - pointers only, and a ranking that says it is one;
-- a path is offered once per conversation, derived from the event log;
-- every message with candidates leaves a `related` event, offered or not;
+- a path is offered once per conversation, derived from the event log, and
+  only a message that was actually sent uses one up;
+- every message sent with candidates leaves a `related` event, offered or not;
 - any failure, and any wait past the timeout, is "no note" and never an error.
 
 The search itself is faked at `search.candidates` - the SQL behind it is
@@ -21,8 +22,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from app import agent, auth, kb, main, related, turns
-from app.conversations import conversations
+from app import agent, auth, kb, main, related, search, turns
+from app.conversations import Conversation, conversations
 from app.search import Candidate
 
 if TYPE_CHECKING:
@@ -121,6 +122,20 @@ def test_one_half_alone_offers_nothing_and_is_recorded_as_passed_over(miss):
     assert (passed.path, reason) == ("wiki/projects/patio.md", "rule")
 
 
+def test_two_top_tens_are_not_agreement_without_the_words_to_match():
+    """The lexical half is an OR: its top ten exists for any message sharing
+    one word with the wiki, and the dense top ten always exists. "ok thanks,
+    go ahead with that please" against a chunk that says "go"."""
+    one_word = cand("wiki/recipes/ragu.md", matched=1, terms=5, lexical_rank=6)
+    offer = related.select([one_word], max_pages=5)
+    assert offer.pages == ()
+    assert [(c.path, why) for c, why in offer.passed_over] == [
+        ("wiki/recipes/ragu.md", "rule")
+    ]
+    enough = cand("wiki/recipes/ragu.md", matched=3, terms=5, lexical_rank=6)
+    assert paths(related.select([enough], max_pages=5)) == ["wiki/recipes/ragu.md"]
+
+
 def test_a_page_near_in_meaning_alone_needs_the_ceiling_to_be_set():
     """The shipped default offers nothing on distance: no number is fitted."""
     near = cand("wiki/projects/patio.md", lexical_rank=None, matched=0, distance=0.3)
@@ -205,6 +220,18 @@ def test_some_files_are_never_offered_or_recorded(path):
     assert offer.pages == ()
     assert offer.guides == ()
     assert offer.passed_over == ()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "wiki/recipes/ragu.md",
+        "wiki/skills/knots.md",  # only the skills tree at the root is left out
+        "wiki/projects/deck/plan.v2.md",
+    ],
+)
+def test_an_ordinary_page_is_not_caught_by_the_never_offered_pattern(path):
+    assert paths(related.select([cand(path)], max_pages=5)) == [path]
 
 
 def test_a_guide_that_is_itself_a_hit_is_a_guide_not_a_page():
@@ -293,7 +320,7 @@ def test_a_heading_cannot_break_out_of_its_line_or_hide_text():
     assert len(line) < 400
 
 
-# --- note_for: the event, the dedupe, the failures -----------------------------
+# --- find and record: the event, the dedupe, the failures ----------------------
 
 
 @pytest.fixture
@@ -303,10 +330,12 @@ def searched(monkeypatch):
         "candidates": [cand("wiki/projects/patio.md", heading="Patio rebuild")],
         "existing": ["wiki/projects/GUIDE.md"],
         "queries": [],
+        "never": [],
     }
 
-    async def fake_candidates(text):
+    async def fake_candidates(text, *, never=""):
         state["queries"].append(text)
+        state["never"].append(never)
         return state["candidates"]
 
     async def fake_fetch(_sql, _wanted):
@@ -331,8 +360,15 @@ def _events() -> list[dict]:
 MESSAGE = "I have been thinking about redoing the back deck"
 
 
+def send(turn: turns.Turn, text: str, context: dict[str, str] | None = None) -> str:
+    """Look the message up and send it, as a turn does; returns the note."""
+    found = asyncio.run(related.find(turn, text, context))
+    related.record(turn, found)
+    return found.note if found else ""
+
+
 def test_a_message_gets_a_note_and_leaves_an_event(searched):
-    note = asyncio.run(related.note_for(_turn(), MESSAGE))
+    note = send(_turn(), MESSAGE)
 
     root = kb.workspace_root()
     assert str(root / "wiki/projects/patio.md") in note
@@ -358,12 +394,12 @@ def test_a_message_gets_a_note_and_leaves_an_event(searched):
 
 
 def test_a_path_is_offered_once_per_conversation(searched):
-    first = asyncio.run(related.note_for(_turn(), MESSAGE))
+    first = send(_turn(), MESSAGE)
     searched["candidates"] = [
         cand("wiki/projects/patio.md"),
         cand("wiki/projects/deck.md"),
     ]
-    second = asyncio.run(related.note_for(_turn(), MESSAGE + " again"))
+    second = send(_turn(), MESSAGE + " again")
 
     assert "patio.md" in first
     assert "deck.md" in second
@@ -372,10 +408,28 @@ def test_a_path_is_offered_once_per_conversation(searched):
     assert [e["path"] for e in _events()[1]["pages"]] == ["wiki/projects/deck.md"]
 
 
+def test_pages_found_for_a_message_that_was_never_sent_are_not_used_up(searched):
+    """`find` writes nothing. A turn stopped or failed between the lookup and
+    the send showed nobody the note, so asking again must still get it."""
+    turn = _turn()
+    found = asyncio.run(related.find(turn, MESSAGE))
+    assert found is not None
+    assert "patio.md" in found.note
+    assert _events() == [], "found, not sent"
+
+    again = send(_turn(), MESSAGE)
+    assert "patio.md" in again
+    assert "patio.md" not in send(_turn(), MESSAGE + " once more"), "now it was sent"
+
+
+def test_the_search_is_told_what_can_never_be_offered(searched):
+    """So those files hold no rank: "top ten" is of what can be offered."""
+    send(_turn(), MESSAGE)
+    assert searched["never"] == [related.NEVER_OFFERED]
+
+
 def test_the_page_the_person_has_open_is_not_offered_back(searched):
-    note = asyncio.run(
-        related.note_for(_turn(), MESSAGE, {"path": "wiki/projects/patio.md"})
-    )
+    note = send(_turn(), MESSAGE, {"path": "wiki/projects/patio.md"})
     assert "patio.md" not in note
 
 
@@ -384,7 +438,7 @@ def test_a_message_that_offers_nothing_still_records_what_was_passed_over(search
     searched["candidates"] = [
         cand("wiki/projects/patio.md", lexical_rank=None, matched=0, distance=0.31)
     ]
-    note = asyncio.run(related.note_for(_turn(), MESSAGE))
+    note = send(_turn(), MESSAGE)
 
     assert note == ""
     (event,) = _events()
@@ -403,56 +457,56 @@ def test_a_message_that_offers_nothing_still_records_what_was_passed_over(search
 
 def test_no_candidates_is_no_event(searched):
     searched["candidates"] = []
-    assert asyncio.run(related.note_for(_turn(), MESSAGE)) == ""
+    assert send(_turn(), MESSAGE) == ""
     assert _events() == []
 
 
 def test_a_short_message_and_the_off_switch_never_reach_the_search(
     searched, monkeypatch
 ):
-    assert asyncio.run(related.note_for(_turn(), "yes please")) == ""
+    assert send(_turn(), "yes please") == ""
     _configure(monkeypatch, related_max_pages=0)
-    assert asyncio.run(related.note_for(_turn(), MESSAGE)) == ""
+    assert send(_turn(), MESSAGE) == ""
     assert searched["queries"] == []
 
 
 def test_a_turn_outside_a_conversation_gets_nothing(searched):
     """Reflection and /mcp turns: nobody said anything, and there is no log."""
     turn = turns.Turn(id="t" * 32, user_email="b@e.com")
-    assert asyncio.run(related.note_for(turn, MESSAGE)) == ""
+    assert send(turn, MESSAGE) == ""
     assert turn.events == []
 
 
 def test_a_pasted_document_is_clipped_before_it_is_searched_for(searched):
-    asyncio.run(related.note_for(_turn(), "deck " * 5000))
+    send(_turn(), "deck " * 5000)
     assert len(searched["queries"][0]) == related.QUERY_CHARS
 
 
 def test_a_failure_is_no_note_and_never_an_error(searched, monkeypatch):
-    async def broken(_text):
+    async def broken(_text, **_kw):
         msg = "the pool is gone"
         raise RuntimeError(msg)
 
     monkeypatch.setattr(related.search, "candidates", broken)
-    assert asyncio.run(related.note_for(_turn(), MESSAGE)) == ""
+    assert send(_turn(), MESSAGE) == ""
     assert _events() == []
 
 
 def test_a_slow_search_is_given_up_on_and_leaves_no_event(searched, monkeypatch):
-    async def slow(_text):
+    async def slow(_text, **_kw):
         await asyncio.sleep(1)
         return [cand("wiki/projects/patio.md")]
 
     monkeypatch.setattr(related.search, "candidates", slow)
     monkeypatch.setattr(related, "TIMEOUT_SECONDS", 0.02)
-    assert asyncio.run(related.note_for(_turn(), MESSAGE)) == ""
+    assert send(_turn(), MESSAGE) == ""
     assert _events() == []
 
 
 def test_stopping_a_turn_is_not_swallowed(searched, monkeypatch):
     started = asyncio.Event()
 
-    async def parked(_text):
+    async def parked(_text, **_kw):
         started.set()
         await asyncio.sleep(10)
         return []
@@ -460,7 +514,7 @@ def test_stopping_a_turn_is_not_swallowed(searched, monkeypatch):
     monkeypatch.setattr(related.search, "candidates", parked)
 
     async def go():
-        task = asyncio.ensure_future(related.note_for(_turn(), MESSAGE))
+        task = asyncio.ensure_future(related.find(_turn(), MESSAGE))
         await started.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -493,7 +547,9 @@ def test_an_injected_message_carries_its_own_note(searched, monkeypatch):
     assert searched["queries"] == [MESSAGE], "the first message is run_turn's to ask"
 
 
-def _run_turn_capturing(monkeypatch, **kwargs) -> tuple[turns.Turn, str]:
+def _run_turn_capturing(
+    monkeypatch, *, query: Any = None, **kwargs: Any
+) -> tuple[turns.Turn, str]:
     """Drive agent.run_turn with no model, and return what it would be sent."""
     sent: dict[str, str] = {}
 
@@ -515,7 +571,7 @@ def _run_turn_capturing(monkeypatch, **kwargs) -> tuple[turns.Turn, str]:
     async def no_beads(*_a, **_k):
         return []
 
-    monkeypatch.setattr(agent, "query", no_messages)
+    monkeypatch.setattr(agent, "query", query or no_messages)
     monkeypatch.setattr(agent, "_options", lambda *_a, **_k: None)
     monkeypatch.setattr(agent.kb, "create_savepoint", ok)
     monkeypatch.setattr(agent.kb, "ensure_beads", no)
@@ -544,6 +600,24 @@ def test_the_note_goes_in_front_for_the_model_and_behind_in_the_record(
     assert turn.prompt.startswith(MESSAGE), "a bead quotes the start of this"
     assert "[Related pages]" in turn.prompt
     assert len(_events()) == 1
+
+
+def test_a_turn_that_fails_before_the_model_is_asked_spends_no_page(
+    searched, monkeypatch
+):
+    """The lookup is the first thing a turn does; the ledger and the CLI
+    start come after it. A failure there used to leave the event behind."""
+
+    async def never_started(*, prompt, **_kw):
+        msg = "the CLI did not start"
+        raise RuntimeError(msg)
+        yield  # pragma: no cover - makes this an async generator
+
+    turn, _ = _run_turn_capturing(monkeypatch, offer_related=True, query=never_started)
+
+    assert turn.state is turns.TurnState.ERROR
+    assert "[Related pages]" in turn.prompt, "the pages were found"
+    assert _events() == [], "and not recorded as offered"
 
 
 def test_a_turn_is_not_offered_pages_unless_its_caller_asks(searched, monkeypatch):
@@ -606,3 +680,85 @@ def test_a_message_asks_for_pages_and_a_plan_decision_does_not(monkeypatch):
     asyncio.run(go())
     main.outbox.clear()
     assert [s["offer_related"] for s in started] == [True, False]
+
+
+# --- what the lookup leans on ---------------------------------------------------
+
+
+class _SlowStore:
+    """A session store whose event write can be held open, then cancelled."""
+
+    def __init__(self) -> None:
+        self.written: list[int] = []
+        self.entered = asyncio.Event()
+        self.hold = True
+
+    async def append_conversation_events(self, _cid, events, *, touch=True):
+        self.entered.set()
+        if self.hold:
+            await asyncio.sleep(10)
+        self.written.extend(e["seq"] for e in events)
+
+
+def test_a_flush_cancelled_mid_write_keeps_its_events_for_the_next():
+    """The lookup's timeout can land inside a flush it started
+    (`events_of_kinds` flushes before it reads). The batch used to be taken
+    out of the pending list, put back only on an error, and so lost."""
+
+    async def go():
+        conv = Conversation(id=CONV)
+        store = _SlowStore()
+        first = conv.append("user_message", "one", turn_id="t1")
+        second = conv.append("text_delta", "two", turn_id="t1")
+
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await conv.flush(cast("Any", store))
+        assert store.entered.is_set(), "the write had started"
+        assert store.written == []
+
+        third = conv.append("text_delta", "three", turn_id="t1")
+        store.hold = False
+        await conv.flush(cast("Any", store))
+        return store.written, [first.seq, second.seq, third.seq]
+
+    written, seqs = asyncio.run(go())
+    assert written == seqs, "all three, in order, none lost to the cancel"
+
+
+def test_a_rate_limited_embedding_call_still_leaves_the_lexical_half(monkeypatch):
+    """Voyage's retry waits five seconds, longer than the whole lookup. With
+    no bound of its own, a deployment WITH a key found nothing at all."""
+    statements: list[tuple[str, tuple]] = []
+
+    async def retrying(_text):
+        await asyncio.sleep(10)
+        return [0.0]
+
+    async def fake_fetch(sql, *args):
+        statements.append((sql, args))
+        return [
+            {
+                "path": "wiki/recipes/ragu.md",
+                "heading": "Ragu",
+                "score": 0.016,
+                "dense_rank": None,
+                "lexical_rank": 1,
+                "distance": None,
+                "matched": 3,
+                "terms": 5,
+            }
+        ]
+
+    monkeypatch.setattr(search, "_state", "hybrid")
+    monkeypatch.setattr(search, "CANDIDATES_EMBED_SECONDS", 0.02)
+    monkeypatch.setattr(search.embed, "embed_query", retrying)
+    monkeypatch.setattr(search.kb, "fetch", fake_fetch)
+
+    found = asyncio.run(search.candidates(MESSAGE, never=related.NEVER_OFFERED))
+
+    assert [c.path for c in found] == ["wiki/recipes/ragu.md"]
+    ((sql, args),) = statements
+    assert sql is search._CANDIDATES_LEXICAL_SQL
+    assert args[0] == MESSAGE
+    assert args[-1] == related.NEVER_OFFERED

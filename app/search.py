@@ -718,6 +718,12 @@ async def search(
 # It returns what the rule in app/related.py needs and `Hit` does not carry:
 # the cosine distance, the distinct-term count, and how many terms the
 # message had. No snippet and no content - nothing here is shown to anyone.
+#
+# Paths the caller will never offer are left out BEFORE anything is ranked
+# (the `never` CTE; a regular expression over the path, "" for none). The
+# rule downstream is "in each half's top ten", and filtering afterwards left
+# skill files and AGENT_GUIDE.md holding those ranks: a message in the wiki's
+# own vocabulary is nearest to the text that describes the wiki.
 
 _TERMS_CTE = """
 q AS (
@@ -730,18 +736,28 @@ q AS (
            ) AS terms) t
 )"""
 
+# An array, not a join: one InitPlan, and the dense half below can still walk
+# its index with this as a filter.
+_NEVER_CTE = """
+never AS (
+    SELECT ARRAY(
+        SELECT id FROM paths WHERE {pattern} <> '' AND path ~ {pattern}
+    ) AS ids
+)"""
+
 _LEX_RAW_CTE = """
 lex_raw AS (
     SELECT c.file_id, c.chunk_index, m.matched,
            ts_rank_cd(c.tsv, q.tsq) AS score
     FROM   kb_chunks c
     CROSS  JOIN q
+    CROSS  JOIN never
     CROSS  JOIN LATERAL (
         SELECT count(*)::int AS matched
         FROM   unnest(q.terms) AS t(term)
         WHERE  t.term = ANY (tsvector_to_array(c.tsv))
     ) m
-    WHERE  c.tsv @@ q.tsq
+    WHERE  c.tsv @@ q.tsq AND c.file_id <> ALL (never.ids)
     ORDER  BY m.matched DESC, score DESC, c.file_id, c.chunk_index
     LIMIT  {over}
 )"""
@@ -750,11 +766,14 @@ _CANDIDATES_HYBRID_SQL = (
     kb.PATHS_CTE  # noqa: S608 - module constants, no caller input
     + ","
     + _TERMS_CTE.format(text="$2")
+    + ","
+    + _NEVER_CTE.format(pattern="$6")
     + """,
 dense_raw AS (
     SELECT file_id, chunk_index, embedding <=> $1::vector AS distance
     FROM   kb_chunks
     WHERE  embedding IS NOT NULL
+      AND  file_id <> ALL ((SELECT ids FROM never)::uuid[])
     ORDER  BY embedding <=> $1::vector
     LIMIT  $3
 ),"""
@@ -801,6 +820,8 @@ _CANDIDATES_LEXICAL_SQL = (
     + ","
     + _TERMS_CTE.format(text="$1")
     + ","
+    + _NEVER_CTE.format(pattern="$5")
+    + ","
     + _LEX_RAW_CTE.format(over="$2")
     + ","
     + _LIVE_CTE
@@ -824,6 +845,12 @@ LIMIT  $4
 )
 
 CANDIDATES_PER_SIDE = 30
+# How long `candidates` waits for the message to be embedded before it goes
+# on with the half that needs no network. The embedding call retries a 429 or
+# a 5xx after five seconds, which is right for a reindex and outlasts every
+# caller here: without this bound a rate-limited key meant no candidates at
+# all, where no key at all would have found the lexical ones.
+CANDIDATES_EMBED_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
@@ -844,19 +871,39 @@ class Candidate:
     terms: int
 
 
-async def candidates(text: str) -> list[Candidate]:
+async def _embed_within(text: str, seconds: float) -> list[float] | None:
+    """The message's vector, or None if Voyage does not answer in time."""
+    try:
+        async with asyncio.timeout(seconds):
+            return await embed.embed_query(text)
+    except TimeoutError:
+        log.warning(
+            "embedding a message took over %.1fs; its candidates are lexical", seconds
+        )
+        return None
+
+
+async def candidates(text: str, *, never: str = "") -> list[Candidate]:
     """Chunks near a whole message, best first. Empty on any failure.
+
+    `never` is a regular expression over a chunk's path: a file it matches is
+    left out before either half is ranked, so it cannot hold a rank. It is
+    matched by Postgres, so it must mean the same there as in Python.
 
     Never raises, and registers nothing with the reranker: this is not the
     agent's search, and must not be labelled as one by `observe_message`.
-    A caller that cannot wait wraps it in a timeout - the embedding call
-    retries on its own schedule.
+    The embedding call is bounded here (`CANDIDATES_EMBED_SECONDS`); the
+    statement is bounded by `kb.fetch`.
     """
     if _state == "unavailable" or not text.strip():
         return []
     per_side = CANDIDATES_PER_SIDE
     try:
-        vector = await embed.embed_query(text) if _state == "hybrid" else None
+        vector = (
+            await _embed_within(text, CANDIDATES_EMBED_SECONDS)
+            if _state == "hybrid"
+            else None
+        )
         if vector is not None:
             rows = await kb.fetch(
                 _CANDIDATES_HYBRID_SQL,
@@ -865,10 +912,11 @@ async def candidates(text: str) -> list[Candidate]:
                 per_side,
                 RRF_K,
                 per_side * 2,
+                never,
             )
         else:
             rows = await kb.fetch(
-                _CANDIDATES_LEXICAL_SQL, text, per_side, RRF_K, per_side
+                _CANDIDATES_LEXICAL_SQL, text, per_side, RRF_K, per_side, never
             )
     except Exception:
         log.exception("could not find candidates for a message")
