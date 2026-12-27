@@ -831,6 +831,9 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
                 files=staged or None,
                 viewer_context=item.viewer_context,
                 edit_note=note,
+                # Not for a plan decision: its text is "approved" and the
+                # plan, which is nothing a person said about the wiki.
+                offer_related=not item.plan_ref,
             ),
             name=f"turn-{turn.id}",
         )

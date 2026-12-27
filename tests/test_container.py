@@ -1508,6 +1508,52 @@ async def main():
     json.dumps([h.score for h in fused_hits])  # raises if any score is unserialisable
     RESULT['score_survives_json_round_trip'] = True
 
+    # A whole message rather than a query (app/related.py). The fusion query
+    # ANDs its words, so a sentence that merely CONTAINS the marker matches
+    # nothing lexically - that is the control - while candidates() ORs them.
+    sentence = 'I was wondering what we wrote about zzqxbravomarker last spring'
+    as_query = await search.search(sentence, limit=10)
+    RESULT['a_sentence_as_a_query_matches_lexically'] = any(
+        h.path == B_PATH and h.lexical_rank is not None for h in as_query
+    )
+    found = await search.candidates(sentence)
+    bravo = [c for c in found if c.path == B_PATH and c.lexical_rank is not None]
+    RESULT['candidates_match_any_word'] = bool(bravo)
+    RESULT['candidate_counts_its_words'] = bool(bravo) and (
+        1 <= bravo[0].matched < bravo[0].terms
+    )
+    RESULT['candidates_carry_a_distance'] = any(
+        isinstance(c.distance, float) for c in found
+    )
+    # Nothing a message contains may reach the tsquery cast as syntax, and a
+    # message of stopwords builds no query at all: both must answer, not raise.
+    hostile = await search.candidates(
+        "zzqxbravomarker'); DROP TABLE kb_chunks; -- & | ! <-> (a) \\\\ :*"
+    )
+    RESULT['hostile_message_still_answers'] = any(c.path == B_PATH for c in hostile)
+    RESULT['stopwords_alone_do_not_raise'] = isinstance(
+        await search.candidates('the of and a to'), list
+    )
+    RESULT['chunks_survive_a_hostile_message'] = await pool.fetchval(
+        'SELECT count(*) FROM kb_chunks'
+    ) > 0
+
+    # The lexical-only statement is a different one, and is what a deployment
+    # with no embedding key runs for every message.
+    search._state = 'lexical'
+    lexical_only = await search.candidates(sentence)
+    RESULT['lexical_candidates_find_the_page'] = any(
+        c.path == B_PATH and c.dense_rank is None and c.distance is None
+        for c in lexical_only
+    )
+    search._state = 'hybrid'
+
+    # The guide lookup reads the live table, so it needs no reindex pass.
+    from app import related
+    (root / 'GUIDE.md').write_text('# Probe guide\\n\\nHow one is laid out.\\n')
+    page = related.Page(B_PATH, '', 'both', bravo[0])
+    RESULT['guides_found'] = await related._guides_for([page], frozenset())
+
     await pool.close()
 
 asyncio.run(main())
@@ -1562,6 +1608,79 @@ def test_score_is_a_real_float_not_a_decimal(search_probe):
     raising, breaking `score > 0` one HTTP round trip downstream."""
     assert search_probe["score_is_a_real_float"] is True
     assert search_probe["score_survives_json_round_trip"] is True
+
+
+def test_a_whole_message_finds_a_page_a_query_made_of_it_would_not(search_probe):
+    """app/related.py searches for what a person typed. As a query that
+    sentence ANDs every word and matches nothing; `candidates` ORs them.
+    The first assertion is the control - without it this proves nothing."""
+    assert search_probe["a_sentence_as_a_query_matches_lexically"] is False
+    assert search_probe["candidates_match_any_word"] is True
+    assert search_probe["candidate_counts_its_words"] is True
+    assert search_probe["candidates_carry_a_distance"] is True
+
+
+def test_a_message_cannot_reach_the_text_search_cast_as_syntax(search_probe):
+    """The message's lexemes are joined into a tsquery by string. Only
+    alphanumeric ones are kept, and this is the tier that can prove it."""
+    assert search_probe["hostile_message_still_answers"] is True
+    assert search_probe["stopwords_alone_do_not_raise"] is True
+    assert search_probe["chunks_survive_a_hostile_message"] is True
+
+
+def test_candidates_work_with_no_embedding_key(search_probe):
+    assert search_probe["lexical_candidates_find_the_page"] is True
+
+
+def test_a_page_brings_its_folders_guide(search_probe):
+    assert search_probe["guides_found"] == ["search-probe/GUIDE.md"]
+
+
+def test_a_message_is_told_which_pages_the_wiki_already_holds(stack):
+    """app/related.py through the real app, not a probe beside it: a message
+    whose words are a seeded recipe's leaves a `related` event naming that
+    page and its folder's guide.
+
+    The turn fails at once on the placeholder key, and that is the point of
+    doing it here - the lookup runs before any model call, so the event is in
+    the log either way. It covers what no fake does: `_launch` asking for it,
+    the statement a deployment with no embedding key runs, and the guide
+    lookup, against the real store.
+    """
+    ragu = "wiki/recipes/ragu.md"
+    # The boot backfill is detached; wait until the page is findable at all.
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        found = httpx.get(
+            f"{stack}/api/kb/search", params={"q": "soffritto"}, timeout=10
+        ).json()
+        if any(hit["path"] == ragu for hit in found["hits"]):
+            break
+        time.sleep(1)
+    else:
+        pytest.fail("the seeded ragu page was never indexed")
+
+    wait_until_idle(stack)
+    conversation_id = httpx.post(f"{stack}/api/conversations", timeout=10).json()[
+        "conversation_id"
+    ]
+    response = httpx.post(
+        f"{stack}/api/conversations/{conversation_id}/messages",
+        json={"message": "brown the pancetta then the mince and add the soffritto"},
+        timeout=30,
+    )
+    assert response.status_code == 202, response.text
+    turn_id = response.json()["turn_id"]
+    wait_until_idle(stack)
+
+    turn = httpx.get(f"{stack}/api/turns/{turn_id}", timeout=10).json()
+    related = [json.loads(e["data"]) for e in turn["events"] if e["kind"] == "related"]
+    assert len(related) == 1, [e["kind"] for e in turn["events"]]
+    (event,) = related
+    assert ragu in [page["path"] for page in event["pages"]], event
+    assert "wiki/recipes/GUIDE.md" in event["guides"], event
+    if not os.environ.get("VOYAGE_API_KEY"):
+        assert event["mode"] == "lexical"
 
 
 def test_reindex_is_idempotent(search_probe):

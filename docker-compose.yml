@@ -59,6 +59,10 @@ services:
       # How many turns that went well may be reviewed for something worth
       # keeping, per 24 hours. Each is a whole agent turn; 0 turns it off.
       REVIEW_MAX_PER_DAY: ${REVIEW_MAX_PER_DAY:-3}
+      # Wiki pages offered in front of a message (app/related.py). 0 turns it
+      # off; the distance is unset unless one has been fitted.
+      RELATED_MAX_PAGES: ${RELATED_MAX_PAGES:-5}
+      RELATED_MAX_DISTANCE: ${RELATED_MAX_DISTANCE:-}
     ports: ["8080:8080"]
     cap_add: ["SYS_ADMIN"]
     devices: ["/dev/fuse"]

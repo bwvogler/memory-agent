@@ -253,6 +253,98 @@ passes through (`search.search()`'s `Hit` construction) - and pinned in the
 container tier, which does not need a live key to catch a Decimal that
 survived past the SQL layer.
 
-## Amendments
+## Amendment: the app searches for what a person says, before the agent asks
 
-_None yet._
+**The search tool is reached when the agent decides to write, and most of
+what a person says is not a request to write.** The prompt's instruction is
+"use it before you write anything". Someone describing an idea for the house
+gets an answer from an agent that never looked, because nothing in the
+message asked it to produce a page. The pages that already exist on the
+subject, the guide for the folder a new one would go in, and any idea page
+about it are all one search away and none is read.
+
+`app/related.py` runs that search itself, on the words of each message, and
+puts the result in front of the message as model-only text: the paths and
+headings of a few pages, and the nearest `GUIDE.md` above each. It rides
+where the hand-edit note of ADR 0026 rides - in front of the request for the
+model, behind it in `turn.prompt` - and every message that produced
+candidates appends a `related` event to the conversation.
+
+**This does not change what the tool is.** It is still a ranking and the
+note says so in the tool's own words. It carries no passage, only a path and
+a heading, so "never answer from a snippet" still holds and the least
+trusted text in the wiki is not delivered unasked. Glob and Grep are
+untouched. It registers nothing with the reranker of ADR 0022, so that
+table's labels still describe only searches the agent made.
+
+**A message is not a query, and the fusion statement is the wrong shape for
+one.** `websearch_to_tsquery` ANDs every unquoted word, so a sentence matches
+only a chunk containing all of its words. `search.candidates` is a second
+statement whose lexical half ORs the message's lexemes and orders by how
+many distinct ones a chunk holds; with OR, `ts_rank_cd` alone puts a chunk
+that repeats one common word above a chunk that holds two rare ones. The
+lexemes are joined into a tsquery by string, so only purely alphanumeric
+ones are kept.
+
+**The rule is agreement between the two halves, because nothing else here is
+calibrated.** The fused score is `1/(60 + rank)` summed, so the top hit for
+any message scores the same as the top hit for any other; it orders and
+cannot gate. What is offered is a chunk both halves rank in their own top
+ten. With no embedding key there is one half, and the bar is the chunk
+holding half the message's distinct words, at least two and at most four. A
+message under four words is not searched for at all.
+
+**A page that is near in meaning and shares no word is therefore not
+offered, and that is the case this feature most wanted.** Offering the
+nearest few on rank alone was the first design, and it was dropped when the
+candidates for a real sentence were looked at: "ok thanks, go ahead with
+that please" has five lexemes and a nearest three like any other message. The honest gate is a cosine distance,
+and there is none to ship: Voyage publishes no threshold, and the only
+figures found were one developer's for a different model. So
+`RELATED_MAX_DISTANCE` exists and is unset, and the `related` event records
+the candidates the rule passed over with their distances. Asking Jev the
+relevance question it already answers for the reranker is the other route,
+and is not built.
+
+Rejected:
+
+- **A line in the prompt** ("search before you answer"). It costs a model
+  round on every turn, and this repository's guards exist because a prompt
+  said the right thing and a turn did something else.
+- **The SDK's `UserPromptSubmit` hook with `additionalContext`.** It is the
+  documented way to inject context. Nothing found says how it behaves with
+  streaming input, which every turn here uses, and the note path was already
+  carrying three other notes.
+- **Passages in the note.** More useful per token and exactly what an
+  ingested page would want delivered.
+- **Repeating a page when it is relevant again.** The transcript still holds
+  the first offer, and without the rule every message in a long conversation
+  re-adds the same lines to a context that `resume=` carries forever.
+
+### What it costs
+
+With `VOYAGE_API_KEY` set, the text of every message of four words or more
+is sent to Voyage to be embedded. Before this, page text and the agent's own
+queries were. `RELATED_MAX_PAGES=0` turns the feature off.
+
+Up to two seconds may be added before a turn's first model call, and the
+turn timeout covers it. One row per message is added to the durable log.
+
+### Note on verification
+
+Measured. Both statements ran against a real Postgres 16 with pgvector,
+first on a hand-seeded table and then in the container tier: a sentence
+containing a unique marker finds nothing lexically through `search.search`
+and finds the page through `candidates`, which is the control; a message of
+SQL and tsquery syntax returns the page and leaves the table; a message of
+stopwords returns an empty list. In the container tier a message posted to
+the real app, with no embedding key, left a `related` event naming the
+seeded recipe its words came from and that folder's guide, on a turn that
+then failed on the placeholder key.
+
+Not measured. The dense half ran only against the container tier's fake
+embedder, which is close to lexical, so nothing here says what real Voyage
+distances look like. No real agent turn has been sent one of these notes, so
+whether an agent reads the pages it is pointed at is unknown. The numbers in
+the rule - four words, top ten, half the words, two to a folder - are
+starting points and none is fitted.

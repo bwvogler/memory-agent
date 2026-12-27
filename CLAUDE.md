@@ -25,6 +25,9 @@ the TigerFS workspace.
 - `app/plans.py` — plan mode: the `propose_plan` tool, and turning a person's
   decision on a plan into the conversation's next message
   (`docs/decisions/0027`)
+- `app/related.py` — pages the wiki already holds about a message, put in
+  front of it as a model-only note and logged as a `related` event (last
+  amendment to `docs/decisions/0020`)
 - `app/outbox.py` — messages accepted while the instance was busy, started by
   `main._drain_outbox` the moment it frees (amendment to `docs/decisions/0017`)
 - `app/conversations.py` — the durable, household-shared event log a
@@ -249,6 +252,56 @@ a failed one. State is reported at `/healthz` as `search.state`
 (`hybrid`/`lexical`/`unavailable`), deliberately not folded into `ok` - an
 unset key is a correct, supported deployment. Glob and Grep are untouched and
 remain the only way to answer "what is there" (ADR 0018, ADR 0020).
+
+**The app searches for what a person says, so the agent does not have to
+remember to.** The prompt tells the agent to search before it writes. Someone
+thinking aloud about an idea is not asking it to write, so it answers without
+the pages the wiki already has on the subject. `app/related.py` runs that
+search on the words of each message and puts a `[Related pages]` note in
+front of it: paths and headings of a few pages, and the `GUIDE.md` nearest
+above each. It costs no model round. The note travels with the hand-edit note
+(`agent.with_edit_note`): in front of the request for the model, behind it in
+`turn.prompt`. `_launch` asks for it for every message except a plan
+decision, whose text is "approved" and not a subject; an injected message
+gets its own in `agent._input_stream`; reflection and `/mcp` turns get none.
+
+Four things to keep. **Pointers, never passages** - a path and a heading,
+bounded and stripped of bidi controls, because this is wiki text arriving
+unasked on every message. **Once per conversation**: the note stays in the
+transcript across `resume=`, so a path already offered is never repeated, and
+that is read back from the conversation's own `related` events rather than
+held in memory. **It says it is a ranking**, as every search result does.
+And **any failure is no note**: no search state, a 2s timeout, an exception -
+the turn runs as it did before, and only cancellation is let through.
+
+It has its own query, `search.candidates`, because a message is not a query.
+`websearch_to_tsquery` ANDs every word, so a sentence matches only a chunk
+holding all of its words - measured in the container tier, where a sentence
+containing a unique marker finds nothing through `search.search` and finds
+the page through `candidates`. That statement ORs the message's lexemes and
+ranks by how many distinct ones a chunk holds. The lexemes are joined into a
+tsquery by string, so only alphanumeric ones are kept. It registers nothing
+with the reranker, so `search.observe_message` never labels it.
+
+The rule (`related.select`, pure) is agreement, and the reason is that the
+fused score cannot gate anything: it is built from ranks, so the best hit for
+"thanks, go ahead" scores what the best hit for a real question does. A chunk
+is offered when both halves put it in their own top ten. With no embedding
+key there is one half, and the chunk must hold half the message's words,
+between two and four. **A page near in meaning that shares no word is not
+offered by default.** That needs `RELATED_MAX_DISTANCE`, which ships unset
+because no cosine distance has been fitted for this model on this wiki, and
+Voyage publishes none. Every message with candidates appends a `related`
+event, including one that offered nothing, and the candidates passed over are
+in it with their ranks and distances: that is the data a ceiling gets fitted
+from. Whether the agent went on to `Read` an offered path is derivable from
+the same turn's `tool_use` events and is not computed anywhere.
+
+Two costs. With `VOYAGE_API_KEY` set, the text of every message of four
+words or more is sent to Voyage to be embedded, where before only page text
+and the agent's own queries were. And nothing draws the event yet: it is in
+the durable log for a chip row under the message, which is not built. No real
+agent turn has read one of these notes.
 
 **A skill is reached because the system prompt names it, and nothing else.**
 This is the load-bearing fact about skills here, and it was wrong in this file
@@ -1591,6 +1644,9 @@ request — the UI mirrors the first of these, and the server is the authority),
 waits for a person, and they resolve in opposite directions).
 `LOCATE_TIMEOUT_SECONDS` (60) is how long `locate_user` waits for a device.
 `MAX_EDIT_BYTES` (1 MB) caps the body a hand edit may save.
+`RELATED_MAX_PAGES` (5) is how many wiki pages may be offered in front of a
+message (`app/related.py`); 0 turns that off. `RELATED_MAX_DISTANCE` (unset)
+is the cosine distance within which a page is offered on meaning alone.
 `REVIEW_MAX_PER_DAY` (3) is how many turns that went well may be reviewed for
 a skill worth keeping per 24 hours; each is a whole agent turn, and 0 turns
 reviews off without touching reflection on failures.

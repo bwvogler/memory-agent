@@ -1393,6 +1393,19 @@ async def pool() -> asyncpg.Pool:
     return await _pool()
 
 
+async def fetch(sql: str, *args: Any) -> list[asyncpg.Record]:
+    """One read on the KB pool with `_read`'s guard, for app/search.py and
+    app/related.py.
+
+    `pool()` above hands out a bare connection, which is right for search's
+    writes. A read made on a person's message wants the other thing: a
+    statement timeout, and a connection terminated rather than released when
+    its caller gives up - releasing one with a statement in flight waited out
+    the whole acquire budget.
+    """
+    return await _read("fetch", sql, *args)
+
+
 # Public name for the recursive CTE every listing/read query builds on.
 # app/search.py's fusion query needs the exact same path resolution - a second
 # copy would be the drift docs/tigerfs-backing-table.md already warns about.

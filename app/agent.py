@@ -77,6 +77,7 @@ from . import (
     kb,
     mcp_catalog,
     plans,
+    related,
     search,
     signals,
 )
@@ -1862,6 +1863,13 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
         # every prompt sent has a result, and a result landing during that
         # await would otherwise close it under this message.
         turn.prompts_sent += 1
+        # Asked with the words the person typed, before the notes below are
+        # stacked on them, and placed nearest the request. An injected
+        # message is never a plan decision (`Pending.injectable`), so there
+        # is no case here to leave out.
+        found = await related.note_for(turn, next_text or "", next_context)
+        if found:
+            next_text = f"{found}\n\n{next_text}"
         if rest and rest[0] and turn.conversation_id:
             # Hand edits made since the previous message (docs/decisions/0026),
             # bounded by this message's seq so a later one cannot claim them.
@@ -2110,6 +2118,8 @@ async def run_turn(
     files: list[Path] | None = None,
     viewer_context: dict[str, str] | None = None,
     edit_note: str = "",
+    *,
+    offer_related: bool = False,
 ) -> None:
     """Run one agent turn to completion, streaming events into the turn buffer.
 
@@ -2131,7 +2141,15 @@ async def run_turn(
     """
     try:
         await _run_turn(
-            turn, prompt, user_slug, resume, images, files, viewer_context, edit_note
+            turn,
+            prompt,
+            user_slug,
+            resume,
+            images,
+            files,
+            viewer_context,
+            edit_note,
+            offer_related=offer_related,
         )
     except Exception as exc:  # surface everything to the client
         # Guarded on `finished` because _run_turn has an inner handler that
@@ -2180,6 +2198,8 @@ async def _run_turn(
     files: list[Path] | None,
     viewer_context: dict[str, str] | None = None,
     edit_note: str = "",
+    *,
+    offer_related: bool = False,
 ) -> None:
     try:
         # A whole-turn backstop, independent of max_turns (which counts model
@@ -2223,6 +2243,15 @@ async def _run_turn(
                 note = _viewer_context_note(viewer_context, turn.actor_email)
                 if note:
                     prompt = f"{note}\n\n{prompt}" if prompt else note
+
+            if offer_related:
+                # Pages the wiki already has on what was just said
+                # (app/related.py), asked with the person's own words rather
+                # than the notes stacked on them above. It travels with the
+                # edit note: in front of the request for the model, behind
+                # it in the record a bead quotes.
+                found = await related.note_for(turn, turn.prompt, viewer_context)
+                edit_note = "\n\n".join(p for p in (edit_note, found) if p)
 
             # Kept for the signal layer: a revert files a bead quoting the prompt, and
             # by then run_turn is long gone.

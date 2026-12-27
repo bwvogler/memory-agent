@@ -10,6 +10,16 @@ def _csv(name: str) -> list[str]:
     return [p.strip().lower() for p in raw.split(",") if p.strip()]
 
 
+def _optional_float(name: str) -> float | None:
+    """A float, or None when unset, empty or not a number - `validate`
+    reports the last, since a ceiling silently ignored is a rule nobody set."""
+    raw = os.environ.get(name, "").strip()
+    try:
+        return float(raw) if raw else None
+    except ValueError:
+        return None
+
+
 def _bool(name: str, *, default: bool = False) -> bool:
     return os.environ.get(name, "1" if default else "0").lower() in ("1", "true", "yes")
 
@@ -95,6 +105,18 @@ class Config:
     # turn nobody asked for, so the cap is what bounds its cost; 0 turns
     # reviews off and leaves reflection on failures exactly as it was.
     review_max_per_day: int = int(os.environ.get("REVIEW_MAX_PER_DAY", "3"))
+
+    # Pages the wiki already holds about a message, offered to the agent in
+    # front of it (app/related.py). How many per message; 0 turns it off and
+    # leaves every turn exactly as it was. With VOYAGE_API_KEY set this
+    # embeds the text of each message a person sends, where before only page
+    # text and the agent's own queries went to Voyage.
+    related_max_pages: int = int(os.environ.get("RELATED_MAX_PAGES", "5"))
+    # Cosine distance within which a page only the dense half found is
+    # offered. Unset (the default) offers none on meaning alone: no distance
+    # has been fitted for this model on this wiki, and each `related` event
+    # records the distances it saw so that one can be.
+    related_max_distance: float | None = _optional_float("RELATED_MAX_DISTANCE")
 
     # Display names for the household chat, since Cloudflare Access does not
     # reliably carry a name claim. Reviewed config, same shape and same
@@ -250,6 +272,12 @@ class Config:
             problems.append(
                 f"BEADS_PREFIX may not be {REPO_BEADS_PREFIX!r}: that is this "
                 "repository's own ledger, and a pulled bead would collide"
+            )
+        raw_distance = os.environ.get("RELATED_MAX_DISTANCE", "").strip()
+        if raw_distance and self.related_max_distance is None:
+            problems.append(
+                f"RELATED_MAX_DISTANCE {raw_distance!r} is not a number, so no "
+                "page is offered on meaning alone"
             )
         if self.jev_enforce and not self.typesafe_api_key:
             problems.append(

@@ -700,6 +700,195 @@ async def search(
 
 
 # ---------------------------------------------------------------------------
+# Candidates for a whole message - app/related.py's query, not the tool's
+# ---------------------------------------------------------------------------
+#
+# `search()` is given a query somebody wrote to be a query. app/related.py
+# has only what a person typed into the chat, and the fusion SQL above is the
+# wrong shape for that in one specific way: `websearch_to_tsquery` ANDs every
+# unquoted word, so a sentence matches only a chunk containing all of its
+# words, which is none of them. The lexical half below ORs the message's
+# lexemes and ranks by how many DISTINCT ones a chunk holds - with OR,
+# ts_rank_cd alone puts a chunk that says "house" ten times above one that
+# mentions the deck and the stain once each.
+#
+# The lexemes are built into a tsquery by string, so only purely alphanumeric
+# ones are kept: nothing a message can contain reaches the cast as syntax.
+#
+# It returns what the rule in app/related.py needs and `Hit` does not carry:
+# the cosine distance, the distinct-term count, and how many terms the
+# message had. No snippet and no content - nothing here is shown to anyone.
+
+_TERMS_CTE = """
+q AS (
+    SELECT t.terms,
+           NULLIF(array_to_string(t.terms, ' | '), '')::tsquery AS tsq
+    FROM  (SELECT ARRAY(
+               SELECT lexeme
+               FROM   unnest(to_tsvector('english', {text}))
+               WHERE  lexeme ~ '^[[:alnum:]]+$'
+           ) AS terms) t
+)"""
+
+_LEX_RAW_CTE = """
+lex_raw AS (
+    SELECT c.file_id, c.chunk_index, m.matched,
+           ts_rank_cd(c.tsv, q.tsq) AS score
+    FROM   kb_chunks c
+    CROSS  JOIN q
+    CROSS  JOIN LATERAL (
+        SELECT count(*)::int AS matched
+        FROM   unnest(q.terms) AS t(term)
+        WHERE  t.term = ANY (tsvector_to_array(c.tsv))
+    ) m
+    WHERE  c.tsv @@ q.tsq
+    ORDER  BY m.matched DESC, score DESC, c.file_id, c.chunk_index
+    LIMIT  {over}
+)"""
+
+_CANDIDATES_HYBRID_SQL = (
+    kb.PATHS_CTE  # noqa: S608 - module constants, no caller input
+    + ","
+    + _TERMS_CTE.format(text="$2")
+    + """,
+dense_raw AS (
+    SELECT file_id, chunk_index, embedding <=> $1::vector AS distance
+    FROM   kb_chunks
+    WHERE  embedding IS NOT NULL
+    ORDER  BY embedding <=> $1::vector
+    LIMIT  $3
+),"""
+    + _LEX_RAW_CTE.format(over="$3")
+    + ","
+    + _LIVE_CTE
+    + """,
+dense AS (
+    SELECT d.file_id, d.chunk_index, d.distance,
+           row_number() OVER (ORDER BY d.distance) AS rank
+    FROM   dense_raw d JOIN live USING (file_id, chunk_index)
+),
+lexical AS (
+    SELECT l.file_id, l.chunk_index, l.matched,
+           row_number() OVER (
+               ORDER BY l.matched DESC, l.score DESC, l.file_id, l.chunk_index
+           ) AS rank
+    FROM   lex_raw l JOIN live USING (file_id, chunk_index)
+),
+fused AS (
+    SELECT COALESCE(d.file_id, x.file_id) AS file_id,
+           COALESCE(d.chunk_index, x.chunk_index) AS chunk_index,
+           COALESCE(1.0::float8 / ($4 + d.rank), 0.0)
+               + COALESCE(1.0::float8 / ($4 + x.rank), 0.0)
+               AS score,
+           d.rank AS dense_rank, x.rank AS lexical_rank,
+           d.distance::float8 AS distance,
+           COALESCE(x.matched, 0) AS matched
+    FROM   dense d
+    FULL OUTER JOIN lexical x
+           ON d.file_id = x.file_id AND d.chunk_index = x.chunk_index
+)
+SELECT live.path, live.heading, f.score, f.dense_rank, f.lexical_rank,
+       f.distance, f.matched, cardinality(q.terms) AS terms
+FROM   fused f
+JOIN   live USING (file_id, chunk_index), q
+ORDER  BY f.score DESC, f.file_id, f.chunk_index
+LIMIT  $5
+"""
+)
+
+_CANDIDATES_LEXICAL_SQL = (
+    kb.PATHS_CTE  # noqa: S608 - module constants, no caller input
+    + ","
+    + _TERMS_CTE.format(text="$1")
+    + ","
+    + _LEX_RAW_CTE.format(over="$2")
+    + ","
+    + _LIVE_CTE
+    + """,
+lexical AS (
+    SELECT l.file_id, l.chunk_index, l.matched,
+           row_number() OVER (
+               ORDER BY l.matched DESC, l.score DESC, l.file_id, l.chunk_index
+           ) AS rank
+    FROM   lex_raw l JOIN live USING (file_id, chunk_index)
+)
+SELECT live.path, live.heading,
+       1.0::float8 / ($3 + x.rank) AS score,
+       NULL::bigint AS dense_rank, x.rank AS lexical_rank,
+       NULL::float8 AS distance, x.matched, cardinality(q.terms) AS terms
+FROM   lexical x
+JOIN   live USING (file_id, chunk_index), q
+ORDER  BY score DESC, x.file_id, x.chunk_index
+LIMIT  $4
+"""
+)
+
+CANDIDATES_PER_SIDE = 30
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """One chunk that may bear on a message, with what a rule needs to judge it."""
+
+    path: str
+    heading: str
+    score: float
+    dense_rank: int | None
+    lexical_rank: int | None
+    # Cosine distance to the message; None when the dense half did not find
+    # this chunk, or is off.
+    distance: float | None
+    # Distinct lexemes of the message this chunk holds, and how many the
+    # message had. `matched` is 0 for a chunk only the dense half found.
+    matched: int
+    terms: int
+
+
+async def candidates(text: str) -> list[Candidate]:
+    """Chunks near a whole message, best first. Empty on any failure.
+
+    Never raises, and registers nothing with the reranker: this is not the
+    agent's search, and must not be labelled as one by `observe_message`.
+    A caller that cannot wait wraps it in a timeout - the embedding call
+    retries on its own schedule.
+    """
+    if _state == "unavailable" or not text.strip():
+        return []
+    per_side = CANDIDATES_PER_SIDE
+    try:
+        vector = await embed.embed_query(text) if _state == "hybrid" else None
+        if vector is not None:
+            rows = await kb.fetch(
+                _CANDIDATES_HYBRID_SQL,
+                embed.to_pgvector(vector),
+                text,
+                per_side,
+                RRF_K,
+                per_side * 2,
+            )
+        else:
+            rows = await kb.fetch(
+                _CANDIDATES_LEXICAL_SQL, text, per_side, RRF_K, per_side
+            )
+    except Exception:
+        log.exception("could not find candidates for a message")
+        return []
+    return [
+        Candidate(
+            path=r["path"],
+            heading=r["heading"] or "",
+            score=float(r["score"]),
+            dense_rank=r["dense_rank"],
+            lexical_rank=r["lexical_rank"],
+            distance=None if r["distance"] is None else float(r["distance"]),
+            matched=int(r["matched"]),
+            terms=int(r["terms"]),
+        )
+        for r in rows
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Reranking - the agent's tool only, never the viewer's search box
 # ---------------------------------------------------------------------------
 #
