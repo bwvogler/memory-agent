@@ -791,6 +791,8 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
             actor=item.actor_email,
         )
         _record_decision(conv, item)
+        if item.resolution_kind == questions.RESOLVED_KIND:
+            turn.card_ref = item.plan_ref
         # After the append, bounded by its seq: a queued message is told about
         # edits made while it waited, and nothing it sent is what clears them.
         # Never raises, so it cannot strand the turn.
@@ -844,6 +846,7 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
     except BaseException:
         if not turn.finished:
             turn.finish(TurnState.ERROR, error="the turn could not be started")
+            questions.reopen(turn)
             turn.append(
                 "turn_failed",
                 interact.json_event(turn_id=turn.id, error=turn.error or ""),

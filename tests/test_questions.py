@@ -379,16 +379,18 @@ def _turn(**kwargs: Any) -> Turn:
 
 
 def test_closing_removes_the_one_question_page(wiki):
-    said = questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})
+    said, removed = questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})
     assert said == "Removed wiki/questions/who-is-maya.md."
+    assert removed == "wiki/questions/who-is-maya.md"
     assert not (wiki / "wiki/questions/who-is-maya.md").exists()
-    again = questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})
+    again, removed = questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})
     assert "already gone" in again
+    assert removed == ""
 
 
 def test_closing_takes_the_absolute_path_the_file_tools_use(wiki):
     page = wiki / "wiki/questions/who-is-maya.md"
-    assert questions.close(_turn(), {"page": str(page)}).startswith("Removed")
+    assert questions.close(_turn(), {"page": str(page)})[0].startswith("Removed")
     assert not page.exists()
 
 
@@ -408,21 +410,101 @@ def test_closing_takes_the_absolute_path_the_file_tools_use(wiki):
 )
 def test_closing_removes_nothing_but_a_question_page(wiki, tmp_path, page):
     before = sorted(p.name for p in tmp_path.rglob("*.md"))
-    said = questions.close(_turn(), {"page": page})
+    said, removed = questions.close(_turn(), {"page": page})
     assert said.startswith("Not removed")
+    assert removed == ""
     assert sorted(p.name for p in tmp_path.rglob("*.md")) == before
 
 
 def test_an_absolute_path_outside_the_folder_is_refused(wiki, tmp_path):
-    said = questions.close(_turn(), {"page": str(tmp_path / "outside.md")})
+    said, _ = questions.close(_turn(), {"page": str(tmp_path / "outside.md")})
     assert said.startswith("Not removed")
     assert (tmp_path / "outside.md").exists()
 
 
 @pytest.mark.parametrize("kind", ["plan_mode", "reflection"])
 def test_a_turn_that_may_not_write_cannot_close_a_question(wiki, kind):
-    said = questions.close(
+    said, _ = questions.close(
         _turn(**{kind: True}), {"page": "wiki/questions/who-is-maya.md"}
     )
     assert said.startswith("Not removed")
     assert (wiki / "wiki/questions/who-is-maya.md").exists()
+
+
+@pytest.mark.parametrize("status", ["never", "skipped", '"never"'])
+def test_a_skipped_or_declined_question_is_a_record_and_is_not_removed(wiki, status):
+    page = wiki / "wiki/questions/who-is-maya.md"
+    page.write_text(f"---\nsince: 2026-03-08\nstatus: {status}\n---\n# Who?\n")
+    said, removed = questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})
+    assert said.startswith("Not removed")
+    assert "record to keep" in said
+    assert removed == ""
+    assert page.exists()
+
+
+def test_a_status_word_in_the_body_does_not_protect_an_open_page(wiki):
+    page = wiki / "wiki/questions/who-is-maya.md"
+    page.write_text("---\nstatus: open\n---\n# Who?\n\nstatus: never\n")
+    assert questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})[1]
+
+
+# --- a card whose answers were never dealt with -------------------------------
+
+
+def test_declining_a_question_with_no_page_asks_for_one_to_be_written(reg, launched):
+    async def go():
+        turn = await _conversation_turn(reg)
+        questions.propose(turn, {"questions": [{"question": "Who is Dr. Patel?"}]})
+        turn.finish(TurnState.DONE)
+        card_id = _data("c1", "questions")[-1]["card_id"]
+        await _answer(card_id, [{"id": "q1", "status": "never"}])
+        await asyncio.sleep(0)
+
+    asyncio.run(go())
+    (only,) = launched
+    assert "write one in wiki/questions/" in only["edit_note"]
+
+
+@pytest.mark.parametrize(
+    ("state", "reason", "reopened"),
+    [
+        (TurnState.ERROR, None, True),
+        (TurnState.DONE, "stopped", True),
+        (TurnState.DONE, None, False),
+    ],
+)
+def test_a_card_is_handed_back_unless_its_turn_finished(
+    reg, launched, state, reason, reopened
+):
+    async def go():
+        card_id = await _shown(reg)
+        await _answer(card_id, [MAYA])
+        await asyncio.sleep(0)
+        turn = launched[0]["turn"]
+        assert turn.card_ref == card_id
+        turn.terminal_reason = reason
+        turn.finish(state)
+        questions.reopen(turn)
+        questions.reopen(turn)  # every exit calls it; twice must be once
+        again = None
+        if reopened:
+            again = await _answer(card_id, [MAYA], LAURA)
+        else:
+            with pytest.raises(HTTPException):
+                await _answer(card_id, [MAYA], LAURA)
+        return card_id, again
+
+    card_id, again = asyncio.run(go())
+    events = _data("c1", "questions_reopened")
+    assert [e["card_id"] for e in events] == ([card_id] if reopened else [])
+    assert (again is not None) is reopened
+
+
+def test_find_reads_a_reopened_card_as_unanswered():
+    card = json.dumps({"card_id": "a", "questions": []})
+    done = json.dumps({"card_id": "a", "answered": 1})
+    back = json.dumps({"card_id": "a"})
+    events = [("questions", card), ("questions_resolved", done)]
+    assert questions.find([*events, ("questions_reopened", back)], "a")[1] is None
+    again = [*events, ("questions_reopened", back), ("questions_resolved", done)]
+    assert questions.find(again, "a")[1] == {"card_id": "a", "answered": 1}

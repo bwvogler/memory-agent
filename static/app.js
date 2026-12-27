@@ -2669,11 +2669,23 @@ function buildQuestionCard(d) {
     card.sending = false;
     refresh();
   };
-  card.reopen = () => {
+  card.reopen = (why) => {
     card.sending = false;
     refresh();
     msg.hidden = false;
-    msg.textContent = 'That was not sent, so these are still waiting for you.';
+    msg.textContent = why || 'That was not sent, so these are still waiting for you.';
+  };
+  // Undo `resolveQuestionCard`: the turn carrying the answers did not
+  // finish, so what was typed is still here and can be sent again.
+  card.unresolve = () => {
+    card.decided = false;
+    card.pendingQueue = null;
+    box.classList.remove('decided');
+    box.querySelectorAll('.q-option, .q-toggle').forEach((n) => { n.disabled = false; });
+    status.textContent = chipStatus.textContent = 'waiting for you';
+    delete status.dataset.decision;
+    chip.classList.remove('decided');
+    card.reopen('The agent did not finish with your answers, so they are here to send again.');
   };
   actions.appendChild(send);
   footer.appendChild(msg);
@@ -3186,6 +3198,23 @@ function wireStreamHandlers(stream) {
   });
   stream.addEventListener('questions_resolved', (e) => {
     const d = parse(e); if (d) resolveQuestionCard(d);
+  });
+  stream.addEventListener('questions_reopened', (e) => {
+    const d = parse(e); if (!d) return;
+    const card = planCards.get(d.card_id);
+    if (card && card.decided && card.unresolve) card.unresolve();
+  });
+  // The agent removed a page (an answered question). Only while its turn is
+  // live: a replayed conversation must not refetch for every old deletion,
+  // and whatever is on screen then was loaded after it anyway.
+  stream.addEventListener('kb_removed', (e) => {
+    const d = parse(e); if (!d || !d.path) return;
+    if (!turnUI || turnUI.turnId !== d.turn_id || turnUI.finished) return;
+    loadFiles();
+    if (!currentPane || editorDirty()) return;
+    const showingDir = currentPane.kind === 'kbdir' && currentPane.path === d.dir;
+    const showingPage = currentPane.kind === 'kb' && currentPane.path === d.path;
+    if (showingDir || showingPage) openKbDir(d.dir || '', { push: false });
   });
 
   stream.addEventListener('answered', (e) =>

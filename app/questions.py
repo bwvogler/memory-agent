@@ -45,6 +45,11 @@ if TYPE_CHECKING:
 
 CARD_KIND = "questions"
 RESOLVED_KIND = "questions_resolved"
+# The turn carrying a card's answers ended without finishing, so the card is
+# open again - see `reopen`.
+REOPENED_KIND = "questions_reopened"
+# A question page was removed, so a client showing the folder can redraw it.
+REMOVED_KIND = "kb_removed"
 
 ANSWER = "answer"
 SKIP = "skip"
@@ -188,7 +193,7 @@ def find(
     card: dict | None = None
     resolution: dict | None = None
     for kind, data in events:
-        if kind not in (CARD_KIND, RESOLVED_KIND):
+        if kind not in (CARD_KIND, RESOLVED_KIND, REOPENED_KIND):
             continue
         try:
             payload = json.loads(data)
@@ -198,17 +203,42 @@ def find(
             continue
         if kind == CARD_KIND:
             card = payload
-        else:
+        elif kind == RESOLVED_KIND:
             resolution = payload
+        else:
+            resolution = None
     return card, resolution
 
 
 async def state(conversation_id: str, card_id: str) -> tuple[dict | None, dict | None]:
     """`find`, over the durable log - so it works after a restart."""
     events = await conversations.events_of_kinds(
-        conversation_id, (CARD_KIND, RESOLVED_KIND), mentioning=card_id
+        conversation_id,
+        (CARD_KIND, RESOLVED_KIND, REOPENED_KIND),
+        mentioning=card_id,
     )
     return find(events, card_id)
+
+
+def reopen(turn: Turn) -> None:
+    """Hand a card back if the turn carrying its answers did not finish.
+
+    A card closes when its message *starts*, which is right for a queue
+    (app/plans.py) and wrong for what follows: a turn that fails in setup,
+    times out or is stopped has usually written nothing down, and a card
+    that still said "answered" would refuse the resend. Called from every
+    place a conversation turn is closed, beside `turn_done`/`turn_failed`.
+    Synchronous and never raises.
+    """
+    if not turn.card_ref or not turn.conversation_id:
+        return
+    if turn.state.value == "done" and turn.terminal_reason != "stopped":
+        return
+    card_id, turn.card_ref = turn.card_ref, ""
+    conv = conversations.get(turn.conversation_id)
+    if conv is not None:
+        conv.decided_plans.discard(card_id)
+    turn.append(REOPENED_KIND, json.dumps({"card_id": card_id, "turn_id": turn.id}))
 
 
 # --- closing an answered question --------------------------------------------
@@ -224,16 +254,22 @@ async def state(conversation_id: str, card_id: str) -> tuple[dict | None, dict |
 QUESTIONS_DIR = "wiki/questions"
 _KEPT = {"GUIDE.md", "VIEW.md"}
 
+_KEEP_STATUS = re.compile(r"^status:\s*[\"']?(skipped|never)\b", re.MULTILINE)
+
 _CLOSE_REFUSED = (
     "Not removed: {why}. This tool removes one answered question page, a "
     ".md file directly inside wiki/questions/, and nothing else."
 )
 
 
-def close(turn: Turn, args: Mapping[str, Any]) -> str:
-    """Delete one question page. Never raises; says plainly what happened."""
+def close(turn: Turn, args: Mapping[str, Any]) -> tuple[str, str]:
+    """Delete one question page: (what to tell the agent, the path removed).
+
+    The path is workspace-relative and empty when nothing was removed. Never
+    raises.
+    """
     if turn.plan_mode or turn.reflection:
-        return _CLOSE_REFUSED.format(why="this turn may not change the wiki")
+        return _CLOSE_REFUSED.format(why="this turn may not change the wiki"), ""
     raw = str(args.get("page") or "").strip()
     root = kb.workspace_root().resolve()
     folder = root / QUESTIONS_DIR
@@ -242,16 +278,28 @@ def close(turn: Turn, args: Mapping[str, Any]) -> str:
     # trusted, the same posture as kb.resolve_kb_path.
     candidate = (Path(raw) if raw.startswith("/") else root / raw).resolve()
     if not raw or candidate.parent != folder.resolve():
-        return _CLOSE_REFUSED.format(why="that path is not a page in wiki/questions/")
+        why = "that path is not a page in wiki/questions/"
+        return _CLOSE_REFUSED.format(why=why), ""
     if candidate.suffix != ".md" or candidate.name in _KEPT:
-        return _CLOSE_REFUSED.format(why=f"{candidate.name} is not a question page")
+        return _CLOSE_REFUSED.format(why=f"{candidate.name} is not a question page"), ""
     try:
+        head = candidate.read_text(encoding="utf-8", errors="replace")[:2000]
+        # A skipped or declined question is a record the household left, and
+        # `never` is lifted only by a person. Only its status may change.
+        kept = _KEEP_STATUS.search(head.split("\n---", 1)[0])
+        if kept:
+            why = (
+                f"{candidate.name} is marked {kept.group(1)}, which is a record "
+                "to keep; only an answered question is removed"
+            )
+            return _CLOSE_REFUSED.format(why=why), ""
         candidate.unlink()
     except FileNotFoundError:
-        return f"{candidate.name} is already gone."
+        return f"{candidate.name} is already gone.", ""
     except OSError as exc:
-        return _CLOSE_REFUSED.format(why=f"the store refused ({exc})")
-    return f"Removed {QUESTIONS_DIR}/{candidate.name}."
+        return _CLOSE_REFUSED.format(why=f"the store refused ({exc})"), ""
+    removed = f"{QUESTIONS_DIR}/{candidate.name}"
+    return f"Removed {removed}.", removed
 
 
 _SHOWN_AS = {SKIP: "(skip for now)", NEVER: "(please do not ask about this)"}
@@ -259,6 +307,12 @@ _MEANS = {
     ANSWER: "answered",
     SKIP: "skipped - set the page's status to skipped and `skipped` to today",
     NEVER: "declined - set the page's status to never, and do not raise it again",
+}
+# A skip or a refusal is only remembered as a page. With none, write one.
+_NO_PAGE = {
+    ANSWER: "no question page",
+    SKIP: "no page yet - write one in wiki/questions/ to hold this status",
+    NEVER: "no page yet - write one in wiki/questions/ to hold this status",
 }
 
 
@@ -283,7 +337,7 @@ def answers_message(
         extra = _SHOWN_AS.get(answer["status"], "")
         reply = " ".join(part for part in (extra, said) if part)
         shown.append(f"**{question['question']}**\n{reply}")
-        where = question.get("page") or "no question page was named"
+        where = question.get("page") or _NO_PAGE[answer["status"]]
         pages.append(
             f"- {question['question']} [{_MEANS[answer['status']]}] page: {where}"
         )

@@ -84,7 +84,12 @@ answers where the rest of the knowledge lives.**
   pre-approved shell is `bd`, so an `rm` is a permission card or a denial,
   and an undeleted page is asked again. A review of this change found that,
   along with a skipped question having no date of its own; a skipped page
-  now carries `skipped`.
+  now carries `skipped`. A second pass found four more: the tool would
+  remove a `skipped` or `never` page, which are records (it now refuses);
+  a skip or refusal of a question with no page left no trace (the note now
+  asks for a page to be written); the tree did not redraw after a removal
+  (`kb_removed`); and a card stayed "answered" when the turn carrying its
+  answers failed or was stopped (`questions.reopen` hands it back).
 
 The procedure is the seeded `one-on-one` skill, and the rules on what may be
 asked are the folder's `GUIDE.md`. Ordinary turns reach the skill through a

@@ -497,7 +497,16 @@ def ask_server_for(turn: Turn) -> McpSdkServerConfig:
     async def close_question(args: dict[str, Any]) -> dict[str, Any]:
         try:
             # The mount is FUSE: an unlink is a database round trip.
-            text = await asyncio.to_thread(questions.close, turn, args)
+            text, removed = await asyncio.to_thread(questions.close, turn, args)
+            if removed:
+                # So a client showing the folder redraws it: a deletion has
+                # no `target`, and the tree is otherwise loaded once.
+                turn.append(
+                    questions.REMOVED_KIND,
+                    json_event(
+                        path=removed, dir=questions.QUESTIONS_DIR, turn_id=turn.id
+                    ),
+                )
         except Exception:
             log.exception("could not close a question for turn %s", turn.id)
             text = "The page could not be removed. Say so in your reply."

@@ -77,6 +77,7 @@ from . import (
     kb,
     mcp_catalog,
     plans,
+    questions,
     search,
     signals,
 )
@@ -2182,6 +2183,7 @@ def _announce_failure(turn: Turn) -> None:
     idempotent, so a duplicate is harmless; a missing one is not.
     """
     if turn.conversation_id:
+        questions.reopen(turn)
         turn.append(
             "turn_failed",
             interact.json_event(turn_id=turn.id, error=turn.error or ""),
@@ -2307,6 +2309,10 @@ async def _run_turn(
             # event to know THIS turn reached a terminal state. Appended
             # before the flush below so it is covered by the same guarantee.
             kind = "turn_done" if turn.state is TurnState.DONE else "turn_failed"
+            # A card whose answers this turn carried is open again unless
+            # the turn finished: failed, timed out or stopped, it has
+            # usually written nothing down.
+            questions.reopen(turn)
             turn.append(
                 kind, interact.json_event(turn_id=turn.id, error=turn.error or "")
             )
