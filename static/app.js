@@ -3042,7 +3042,7 @@ function wireStreamHandlers(stream) {
 
   stream.addEventListener('title', (e) => {
     const d = parse(e); if (!d || !d.title) return;
-    const opt = conversationPicker.querySelector(`option[value="${CSS.escape(activeConversationId)}"]`);
+    const opt = conversationOption(activeConversationId);
     if (opt) opt.textContent = d.title;
   });
 
@@ -3109,10 +3109,29 @@ async function loadConversations() {
   }
 }
 
-// `isNew` is a chat this page has just made up an id for: the server saves it
-// when something first happens in it, so the list does not have it yet.
-function openConversation(id, { isNew = false } = {}) {
+function conversationOption(id) {
+  return conversationPicker.querySelector(`option[value="${CSS.escape(id)}"]`);
+}
+
+// The server saves a chat when something first happens in it, so one the list
+// does not have is taken to be unused until an event or a send says otherwise.
+// It may also be an old one the list leaves out, hence the plainer label.
+function markConversationUsed(id) {
+  const opt = conversationOption(id);
+  if (!opt || !('unused' in opt.dataset)) return;
+  delete opt.dataset.unused;
+  opt.textContent = 'This conversation';
+}
+// The only events that can be a conversation's first.
+const FIRST_EVENTS = ['user_message', 'queued', 'kb_edit', 'kb_edit_undone'];
+
+function openConversation(id) {
   if (es) { es.close(); es = null; }
+  // Leaving a chat nothing happened in: it was never saved, so its entry goes.
+  if (activeConversationId && activeConversationId !== id) {
+    const left = conversationOption(activeConversationId);
+    if (left && 'unused' in left.dataset) left.remove();
+  }
   activeConversationId = id;
   turnUI = null;
   lastYouBubble = null;
@@ -3121,25 +3140,26 @@ function openConversation(id, { isNew = false } = {}) {
   planCards = new Map();
   // A plan left in the reading pane belongs to the conversation being left.
   if (currentPane && currentPane.kind === 'plan') openKbPath('', { push: false });
-  // Leaving a new chat with nothing in it: it was never saved, so its entry
-  // goes too.
-  if (!chatLog.childElementCount) conversationPicker.querySelector('option[data-new]')?.remove();
   chatLog.innerHTML = '';
   stopBtn.hidden = true;
   setConversationUrlParam(id);
-  if (!conversationPicker.querySelector(`option[value="${CSS.escape(id)}"]`)) {
+  if (!conversationOption(id)) {
     // A direct link to a conversation the list happened not to include yet
     // (e.g. one just created, or a bookmark) - <select>.value silently
     // ignores an id with no matching <option>, so give it one.
     const opt = document.createElement('option');
     opt.value = id;
-    opt.textContent = isNew ? 'New chat' : 'This conversation';
-    if (isNew) opt.dataset.new = '';
+    opt.textContent = 'New chat';
+    opt.dataset.unused = '';
     conversationPicker.prepend(opt);
   }
   conversationPicker.value = id;
 
   es = new EventSource('/api/conversations/' + id + '/events');
+  // Before the handlers, so a replayed `title` has the last word on the label.
+  for (const kind of FIRST_EVENTS) {
+    es.addEventListener(kind, () => markConversationUsed(id), { once: true });
+  }
   wireStreamHandlers(es);
 }
 
@@ -3152,7 +3172,7 @@ newChatBtn.addEventListener('click', async () => {
   if (!res.ok) return;
   const { conversation_id } = await res.json();
   await loadConversations();
-  openConversation(conversation_id, { isNew: true });
+  openConversation(conversation_id);
 });
 
 async function boot() {
@@ -3197,12 +3217,11 @@ async function boot() {
 
   const conversationList = await loadConversations();
   let target = initialConversationIdFromUrl() || (conversationList[0] && conversationList[0].id);
-  const isNew = !target;
-  if (isNew) {
+  if (!target) {
     const res = await fetch('/api/conversations', { method: 'POST' });
     if (res.ok) target = (await res.json()).conversation_id;
   }
-  if (target) openConversation(target, { isNew });
+  if (target) openConversation(target);
 
   // Chat is the pane you came for; land there rather than on the tree, which
   // is what an unscrolled carousel would otherwise show. No smooth-scroll -
@@ -3288,16 +3307,19 @@ form.addEventListener('submit', async (e) => {
   const images = pendingImages.slice();
   const files = pendingFiles.slice();
   const context = buildViewerContext();
-  if ((!text && !images.length && !files.length) || !activeConversationId) return;
+  const conversationId = activeConversationId;
+  if ((!text && !images.length && !files.length) || !conversationId) return;
   input.value = '';
   resizeTextarea();
   pendingImages = [];
   pendingFiles = [];
   previews.innerHTML = '';
   send.disabled = true;
+  // Now, not when the answer arrives: it can be left while this is in flight.
+  markConversationUsed(conversationId);
 
   try {
-    const res = await fetch('/api/conversations/' + activeConversationId + '/messages', {
+    const res = await fetch('/api/conversations/' + conversationId + '/messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
