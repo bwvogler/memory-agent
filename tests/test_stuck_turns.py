@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from app import agent, auth, kb, main
-from app.conversations import ConversationRegistry, conversations
+from app.conversations import Conversation, ConversationRegistry, conversations
 from app.turns import Registry, TurnState
 
 if TYPE_CHECKING:
@@ -482,6 +482,12 @@ def test_a_store_blip_before_spawn_still_starts_the_turn(monkeypatch):
             msg = "connection lost"
             raise ConnectionError(msg)
 
+    # A chat already in use. The first message of a new one needs the store.
+    monkeypatch.setitem(
+        conversations._conversations,
+        "conv-blip",
+        Conversation(id="conv-blip", next_seq=1),
+    )
     monkeypatch.setattr(main, "store", _Down())
     started: list[str] = []
 

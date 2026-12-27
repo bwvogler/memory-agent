@@ -3109,7 +3109,9 @@ async function loadConversations() {
   }
 }
 
-function openConversation(id) {
+// `isNew` is a chat this page has just made up an id for: the server saves it
+// when something first happens in it, so the list does not have it yet.
+function openConversation(id, { isNew = false } = {}) {
   if (es) { es.close(); es = null; }
   activeConversationId = id;
   turnUI = null;
@@ -3119,6 +3121,9 @@ function openConversation(id) {
   planCards = new Map();
   // A plan left in the reading pane belongs to the conversation being left.
   if (currentPane && currentPane.kind === 'plan') openKbPath('', { push: false });
+  // Leaving a new chat with nothing in it: it was never saved, so its entry
+  // goes too.
+  if (!chatLog.childElementCount) conversationPicker.querySelector('option[data-new]')?.remove();
   chatLog.innerHTML = '';
   stopBtn.hidden = true;
   setConversationUrlParam(id);
@@ -3128,8 +3133,9 @@ function openConversation(id) {
     // ignores an id with no matching <option>, so give it one.
     const opt = document.createElement('option');
     opt.value = id;
-    opt.textContent = 'This conversation';
-    conversationPicker.appendChild(opt);
+    opt.textContent = isNew ? 'New chat' : 'This conversation';
+    if (isNew) opt.dataset.new = '';
+    conversationPicker.prepend(opt);
   }
   conversationPicker.value = id;
 
@@ -3146,7 +3152,7 @@ newChatBtn.addEventListener('click', async () => {
   if (!res.ok) return;
   const { conversation_id } = await res.json();
   await loadConversations();
-  openConversation(conversation_id);
+  openConversation(conversation_id, { isNew: true });
 });
 
 async function boot() {
@@ -3189,20 +3195,14 @@ async function boot() {
   loadFiles();
   openKbPath(initialKbPath || '', { push: false });
 
-  let conversationList = await loadConversations();
+  const conversationList = await loadConversations();
   let target = initialConversationIdFromUrl() || (conversationList[0] && conversationList[0].id);
-  if (!target) {
+  const isNew = !target;
+  if (isNew) {
     const res = await fetch('/api/conversations', { method: 'POST' });
-    if (res.ok) {
-      target = (await res.json()).conversation_id;
-      // The picker's <option>s come from this list - setting .value to an id
-      // with no matching option is silently ignored by the browser, so a
-      // freshly created conversation has to be reloaded into it before
-      // openConversation() below can select it.
-      conversationList = await loadConversations();
-    }
+    if (res.ok) target = (await res.json()).conversation_id;
   }
-  if (target) openConversation(target);
+  if (target) openConversation(target, { isNew });
 
   // Chat is the pane you came for; land there rather than on the tree, which
   // is what an unscrolled carousel would otherwise show. No smooth-scroll -

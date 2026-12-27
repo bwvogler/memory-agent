@@ -822,6 +822,23 @@ class PostgresSessionStore:
                 title,
             )
 
+    async def delete_empty_conversations(self) -> int:
+        """Delete every conversation holding nothing at all; returns how many.
+        A title or an agent session counts as something."""
+        async with self._conn() as conn:
+            result = await conn.execute(
+                """
+                DELETE FROM conversations c
+                WHERE c.session_id IS NULL
+                  AND coalesce(c.title, '') = ''
+                  AND NOT EXISTS (SELECT 1 FROM conversation_events e
+                                  WHERE e.conversation_id = c.id)
+                  AND NOT EXISTS (SELECT 1 FROM conversation_turns t
+                                  WHERE t.conversation_id = c.id)
+                """
+            )
+        return int(result.split()[-1])
+
     @_retry_read
     async def list_conversations(self, *, limit: int = 100) -> list[dict]:
         """Newest first. `last_actor` is whoever started the most recent turn."""
