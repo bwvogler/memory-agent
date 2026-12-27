@@ -1985,6 +1985,7 @@ def _sse_escape(text: str) -> str:
 @app.get("/kb", dependencies=AUTHENTICATED)
 @app.get("/kb/{path:path}", dependencies=AUTHENTICATED)
 @app.get("/c/{conversation_id}", dependencies=AUTHENTICATED)
+@app.get("/1on1", dependencies=AUTHENTICATED)
 async def index() -> HTMLResponse:
     """The merged tree/renderer/chat page, at every URL that used to be two.
 
@@ -1999,7 +2000,9 @@ async def index() -> HTMLResponse:
     initial centre pane. Serving the same document rather than redirecting
     means a copied URL is the URL you land on. `/c/{conversation_id}` is the
     same trick for the conversation the chat pane opens - see
-    docs/decisions/0017.
+    docs/decisions/0017. `/1on1` is where the weekly calendar reminder
+    points: the client opens the questions folder and offers a button that
+    starts the conversation. Opening it sends nothing.
 
     `Cache-Control: no-cache` forces revalidation on every load rather than
     disabling caching outright - `ETag`/`Last-Modified` still short-circuit to

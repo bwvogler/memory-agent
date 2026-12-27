@@ -796,8 +796,9 @@ def test_subdirectories_are_listed_so_a_folder_never_reports_itself_empty(
         f"{dir_probe}/api/kb/dir", params={"path": "wiki"}, timeout=10
     ).json()
 
-    assert [d["name"] for d in body["dirs"]] == ["ideas", "recipes"]
-    assert [d["path"] for d in body["dirs"]] == ["wiki/ideas", "wiki/recipes"]
+    names = ["ideas", "questions", "recipes"]
+    assert [d["name"] for d in body["dirs"]] == names
+    assert [d["path"] for d in body["dirs"]] == [f"wiki/{n}" for n in names]
     assert [e["path"] for g in body["groups"] for e in g["entries"]] == []
 
 

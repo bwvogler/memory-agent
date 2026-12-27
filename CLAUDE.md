@@ -38,7 +38,7 @@ the TigerFS workspace.
   a key (`docs/decisions/0022`)
 - `app/config.py` — all config read from environment variables
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
-- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas) plus example wiki folders; editable in the KB
+- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one) plus example wiki folders; editable in the KB
 - `static/` — web UI (chat at `/`, wiki view at `/kb`); `view.js` is the
   directory-index renderer, kept pure so a browser check can call it directly
 
@@ -277,7 +277,7 @@ this whole mechanism exists to end, so `tests/test_skill_listing.py` asserts
 every shipped skill actually offers one.
 
 **Bootstrap skills.** `bootstrap/skills/` contains example skills (ingest, lint,
-reflect, views, ideas) seeded into `memory/skills/` at startup. They live in the KB so
+reflect, views, ideas, one-on-one) seeded into `memory/skills/` at startup. They live in the KB so
 the human can edit and improve them over time. `app/mcp_server.py` and the
 `kb-lint` subagent also name them by path directly, which is the same mechanism
 applied to one caller rather than to the prompt.
@@ -348,6 +348,42 @@ What it does not have: a scheduler, so an idea only develops when someone
 talks to the agent, and a `trying` idea's review date is a bead; and any
 enforcement, so the tone rules are a prompt and nothing more. No real turn has
 used it yet.
+
+**The agent asks, once a week, and the reminder is a calendar event.**
+`wiki/questions/` is seeded beside `wiki/ideas/`, and the `one-on-one` skill is
+the procedure: when a person, place, school or club comes up that the wiki
+cannot explain, an ordinary turn writes a stub page holding only what was said
+and files at most one question; a weekly 1:1 asks up to seven of them and
+writes the answers onto the pages they belong to. The aim is a map of the
+household built from passing mentions, so questions are ranked by what the
+wiki is missing (an unlinked name, a stub without the basics, two pages an
+answer would join), never by a use the agent can name in advance.
+
+A question page is temporary. Answered, it is deleted, and the answer lives
+on the page it is about; `skipped` and `never` are the only states that stay.
+There is no session log and no running list, deliberately: the first draft
+kept one, and the household's objection was that everything else here is
+structured in place.
+
+Nothing in `app/` runs on a timer and the machine suspends when idle, so the
+notification is a recurring Google Calendar event the agent creates on
+request (a permission card, since calendar writes are not auto-approved)
+whose description links to `/1on1`. That route serves the same page as `/`;
+the client (`ONE_ON_ONE_URL` in `static/app.js`) opens `wiki/questions` in
+the centre pane with the cards above the guide, lands on that pane on a
+phone, and shows one button. **Opening the link sends nothing.** The
+conversation starts on the click, because a URL that posted a message would
+let any link make the agent act as whoever tapped it. After the click the URL
+is rewritten to the folder's own, so a reload does not offer a second session.
+
+The same three limits as the ideas folder: ordinary turns reach the skill
+through a subsection of `skills/kb-curator/SKILL.md`, in the image; the rules
+on what may be asked about children and other third parties are prose in the
+folder's `GUIDE.md`, not a guard; and nothing seeds a people or places folder,
+since production already has pages for some and the skill is told to follow
+what it finds. The landing view was checked in a headless browser against a
+stubbed API, on desktop and at phone width. No real turn has run the skill,
+and the question card (a form for the quick factual gaps) is not built.
 
 **Task state lives in beads.** `bd` (pinned in the Dockerfile) keeps a
 dependency-aware issue graph per user at `$WORK_DIR/{user_slug}/.beads`, on the

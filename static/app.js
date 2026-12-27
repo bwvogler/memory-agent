@@ -1225,7 +1225,26 @@ function pathToKbUrl(path) {
   return '/kb/' + path.split('/').map(encodeURIComponent).join('/');
 }
 
+// --- the weekly 1:1's landing view --------------------------------------
+//
+// /1on1 is where the calendar reminder points. It opens the questions folder
+// in the centre pane with one button above it. Opening the link sends
+// nothing: a URL that posted a message would let any link make the agent act
+// as whoever tapped it, so the conversation starts on a click and not before.
+const ONE_ON_ONE_URL = '/1on1';
+const ONE_ON_ONE_PATH = 'wiki/questions';
+const ONE_ON_ONE_OPENER = "Let's do our 1:1.";
+const oneOnOneBar = document.getElementById('one-on-one-bar');
+const oneOnOneNote = document.getElementById('one-on-one-note');
+const startOneOnOneBtn = document.getElementById('start-one-on-one');
+let oneOnOneLanding = location.pathname === ONE_ON_ONE_URL;
+
+function updateOneOnOneBar(path) {
+  oneOnOneBar.hidden = !(oneOnOneLanding && path === ONE_ON_ONE_PATH);
+}
+
 function initialKbPathFromUrl() {
+  if (location.pathname === ONE_ON_ONE_URL) return ONE_ON_ONE_PATH;
   const m = location.pathname.match(/^\/kb\/(.+)$/);
   if (m) return decodeURIComponent(m[1]);
   const hash = decodeURIComponent(location.hash.slice(1));
@@ -1259,6 +1278,7 @@ function parentDirOf(path) {
 // thing it changed instead of on the config that changed it.
 function openKbPath(path, opts) {
   if (path === null || path === undefined) return;
+  updateOneOnOneBar(path);
   const base = path.split('/').pop();
   if (base === 'GUIDE.md' || base === 'VIEW.md') {
     return openKbDir(parentDirOf(path), opts);
@@ -1369,6 +1389,12 @@ async function openKbDir(path, opts) {
   renderViewerContextChip();
 
   content.innerHTML = '';
+  const openEntry = (p) => { openKbPath(p); goToArticleOnMobile(); };
+  // Arriving for the 1:1, the questions are what the link promised: the
+  // index goes above the folder's guide, which is otherwise several screens
+  // of rules on a phone before the first question.
+  const indexFirst = oneOnOneLanding && dir === ONE_ON_ONE_PATH;
+  if (indexFirst) renderDirView(data, content, openEntry);
   if (data.guide && data.guide.content) {
     const prose = el('div', 'prose');
     prose.innerHTML = marked.parse(data.guide.content);
@@ -1376,7 +1402,7 @@ async function openKbDir(path, opts) {
     wireRelativeKbLinks(prose, dir);
     content.appendChild(prose);
   }
-  renderDirView(data, content, (p) => { openKbPath(p); goToArticleOnMobile(); });
+  if (!indexFirst) renderDirView(data, content, openEntry);
 }
 
 const UPLOAD_IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
@@ -3149,6 +3175,28 @@ newChatBtn.addEventListener('click', async () => {
   openConversation(conversation_id);
 });
 
+startOneOnOneBtn.addEventListener('click', async () => {
+  startOneOnOneBtn.disabled = true;
+  try {
+    const res = await fetch('/api/conversations', { method: 'POST' });
+    if (!res.ok) throw new Error('could not start a conversation: ' + res.status);
+    const { conversation_id } = await res.json();
+    await loadConversations();
+    openConversation(conversation_id);
+    // The landing is over: a reload should show the folder, not offer to
+    // start a second session.
+    oneOnOneLanding = false;
+    updateOneOnOneBar(ONE_ON_ONE_PATH);
+    history.replaceState({}, '', pathToKbUrl(ONE_ON_ONE_PATH) + location.search);
+    input.value = ONE_ON_ONE_OPENER;
+    form.requestSubmit();
+    if (MOBILE_QUERY.matches) goToPane('chat');
+  } catch (err) {
+    oneOnOneNote.textContent = String(err.message || err);
+    startOneOnOneBtn.disabled = false;
+  }
+});
+
 async function boot() {
   try {
     const me = await (await fetch('/api/me')).json();
@@ -3207,7 +3255,8 @@ async function boot() {
   // Chat is the pane you came for; land there rather than on the tree, which
   // is what an unscrolled carousel would otherwise show. No smooth-scroll -
   // this is the initial position, not a navigation.
-  if (MOBILE_QUERY.matches) layout.scrollLeft = layout.scrollWidth;
+  // The 1:1 link is the exception: what it came to show is the questions.
+  if (MOBILE_QUERY.matches) layout.scrollLeft = oneOnOneLanding ? mainPane.offsetLeft : layout.scrollWidth;
   updateActiveTab();
 }
 

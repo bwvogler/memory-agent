@@ -16,6 +16,11 @@ the household could run better, each put to the household to accept or drop.
 Its `GUIDE.md` has stricter rules than most on what may be written, and the
 `ideas` skill is the procedure.
 
+`wiki/questions/` holds what the agent does not know yet about the household
+and means to ask at the weekly 1:1. A page there is deleted once it is
+answered, because the answer belongs on the page it is about. The
+`one-on-one` skill is the procedure.
+
 Before writing into an existing subdirectory, check whether it already has a
 `GUIDE.md` and follow its format. If it does not and you are creating
 structured content, ask the human how they would like it formatted, then write

@@ -39,6 +39,12 @@ def test_kb_deep_links_still_require_auth():
     assert current_identity in _dependency_callables("/kb/{path:path}", "GET")
 
 
+def test_the_weekly_one_on_one_link_requires_auth():
+    """`/1on1` is the address a calendar reminder holds, so it is the one
+    most likely to be opened cold, signed out, from a phone notification."""
+    assert current_identity in _dependency_callables("/1on1", "GET")
+
+
 def test_the_checkbox_write_requires_auth():
     assert current_identity in _dependency_callables("/api/kb/checkbox", "PATCH")
 
