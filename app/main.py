@@ -41,6 +41,7 @@ from . import (
     mcp_catalog,
     mcp_server,
     plans,
+    questions,
     search,
     signals,
 )
@@ -626,7 +627,7 @@ def _record_decision(conv: Any, item: Pending) -> None:
     making it has a turn. Synchronous: it sits beside the user_message."""
     if not item.resolution:
         return
-    conv.append(plans.RESOLVED_KIND, item.resolution, actor=item.actor_email)
+    conv.append(item.resolution_kind, item.resolution, actor=item.actor_email)
     if item.plan_ref in conv.open_plans:
         conv.open_plans.remove(item.plan_ref)
 
@@ -643,8 +644,14 @@ def _plan_marks(item: Pending) -> dict[str, Any]:
     marks: dict[str, Any] = {}
     if item.plan:
         marks["plan"] = True
-    if item.plan_ref:
+    # Only a plan decision: `plan_ref` on a message is what the review digest
+    # follows back to a plan, and a question card's answers are not one.
+    if item.plan_ref and item.resolution_kind == plans.RESOLVED_KIND:
         marks["plan_ref"] = item.plan_ref
+    elif item.plan_ref:
+        # A question card's answers: the server composed the text, so the
+        # bubble may render it as markdown, as it does a plan decision.
+        marks["card_ref"] = item.plan_ref
     return marks
 
 
@@ -1457,6 +1464,75 @@ async def decide_plan(
 
     await conversations.flush_one(conversation_id)
     return {"plan_id": plan_id, "decision": decision["decision"], **sent}
+
+
+@app.post("/api/conversations/{conversation_id}/questions/{card_id}")
+async def answer_questions(
+    conversation_id: str, card_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Send a person's answers to a card of questions.
+
+    `decide_plan`'s shape, for `decide_plan`'s reason: the turn that showed
+    the card has usually finished, so the card is read from the durable log
+    and the answers become the conversation's next MESSAGE, started or queued
+    as a typed one would be. See app/questions.py.
+
+    Any household member may answer any card. 409 for one already answered.
+    """
+    if not questions.CARD_ID.match(card_id):
+        raise HTTPException(404, "no such card")
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "expected a JSON object")
+
+    conv = await conversations.get_or_load(conversation_id)
+    card, resolution = await questions.state(conversation_id, card_id)
+    if card is None:
+        raise HTTPException(404, "no such card")
+    try:
+        answers = questions.parse_answers(body, card)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    # No await between this check and the add: two people sending answers to
+    # one card must not start two turns. `decided_plans` is the same set a
+    # plan decision uses - ids are random, and it means "a message deciding
+    # this is on its way".
+    if resolution is not None:
+        raise HTTPException(409, "that card has already been answered")
+    if card_id in conv.decided_plans:
+        raise HTTPException(
+            409, "answers to that card are already queued; cancel them to change them"
+        )
+    conv.decided_plans.add(card_id)
+    try:
+        text, note = questions.answers_message(card, answers)
+        response = await _submit(
+            conv,
+            Pending(
+                conversation_id=conversation_id,
+                actor_email=identity.email,
+                user_slug=identity.slug,
+                prompt=text,
+                note=note,
+                plan_ref=card_id,
+                # Appended by `_launch` when this message gets its turn.
+                resolution=interact.json_event(
+                    card_id=card_id,
+                    actor=identity.email,
+                    answered=sum(a["status"] == questions.ANSWER for a in answers),
+                    passed=sum(a["status"] != questions.ANSWER for a in answers),
+                ),
+                resolution_kind=questions.RESOLVED_KIND,
+            ),
+        )
+        sent = json.loads(bytes(response.body))
+    except BaseException:
+        # Nothing was started (a full queue, say), so the card is still open.
+        conv.decided_plans.discard(card_id)
+        raise
+
+    await conversations.flush_one(conversation_id)
+    return {"card_id": card_id, **sent}
 
 
 @app.post("/api/reflect")

@@ -2527,6 +2527,170 @@ function reopenPlanFor(queueId) {
   }
 }
 
+// --- a card of questions (mcp__ask__question_card) -----------------------
+//
+// The plan card's sibling, for the weekly 1:1's small factual gaps: several
+// short questions answered at a person's own pace. Like a plan it outlives
+// its turn and is answered by a POST that becomes the conversation's next
+// message, so it lives in `planCards` - which gives it the reading pane, the
+// queued-and-cancelled handback and the reset on a conversation switch for
+// nothing. Only `questions_resolved` closes one. Every string from the
+// agent goes in with textContent.
+
+function buildQuestionCard(d) {
+  const box = el('article', 'plan-card question-card');
+  const hero = el('div', 'plan-hero');
+  const eyebrow = el('div', 'plan-eyebrow');
+  eyebrow.appendChild(el('span', 'plan-tag', 'Questions'));
+  const status = el('span', 'plan-status verdict', 'waiting for you');
+  eyebrow.appendChild(status);
+  hero.appendChild(eyebrow);
+  hero.appendChild(el('h1', 'plan-title', d.title || 'A few questions'));
+  hero.appendChild(el('p', 'plan-lede',
+    'Answer what you can. Anything left blank stays on the list for another time.'));
+  box.appendChild(hero);
+
+  const card = { box, decided: false, planId: d.card_id, status,
+                 conversationId: activeConversationId };
+  const chip = el('button', 'plan-chip');
+  chip.type = 'button';
+  chip.appendChild(el('span', 'plan-tag', 'Questions'));
+  chip.appendChild(el('span', 'plan-chip-title', d.title || 'A few questions'));
+  const chipStatus = el('span', 'plan-chip-status', 'waiting for you');
+  chip.appendChild(chipStatus);
+  chip.onclick = () => { openPlan(d.card_id); goToArticleOnMobile(); };
+  card.chip = chip;
+  card.chipStatus = chipStatus;
+
+  const rows = [];
+  const send = el('button', 'allow', 'Send answers');
+  send.type = 'button';
+  const touched = (row) => row.status !== 'answer' || row.field.value.trim() !== '';
+  const refresh = () => {
+    for (const row of rows) {
+      row.item.classList.toggle('passed', row.status !== 'answer');
+      row.field.disabled = row.status !== 'answer';
+      row.skip.setAttribute('aria-pressed', row.status === 'skip' ? 'true' : 'false');
+      row.never.setAttribute('aria-pressed', row.status === 'never' ? 'true' : 'false');
+      for (const o of row.options) {
+        const on = row.status === 'answer' && row.field.value.trim() === o.textContent;
+        o.setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+    }
+    send.disabled = card.sending || !rows.some(touched);
+  };
+
+  const list = el('div', 'q-list');
+  for (const q of Array.isArray(d.questions) ? d.questions : []) {
+    const item = el('section', 'q-item');
+    item.appendChild(el('h2', 'q-text', q.question || ''));
+    if (q.context) item.appendChild(el('p', 'q-context', q.context));
+    const field = document.createElement('textarea');
+    field.rows = 1;
+    field.placeholder = 'Your answer';
+    field.setAttribute('aria-label', q.question || 'Answer');
+    const row = { id: q.id, status: 'answer', field, item, options: [] };
+    const choices = Array.isArray(q.options) ? q.options : [];
+    if (choices.length) {
+      const opts = el('div', 'q-options');
+      for (const choice of choices) {
+        const o = el('button', 'q-option', String(choice));
+        o.type = 'button';
+        o.onclick = () => {
+          row.status = 'answer';
+          row.field.value = row.field.value.trim() === o.textContent ? '' : o.textContent;
+          refresh();
+        };
+        row.options.push(o);
+        opts.appendChild(o);
+      }
+      item.appendChild(opts);
+    }
+    field.addEventListener('input', refresh);
+    item.appendChild(field);
+    const pass = el('div', 'q-pass');
+    row.skip = el('button', 'q-toggle', 'Skip for now');
+    row.never = el('button', 'q-toggle', "Don't ask about this");
+    row.skip.type = row.never.type = 'button';
+    row.skip.onclick = () => { row.status = row.status === 'skip' ? 'answer' : 'skip'; refresh(); };
+    row.never.onclick = () => { row.status = row.status === 'never' ? 'answer' : 'never'; refresh(); };
+    pass.appendChild(row.skip);
+    pass.appendChild(row.never);
+    item.appendChild(pass);
+    rows.push(row);
+    list.appendChild(item);
+  }
+  box.appendChild(list);
+
+  const footer = el('div', 'plan-footer');
+  const msg = el('div', 'plan-msg');
+  msg.hidden = true;
+  const actions = el('div', 'actions');
+  send.onclick = async () => {
+    if (card.decided || card.sending) return;
+    card.sending = true;
+    refresh();
+    msg.hidden = false;
+    msg.textContent = 'Sending…';
+    let ok = false; let detail = '';
+    try {
+      const r = await fetch('/api/conversations/' + card.conversationId + '/questions/' + d.card_id, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          answers: rows.filter(touched).map((row) => ({
+            id: row.id, status: row.status,
+            text: row.status === 'answer' ? row.field.value.trim() : '',
+          })),
+        }),
+      });
+      ok = r.ok;
+      if (!ok) { try { detail = (await r.json()).detail || ''; } catch {} }
+      else { try { card.pendingQueue = (await r.json()).queue_id || null; } catch {} }
+    } catch {
+      detail = 'could not reach the server';
+    }
+    if (ok) {
+      // The card closes on `questions_resolved`, the same for whoever sent
+      // as for everyone else watching. Answers that had to queue are not
+      // sent yet, and cancelling them in the chat hands the card back.
+      msg.textContent = card.pendingQueue && !card.decided
+        ? 'Queued - this is sent when the agent is free. Cancel it in the chat to change your answers.'
+        : 'Sent.';
+      return;
+    }
+    msg.textContent = detail || 'could not send that';
+    card.sending = false;
+    refresh();
+  };
+  card.reopen = () => {
+    card.sending = false;
+    refresh();
+    msg.hidden = false;
+    msg.textContent = 'That was not sent, so these are still waiting for you.';
+  };
+  actions.appendChild(send);
+  footer.appendChild(msg);
+  footer.appendChild(actions);
+  box.appendChild(footer);
+  refresh();
+  return card;
+}
+
+function resolveQuestionCard(d) {
+  const card = planCards.get(d.card_id);
+  if (!card || card.decided) return;
+  card.decided = true;
+  card.box.classList.add('decided');
+  card.box.querySelectorAll('textarea, .q-option, .q-toggle').forEach((n) => { n.disabled = true; });
+  let note = 'answered';
+  if (d.actor && d.actor !== myEmail) note += ` (by ${displayNameFor(d.actor)})`;
+  card.status.textContent = note;
+  card.status.dataset.decision = 'approve';
+  card.chip.classList.add('decided');
+  card.chipStatus.textContent = note;
+}
+
 // Show a plan in the centre pane. The card's own node is moved there, not
 // rebuilt, so comments typed before navigating away are still on it.
 function openPlan(planId) {
@@ -2725,10 +2889,11 @@ function wireStreamHandlers(stream) {
     const isNewTurn = !turnUI || turnUI.turnId !== d.turn_id;
     const { wrap, body } = addMessage(isMe ? 'you' : 'them', isMe ? 'me' : 'other',
                                        isMe ? null : displayNameFor(d.actor));
-    if (d.text && d.plan_ref) {
+    if (d.text && (d.plan_ref || d.card_ref)) {
       // A decision on a plan: the server composed it from the comments, with
       // each commented passage as a blockquote. Through the same sanitizer
-      // as everything else rendered here.
+      // as everything else rendered here. Answers to a question card are
+      // composed the same way, each question in bold above its answer.
       renderMarkdownInto(body, d.text);
     } else if (d.text) {
       const p = document.createElement('p');
@@ -2993,6 +3158,27 @@ function wireStreamHandlers(stream) {
   });
   stream.addEventListener('plan_resolved', (e) => {
     const d = parse(e); if (d) resolvePlanCard(d);
+  });
+  // A card of questions: the same life as a plan, down to following itself
+  // into the reading pane only when it has just arrived.
+  stream.addEventListener('questions', (e) => {
+    const d = parse(e); if (!d || !d.card_id || planCards.has(d.card_id)) return;
+    const card = buildQuestionCard(d);
+    planCards.set(d.card_id, card);
+    const live = turnUI && turnUI.msg && turnUI.turnId === d.turn_id;
+    if (live) insertTop(card.chip);
+    else { chatLog.appendChild(card.chip); scroll(); }
+    const ui = turnUI;
+    setTimeout(() => {
+      if (!live || ui !== turnUI || ui.finished || card.decided) return;
+      if (planCards.get(d.card_id) !== card) return;
+      markArticleDot();
+      if (editorDirty()) return;
+      openPlan(d.card_id);
+    }, 400);
+  });
+  stream.addEventListener('questions_resolved', (e) => {
+    const d = parse(e); if (d) resolveQuestionCard(d);
   });
 
   stream.addEventListener('answered', (e) =>

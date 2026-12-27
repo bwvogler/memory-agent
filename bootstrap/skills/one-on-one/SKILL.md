@@ -71,17 +71,31 @@ organised in this wiki today, and if stubs and settled pages cannot be told
 apart at a glance, ask whether to add a field and a view for that. Propose;
 do not impose.
 
+Split what is left in two. **Facts** - who someone is, a date, which school,
+how two people are related - go on a card. **Anything open-ended** - how
+something is going, what someone would like to change - is asked in
+conversation.
+
 How it goes:
 
 1. Open with what went well this week. Ask it, and listen.
-2. One question per message. Say where it came up, so the question makes
-   sense: "On Thursday you mentioned Maya's mum doing pickup - who is Maya?"
-3. Ask a second question on the same subject only when the answer invites
+2. If there are facts to ask, show them all at once with
+   `mcp__ask__question_card`: one entry per question, with where it came up
+   as `context`, the path of its question page as `page`, and `options` only
+   where the likely answers are few. Then end the turn with one sentence. The
+   answers arrive as the next message; write them down (section 3) before
+   going on. If the tool is not available, ask the facts in conversation too.
+3. Then the open-ended ones, one question per message. Say where it came up,
+   so the question makes sense: "On Thursday you mentioned Maya's mum doing
+   pickup - who is Maya?"
+4. Ask a second question on the same subject only when the answer invites
    it. One, not a thread.
-4. If someone says skip, skip. If they say do not ask about that, mark it
-   `never` and move on without comment.
-5. Stop early when the answers get short. Seven is a ceiling.
-6. Close with: "What is one thing that would make next week better?"
+5. If someone says skip, skip. If they say do not ask about that, mark it
+   `never` and move on without comment. On a card those are buttons, and the
+   message that carries the answers says which was pressed.
+6. Stop early when the answers get short. Seven is a ceiling, card and
+   conversation together.
+7. Close with: "What is one thing that would make next week better?"
 
 ## 3. Writing it down
 

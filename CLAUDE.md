@@ -25,6 +25,9 @@ the TigerFS workspace.
 - `app/plans.py` — plan mode: the `propose_plan` tool, and turning a person's
   decision on a plan into the conversation's next message
   (`docs/decisions/0027`)
+- `app/questions.py` — the question card: several short questions shown at
+  once for the weekly 1:1, answered by the conversation's next message
+  (`docs/decisions/0028`)
 - `app/outbox.py` — messages accepted while the instance was busy, started by
   `main._drain_outbox` the moment it frees (amendment to `docs/decisions/0017`)
 - `app/conversations.py` — the durable, household-shared event log a
@@ -381,9 +384,29 @@ through a subsection of `skills/kb-curator/SKILL.md`, in the image; the rules
 on what may be asked about children and other third parties are prose in the
 folder's `GUIDE.md`, not a guard; and nothing seeds a people or places folder,
 since production already has pages for some and the skill is told to follow
-what it finds. The landing view was checked in a headless browser against a
-stubbed API, on desktop and at phone width. No real turn has run the skill,
-and the question card (a form for the quick factual gaps) is not built.
+what it finds.
+
+The quick factual gaps go on a **question card**, and it is the plan card's
+sibling for the plan card's reason: ten small questions take minutes, and
+`ask_user` would hold the instance on a future the whole time.
+`mcp__ask__question_card` (`app/questions.py`) appends a `questions` event and
+returns at once; `POST /api/conversations/{id}/questions/{card_id}` turns the
+answers into the conversation's next message through `main._submit`, with the
+page each question came from as a `Pending.note`. It travels on
+`Pending.plan_ref`/`resolution` with a `resolution_kind`, so the card closes
+on `questions_resolved` when its message *starts*, a cancelled queue hands it
+back, and the id shares `Conversation.decided_plans`. Two differences from a
+plan, both on purpose: showing a card does not make the turn read-only, and a
+newer card does not supersede an older one. A question left blank is neither
+answered nor skipped; its page stays open. `plan_ref` on a `user_message`
+stays plan-only, since `agent._decided_plans` follows it back to a plan, so a
+card's answers carry `card_ref`. In the client a card lives in `planCards`
+and opens in the centre pane through `openPlan`.
+
+The landing view and the card were checked in a headless browser against a
+stubbed API, on desktop and with a phone profile. No real turn has run the
+skill, called the tool or created the calendar event. See
+`docs/decisions/0028`.
 
 **Task state lives in beads.** `bd` (pinned in the Dockerfile) keeps a
 dependency-aware issue graph per user at `$WORK_DIR/{user_slug}/.beads`, on the

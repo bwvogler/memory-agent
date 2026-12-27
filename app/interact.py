@@ -57,7 +57,7 @@ from zoneinfo import ZoneInfo
 from claude_agent_sdk import create_sdk_mcp_server, tool
 from claude_agent_sdk.types import PermissionResultAllow, PermissionResultDeny
 
-from . import plans
+from . import plans, questions
 from .config import config
 from .kb import WORKSPACE_NAME
 
@@ -411,7 +411,73 @@ def ask_server_for(turn: Turn) -> McpSdkServerConfig:
             turn.plan_mode = True
         return {"content": [{"type": "text", "text": text}]}
 
-    return create_sdk_mcp_server("ask", tools=[ask_user, locate_user, propose_plan])
+    @tool(
+        "question_card",
+        "Show the person several short questions at once, to answer at their "
+        "own pace - for the weekly 1:1's factual gaps (who someone is, a "
+        "date, which school). Not for one question this turn cannot continue "
+        "without: that is ask_user. Each question may offer options to tap; "
+        "they can always type instead, skip one, or say not to ask about it. "
+        "This returns at once. End the turn afterwards: their answers arrive "
+        "as the next message.",
+        {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "A few words naming the card.",
+                },
+                "questions": {
+                    "type": "array",
+                    "description": "At most ten, the most useful first.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": {
+                                "type": "string",
+                                "description": "One short, direct question.",
+                            },
+                            "context": {
+                                "type": "string",
+                                "description": "Where it came up, in a "
+                                "sentence, so the question makes sense.",
+                            },
+                            "options": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Likely answers to tap, if "
+                                "there are any. Omit for a name or a date.",
+                            },
+                            "page": {
+                                "type": "string",
+                                "description": "Path of the question's page "
+                                "in wiki/questions/, so its answer can be "
+                                "filed and the page deleted.",
+                            },
+                        },
+                        "required": ["question"],
+                    },
+                },
+            },
+            "required": ["questions"],
+        },
+    )
+    async def question_card(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            text = questions.propose(turn, args)
+        except Exception:
+            # Said plainly rather than raised, as for a plan: a card that
+            # silently failed to appear reads as one awaiting answers.
+            log.exception("could not show a question card for turn %s", turn.id)
+            text = (
+                "The card could not be shown. Say so in your reply and ask "
+                "the two or three most useful questions there instead."
+            )
+        return {"content": [{"type": "text", "text": text}]}
+
+    return create_sdk_mcp_server(
+        "ask", tools=[ask_user, locate_user, propose_plan, question_card]
+    )
 
 
 async def _ask(turn: Turn, args: Mapping[str, Any]) -> str:

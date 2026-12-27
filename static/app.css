@@ -1087,6 +1087,48 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 .prose .plan-card.decided .plan-block .plan-block { margin-right: 0; }
 .prose .plan-card.decided .plan-body > ol > li { padding-right: 0; }
 
+/* A card of questions: the plan card's frame around a list of short
+   questions, each with a field, optional answers to tap, and two ways out. */
+.prose .q-list { display: flex; flex-direction: column; gap: 12px; padding: 0 4px; }
+.prose .q-item {
+  padding: 16px; border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+}
+.prose .q-item .q-text { font: var(--md-sys-typescale-title-medium); margin: 0 0 4px; overflow-wrap: anywhere; }
+.prose .q-item .q-context {
+  margin: 0 0 12px; font: var(--md-sys-typescale-body-medium);
+  color: var(--md-sys-color-on-surface-variant);
+}
+.prose .q-options, .prose .q-pass { display: flex; flex-wrap: wrap; gap: 8px; }
+.prose .q-options { margin: 8px 0 12px; }
+.prose .q-pass { margin-top: 8px; }
+.prose .q-option, .prose .q-toggle {
+  min-height: 32px; padding: 0 12px; cursor: pointer;
+  border-radius: var(--md-sys-shape-corner-small);
+  font: var(--md-sys-typescale-label-large);
+}
+.prose .q-option {
+  border: 1px solid var(--md-sys-color-outline);
+  background: transparent; color: var(--md-sys-color-on-surface);
+}
+.prose .q-option[aria-pressed="true"], .prose .q-toggle[aria-pressed="true"] {
+  border-color: transparent;
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+.prose .q-toggle {
+  border: 1px solid transparent; background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+}
+.prose .q-option:hover:not(:disabled), .prose .q-toggle:hover:not(:disabled) { background: var(--state-hover); }
+.prose .q-option[aria-pressed="true"]:hover:not(:disabled),
+.prose .q-toggle[aria-pressed="true"]:hover:not(:disabled) { background: var(--md-sys-color-secondary-container); }
+.prose .q-option:disabled, .prose .q-toggle:disabled { cursor: default; }
+.prose .q-item.passed .q-text { color: var(--md-sys-color-on-surface-variant); }
+.prose .q-item.passed textarea, .prose .q-item.passed .q-options { display: none; }
+.question-card.decided .q-pass .q-toggle:not([aria-pressed="true"]) { display: none; }
+
 /* The composer's plan-mode switch: a filter chip, selected when on. */
 .plan-toggle {
   flex: none; align-self: center; height: 32px; padding: 0 12px; cursor: pointer;

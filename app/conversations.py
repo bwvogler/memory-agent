@@ -70,6 +70,8 @@ class Conversation:
     # Plans proposed here that nobody has decided yet, and plans a decision
     # is being recorded for - app/plans.py. In memory only: both are derived
     # caches of the event log, which is what a restart reads instead.
+    # `decided_plans` also holds question cards whose answers are on their
+    # way (app/questions.py): the same "a message deciding this exists".
     open_plans: list[str] = field(default_factory=list, repr=False)
     decided_plans: set[str] = field(default_factory=set, repr=False)
     _pending: list[ConvEvent] = field(default_factory=list, repr=False)

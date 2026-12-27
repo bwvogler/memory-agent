@@ -581,6 +581,13 @@ comments as one marked `[Plan review]` - answer that with a revised plan, not
 with a defence of the old one. `EnterPlanMode` and `ExitPlanMode` are blocked;
 this tool replaces both.
 
+`mcp__ask__question_card` shows several short questions at once for the person
+to answer when they like - who someone is, a date, which school. It is for the
+weekly 1:1's factual gaps, and the `one-on-one` skill says when. It returns at
+once, so end the turn; the answers arrive as a message marked
+`[Question card answered]`. For a single question this turn cannot go on
+without, use `mcp__ask__ask_user`.
+
 --- Delegating ---
 
 `Task` runs a subagent with its own context, which is how you read widely
@@ -850,6 +857,9 @@ def _options(
             # permission prompt in front of it would ask twice. See
             # app/plans.py.
             "mcp__ask__propose_plan",
+            # A form to fill in, not an action: nothing is written and
+            # nothing leaves the app. See app/questions.py.
+            "mcp__ask__question_card",
             # A ranking, never a write - see app/search.py. Allowlisted for
             # the same reason as the two entries above it: it must never
             # itself raise a permission prompt, including on a non-
