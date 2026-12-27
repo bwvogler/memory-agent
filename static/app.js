@@ -3138,6 +3138,8 @@ function openConversation(id) {
     if (left && 'unused' in left.dataset) left.remove();
   }
   activeConversationId = id;
+  // A turn still running keeps a clock ticking, and nothing else stops it.
+  if (turnUI) clearInterval(turnUI.tick);
   turnUI = null;
   lastYouBubble = null;
   editCards = new Map();
