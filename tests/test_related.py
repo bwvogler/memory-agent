@@ -545,6 +545,40 @@ def test_an_injected_message_carries_its_own_note(searched, monkeypatch):
     assert text.startswith("B: [Related pages]")
     assert text.endswith(MESSAGE)
     assert searched["queries"] == [MESSAGE], "the first message is run_turn's to ask"
+    # Without the event the same pages are offered on every later message.
+    assert [e["pages"][0]["path"] for e in _events()] == ["wiki/projects/patio.md"]
+
+
+def test_an_injected_message_stopped_before_it_is_sent_spends_no_page(
+    searched, monkeypatch
+):
+    """Between the lookup and the send an injected message waits on the
+    hand-edit read. A turn stopped there never sent it."""
+    monkeypatch.setattr(agent, "conversations", conversations)
+    reading = asyncio.Event()
+
+    async def parked(*_a, **_k):
+        reading.set()
+        await asyncio.sleep(10)
+        return []
+
+    monkeypatch.setattr(conversations, "unseen_edits", parked)
+
+    async def go():
+        turn = _turn()
+        turn.inbox = asyncio.Queue()
+        turn.inbox.put_nowait((MESSAGE, None, "b@e.com", None, 7))
+        stream = agent._input_stream(turn, "first")
+        await anext(stream)
+        second = asyncio.ensure_future(anext(stream))
+        await reading.wait()
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+
+    asyncio.run(go())
+    assert searched["queries"] == [MESSAGE], "the pages were found"
+    assert _events() == [], "and not recorded as offered"
 
 
 def _run_turn_capturing(
