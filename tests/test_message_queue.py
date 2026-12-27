@@ -742,6 +742,9 @@ class _SlowStore:
     async def get_conversation(self, _conversation_id):
         await self.release.wait()
 
+    async def create_conversation(self, _conversation_id, _created_by):
+        """Every first message saves its chat; nothing to wait for here."""
+
 
 def test_a_message_sent_while_a_queued_turn_launches_does_not_overtake(
     reg, launched, monkeypatch

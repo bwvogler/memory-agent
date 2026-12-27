@@ -1441,6 +1441,15 @@ conversation turn its `events` are filtered out of the conversation's own
 buffer by `turn_id`, since `turn.events` itself stays empty once a turn has a
 `conversation_id`.
 
+**A chat is saved when something first happens in it, not when it is opened.**
+`POST /api/conversations` returns an id and writes nothing;
+`main._ensure_saved` writes the row before the first event, from a message or
+a hand edit. Anything new that appends to a possibly unused conversation must
+call it first: events have a foreign key to that row, and a flush that fails
+on it is retried forever. Startup deletes the empty rows an earlier version
+left (`conversations.delete_empty`), and a tab still open on one keeps working
+because its first message writes the row again.
+
 Ownership checks on `/revert`, `/answer` and `/permission` are dropped, not
 narrowed: any allowlisted household member can watch, answer, or revert any
 turn (`auth.verify()`'s allowlist is the real boundary, and always was). A

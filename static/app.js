@@ -3042,7 +3042,7 @@ function wireStreamHandlers(stream) {
 
   stream.addEventListener('title', (e) => {
     const d = parse(e); if (!d || !d.title) return;
-    const opt = conversationPicker.querySelector(`option[value="${CSS.escape(activeConversationId)}"]`);
+    const opt = conversationOption(activeConversationId);
     if (opt) opt.textContent = d.title;
   });
 
@@ -3096,7 +3096,11 @@ function setConversationUrlParam(id) {
 async function loadConversations() {
   try {
     const { conversations } = await (await fetch('/api/conversations')).json();
-    conversationPicker.innerHTML = '';
+    // A chat whose first message is still uploading is not in the list yet.
+    const listed = new Set(conversations.map((c) => c.id));
+    const kept = [...conversationPicker.querySelectorAll('option[data-used]')]
+      .filter((opt) => !listed.has(opt.value));
+    conversationPicker.replaceChildren(...kept);
     for (const c of conversations) {
       const opt = document.createElement('option');
       opt.value = c.id;
@@ -3109,8 +3113,30 @@ async function loadConversations() {
   }
 }
 
+function conversationOption(id) {
+  return conversationPicker.querySelector(`option[value="${CSS.escape(id)}"]`);
+}
+
+// The server saves a chat when something first happens in it, so one the list
+// does not have is taken to be unused until an event or a send says otherwise.
+// It may also be an old one the list leaves out, hence the plainer label.
+function markConversationUsed(id) {
+  const opt = conversationOption(id);
+  if (!opt || !('unused' in opt.dataset)) return;
+  delete opt.dataset.unused;
+  opt.dataset.used = '';
+  opt.textContent = 'This conversation';
+}
+// The only events that can be a conversation's first.
+const FIRST_EVENTS = ['user_message', 'queued', 'kb_edit', 'kb_edit_undone'];
+
 function openConversation(id) {
   if (es) { es.close(); es = null; }
+  // Leaving a chat nothing happened in: it was never saved, so its entry goes.
+  if (activeConversationId && activeConversationId !== id) {
+    const left = conversationOption(activeConversationId);
+    if (left && 'unused' in left.dataset) left.remove();
+  }
   activeConversationId = id;
   turnUI = null;
   lastYouBubble = null;
@@ -3122,18 +3148,23 @@ function openConversation(id) {
   chatLog.innerHTML = '';
   stopBtn.hidden = true;
   setConversationUrlParam(id);
-  if (!conversationPicker.querySelector(`option[value="${CSS.escape(id)}"]`)) {
+  if (!conversationOption(id)) {
     // A direct link to a conversation the list happened not to include yet
     // (e.g. one just created, or a bookmark) - <select>.value silently
     // ignores an id with no matching <option>, so give it one.
     const opt = document.createElement('option');
     opt.value = id;
-    opt.textContent = 'This conversation';
-    conversationPicker.appendChild(opt);
+    opt.textContent = 'New chat';
+    opt.dataset.unused = '';
+    conversationPicker.prepend(opt);
   }
   conversationPicker.value = id;
 
   es = new EventSource('/api/conversations/' + id + '/events');
+  // Before the handlers, so a replayed `title` has the last word on the label.
+  for (const kind of FIRST_EVENTS) {
+    es.addEventListener(kind, () => markConversationUsed(id), { once: true });
+  }
   wireStreamHandlers(es);
 }
 
@@ -3189,18 +3220,11 @@ async function boot() {
   loadFiles();
   openKbPath(initialKbPath || '', { push: false });
 
-  let conversationList = await loadConversations();
+  const conversationList = await loadConversations();
   let target = initialConversationIdFromUrl() || (conversationList[0] && conversationList[0].id);
   if (!target) {
     const res = await fetch('/api/conversations', { method: 'POST' });
-    if (res.ok) {
-      target = (await res.json()).conversation_id;
-      // The picker's <option>s come from this list - setting .value to an id
-      // with no matching option is silently ignored by the browser, so a
-      // freshly created conversation has to be reloaded into it before
-      // openConversation() below can select it.
-      conversationList = await loadConversations();
-    }
+    if (res.ok) target = (await res.json()).conversation_id;
   }
   if (target) openConversation(target);
 
@@ -3288,16 +3312,19 @@ form.addEventListener('submit', async (e) => {
   const images = pendingImages.slice();
   const files = pendingFiles.slice();
   const context = buildViewerContext();
-  if ((!text && !images.length && !files.length) || !activeConversationId) return;
+  const conversationId = activeConversationId;
+  if ((!text && !images.length && !files.length) || !conversationId) return;
   input.value = '';
   resizeTextarea();
   pendingImages = [];
   pendingFiles = [];
   previews.innerHTML = '';
   send.disabled = true;
+  // Now, not when the answer arrives: it can be left while this is in flight.
+  markConversationUsed(conversationId);
 
   try {
-    const res = await fetch('/api/conversations/' + activeConversationId + '/messages', {
+    const res = await fetch('/api/conversations/' + conversationId + '/messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
