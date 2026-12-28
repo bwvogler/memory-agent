@@ -45,8 +45,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
-from pathlib import Path
+import shlex
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from . import kb
@@ -200,6 +202,367 @@ async def _pre_tool_use(
         return {}
 
 
+# --- the workspace guard ---------------------------------------------------
+#
+# The mount is the whole database, not just the wiki. TigerFS shows every
+# table the mounting role can see as a directory at the mount root - a row is
+# a directory of column files, `<table>/<pk>.json` inserts one, and
+# `<table>/.delete/sql` then `.commit` drops the table. Measured on TigerFS
+# 0.7.0; see the amendment in docs/decisions/0024. `add_dirs` is the whole
+# mount (the control directories live at its root) and `acceptEdits` approves
+# file edits, so without this a `Write` aimed at `/mnt/kb/kb_chunks/...`
+# edits the search index, outside every savepoint.
+#
+# A path check, so it is the stopgap and not the fix: the fix is mounting with
+# a database role that cannot see those tables (`KB_MOUNT_DATABASE_URL` in
+# entrypoint.sh). It covers the file-editing tools only. Bash is not
+# pre-approved for anything at all, so a shell write there already reaches a
+# person or is denied.
+
+_FILE_WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+
+_OUTSIDE_WORKSPACE = (
+    "Refused: {path} is inside the knowledge-base mount but outside the wiki "
+    "workspace. Everything at the mount root other than `{workspace}/` is the "
+    "database behind the wiki - its tables and control directories - and a "
+    "write there changes or destroys data that no savepoint covers and Revert "
+    "cannot restore.\n\n"
+    "Wiki pages belong under `{workspace}/`. The control directories "
+    "(.history/, .log/, .savepoint/, .undo/) are for reading. If you believe "
+    "something outside the workspace needs changing, tell the person what and "
+    "why instead of writing it."
+)
+
+
+# Directories inside the workspace that TigerFS turns into DDL when written.
+_WORKSPACE_CONTROL_WRITES = frozenset({".delete"})
+
+
+def outside_workspace(path: str) -> str | None:
+    """Return the normalised path if it is in the mount but not the workspace.
+
+    The workspace's own `.delete/` counts as outside: writing it drops the
+    wiki's table.
+
+    Pure and string-only: no filesystem call, because a `stat` on a stalled
+    mount blocks, and this runs before every file edit. `..` is collapsed
+    lexically. A relative path is resolved as if from a scratch directory,
+    which is where the agent's cwd always is.
+    """
+    if not path:
+        return None
+    candidate = PurePosixPath(path)
+    if not candidate.is_absolute():
+        candidate = PurePosixPath(config.work_dir) / "_" / candidate
+    # normpath keeps exactly two leading slashes (POSIX lets `//x` differ
+    # from `/x`), and Linux resolves `//mnt/kb` to the mount, so collapse them.
+    norm = "/" + os.path.normpath(candidate).lstrip("/")
+    mount = os.path.normpath(config.kb_mount)
+    workspace = _workspace()
+    if norm != mount and not norm.startswith(mount + os.sep):
+        return None
+    if norm == workspace:
+        return None
+    if norm.startswith(workspace + os.sep):
+        # The workspace's own `.delete/` drops the wiki's table, the same two
+        # writes as for any other table. Only the mount role closes that for
+        # certain; this refuses the spelling the agent would use.
+        first = norm[len(workspace) + 1 :].split(os.sep, 1)[0]
+        return norm if first in _WORKSPACE_CONTROL_WRITES else None
+    return norm
+
+
+def _workspace() -> str:
+    """The wiki workspace as a normalised string, with no filesystem call."""
+    return str(PurePosixPath(os.path.normpath(config.kb_mount)) / kb.WORKSPACE_NAME)
+
+
+def workspace_guard_for(turn: Any = None) -> Any:
+    """Build the PreToolUse hook that keeps file edits inside the workspace."""
+
+    async def guard(
+        input_data: Mapping[str, Any],
+        _tool_use_id: str | None,
+        _context: Any,
+    ) -> SyncHookJSONOutput:
+        try:
+            tool = input_data.get("tool_name")
+            if tool not in _FILE_WRITE_TOOLS:
+                return {}
+            tool_input = input_data.get("tool_input") or {}
+            target = tool_input.get("file_path") or tool_input.get("notebook_path")
+            path = outside_workspace(str(target or ""))
+            if not path:
+                return {}
+            if turn is not None:
+                turn.guard_denials.append(str(tool))
+            log.warning("blocked a %s outside the KB workspace: %s", tool, path)
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": _OUTSIDE_WORKSPACE.format(
+                        path=path,
+                        workspace=_workspace(),
+                    ),
+                }
+            }
+        except Exception:  # a broken guard must not break the turn
+            log.exception("workspace guard failed; allowing the edit through")
+            return {}
+
+    return guard
+
+
+# --- the plan-mode guard ----------------------------------------------------
+#
+# A plan-mode turn (app/plans.py) may read anything and write nothing. The
+# message says so and the model mostly complies, which is the kind of rule
+# this file exists for: "mostly" is not what someone who asked to see a plan
+# first was promised. So every file-editing tool is refused for the whole
+# turn - anywhere, scratch included, because "read-only" with exceptions is a
+# thing a person has to remember.
+#
+# What it does not cover, stated rather than implied: `bd` still runs (a bead
+# is not a wiki change, and the Stop guard above may demand one), and a tool
+# outside `allowed_tools` still reaches a person as a permission card - a
+# plan may need a web page read, and the card is where that is decided.
+#
+# Every other shell command is refused, read-only or not. "It would reach a
+# permission card" is not something to rest on for Bash: the CLI approves
+# some commands itself, ahead of `can_use_tool`, and where that line falls
+# is the CLI's to move. `mv` or `sed -i` on a wiki page would be an edit
+# this guard never saw. Read, Glob and Grep cover what a plan needs to look
+# at, so the cost is nothing a plan-mode turn should miss.
+
+_PLAN_MODE = (
+    "Refused: this turn is in plan mode, so nothing may be written - {tool} "
+    "is off until a person has approved a plan. Put the change in the plan "
+    "instead: call mcp__ask__propose_plan with the whole plan as markdown, "
+    "then end the turn. If you have already proposed one, stop here; their "
+    "decision arrives as the next message."
+)
+
+
+_PLAN_MODE_SHELL = (
+    "Refused: this turn is in plan mode, and it runs no shell commands. The "
+    "task ledger is the mcp__tasks__* tools, which work in plan mode; `bd` "
+    "is refused everywhere now, and the rules below are what plan mode once "
+    "let through for it. Put the title and description in "
+    "quotes; outside quotes only letters, digits, spaces and - _ = . , : / "
+    "@ + are allowed, so no pipe, redirect, chaining, # or $. Inside double "
+    "quotes, no $, backtick or backslash: use single quotes for text that "
+    "has one. The verb must come straight after bd and be one that reads "
+    "or writes the ledger only (create, q, update, close, note, dep, label, "
+    "show, list, ready, search, ...), with no -C, --db, --repo or --profile. "
+    "Use Read, Glob and Grep to look at files. "
+    "Anything that would change something belongs in the plan: call "
+    "mcp__ask__propose_plan, then end the turn."
+)
+
+# Outside quotes a plan-mode `bd` command may hold only these. An allowlist,
+# not a list of operators to refuse: the first version was a blocklist, and a
+# review walked `#` (a comment hiding `; rm a` from the tokeniser), `$'...'`
+# and an apostrophe inside a comment straight through it. Anything a
+# description needs - punctuation, a line break - goes inside quotes.
+_BARE = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 \t-_=.,:/@+"
+)
+
+
+# The `bd` verbs a plan-mode turn may run: the ones that read the ledger or
+# write only to it. Named, not excluded - `bd` has verbs that write a file
+# or a directory where they are pointed (`export -o`, `setup`, `worktree`,
+# `backup`, `dolt set data-dir`), and a list of those would be a fourth
+# blocklist. Checked against `bd <verb> --help` on the pinned 1.2.2: none of
+# these takes an output path.
+_BD_PLAN_VERBS = frozenset(
+    {
+        "blocked", "children", "close", "comment", "comments", "count",
+        "create", "defer", "dep", "label", "list", "note", "prime", "q",
+        "query", "ready", "reopen", "search", "show", "stale", "status",
+        "undefer", "update",
+    }
+)  # fmt: skip
+# Flags that move `bd` somewhere else or make it write a file. `--repo` is
+# `create`'s: pointed at a path, it makes a `.beads` directory there.
+_BD_PLAN_FLAGS = ("--db", "--directory", "--global", "--profile", "--repo")
+# `-C <dir>`, alone or behind other short flags (`-qC`). Letters only before
+# the C, so a description that opens with a markdown bullet is not a flag.
+_BD_SHORT_C = re.compile(r"-[A-Za-z]*C")
+
+
+def _plain_command(command: str) -> str | None:
+    """The command as the shell will read it, if it is one simple command
+    with nothing expanded; else None. Outside quotes only `_BARE` characters
+    and a backslash-newline continuation, which the shell removes and so
+    this does too - the tokens checked must be the arguments `bd` gets.
+    Inside double quotes no `$`, backtick or backslash; single quotes hold
+    anything. Unbalanced quotes are refused."""
+    quote = ""
+    out: list[str] = []
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+        elif quote == '"':
+            # Nothing the shell acts on inside double quotes, the backslash
+            # included: `$`, backslash, newline, `(` is `$(` to the shell
+            # once it has removed the continuation.
+            if ch in "$`\\":
+                return None
+            if ch == '"':
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        elif command.startswith("\\\n", i):
+            i += 2
+            continue
+        elif ch not in _BARE:
+            return None
+        out.append(ch)
+        i += 1
+    return None if quote else "".join(out)
+
+
+def plan_mode_shell_ok(command: str) -> bool:
+    """Whether a plan-mode turn may run this: one `bd` command, with a verb
+    from `_BD_PLAN_VERBS` straight after `bd`, and nothing else. `bd list;
+    mv a b` is not a `bd` command, and neither is anything the checks above
+    cannot read with certainty."""
+    plain = _plain_command(command)
+    if plain is None:
+        return False
+    try:
+        lexer = shlex.shlex(plain, posix=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if len(tokens) < 2 or tokens[0] != "bd" or tokens[1] not in _BD_PLAN_VERBS:  # noqa: PLR2004
+        return False
+    return not any(
+        token.startswith(_BD_PLAN_FLAGS) or _BD_SHORT_C.match(token)
+        for token in tokens[2:]
+    )
+
+
+def plan_guard_for(turn: Any = None) -> Any:
+    """Build the PreToolUse hook that keeps a plan-mode turn read-only."""
+
+    async def guard(
+        input_data: Mapping[str, Any],
+        _tool_use_id: str | None,
+        _context: Any,
+    ) -> SyncHookJSONOutput:
+        try:
+            if turn is None or not turn.plan_mode:
+                return {}
+            tool = input_data.get("tool_name")
+            if tool == "Bash":
+                command = str((input_data.get("tool_input") or {}).get("command", ""))
+                if plan_mode_shell_ok(command):
+                    return {}
+                reason = _PLAN_MODE_SHELL
+            elif tool in _FILE_WRITE_TOOLS:
+                reason = _PLAN_MODE.format(tool=tool)
+            else:
+                return {}
+            turn.guard_denials.append(str(tool))
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }
+        except Exception:  # a broken guard must not break the turn
+            log.exception("plan guard failed; allowing the call through")
+            return {}
+
+    return guard
+
+
+# --- the ledger moved --------------------------------------------------------
+#
+# `bd` is still in the image for one release, so the import can read the old
+# volume ledgers (docs/decisions/0024), and it still works: `bd create` would
+# file into a graph nothing reads any more, and say it succeeded. Nothing
+# pre-approves Bash now, so on a watched turn that is a permission card - and a
+# person clicking Allow on what looks like routine filing would lose the work
+# silently. Seeded skills a reflection has edited still say `bd`, and the
+# seeder will not replace them, so the agent will keep reaching for it.
+#
+# So any `bd` invocation is refused here, before the card, with the tool that
+# replaced it. A refusal that names the alternative is what keeps the agent
+# from inventing a workaround (ADR 0007). Fails open, like every guard here.
+
+_BD_COMMAND = re.compile(
+    # Where a command can start: the start of any line, after a separator or
+    # a subshell, or as the script a shell is handed (`bash -c "bd ..."`). A
+    # quote alone is not a start: `grep 'bd' x` only mentions it. Then any of
+    # the prefixes that run the next word as a command.
+    r"(?:^|[;&|(\n]|\$\(|`|\b(?:ba|z|da)?sh\s+(?:-\S+\s+)*-[a-z]*c\s+[\"'])\s*"
+    r"(?:(?:\w+=\S*|env|xargs|command|exec|time|nohup|sudo)(?:\s+-\S+)*\s+)*"
+    r"(?:\S+/)?bd(?:\s|$|[\"';&|)`])"
+)
+
+_LEDGER_MOVED = (
+    "Refused: the task ledger is no longer `bd`. It is a table, reached with "
+    "the mcp__tasks__* tools, and `bd` now writes to an old ledger nothing "
+    "reads - whatever it filed would be lost.\n\n"
+    "  bd ready / list / show   ->  mcp__tasks__list (ready: true, label, id)\n"
+    "  bd create                ->  mcp__tasks__add (status, labels, blocked_by)\n"
+    "  bd update / close        ->  mcp__tasks__update (status, priority, reason)\n"
+    "  bd note                  ->  mcp__tasks__note\n"
+    "  bd dep add A B           ->  mcp__tasks__update id=A blocked_by=[B]\n\n"
+    "If a skill file told you to run `bd`, it predates the change: use the "
+    "matching tool, and file a task to have that skill's `bd` lines rewritten."
+)
+
+
+def runs_bd(command: str) -> bool:
+    """Whether a shell command invokes `bd` anywhere a command can start."""
+    return bool(_BD_COMMAND.search(command))
+
+
+def ledger_moved_guard_for(turn: Any = None) -> Any:
+    """Build the PreToolUse hook that refuses `bd` on the deployed agent.
+
+    Not used by the laptop hook (scripts/kb_guard_hook.py): there `bd` is this
+    repository's own `img` ledger, which stays on bd.
+    """
+
+    async def guard(
+        input_data: Mapping[str, Any],
+        _tool_use_id: str | None,
+        _context: Any,
+    ) -> SyncHookJSONOutput:
+        try:
+            if input_data.get("tool_name") != "Bash":
+                return {}
+            command = str((input_data.get("tool_input") or {}).get("command", ""))
+            if not runs_bd(command):
+                return {}
+            if turn is not None:
+                turn.guard_denials.append("Bash")
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": _LEDGER_MOVED,
+                }
+            }
+        except Exception:  # a broken guard must not break the turn
+            log.exception("ledger guard failed; allowing the call through")
+            return {}
+
+    return guard
+
+
 # --- the deferred-work guard ----------------------------------------------
 #
 # The failure this exists for, observed verbatim: asked to write a page and
@@ -208,8 +571,8 @@ async def _pre_tool_use(
 # filed nothing. The work was named, acknowledged, and lost - which is the
 # precise failure the whole ledger was built to end. See bead kb-3cl.
 #
-# It is not a permissions problem: asked directly, the same deployment runs
-# `bd ready` and `bd create` happily. It is an instruction the model agrees
+# It is not a permissions problem: asked directly, the same deployment lists
+# and files tasks happily. It is an instruction the model agrees
 # with and then does not act on, which is the class of problem a prompt cannot
 # fix by being stated once more, more loudly.
 #
@@ -231,21 +594,32 @@ _DEFERRAL = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
-# `bd create` is the filing verb; `bd quick` is its shorthand. Reopening or
-# annotating an existing bead counts too - the work reached the ledger either
-# way, which is the whole requirement.
-_FILED = re.compile(r"\bbd\s+(create|quick|note|update|dep\s+add)\b")
+# On the deployed agent, filing is a call to one of the `tasks` tools. The
+# shell forms stay for the laptop path (scripts/kb_guard_hook.py), which shares
+# this code: there `bd` files into this repository's own ledger and
+# `python -m app.tasks add` into the household's. Reopening or annotating an
+# existing task counts too - the work reached the ledger either way, which is
+# the whole requirement.
+#
+# The names are spelled here rather than imported from app/tasks.py because
+# this module must import under bare stdlib python3 for the laptop hook, and
+# app/tasks.py imports the SDK. tests/test_tasks.py pins the two as equal.
+FILING_TOOLS = frozenset({"mcp__tasks__add", "mcp__tasks__update", "mcp__tasks__note"})
+_FILED = re.compile(
+    # bd is still how this repo's own ledger is filed from a laptop; the other
+    # two are the deployed ledger, from the app's CLI or through scripts/fly.sh.
+    r"\bbd\s+(create|quick|note|update|dep\s+add)\b"
+    r"|\bapp\.tasks\s+add\b|\bfly\.sh\b.*\btasks\s+add\b"
+)
 
 _FILE_IT = (
     "You described work you are not doing, but did not put it anywhere it will "
     "survive this conversation. Saying it in chat is exactly the failure the "
     "bead ledger exists to end - the next session has no memory of this one and "
     "will never see it.\n\n"
-    "File it now:\n\n"
-    '    bd create --title="Short, specific title" \\\n'
-    '      --description="What needs doing, where, and why - written for '
-    'someone with no memory of this conversation." \\\n'
-    "      --type=task --priority=2\n\n"
+    "File it now, with mcp__tasks__add: a short, specific title, and a "
+    "description saying what needs doing, where, and why - written for "
+    "someone with no memory of this conversation.\n\n"
     "Then finish your reply as normal. If on reflection there is genuinely no "
     "durable work here - you were describing what you just did, or the user "
     "explicitly said not to track it - say so in one line and stop; you will "
@@ -307,8 +681,11 @@ def _reply(rows: list[dict[str, Any]]) -> tuple[str, bool]:
             if block.get("type") == "text":
                 said.append(block.get("text") or "")
             elif block.get("type") == "tool_use":
+                if block.get("name") in FILING_TOOLS:
+                    filed = True
+                    continue
                 command = (block.get("input") or {}).get("command") or ""
-                filed = filed or bool(_FILED.search(command))
+                filed = filed or bool(_FILED.search(str(command)))
     return "\n".join(said), filed
 
 
@@ -520,10 +897,10 @@ async def stop_guard(
             log.info("stop guard: %r matched, but the reply defers nothing", phrase)
             return {}
 
-        log.info("stop guard: deferred work (%r) was never filed as a bead", phrase)
+        log.info("stop guard: deferred work (%r) was never filed as a task", phrase)
         return {
             "decision": "block",
-            "reason": (f'You wrote "{phrase}" but ran no `bd` command.\n\n{_FILE_IT}'),
+            "reason": (f'You wrote "{phrase}" but filed no task.\n\n{_FILE_IT}'),
         }
     except Exception:  # a broken guard must not break the turn
         log.exception("deferred-work guard failed; letting the turn end")
@@ -549,6 +926,7 @@ async def stop_guard(
 # it blocks at most once, like the guard above: "nowhere" remains a legitimate
 # answer, it just has to be said rather than arrived at silently.
 
+GUIDE_GAP_LABEL = "guide-gap"
 _GUIDE_GAP = re.compile(r"\bbd\s+\w+.*guide-gap", re.IGNORECASE | re.DOTALL)
 
 _CLASSIFY_IT = (
@@ -557,21 +935,17 @@ _CLASSIFY_IT = (
     'That is not the same finding as "no skill change is warranted", and it '
     "is the one nobody else in this system can make - you are the only thing "
     "that reads this evidence.\n\n"
-    "Say where the fix belongs, and file it:\n\n"
-    '    bd create --title="Short, specific title" \\\n'
-    '      --description="What the pattern is, and the exact wording you would '
-    'add to AGENT_GUIDE.md or to the system prompt in app/agent.py." \\\n'
-    "      --type=task --priority=2 --labels guide-gap\n"
-    "    bd update <id> --status deferred\n\n"
-    "Two commands: `bd create --status` is not a flag here and passing one "
-    "creates nothing at all.\n\n"
+    "Say where the fix belongs, and file it with mcp__tasks__add: a short, "
+    "specific title, a description giving the pattern and the exact wording "
+    "you would add to AGENT_GUIDE.md or to the system prompt in app/agent.py, "
+    'labels ["guide-gap"] and status "deferred".\n\n'
     "If the honest answer is that this pattern is nobody's guidance to fix, say "
     "that in one line and stop. You will not be asked twice."
 )
 
 
 def guide_gap_filed(rows: list[dict[str, Any]]) -> bool:
-    """True if this turn ran a `bd` command naming the guide-gap label.
+    """True if this turn filed or noted a task naming the guide-gap label.
 
     Pure over parsed transcript rows, like `unfiled_deferral`, so the decision
     is unit-testable without a live agent.
@@ -583,8 +957,12 @@ def guide_gap_filed(rows: list[dict[str, Any]]) -> bool:
         for block in message.get("content") or []:
             if not isinstance(block, dict) or block.get("type") != "tool_use":
                 continue
+            if block.get("name") in FILING_TOOLS:
+                if GUIDE_GAP_LABEL in json.dumps(block.get("input") or {}):
+                    return True
+                continue
             command = (block.get("input") or {}).get("command") or ""
-            if _GUIDE_GAP.search(command):
+            if _GUIDE_GAP.search(str(command)):
                 return True
     return False
 

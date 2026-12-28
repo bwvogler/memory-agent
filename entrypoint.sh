@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Mount the knowledge base BEFORE serving traffic.
 #
-# This ordering is not cosmetic. A missing CLAUDE.md is silently skipped by the
-# agent SDK and an absent knowledge base produces no error anywhere - just an
-# agent that mysteriously knows nothing. Failing loudly here turns a two-hour
+# This ordering is not cosmetic. An absent knowledge base produces no error
+# anywhere - just an agent that mysteriously knows nothing. Failing loudly here turns a two-hour
 # debugging session into a five-second one.
 set -euo pipefail
 
@@ -44,8 +43,24 @@ if [[ "${KB_INSECURE_NO_SSL:-0}" == "1" ]]; then
   MOUNT_FLAGS+=(--insecure-no-ssl)
 fi
 
+# The mount may use its own database role, and should. TigerFS shows every
+# table its role can see as a directory at the mount root, where plain file
+# writes edit, delete and DROP them - so mounting as the role that owns
+# kb_chunks puts the search index within reach of the agent's Write tool.
+# KB_MOUNT_DATABASE_URL names a role granted by scripts/kb-mount-role.sql;
+# the app's own pool keeps KB_DATABASE_URL. Unset falls back to the old
+# behaviour exactly, and /healthz reports what the mount exposes either way.
+# See the amendment in docs/decisions/0024.
+MOUNT_URL="${KB_MOUNT_DATABASE_URL:-$KB_DATABASE_URL}"
+if [[ -n "${KB_MOUNT_DATABASE_URL:-}" ]]; then
+  log "mounting with the dedicated role from KB_MOUNT_DATABASE_URL"
+else
+  log "WARNING: KB_MOUNT_DATABASE_URL is not set; mounting as the app's own"
+  log "         database role, which exposes app tables on the mount."
+fi
+
 log "mounting TigerFS at $KB_MOUNT"
-tigerfs mount "${MOUNT_FLAGS[@]}" "$KB_DATABASE_URL" "$KB_MOUNT" &
+tigerfs mount "${MOUNT_FLAGS[@]}" "$MOUNT_URL" "$KB_MOUNT" &
 MOUNT_PID=$!
 
 # Wait for the mount-level .info directory, which TigerFS synthesises at the
@@ -76,13 +91,6 @@ else
       [[ -d "$KB_MOUNT/memory" ]] && break
       sleep 1
     done
-  fi
-  # Seed a minimal CLAUDE.md so the agent has a starting point.
-  if [[ -d "$KB_MOUNT/memory" && ! -f "$KB_MOUNT/memory/CLAUDE.md" ]]; then
-    log "seeding memory/CLAUDE.md"
-    printf '# Memory\n\nThis is the agent knowledge base. Add notes here.\n' \
-      > "$KB_MOUNT/memory/CLAUDE.md" \
-      || log "WARNING: could not seed CLAUDE.md — agent will start without memory"
   fi
 
   # Initialise the git repo that backs savepoints/undo. The repo lives on the

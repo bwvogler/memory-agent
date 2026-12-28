@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -48,6 +49,34 @@ def spawn(coro: Coroutine[Any, Any, Any], *, name: str | None = None) -> asyncio
     _background.add(task)
     task.add_done_callback(_background.discard)
     return task
+
+
+# Woken whenever a turn finishes or a message is queued, so main._drain_outbox
+# starts the next queued message the moment the instance frees rather than on
+# a poll. Module-level rather than on the Registry because Turn.finish is what
+# frees the instance, and a Turn does not know which registry holds it.
+_instance_waiters: list[asyncio.Event] = []
+
+
+def notify_instance_change() -> None:
+    """Wake everything waiting in `wait_for_instance_change`."""
+    for waiter in _instance_waiters:
+        waiter.set()
+    _instance_waiters.clear()
+
+
+# ASYNC109: the timeout is the feature - it is the dispatcher's backstop poll.
+async def wait_for_instance_change(timeout: float) -> None:  # noqa: ASYNC109
+    """Block until a turn finishes, a message is queued, or `timeout`."""
+    waiter = asyncio.Event()
+    _instance_waiters.append(waiter)
+    try:
+        await asyncio.wait_for(waiter.wait(), timeout=timeout)
+    except TimeoutError:
+        pass
+    finally:
+        if waiter in _instance_waiters:
+            _instance_waiters.remove(waiter)
 
 
 class TurnState(enum.StrEnum):
@@ -96,6 +125,11 @@ class Event:
 class Turn:
     id: str
     user_email: str
+    # Wall clock, for `kb.edits_since`: a hand edit saved after this is one a
+    # revert of this turn rolls back. Just before the savepoint, so the window
+    # errs towards naming an edit the savepoint already holds, never towards
+    # missing one it does not.
+    started_at: float = field(default_factory=time.time)
     # Set only for a turn started from the browser (app/main.py). When set,
     # this turn's events live on the shared app/conversations.Conversation
     # instead of the local `events` list below, so a reload and a second
@@ -111,13 +145,19 @@ class Turn:
     # `interact._locate` reads it: once a second person has spoken, "whose
     # location did the agent just ask for" has no safe automatic answer.
     injected_by: set[str] = field(default_factory=set, repr=False)
+    # uuids of injected messages the CLI has not started reading yet, oldest
+    # first. agent._mark_read empties it as the CLI reports taking each one in,
+    # appending `user_message_read` so the client can place the message where
+    # the agent actually saw it rather than where it arrived.
+    awaiting_read: list[str] = field(default_factory=list, repr=False)
     session_id: str | None = None
     savepoint: str | None = None
     state: TurnState = TurnState.RUNNING
     error: str | None = None
     events: list[Event] = field(default_factory=list)
     # Held so POST /api/turns/{id}/stop can cancel it. None until spawn() sets
-    # it, and always None for a turn with no stop route (reflection).
+    # it. A reflection holds one too, but only so a message can pause it
+    # (agent.preempt_reflection); the stop route refuses reflections.
     task: asyncio.Task | None = field(default=None, repr=False)
     # Messages sent while this turn is already running, for the same
     # conversation - injected rather than starting a second turn. None for a
@@ -125,7 +165,7 @@ class Turn:
     inbox: asyncio.Queue | None = field(default=None, repr=False)
     # Set once _run_turn has queued the None that closes the input stream.
     # The turn is still RUNNING for a few seconds after (the CLI exits, the
-    # backlog exports), and a message injected in that window would be shown
+    # reindex is spawned), and a message injected in that window would be shown
     # in the conversation and never answered - app/main.py refuses it instead.
     inbox_closed: bool = False
     # Counted so agent._after_result can tell "the last result answered every
@@ -140,6 +180,20 @@ class Turn:
     # since a prompt nobody can answer only wastes the timeout. Interactivity is
     # a property of the CALLER, not of the deployment.
     interactive: bool = True
+
+    # Plan mode (app/plans.py): this turn may read but not write. Set when
+    # its message was sent in plan mode, and by `plans.propose` the moment a
+    # plan is shown - `guards.plan_guard_for` is the reader. It is never
+    # cleared: an approval starts a turn of its own.
+    plan_mode: bool = False
+    # The question card this turn carries the answers to, if any. If the
+    # turn does not finish, the card is handed back (app/questions.py).
+    card_ref: str = ""
+    # Some run of this turn ended on an error result or short of
+    # "completed". Sticky: a turn with an injected message has several runs,
+    # and a clean last one says nothing about the first. Such a turn still
+    # ends DONE.
+    run_failed: bool = False
 
     # Signal capture (app/signals.py). The prompt is kept because the revert
     # handler needs it long after run_turn has returned, and skills because
@@ -180,6 +234,33 @@ class Turn:
     # thing a later Revert consults to mark a proposal rejected.
     reflection: bool = False
     evolved: list = field(default_factory=list)
+    # A reflection started to look at a turn that went well, rather than by
+    # a signal or a person (agent.review_turn).
+    review: bool = False
+    # How many tool calls the turn made, subagents' included. Read by
+    # signals.worth_reviewing: a long turn is where a procedure was worked out.
+    tool_calls: int = 0
+    # The one skill this reflection has changed. The evolution guard sets it
+    # at the first accepted write and refuses a write to any other skill.
+    evolving_skill: str | None = None
+    # Whether this reflection's changes have a conversation to be shown in.
+    # Set by agent.run_reflection; without one it keeps the narrow remit
+    # (evolve.wide_remit).
+    wide_remit: bool = False
+    # (skill, reason) once this reflection has asked to retire a skill. The
+    # move happens when it finishes (evolve.finalise_changes), never sooner.
+    retire: tuple[str, str] | None = None
+    # Each skill file as it was before this reflection first wrote it (None
+    # for one that did not exist), keyed by absolute path. The evolution
+    # guard fills it; `evolve.finalise_changes` turns it into change records,
+    # which is what lets one self-edit be undone without a workspace revert.
+    skill_before: dict[str, str | None] = field(default_factory=dict, repr=False)
+    # The last text the guard approved for each of those files, so a pause can
+    # tell a write that landed whole from one cut off halfway.
+    skill_proposed: dict[str, str] = field(default_factory=dict, repr=False)
+    # The change records this reflection saved, announced to the conversation
+    # it reports to once it has finished.
+    skill_changes: list[dict] = field(default_factory=list, repr=False)
     # Set when the evolution guard filed a `guide-gap` bead on this turn's
     # behalf - a finding that is real but not skill-shaped. The Stop guard
     # reads it so a turn that already reported one is not asked to report it
@@ -195,6 +276,20 @@ class Turn:
     # the reflection as the conversation's running turn and inject the next
     # message someone sends into it.
     origin: tuple[str, str] | None = None
+    # More conversations to report back to, when one reflection carries the
+    # signals or flags of several turns (agent.defer_reflection folds them).
+    extra_origins: list[tuple[str, str]] = field(default_factory=list)
+    # Set when a message arrived while this reflection held the instance and
+    # cancelled it to go first - agent.preempt_reflection. Distinguishes a
+    # pause, whose work is kept and resumed, from any other cancellation.
+    preempted: bool = False
+    # Cleared once a reflection has logged its changes: past that point it is
+    # finishing, and pausing it would only cut off its consolidation bead and
+    # queue a resumed reflection for work that is already done.
+    pausable: bool = True
+    # Gate decisions of reflections folded into this one while it waited
+    # (agent.defer_reflection). Settled with the same result as gate_decision.
+    merged_decisions: list[str] = field(default_factory=list)
     # The last label a person put on this turn after it finished - reverted or
     # flagged - so a flag does not overwrite the stronger revert outcome.
     human_label: str | None = None
@@ -214,7 +309,15 @@ class Turn:
 
     @property
     def kind(self) -> str:
-        """Which of the three ways a turn starts this one is, for the cost ledger."""
+        """Which way this turn started, for the cost ledger.
+
+        A review is a reflection in every other respect (`reflection` is True
+        for it too) and its own kind here: its spend is a choice with a cap of
+        its own, and the Jev backstop counts `reflection` rows to decide when
+        a reflection on failures last ran.
+        """
+        if self.review:
+            return "review"
         if self.reflection:
             return "reflection"
         return "chat" if self.conversation_id else "mcp"
@@ -273,6 +376,7 @@ class Turn:
         self.state = state
         self.error = error
         self._wake()
+        notify_instance_change()
 
     def _wake(self) -> None:
         for waiter in self._waiters:

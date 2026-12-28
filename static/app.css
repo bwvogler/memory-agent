@@ -575,6 +575,104 @@ nav .empty { padding: 24px 16px; }
 .kbview-table tr.kbview-opens:hover td { background: var(--state-hover); }
 .kbview-opens:active { opacity: .88; }
 
+/* --- centre: the Tasks view (docs/decisions/0024) ----------------------- */
+/*
+   Not a pane: it opens in this one, from a button in the app bar. As wide as
+   a directory index, since a row carries a title and a line of metadata.
+   Several selectors are two classes deep for the reason the .kbview block
+   above gives: `#content` is a `.prose`.
+*/
+header .open-tasks { margin-left: auto; color: var(--md-sys-color-on-surface-variant); }
+header .open-tasks + .who { margin-left: 0; }
+
+.tasks { max-width: 960px; margin: 0 auto; font: var(--md-sys-typescale-body-medium); }
+.tasks-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.prose .tasks-title { flex: 1; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.tasks-back { display: inline-flex; align-items: center; gap: 4px; padding-left: 8px; }
+.tasks-sub { color: var(--md-sys-color-on-surface-variant); margin: 0 0 16px; }
+
+.tasks-tools { display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; }
+.nav-search.tasks-search { margin: 0; background: var(--md-sys-color-surface-container-high); }
+.tasks-selects { display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.tasks-select { display: flex; flex-direction: column; gap: 2px; min-width: 140px; flex: 1 1 140px; }
+.tasks-select-label { font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant); }
+.tasks-select select {
+  height: 40px; padding: 0 12px; cursor: pointer;
+  border: 1px solid var(--md-sys-color-outline); border-radius: var(--md-sys-shape-corner-extra-small);
+  background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface);
+  font: var(--md-sys-typescale-body-large);
+}
+/* An M3 filter chip: outlined at rest, secondary-container when selected. */
+.tasks-toggle {
+  align-self: flex-start; height: 32px; padding: 0 16px; cursor: pointer;
+  border: 1px solid var(--md-sys-color-outline); border-radius: var(--md-sys-shape-corner-small);
+  background: transparent; color: var(--md-sys-color-on-surface-variant);
+  font: var(--md-sys-typescale-label-large);
+}
+.tasks-toggle[aria-pressed="true"] {
+  border-color: transparent;
+  background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container);
+}
+
+/* What the filters hide. Never quieter than the list: it is the condition on
+   which a view here is allowed to leave anything out. */
+.tasks-summary {
+  padding: 12px 16px; margin-bottom: 16px;
+  background: var(--md-sys-color-surface-container-low);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+.prose .tasks-count { margin: 0; font: var(--md-sys-typescale-title-small); }
+.prose .tasks-hidden { list-style: none; margin: 8px 0 0; padding: 0; }
+.prose .tasks-hidden-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  margin: 0; color: var(--md-sys-color-on-surface-variant);
+}
+
+.prose .tasks-list { list-style: none; padding: 0; margin: 0 0 16px; }
+.prose .tasks-item { margin: 0 0 8px; }
+.task-row {
+  display: flex; align-items: flex-start; gap: 12px; width: 100%; padding: 12px 16px;
+  text-align: left; cursor: pointer; border: 0;
+  background: var(--md-sys-color-surface-container-low); color: var(--md-sys-color-on-surface);
+  border-radius: var(--md-sys-shape-corner-medium); font: var(--md-sys-typescale-body-medium);
+  transition: background var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+.task-row:hover:not(:disabled) { background: var(--md-sys-color-surface-container-high); }
+.task-row:disabled { cursor: default; opacity: .7; }
+.task-priority {
+  flex: none; min-width: 32px; padding: 2px 6px; text-align: center;
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--md-sys-color-tertiary-container); color: var(--md-sys-color-on-tertiary-container);
+  font: var(--md-sys-typescale-label-large);
+}
+.task-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.task-row-title { font: var(--md-sys-typescale-title-small); overflow-wrap: anywhere; }
+.task-meta {
+  display: flex; flex-wrap: wrap; gap: 4px 12px;
+  color: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-body-small);
+}
+.task-id { font-family: var(--md-ref-typeface-mono); }
+.task-status.is-open, .task-ready { color: var(--md-sys-color-primary); }
+.task-status.is-progress { color: var(--md-sys-color-tertiary); }
+.task-blocked { color: var(--md-sys-color-error); }
+
+.task-fields { max-width: none; margin: 8px 0 16px; }
+.task-description { margin-bottom: 16px; overflow-wrap: anywhere; }
+.prose .task-related h2, .prose .task-notes h2 { margin-top: 1.2em; }
+.task-note {
+  padding: 12px 16px; margin-bottom: 8px;
+  border: 1px solid var(--md-sys-color-outline-variant); border-radius: var(--md-sys-shape-corner-medium);
+}
+.task-note-by { color: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-label-medium); margin-bottom: 4px; }
+.task-note-body { overflow-wrap: anywhere; }
+.prose .task-note-body > :last-child { margin-bottom: 0; }
+
+@media (max-width: 820px) {
+  .tasks-select select { height: 48px; }
+  .tasks-toggle { height: 40px; }
+  .task-row { min-height: 56px; }
+}
+
 /* --- right: chat ------------------------------------------------------ */
 
 aside#chat {
@@ -687,11 +785,42 @@ details.subagent .agent-text h3:first-child { margin-top: 0; }
 .msg .body.err, .err {
   background: var(--md-sys-color-error-container); color: var(--md-sys-color-on-error-container);
 }
+/* A message waiting for the agent (app/outbox.py): the same bubble, visibly
+   not sent yet - an outline instead of a fill, with its status and Cancel
+   underneath rather than inside, where they would read as message text. */
+.msg.queued .body {
+  background: transparent; color: var(--md-sys-color-on-surface);
+  outline: 1px dashed var(--md-sys-color-outline); outline-offset: -1px;
+}
+.msg.queued.started { display: none; }
+.msg.queued.settled .body { color: var(--md-sys-color-on-surface-variant); }
+.queue-status {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin: 4px 4px 0;
+  font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
+}
+.msg.me .queue-status { justify-content: flex-end; }
+.queue-action {
+  font: var(--md-sys-typescale-label-large); color: var(--md-sys-color-primary);
+  background: none; border: none; cursor: pointer;
+  min-height: 32px; padding: 0 12px; border-radius: var(--md-sys-shape-corner-full);
+}
+.queue-action:hover { background: var(--state-hover); }
+.queue-action:disabled { color: var(--md-sys-color-on-surface-variant); cursor: default; background: none; }
+
 .msg-images-note {
   display: flex; align-items: center; gap: 6px;
   font: var(--md-sys-typescale-body-small); opacity: .8;
 }
 .msg-images-note .icon { width: 16px; height: 16px; }
+
+/* An injected message the agent has not read yet (markUnread in app.js), and
+   one whose turn ended before it did. Muted, not hidden: it did arrive. Not
+   `.queued`, which is an outbox message waiting for a different turn. */
+.msg.unread > .body, .msg.unanswered > .body { opacity: .6; }
+.msg .unread-note {
+  font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-on-surface-variant);
+  margin: 4px 4px 0;
+}
 
 /* --- transcript: chronological blocks, collapsed activity runs --------- */
 
@@ -734,6 +863,8 @@ details.activity.failed > summary { color: inherit; }
 
 .tool { font: var(--md-sys-typescale-body-medium); color: var(--md-sys-color-on-surface-variant); margin: 4px 0; overflow-wrap: anywhere; }
 .tool .detail { font: .8125rem/1.4 var(--md-ref-typeface-mono); }
+.tool .args a { color: var(--md-sys-color-primary); text-underline-offset: 2px; }
+.tool.failed .args a, details.activity.failed .tool .args a { color: inherit; }
 /* A failed tool call has to look different from a successful one. It used to
    not: results arrive on a message the server dropped, so a Write that blew
    up and a Write that worked rendered identically. */
@@ -783,6 +914,25 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 .ask input[type=text]:focus {
   outline: 2px solid var(--md-sys-color-primary); outline-offset: -2px; border-color: transparent;
 }
+.perm .args {
+  margin-top: 12px; max-height: 40vh; overflow: auto;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-small);
+}
+.perm .arg { padding: 8px 12px; }
+.perm .arg + .arg { border-top: 1px solid var(--md-sys-color-outline-variant); }
+.perm .arg-name {
+  font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-on-surface-variant);
+}
+.perm .arg-value {
+  font: var(--md-sys-typescale-body-medium);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.perm .arg-cut {
+  font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-error); margin-top: 4px;
+}
 .ask .actions, .perm .actions { display: flex; gap: 8px; margin-top: 16px; justify-content: flex-end; }
 /* Outlined by default; the affirmative one is filled. */
 .ask button, .perm button {
@@ -810,6 +960,299 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 .resolved .actions { display: none; }
 .ask.locate .actions { flex-wrap: wrap; }
 .verdict { font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant); margin-top: 8px; }
+/* --- a proposed plan: a page in the reading pane ------------------------ */
+
+.plan-tag, .msg-plan-note {
+  font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-on-secondary-container);
+  background: var(--md-sys-color-secondary-container);
+  padding: 2px 8px; border-radius: var(--md-sys-shape-corner-full); flex: none;
+}
+.msg-plan-note { align-self: flex-end; margin-top: 4px; width: fit-content; }
+
+/* The chat's pointer to a plan: one line, opens it in the reading pane. */
+.plan-chip {
+  align-self: stretch; margin: 8px 0; padding: 10px 12px; cursor: pointer;
+  display: flex; align-items: center; gap: 8px; text-align: left;
+  border: 1px solid var(--md-sys-color-primary);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
+}
+.plan-chip:hover { background: var(--state-hover); }
+.plan-chip-title {
+  flex: 1; min-width: 0; font: var(--md-sys-typescale-title-small);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.plan-chip-status {
+  flex: none; font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-primary);
+}
+.plan-chip.decided { border-color: var(--md-sys-color-outline-variant); }
+.plan-chip.decided .plan-chip-status { color: var(--md-sys-color-on-surface-variant); }
+
+/* The header: a tonal band that says what this is and where it stands. */
+.prose .plan-hero {
+  padding: 20px 24px; margin-bottom: 28px;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+.prose .plan-eyebrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.prose .plan-hero .plan-tag {
+  padding: 4px 12px; letter-spacing: .08em; text-transform: uppercase;
+  background: var(--md-sys-color-on-primary-container);
+  color: var(--md-sys-color-primary-container);
+}
+.prose .plan-status {
+  display: inline-block; margin: 0; padding: 4px 12px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid currentColor; color: inherit;
+  font: var(--md-sys-typescale-label-medium);
+}
+.plan-status::first-letter { text-transform: uppercase; }
+.prose .plan-title {
+  font: var(--md-sys-typescale-headline-medium);
+  margin: 0; overflow-wrap: anywhere; text-wrap: balance;
+}
+.prose .plan-lede { margin: 6px 0 0; font: var(--md-sys-typescale-body-medium); }
+/* Decided: the band steps back to a neutral surface, and the status chip
+   carries the outcome instead. */
+.plan-card.decided .plan-hero {
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+}
+.plan-card.decided .plan-lede { display: none; }
+.plan-card.decided .plan-status[data-decision="approve"] {
+  background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); border-color: transparent;
+}
+
+/* The plan itself: prose, with its top-level steps drawn as a numbered
+   track - a badge per step and a line joining them. */
+.prose .plan-body { padding: 0 4px; }
+.prose .plan-body > :first-child { margin-top: 0; }
+.prose .plan-body > ol { list-style: none; padding-left: 0; counter-reset: plan-step; margin: 1em 0 1.2em; }
+.prose .plan-body > ol > li {
+  counter-increment: plan-step; position: relative;
+  padding: 4px 44px 18px 48px; margin: 0;
+}
+.plan-body > ol > li::before {
+  content: counter(plan-step);
+  position: absolute; left: 0; top: 2px; width: 32px; height: 32px;
+  display: flex; align-items: center; justify-content: center;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+  font: var(--md-sys-typescale-label-large);
+}
+.plan-body > ol > li::after {
+  content: ''; position: absolute; left: 15px; top: 38px; bottom: 2px; width: 2px;
+  border-radius: 1px; background: var(--md-sys-color-outline-variant);
+}
+.plan-body > ol > li:last-child::after { display: none; }
+.prose .plan-body > ol > li > ul, .prose .plan-body > ol > li > ol { margin: 6px 0 0; }
+/* Even step rhythm: a loose list's paragraphs must not add to the step gap. */
+.prose .plan-body li > p { margin-bottom: 0; }
+.prose .plan-body li > p + p, .prose .plan-body li > pre { margin-top: .6em; }
+.prose .plan-body li > pre { margin-bottom: 0; }
+.plan-body > ol > li::before { transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard); }
+/* An editor opened near the pinned decision bar is scrolled clear of it. */
+.prose .plan-comment-edit, .prose .plan-comment { scroll-margin: 24px 0 180px; }
+
+/* A commentable block: quiet until pointed at, then a soft band with the
+   comment button at its right edge. Room on the right keeps the button off
+   the words it is about. */
+.prose .plan-block {
+  position: relative; padding-right: 44px;
+  border-radius: var(--md-sys-shape-corner-small);
+  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+/* A nested step reaches back to its parent's edge, so every comment button
+   lines up in one column. */
+.prose .plan-block .plan-block { margin-right: -44px; }
+.plan-comment-add {
+  position: absolute; top: 0; right: 4px; width: 32px; height: 32px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--md-sys-shape-corner-full); cursor: pointer;
+  background: transparent; color: var(--md-sys-color-on-surface-variant);
+  opacity: .75;
+  transition: opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+.plan-comment-add .icon { width: 18px; height: 18px; }
+/* With a mouse the buttons stay out of the way until a block is pointed at
+   (the innermost one only), so the plan reads as prose and not as a column
+   of icons. Touch has no hover, so there they are always shown, and larger. */
+@media (hover: hover) and (pointer: fine) {
+  .plan-comment-add { opacity: 0; }
+  .plan-block:hover:not(:has(.plan-block:hover)) > .plan-comment-add,
+  .plan-comment-add:focus-visible { opacity: 1; color: var(--md-sys-color-primary); }
+  .plan-comment-add:hover { background: var(--md-sys-color-secondary-container); }
+  .plan-card:not(.decided) .plan-body > ol > li:hover::before {
+    background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary);
+  }
+}
+@media (pointer: coarse) {
+  .plan-comment-add { width: 44px; height: 44px; top: -6px; right: -2px; }
+}
+.plan-comment-add[hidden] { display: none; }
+
+/* A saved comment: a small tonal note pinned under its step. */
+.plan-comment-slot:empty { display: none; }
+.prose .plan-comment-slot { margin: 8px 0 10px; }
+.prose .plan-comment {
+  display: flex; align-items: flex-start; gap: 4px; padding: 2px 4px 2px 0;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+}
+.prose .plan-comment-text {
+  flex: 1; min-width: 0; padding: 10px 8px 10px 16px; text-align: left; cursor: pointer;
+  border: 0; background: transparent; color: inherit;
+  font: var(--md-sys-typescale-body-medium);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.prose .plan-comment-text::before {
+  content: 'Your comment'; display: block; margin-bottom: 2px;
+  font: var(--md-sys-typescale-label-small, var(--md-sys-typescale-label-medium)); opacity: .7;
+}
+.plan-card.decided .plan-comment-text { cursor: default; }
+.plan-card.decided .plan-comment-text::before { content: 'Comment'; }
+.plan-comment-remove {
+  width: 32px; height: 32px; margin-top: 4px; flex: none; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--md-sys-shape-corner-full);
+  background: transparent; color: inherit;
+}
+.plan-comment-remove .icon { width: 18px; height: 18px; }
+.plan-comment-remove:hover { background: var(--state-hover); }
+.prose .plan-comment-edit {
+  padding: 12px; border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container);
+}
+
+.prose .plan-card textarea {
+  display: block; width: 100%; box-sizing: border-box; resize: vertical;
+  min-height: 0; max-height: none; padding: 10px 14px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface);
+  font: var(--md-sys-typescale-body-large);
+}
+.prose .plan-card textarea:focus {
+  outline: 2px solid var(--md-sys-color-primary); outline-offset: -1px; border-color: transparent;
+}
+
+/* The decision bar: stays at the foot of the pane while the plan scrolls
+   behind it, so Approve is never a scroll away. */
+.prose .plan-footer {
+  margin-top: 28px; padding: 12px;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-high);
+  box-shadow: 0 1px 3px rgb(0 0 0 / .12), 0 6px 16px rgb(0 0 0 / .10);
+}
+.prose .plan-msg {
+  margin-top: 8px; font: var(--md-sys-typescale-label-medium);
+  color: var(--md-sys-color-on-surface-variant);
+}
+.prose .plan-card .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; justify-content: flex-end; }
+.prose .plan-card .actions button {
+  height: 40px; padding: 0 24px; cursor: pointer;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-full);
+  background: transparent; color: var(--md-sys-color-primary);
+  font: var(--md-sys-typescale-label-large);
+  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+.plan-card .actions button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--md-sys-color-primary) 8%, transparent);
+}
+.prose .plan-card .actions button:disabled { color: var(--md-sys-color-on-surface); opacity: .38; cursor: default; }
+/* Discard is a text button, pushed to the far side: the least likely click. */
+.prose .plan-footer .actions button.deny { border-color: transparent; margin-right: auto; padding: 0 12px; }
+.prose .plan-card .actions button.deny:hover:not(:disabled) {
+  color: var(--md-sys-color-error);
+  background: color-mix(in srgb, var(--md-sys-color-error) 8%, transparent);
+}
+.prose .plan-card .actions button.allow {
+  background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); border-color: transparent;
+}
+.prose .plan-card .actions button.allow:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--md-sys-color-on-primary) 8%, var(--md-sys-color-primary));
+}
+/* The overall note is one line until it is used, so the pinned bar costs
+   the plan as little of the pane as it can. */
+.prose .plan-footer > textarea {
+  height: 44px; min-height: 44px; resize: none;
+  transition: height var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+.prose .plan-footer > textarea:focus, .prose .plan-footer > textarea:not(:placeholder-shown) { height: 92px; }
+/* Sticky only where the pane is tall enough to spare the room; on a phone
+   the bar would cover a third of the plan it is about. */
+@media (min-width: 821px) and (min-height: 600px) {
+  .prose .plan-footer { position: sticky; bottom: 0; z-index: 1; }
+}
+.plan-card.decided .plan-footer { display: none; }
+.prose .plan-card.decided .plan-block { padding-right: 0; }
+.prose .plan-card.decided .plan-block .plan-block { margin-right: 0; }
+.prose .plan-card.decided .plan-body > ol > li { padding-right: 0; }
+
+/* A card of questions: the plan card's frame around a list of short
+   questions, each with a field, optional answers to tap, and two ways out. */
+.prose .q-list { display: flex; flex-direction: column; gap: 12px; padding: 0 4px; }
+.prose .q-item {
+  padding: 16px; border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+}
+.prose .q-item .q-text { font: var(--md-sys-typescale-title-medium); margin: 0 0 4px; overflow-wrap: anywhere; }
+.prose .q-item .q-context {
+  margin: 0 0 12px; font: var(--md-sys-typescale-body-medium);
+  color: var(--md-sys-color-on-surface-variant);
+}
+.prose .q-options, .prose .q-pass { display: flex; flex-wrap: wrap; gap: 8px; }
+.prose .q-options { margin: 8px 0 12px; }
+.prose .q-pass { margin-top: 8px; }
+.prose .q-option, .prose .q-toggle {
+  min-height: 32px; padding: 0 12px; cursor: pointer;
+  border-radius: var(--md-sys-shape-corner-small);
+  font: var(--md-sys-typescale-label-large);
+}
+.prose .q-option {
+  border: 1px solid var(--md-sys-color-outline);
+  background: transparent; color: var(--md-sys-color-on-surface);
+}
+.prose .q-option[aria-pressed="true"], .prose .q-toggle[aria-pressed="true"] {
+  border-color: transparent;
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+.prose .q-toggle {
+  border: 1px solid transparent; background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+}
+.prose .q-option:hover:not(:disabled), .prose .q-toggle:hover:not(:disabled) { background: var(--state-hover); }
+.prose .q-option[aria-pressed="true"]:hover:not(:disabled),
+.prose .q-toggle[aria-pressed="true"]:hover:not(:disabled) { background: var(--md-sys-color-secondary-container); }
+.prose .q-option:disabled, .prose .q-toggle:disabled { cursor: default; }
+.prose .q-item.passed .q-text { color: var(--md-sys-color-on-surface-variant); }
+.prose .q-item.passed textarea, .prose .q-item.passed .q-options { display: none; }
+.question-card.decided .q-pass .q-toggle:not([aria-pressed="true"]) { display: none; }
+
+/* The composer's plan-mode switch: a filter chip, selected when on. */
+.plan-toggle {
+  flex: none; align-self: center; height: 32px; padding: 0 12px; cursor: pointer;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-small);
+  background: transparent; color: var(--md-sys-color-on-surface-variant);
+  font: var(--md-sys-typescale-label-large);
+}
+.plan-toggle:hover { background: var(--state-hover); }
+.plan-toggle.on {
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary); border-color: transparent;
+}
+.plan-toggle.on::before { content: "\2713\00a0"; }
+
 /* A text button: present on every finished turn, so the quietest kind. */
 .revert {
   height: 32px; margin-top: 4px; padding: 0 12px; cursor: pointer;
@@ -848,11 +1291,90 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 /* What happened after the turn: beads filed, a flag, a reflection. Muted,
    because it is bookkeeping about the reply rather than part of it. */
 .turn-status { margin: 4px 4px 0; display: flex; flex-direction: column; gap: 2px; }
+.stopped-note {
+  margin: 4px 4px 0;
+  font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
+}
 .turn-status .status-line {
   font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
   overflow-wrap: anywhere;
 }
 .turn-status details.reflection-trace { margin-top: 4px; }
+/* --- editing a page by hand, and the diff it leaves in the chat --------- */
+.text-btn, .filled-btn {
+  height: 40px; padding: 0 16px; cursor: pointer; flex: none;
+  border: 0; border-radius: var(--md-sys-shape-corner-full);
+  font: var(--md-sys-typescale-label-large);
+}
+.text-btn { background: transparent; color: var(--md-sys-color-primary); }
+.text-btn:hover:not(:disabled) { background: var(--state-hover); }
+.filled-btn { background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); }
+.text-btn:disabled, .filled-btn:disabled { opacity: .38; cursor: default; }
+/* The weekly 1:1's landing bar: shown only at /1on1, above the questions
+   folder, until the conversation is started. */
+.one-on-one-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  margin: 0 0 20px; padding: 12px 16px;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container);
+  font: var(--md-sys-typescale-body-large);
+}
+.one-on-one-bar[hidden] { display: none; }
+/* Floated so it sits beside the page's first line instead of pushing the
+   whole article down by a row that is empty for anyone not editing. */
+.edit-page { float: right; margin: -8px -12px 8px 16px; }
+.edit-error { color: var(--md-sys-color-error); font: var(--md-sys-typescale-body-medium); margin-bottom: 12px; }
+.editor { display: flex; flex-direction: column; gap: 12px; height: calc(var(--app-h, 100vh) - 190px); min-height: 280px; }
+.editor-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.editor-path {
+  font: var(--md-sys-typescale-title-small); color: var(--md-sys-color-on-surface-variant);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+}
+.editor-status {
+  flex: 1; min-width: 0; text-align: right;
+  font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-on-surface-variant);
+}
+.editor-status.err { color: var(--md-sys-color-error); }
+.editor-area {
+  flex: 1; width: 100%; resize: none; padding: 16px; box-sizing: border-box;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-low); color: var(--md-sys-color-on-surface);
+  font: .875rem/1.5 var(--md-ref-typeface-mono); tab-size: 2;
+  /* The bare `textarea` rule below caps the composer at 160px; a page is not
+     a chat message. */
+  max-height: none;
+}
+/* 16px, or iOS zooms the whole page into the field on focus. */
+@media (max-width: 820px) { .editor-area { font-size: 1rem; } }
+.editor-area:focus { outline: 2px solid var(--md-sys-color-primary); outline-offset: -1px; }
+
+.edit-card {
+  margin: 8px 0; padding: 12px 16px;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-high); color: var(--md-sys-color-on-surface);
+  font: var(--md-sys-typescale-body-medium); overflow-wrap: anywhere;
+}
+.edit-card.undone .edit-head { text-decoration: line-through; opacity: .7; }
+.edit-card a { color: var(--md-sys-color-primary); }
+.skill-summary { margin-top: 4px; color: var(--md-sys-color-on-surface-variant); }
+.edit-card .revert { margin-top: 8px; }
+.edit-counts {
+  margin-left: 8px; color: var(--md-sys-color-on-surface-variant);
+  font: var(--md-sys-typescale-label-medium); font-variant-numeric: tabular-nums;
+}
+.edit-diff summary { cursor: pointer; margin-top: 4px; color: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-label-large); }
+.edit-diff pre {
+  margin: 8px 0 0; padding: 8px 0; max-height: 320px; overflow: auto;
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--md-sys-color-surface-container-lowest);
+  font: .8125rem/1.45 var(--md-ref-typeface-mono); white-space: pre-wrap;
+}
+.edit-diff pre span { display: block; padding: 0 12px; }
+.edit-diff pre .add { background: var(--md-sys-color-primary-container); color: var(--md-sys-color-on-primary-container); }
+.edit-diff pre .del { background: var(--md-sys-color-error-container); color: var(--md-sys-color-on-error-container); }
+.edit-diff pre .hunk { color: var(--md-sys-color-on-surface-variant); }
+
 /* Present for the whole turn, so it has to be quiet: dots plus an elapsed
    clock, which is what separates "slow" from "hung" without guessing. */
 .working { display: flex; gap: 8px; align-items: center; margin: 8px 4px 0; }

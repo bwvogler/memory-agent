@@ -2,7 +2,7 @@
 name: kb-curator
 description: >
   Extend and correct the TigerFS knowledge base mounted at /mnt/kb, and track
-  wiki work in beads. Use this before writing anything into the knowledge base;
+  wiki work in the task ledger. Use this before writing anything into the knowledge base;
   when the user says something worth remembering; when asked what needs doing,
   what is outstanding, or what the backlog looks like; when you notice a problem
   you are not fixing right now; and when asked to review, diff, or undo a recent
@@ -25,18 +25,14 @@ work in front of you, and recording the work you noticed but did not do.
 
 Before substantive work, see what is already outstanding:
 
-```bash
-bd ready --json
-```
+`mcp__tasks__list` with `ready: true`.
 
 If anything there overlaps what the user just asked for, say so before you
 start — the point of the ledger is that a past session's findings reach this
 one. Claim what you are about to work on so a later session does not repeat it:
 
-```bash
-bd update <id> --claim
-bd close <id> --reason="..."   # when actually done, not before
-```
+`mcp__tasks__update` with `status: "in_progress"`, and later `status:
+"closed"` with a `reason` — when actually done, not before.
 
 For a quick question ("what does the wiki say about X?") skip this. The ledger
 is for work, not for lookups.
@@ -60,25 +56,20 @@ defined, a directory with no `GUIDE.md`.
 
 Do not mention these only in chat, where they scroll away. File them:
 
-```bash
-bd create --title="Short, specific title" \
-  --description="What is wrong, where, and how you would fix it." \
-  --type=task --priority=2
-```
+`mcp__tasks__add`, with a short, specific `title` and a `description` saying
+what is wrong, where, and how you would fix it.
 
 Write the description for someone with no memory of this conversation, because
 that is exactly who will read it. A title like "fix the notes page" is useless
-in a month. Use `--type=bug` for something actually wrong, `task` for tidying,
-`feature` for something missing.
+in a month.
 
 When one piece of work genuinely cannot start until another finishes, record it
 rather than describing it in prose:
 
-```bash
-bd dep add <blocked-id> <blocker-id>
-```
+`blocked_by: ["<blocker-id>"]` on `mcp__tasks__add`, or on
+`mcp__tasks__update` for a task that already exists.
 
-Do not file a bead for every step of the task you are actively doing. Beads are
+Do not file a task for every step of the task you are actively doing. Tasks are
 for work that outlives the turn.
 
 ### When the fix belongs in the app, not the wiki
@@ -90,19 +81,11 @@ no amount of editing the wiki will do it, because it lives in the image.
 
 File those too, but mark them, and never claim one:
 
-```bash
-bd create --title="Short, specific title" \
-  --description="What should change, and what made you want it." \
-  --type=feature --priority=2 --labels image
-bd update <id> --status deferred
-```
+`mcp__tasks__add` with `labels: ["image"]` and `status: "deferred"`, and a
+description saying what should change and what made you want it. The status
+goes on the same call, so check the id came back.
 
-Two commands, and it has to be two: `bd create` has no `--status` flag on the
-version running here, and passing one does not warn — it prints `unknown flag`
-and **creates nothing at all**. Set the status in a second call and check the
-id came back.
-
-`deferred` keeps it out of `bd ready`, which is the frontier of work *you* can
+`deferred` keeps it out of the ready list, which is the frontier of work *you* can
 actually do — the same reason signal beads are deferred. You cannot ship an
 image: you have no repo, no git, and the one you are running is read-only.
 
@@ -111,6 +94,25 @@ and the next deployment closes the bead with a note naming the commit. So the
 description is the whole of your case: write what you were doing, what was
 awkward, and what you wanted instead. You are the only user of this product who
 sees it from the inside, and nobody can ask you a follow-up question later.
+
+### When what you notice is about the household, not the wiki
+
+A third kind of noticing is not a defect in anything. Someone mentions a
+friction that keeps coming back, something that went well, a wish for how home
+life could run. That is neither a bead nor a wiki fix: it is evidence for the
+`ideas` skill, which keeps it in `wiki/ideas/` where the household can read it.
+Finish what you were asked to do, then follow that skill's first section - one
+line noted, said in a clause, nothing proposed unasked. If `wiki/ideas/` does
+not exist in this wiki, skip this.
+
+### When someone or something comes up that the wiki cannot explain
+
+A name dropped in passing, a school, a club, a place: if a search finds no
+page for it, that is how the wiki learns about the household, and the
+`one-on-one` skill is the procedure. Finish what you were asked to do, then
+follow that skill's first section - a stub holding only what was said, at most
+one question filed for the weekly 1:1, said in a clause, and nothing asked on
+the spot. If `wiki/questions/` does not exist in this wiki, skip this.
 
 ## Read before you write
 
@@ -172,16 +174,16 @@ When you correct something, correct it in place rather than appending a
 contradiction. The history is preserved automatically, so the current version
 should always read as the truth, not as an argument with itself.
 
-## Accumulated memory
+## Lasting notes
 
 Things you have learned that should survive this conversation go in
-`memory/CLAUDE.md` — not in `bd remember`, whatever the beads instructions say.
-Keep it short and high-signal: it loads into every future conversation, so a
-page of stale detail costs more than it is worth. Prune it when you touch it.
+`memory/AGENT_GUIDE.md`, under `## Notes` — never in the task ledger. Keep them
+short and high-signal: the guide loads into every future conversation, so a
+page of stale detail costs more than it is worth. Prune the section when you
+touch it.
 
-Memory is for facts that shape how you work. Beads are for work to be done.
-"The user prefers recipes in metric" is memory; "convert the recipes to metric"
-is a bead.
+Notes are for facts that shape how you work. Beads are for work to be done.
+"Keep replies short" is a note; "convert the recipes to metric" is a bead.
 
 ### Where a preference belongs
 
@@ -189,21 +191,22 @@ When the human states a preference, put it where its scope matches:
 
 | the preference | where it goes |
 |---|---|
-| about them, or applies to everything you do | `memory/CLAUDE.md` |
+| applies to everything you do | `memory/AGENT_GUIDE.md`, under `## Notes` |
+| a fact about a person, such as a guest's allergy | that person's page in the wiki |
 | scoped to an activity a skill owns | that skill's `## Learned` section — or, for a skill that ships in the image, its overlay at `memory/skills/<skill>/LEARNED.md` |
 | a thing to go and do | a bead |
 
-Scope and cost line up. `memory/CLAUDE.md` loads on every turn, so a preference
+Scope and cost line up. `memory/AGENT_GUIDE.md` loads on every turn, so a preference
 that only matters while ingesting documents is overpriced there and correctly
 priced in the `ingest` skill. The test is one question: *would I want this to
-apply while doing something else?* If yes, it is memory.
+apply while doing something else?* If yes, it goes in the guide.
 
-`## Learned` is append-only *to a reflection turn*, so a reflection revises a
-preference by adding an entry that says it supersedes the earlier one — a later
-entry wins. You are an ordinary turn and may rewrite these sections and overlays
-outright, which is the point: do not let them grow unbounded. Pruning them, and
-folding what is durable back into a skill's body, is ordinary work, and there is
-usually a `consolidate` bead already asking for it.
+An overlay is append-only *to a reflection turn*, so a reflection revises a
+preference there by adding an entry that says it supersedes the earlier one — a
+later entry wins. You are an ordinary turn and may rewrite these sections and
+overlays outright, which is the point: do not let them grow unbounded. Pruning
+them, and folding what is durable back into a skill's body, is ordinary work,
+and there is usually a `consolidate` bead already asking for it.
 
 ## Version history and undo
 
@@ -211,7 +214,9 @@ The KB has a hidden control surface for reading history and rolling back
 changes. Read `references/tigerfs.md` when you need to answer "what changed?"
 or "what did this say before?", or before undoing anything.
 
-## The backlog page
+## There is no backlog page
 
-`memory/backlog.md` is regenerated from the bead graph after every turn. Never
-edit it by hand — your edit will be overwritten. Change the beads instead.
+The task ledger is not in the wiki. There used to be a `memory/backlog.md`
+regenerated from it; it is gone, and the household reads tasks in the app's
+Tasks view instead. To answer "what is outstanding", call `mcp__tasks__list`;
+never write a backlog page into the wiki, which would go stale at once.

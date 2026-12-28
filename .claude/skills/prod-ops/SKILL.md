@@ -18,8 +18,12 @@ below exists because a version of it already went wrong once.
 
 ## Non-Negotiable Rules
 
-1. **`scripts/fly.sh` is read-only by default.** Mutating `bd` verbs need
-   `--write`, and past the flag there is no confirmation and no undo.
+1. **`scripts/fly.sh` is read-only by default.** `tasks add|update|note` and
+   mutating `bd` verbs need `--write`, and past the flag there is no
+   confirmation and no undo. The deployed ledger is the `tasks` tables in the
+   KB database (ADR 0024); `fly.sh tasks` reaches it. `fly.sh bd` now only
+   reaches the old per-user volume ledgers, which were imported once and are
+   never read again - a write there goes nowhere.
 2. **The `--write` guard is a verb allowlist, not a semantic check** — `run`
    and `shell` bypass it entirely, deliberately (they're the documented
    escape hatch, and announce themselves the way `bd sql` does not). Don't
@@ -43,7 +47,7 @@ below exists because a version of it already went wrong once.
 ### Pull image-labelled beads from prod
 
 ```sh
-scripts/beads-pull.sh [user_slug]
+scripts/beads-pull.sh
 ```
 
 Safe to re-run — an upsert. It ends with `bd export`, so **check `git status`
@@ -57,33 +61,31 @@ revert deliberate local work; that's measured, not assumed.
 ### Look at prod without pulling
 
 ```sh
-scripts/fly.sh bd list --all      # any read verb — no --write needed
+scripts/fly.sh tasks export                 # every task, as JSONL
+scripts/fly.sh tasks export --label image   # what beads-pull.sh reads
 ```
 
 Touches no local state. Use this to spot a bead that *should* carry the
 `image` label and doesn't — that's the only filter `beads-pull.sh` applies,
-so an idea filed without it stays stranded on the volume forever.
+so an idea filed without it stays stranded in the deployed ledger forever.
 
 ### Rescue a stranded bead
 
 ```sh
-scripts/fly.sh --write bd label <id> image
+scripts/fly.sh --write tasks update <id> --add-label image
 ```
 then pull.
 
-### Undo an accidental `--write bd close`
+### Undo an accidental close
 
-`bd reopen` restores a bead to `open`, not to whatever status it had before —
-if it needs to go back to `deferred` (image beads only), say so explicitly in
-a second command:
+Name the status it had, not just "open": an image task goes back to
+`deferred`, or it starts showing up in the prod agent's ready list, which
+`deferred` exists to prevent.
 
 ```sh
-scripts/fly.sh --write bd reopen <id>
-scripts/fly.sh --write bd update <id> --status deferred   # image beads only
+scripts/fly.sh --write tasks update <id> --status deferred   # image tasks
+scripts/fly.sh --write tasks update <id> --status open       # anything else
 ```
-
-Miss the second command and the bead starts showing up in the prod agent's
-`bd ready`, which `deferred` exists to prevent.
 
 ### Mount the KB from a laptop
 
@@ -117,7 +119,8 @@ expired token.
 
 ## Error Handling
 
-- A mutating `bd` verb refuses without `--write`: that's the guard working —
+- A writing `tasks` command or mutating `bd` verb refuses without `--write`:
+  that's the guard working —
   confirm you actually mean it before adding the flag, don't reflexively
   retry with it.
 - A `--prod` write "succeeds" but the next mount doesn't show it: check

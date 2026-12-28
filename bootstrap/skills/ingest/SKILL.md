@@ -57,17 +57,20 @@ Ingest is the richest source of discovered work in the wiki. Typical follow-ups:
 
 File each as its own bead, describing it so it can be picked up cold:
 
-```bash
-bd create --title="Create a concept page for <X>" \
-  --description="Referenced throughout sources/<this-source>.md and in two other pages, with no page of its own. Should cover <the specific gap>." \
-  --type=feature --priority=3
+```
+mcp__tasks__add
+  title: "Create a concept page for <X>"
+  description: "Referenced throughout sources/<this-source>.md and in two other pages, with no page of its own. Should cover <the specific gap>."
+  priority: 3
 ```
 
 When the summary page must exist before another page can link to it, record the
 order instead of describing it:
 
-```bash
-bd dep add <blocked-id> <blocker-id>
+```
+mcp__tasks__update
+  id: "<blocked-id>"
+  blocked_by: ["<blocker-id>"]
 ```
 
 Do not file a bead for the steps above — those are this turn's work, and the

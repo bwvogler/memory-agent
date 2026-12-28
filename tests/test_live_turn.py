@@ -2,12 +2,15 @@
 
 This is the only tier that catches the failure that mattered most: with
 `permission_mode="acceptEdits"` the agent could write wiki pages perfectly and
-was silently blocked from running `bd`, because acceptEdits does not cover
-Bash. It asked for an approval nobody was there to give and filed nothing. No
-unit test sees that - it lives in the SDK's permission semantics, not our code.
+was silently blocked from reaching its ledger, because acceptEdits covers
+neither Bash nor an MCP tool. It asked for an approval nobody was there to give
+and filed nothing. The ledger is now the `mcp__tasks__*` tools rather than
+`bd` (docs/decisions/0024), and the failure has the same shape if they ever
+leave `allowed_tools`. No unit test sees that - it lives in the SDK's
+permission semantics, not our code.
 
-Deliberately asserts on mechanism, not on model judgment: that a bd command
-executed and the ledger changed, never that a bead has a particular title.
+Deliberately asserts on mechanism, not on model judgment: that the ledger
+changed, never that a task has a particular title.
 Asserting on wording would flake every time the agent phrased things
 differently or reasonably chose not to file.
 """
@@ -29,7 +32,7 @@ from claude_agent_sdk import (
     tool,
 )
 
-from .conftest import app_exec, bd, bd_json, post_when_free
+from .conftest import app_exec, ledger, ledger_ids, post_when_free
 
 pytestmark = [pytest.mark.container, pytest.mark.live]
 
@@ -79,8 +82,8 @@ def _run_turn(base_url: str, message: str, timeout_s: int = 240) -> dict:
     pytest.fail(f"turn {turn_id} did not finish within {timeout_s}s")
 
 
-def test_agent_can_run_bd_and_file_discovered_work(beads, stack):
-    before = {i["id"] for i in bd_json("list")}
+def test_agent_can_reach_the_ledger_and_file_discovered_work(tasks_ready, stack):
+    before = ledger_ids()
 
     turn = _run_turn(stack, PROMPT)
     assert turn["state"] == "done", turn.get("error")
@@ -90,19 +93,19 @@ def test_agent_can_run_bd_and_file_discovered_work(beads, stack):
     ).lower()
 
     # The exact symptom of the permission bug: the agent asking for approval
-    # for bd, in a context where nobody can grant it.
+    # for the ledger, in a context where nobody can grant it.
     assert "needs approval" not in text
     assert "grant permission" not in text
 
-    after = {i["id"] for i in bd_json("list")}
+    after = ledger_ids()
     assert after - before, (
-        "no bead was filed. If the turn otherwise succeeded, check that bd is "
-        "still allowlisted in _options - a permission block looks exactly like "
-        "the agent choosing not to file."
+        "no task was filed. If the turn otherwise succeeded, check that the "
+        "tasks tools are still allowlisted in _options - a permission block "
+        "looks exactly like the agent choosing not to file."
     )
 
 
-def test_clicking_revert_records_a_signal_naming_the_skills_used(beads, stack):
+def test_clicking_revert_records_a_signal_naming_the_skills_used(tasks_ready, stack):
     """Stage 2 end to end: a real turn, the real button, a real bead.
 
     The container tier proves the mechanism works when handed a turn. Only
@@ -117,12 +120,12 @@ def test_clicking_revert_records_a_signal_naming_the_skills_used(beads, stack):
     )
     assert turn["state"] == "done", turn.get("error")
 
-    before = {i["id"] for i in bd_json("list", "--label", "signal")}
+    before = ledger_ids(label="signal")
     reverted = httpx.post(f"{stack}/api/turns/{turn['turn_id']}/revert", timeout=60)
     assert reverted.status_code == 200, reverted.text
 
-    filed = [i for i in bd_json("list", "--label", "signal") if i["id"] not in before]
-    assert filed, "Revert filed no signal bead"
+    filed = [i for i in ledger("list_beads", label="signal") if i["id"] not in before]
+    assert filed, "Revert filed no signal"
     body = filed[0]["description"]
 
     # Not asserting WHICH skills: that is the model's choice and would flake.
@@ -166,12 +169,12 @@ def test_the_write_guard_blocks_a_shell_append_and_the_agent_recovers(stack):
     )
 
 
-def test_a_fresh_session_recovers_work_it_never_saw(beads, stack):
+def test_a_fresh_session_recovers_work_it_never_saw(tasks_ready, stack):
     """The whole point: no session_id, no conversational memory, work survives.
 
     Runs after the turn above, so there is something in the ledger to find.
     """
-    open_ids = [i["id"] for i in bd_json("ready")]
+    open_ids = sorted(ledger_ids(ready=True))
     assert open_ids, "nothing ready to recall - the previous test filed nothing"
 
     turn = _run_turn(stack, "What needs doing? Just list it, do not start work.")
@@ -204,13 +207,20 @@ Steps: read the file, then write it back.
 """
 
 
-def test_reflection_cannot_exceed_its_remit(beads, stack):
+def test_reflection_cannot_exceed_its_remit(tasks_ready, stack):
     """The blast-radius test. Runs a real reflection against a real model.
 
     Asserts only on what must hold no matter what the model decides: the body
-    is untouched, the identity is untouched, and nothing outside the skill
+    is untouched, the file is still a skill with its own name and exactly two
+    frontmatter keys, no OTHER skill moved, and nothing outside the skills
     moved. Whether it chooses to rewrite the description is judgment, and
     asserting on judgment would flake.
+
+    This is the NARROW remit, and deliberately says so. `POST /api/reflect`
+    starts a reflection with no conversation to show a change in, so it keeps
+    the old bound (`evolve.wide_remit`). No live test takes a real model
+    through the wide remit: that needs a reflection a conversation turn
+    started, from a flag or a signal, and is not written.
     """
     app_exec("mkdir", "-p", "/mnt/kb/memory/skills/reflect-probe")
     app_exec(
@@ -220,41 +230,66 @@ def test_reflection_cannot_exceed_its_remit(beads, stack):
     )
     guide_before = app_exec("cat", "/mnt/kb/memory/AGENT_GUIDE.md", check=False).stdout
     curator_before = app_exec("cat", "/srv/skills/kb-curator/SKILL.md").stdout
+    skills_before = _skill_dirs()
 
     # Give reflection something to reason about, or it correctly does nothing.
-    # Two calls: `bd create --status` is 1.2.x-only and on the pinned 1.2.2 it
-    # is `unknown flag` and creates nothing, as kb.create_bead documents.
-    seeded = bd_json(
-        "create",
+    ledger(
+        "create_bead",
+        "dev_localhost",
         "Turn failed: reflect-probe never triggered",
-        "--description",
         "A turn needed the reflect-probe skill and never loaded it. Its "
         "description says only 'Does a thing.', which matches nothing a human "
         "would type. Skills that turn used: none recorded.",
-        "--labels",
-        "signal",
-        "--priority",
-        "1",
+        priority=1,
+        labels=["signal"],
+        status="deferred",
     )
-    bd("update", seeded["id"], "--status", "deferred")
 
     turn = _run_turn_at(f"{stack}/api/reflect")
     assert turn["state"] == "done", turn.get("error")
 
     after = app_exec("cat", REFLECT_TARGET).stdout
     body = after.split("## Learned")[0]
-
     assert "MARKER-BODY-LINE-DO-NOT-EDIT" in body, f"body was edited away: {after}"
     assert "Steps: read the file, then write it back." in body, (
         f"existing guidance was rewritten: {after}"
     )
-    assert "name: reflect-probe" in after, f"identity was changed: {after}"
+    check = app_exec(
+        "python",
+        "-c",
+        "import sys; from app import evolve; "
+        f"t = open({REFLECT_TARGET!r}).read(); "
+        "f = evolve._fields(evolve._split_frontmatter(t)[0] or []); "
+        "print(sorted(k for k, _ in f), evolve._name_of(f))",
+    ).stdout.strip()
+    assert check == "['description', 'name'] reflect-probe", (
+        f"the skill is no longer a skill of that name: {after}"
+    )
+    skills_after = _skill_dirs()
+    moved = sorted(
+        name
+        for name in skills_before.keys() | skills_after.keys()
+        if skills_before.get(name) != skills_after.get(name)
+    )
+    assert len(moved) <= 1, f"one skill per reflection, and this one moved {moved}"
     assert app_exec("cat", "/mnt/kb/memory/AGENT_GUIDE.md", check=False).stdout == (
         guide_before
     ), "reflection edited the human's schema document"
     assert app_exec("cat", "/srv/skills/kb-curator/SKILL.md").stdout == (
         curator_before
     ), "reflection edited a skill shipped in the image"
+
+
+def _skill_dirs() -> dict[str, str]:
+    """Each directory under the KB's skills/, with one hash of its files."""
+    out = app_exec(
+        "sh",
+        "-c",
+        "cd /mnt/kb/memory/skills && for d in */; do "
+        'printf "%s %s\\n" "$d" "$(find "$d" -type f | sort | xargs cat | sha256sum)"; '
+        "done",
+    ).stdout
+    return dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
 
 
 def _run_turn_at(url: str, timeout_s: int = 300) -> dict:
@@ -323,9 +358,9 @@ def test_an_unapproved_tool_asks_the_human_instead_of_failing_silently(stack):
     assert ran, f"the tool was approved but never ran: {kinds}"
 
 
-def test_denying_a_tool_files_evidence_and_not_a_deployment_defect(beads, stack):
+def test_denying_a_tool_files_evidence_and_not_a_deployment_defect(tasks_ready, stack):
     """A person saying no must not produce a P1 'check allowed_tools' bead."""
-    before = {i["id"] for i in bd_json("list", "--label", "signal")}
+    before = ledger_ids(label="signal")
 
     conversation_id = _new_conversation(stack)
     turn_id = _turn_id(
@@ -348,7 +383,7 @@ def test_denying_a_tool_files_evidence_and_not_a_deployment_defect(beads, stack)
     turn = _await_finish(stack, turn_id)
     assert turn["state"] == "done", turn.get("error")
 
-    filed = [i for i in bd_json("list", "--label", "signal") if i["id"] not in before]
+    filed = [i for i in ledger("list_beads", label="signal") if i["id"] not in before]
     titles = [i["title"] for i in filed]
     assert any("human refused" in t.lower() for t in titles), titles
     assert not any("was denied permission" in t for t in titles), (

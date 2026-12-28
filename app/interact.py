@@ -57,6 +57,7 @@ from zoneinfo import ZoneInfo
 from claude_agent_sdk import create_sdk_mcp_server, tool
 from claude_agent_sdk.types import PermissionResultAllow, PermissionResultDeny
 
+from . import plans, questions
 from .config import config
 from .kb import WORKSPACE_NAME
 
@@ -181,6 +182,57 @@ def describe_tool_input(name: str, tool_input: Mapping[str, Any] | None) -> str:
     return _clip(value)
 
 
+# A permission card is where a person decides whether something leaves this
+# system - an email draft, a calendar write - and `describe_tool_input` shows
+# them one argument, clipped to a line: for a draft that was 200 characters of
+# `body` and neither the recipient nor the subject. These bounds are generous
+# on purpose; they exist so one pathological call cannot bloat the durable
+# event log, not to keep the card short.
+MAX_ARGUMENT_CHARS = 4000
+MAX_ARGUMENTS = 40
+
+
+def describe_tool_arguments(
+    tool_input: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Every argument of a tool call, for a person about to approve it.
+
+    Each entry is `{name, value}`, plus `omitted` - how many characters were
+    cut - when a value ran past `MAX_ARGUMENT_CHARS`. A cut is always counted,
+    never silent: approving text you were shown part of is the failure this
+    exists to end. Returns `[]` when the one-line detail already shows the
+    whole call (a single short string argument), so a `Bash` prompt does not
+    print its command twice.
+    """
+    args = tool_input or {}
+    rows: list[dict[str, Any]] = []
+    for name, raw in list(args.items())[:MAX_ARGUMENTS]:
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, str):
+            value = raw
+        else:
+            try:
+                value = json.dumps(raw, ensure_ascii=False, indent=2, default=str)
+            except (TypeError, ValueError):
+                value = str(raw)
+        row: dict[str, Any] = {"name": str(name), "value": value[:MAX_ARGUMENT_CHARS]}
+        if len(value) > MAX_ARGUMENT_CHARS:
+            row["omitted"] = len(value) - MAX_ARGUMENT_CHARS
+        rows.append(row)
+    if len(args) > MAX_ARGUMENTS:
+        rows.append(
+            {"name": "...", "value": f"{len(args) - MAX_ARGUMENTS} more arguments"}
+        )
+    if len(rows) == 1 and "omitted" not in rows[0]:
+        # Only a string: describe_tool_input reads nothing else, so a lone
+        # number or flag would otherwise leave the card with no argument.
+        only = args.get(rows[0]["name"])
+        if isinstance(only, str) and "\n" not in only and len(only) <= MAX_DETAIL_CHARS:
+            return []
+    return rows
+
+
 # Read is deliberately absent: following every Read would flicker the centre
 # pane through the whole corpus while the agent researches, for a call that
 # changed nothing.
@@ -197,9 +249,9 @@ def describe_tool_target(
     to `$KB_MOUNT/memory/x.md` shows as `memory/x.md` there. This one is an
     identifier, and it has to be byte-identical to what `/api/kb/file?path=`
     accepts - which is rooted at `$KB_MOUNT/memory`, not `$KB_MOUNT` (see
-    `kb.workspace_root` and `export_backlog`, which writes `backlog.md`, not
-    `memory/backlog.md`). Stripping only the mount, the way `describe_tool_input`
-    does, would 404 every path this function is meant to produce.
+    `kb.workspace_root`, against which the guide is `AGENT_GUIDE.md`, not
+    `memory/AGENT_GUIDE.md`). Stripping only the mount, the way
+    `describe_tool_input` does, would 404 every path this function is meant to produce.
 
     Empty dict for anything outside the KB workspace, or for a tool that does
     not write files at all - most calls have nothing openable, and the caller
@@ -318,7 +370,152 @@ def ask_server_for(turn: Turn) -> McpSdkServerConfig:
     async def locate_user(args: dict[str, Any]) -> dict[str, Any]:
         return {"content": [{"type": "text", "text": await _locate(turn, args)}]}
 
-    return create_sdk_mcp_server("ask", tools=[ask_user, locate_user])
+    @tool(
+        "propose_plan",
+        "Show the person a plan for their approval before changing anything. "
+        "Required in plan mode; otherwise use it on your own judgement before "
+        "a change that is large, touches many pages, or would be tedious to "
+        "review after the fact. They can comment on any part of it, approve "
+        "it, or discard it. Calling this makes the rest of the turn "
+        "read-only: end the turn afterwards, and their decision arrives as "
+        "the next message.",
+        {
+            "type": "object",
+            "properties": {
+                "plan": {
+                    "type": "string",
+                    "description": "The whole plan, as markdown: what you "
+                    "would create or change, page by page with paths, in "
+                    "order, plus anything you are unsure of. Lists and short "
+                    "paragraphs - each block can be commented on separately.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "A few words naming the plan.",
+                },
+            },
+            "required": ["plan"],
+        },
+    )
+    async def propose_plan(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            text = plans.propose(turn, args)
+        except Exception:
+            # Said plainly rather than raised: a plan that silently failed to
+            # appear reads, to the agent, as one awaiting an answer.
+            log.exception("could not show a plan for turn %s", turn.id)
+            text = (
+                "The plan could not be shown. Say so in your reply, include "
+                "the plan there instead, and change nothing."
+            )
+            turn.plan_mode = True
+        return {"content": [{"type": "text", "text": text}]}
+
+    @tool(
+        "question_card",
+        "Show the person several short questions at once, to answer at their "
+        "own pace - for the weekly 1:1's factual gaps (who someone is, a "
+        "date, which school). Not for one question this turn cannot continue "
+        "without: that is ask_user. Each question may offer options to tap; "
+        "they can always type instead, skip one, or say not to ask about it. "
+        "This returns at once. End the turn afterwards: their answers arrive "
+        "as the next message.",
+        {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "A few words naming the card.",
+                },
+                "questions": {
+                    "type": "array",
+                    "description": "At most ten, the most useful first.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": {
+                                "type": "string",
+                                "description": "One short, direct question.",
+                            },
+                            "context": {
+                                "type": "string",
+                                "description": "Where it came up, in a "
+                                "sentence, so the question makes sense.",
+                            },
+                            "options": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Likely answers to tap, if "
+                                "there are any. Omit for a name or a date.",
+                            },
+                            "page": {
+                                "type": "string",
+                                "description": "Path of the question's page "
+                                "in wiki/questions/, so its answer can be "
+                                "filed and the page deleted.",
+                            },
+                        },
+                        "required": ["question"],
+                    },
+                },
+            },
+            "required": ["questions"],
+        },
+    )
+    async def question_card(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            text = questions.propose(turn, args)
+        except Exception:
+            # Said plainly rather than raised, as for a plan: a card that
+            # silently failed to appear reads as one awaiting answers.
+            log.exception("could not show a question card for turn %s", turn.id)
+            text = (
+                "The card could not be shown. Say so in your reply and ask "
+                "the two or three most useful questions there instead."
+            )
+        return {"content": [{"type": "text", "text": text}]}
+
+    @tool(
+        "close_question",
+        "Remove one answered question page from wiki/questions/. Call it "
+        "after the answer has been written onto the page it belongs to - "
+        "never before, and never for a question that was skipped or "
+        "declined, whose page stays with a new status. It removes nothing "
+        "outside that folder.",
+        {
+            "type": "object",
+            "properties": {
+                "page": {
+                    "type": "string",
+                    "description": "Path of the question page, e.g. "
+                    "wiki/questions/who-is-maya.md.",
+                },
+            },
+            "required": ["page"],
+        },
+    )
+    async def close_question(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            # The mount is FUSE: an unlink is a database round trip.
+            text, removed = await asyncio.to_thread(questions.close, turn, args)
+            if removed:
+                # So a client showing the folder redraws it: a deletion has
+                # no `target`, and the tree is otherwise loaded once.
+                turn.append(
+                    questions.REMOVED_KIND,
+                    json_event(
+                        path=removed, dir=questions.QUESTIONS_DIR, turn_id=turn.id
+                    ),
+                )
+        except Exception:
+            log.exception("could not close a question for turn %s", turn.id)
+            text = "The page could not be removed. Say so in your reply."
+        return {"content": [{"type": "text", "text": text}]}
+
+    return create_sdk_mcp_server(
+        "ask",
+        tools=[ask_user, locate_user, propose_plan, question_card, close_question],
+    )
 
 
 async def _ask(turn: Turn, args: Mapping[str, Any]) -> str:
@@ -619,6 +816,9 @@ async def _request_permission(
         "display_name": context.display_name or tool_name,
         "description": context.description or "",
         "detail": describe_tool_input(tool_name, tool_input),
+        # The whole call, not the one-line summary above: the person is
+        # approving all of it. Empty when the summary is already complete.
+        "arguments": describe_tool_arguments(tool_input),
         "blocked_path": context.blocked_path or "",
         "reason": context.decision_reason or "",
         "agent": context.agent_id or "",

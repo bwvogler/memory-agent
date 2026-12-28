@@ -16,7 +16,7 @@ invisible, because both would look authoritative.
 --- Why these run as real turns ---
 
 Each tool goes through `registry.begin` and `agent.run_turn`, which is what
-keeps the savepoint, the guards, the signal ledger and the backlog projection.
+keeps the savepoint, the guards, the signal ledger and the search reindex.
 An MCP call is therefore revertable from the web UI like anything else, and shows
 up in the same evidence reflection reads. `reflect` goes through
 `agent.maybe_reflect` for the same reason in reverse: reflection's protections
@@ -245,8 +245,10 @@ async def reflect() -> dict[str, Any]:
     return {
         "ok": True,
         "turn_id": turn_id,
-        "note": "Reflection started. It runs detached; read what it changed in "
-        "memory/evolution.md, or revert it from the web UI.",
+        "note": "Reflection started. It runs detached, and with no "
+        "conversation to show a change in it keeps the narrow remit (a "
+        "description, or a lesson under ## Learned). Read what it changed in "
+        "memory/evolution.md, which names the route that undoes one change.",
     }
 
 

@@ -35,7 +35,6 @@ this work.
 | Signal capture | yes | no |
 | Conversation event log | yes | no |
 | `AGENT_GUIDE.md` in the prompt | yes | no — read it yourself |
-| `backlog.md` regenerated | yes | no |
 | Revert button in the web UI | yes | no |
 
 ## Non-Negotiable Rules
@@ -70,9 +69,9 @@ this work.
    done directly rather than by the agent, so nobody looks for it in `kb log`
    and concludes it never happened.
 
-6. **File deferred work by subject.** Wiki content goes to prod's volume
-   ledger (`scripts/fly.sh --write bd create`), where the household agent can
-   act on it. App or image work goes to this repo's `.beads/` with
+6. **File deferred work by subject.** Wiki content goes to prod's task
+   ledger (`scripts/fly.sh --write tasks add --title ... --description ...`),
+   where the household agent can act on it. App or image work goes to this repo's `.beads/` with
    `--labels image`. The `Stop` hook will stop you if you forget, but only
    while a mount is live.
 
@@ -93,8 +92,7 @@ this work.
    `AGENT_GUIDE.md`, the skill listing and `bd prime` appended to its system
    prompt. This session gets none of it. Read, at minimum:
    ```
-   mnt/kb/memory/AGENT_GUIDE.md          # the operator-written schema document
-   mnt/kb/memory/CLAUDE.md               # accumulated notes
+   mnt/kb/memory/AGENT_GUIDE.md          # conventions and lasting notes
    mnt/kb/memory/<dir>/GUIDE.md          # per-directory format rules
    mnt/kb/memory/skills/kb-curator/LEARNED.md
    ```

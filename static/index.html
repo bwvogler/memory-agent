@@ -23,6 +23,9 @@
     <span class="dot" id="health" title="knowledge base mount"></span>
   </span>
   <h1>memory-agent</h1>
+  <!-- The Tasks view is reached from here and not from the pane tabs: it is
+       not one of the three day-to-day panes (docs/decisions/0024). -->
+  <a class="icon-btn open-tasks" id="open-tasks" href="/tasks" title="Tasks" aria-label="Tasks"><span class="icon-slot" data-icon="checklist"></span></a>
   <span class="who" id="who">…</span>
 </header>
 
@@ -41,7 +44,7 @@
   </nav>
   <div class="gutter" id="gutter-tree" role="separator" aria-orientation="vertical" aria-label="Resize or collapse the file tree" tabindex="0"></div>
 
-  <main><div class="prose" id="content"><div class="empty">Select a file.</div></div></main>
+  <main><div class="one-on-one-bar" id="one-on-one-bar" hidden><span id="one-on-one-note">Here is what I would like to ask you this week.</span><button class="filled-btn" id="start-one-on-one" type="button">Start this week's 1:1</button></div><button class="text-btn edit-page" id="edit-page" type="button" hidden>Edit</button><div class="prose" id="content"><div class="empty">Select a file.</div></div></main>
   <div class="gutter" id="gutter-chat" role="separator" aria-orientation="vertical" aria-label="Resize or collapse the chat panel" tabindex="0"></div>
 
   <aside id="chat">
@@ -60,6 +63,7 @@
           <button class="attach icon-btn" id="attach" type="button" title="Attach files" aria-label="Attach files"><span class="icon-slot" data-icon="attach_file"></span></button>
           <textarea id="input" rows="1" placeholder="Ask, or tell it something…" aria-label="Message"></textarea>
           <input type="file" id="filepicker" multiple hidden>
+          <button class="plan-toggle" id="plan-toggle" type="button" aria-pressed="false" title="Plan mode: the agent proposes a plan for you to approve before it changes anything">Plan</button>
           <button class="stop" id="stop" type="button" title="Stop this turn" aria-label="Stop this turn" hidden><span class="icon-slot" data-icon="stop"></span></button>
           <button class="send" id="send" type="submit" aria-label="Send"><span class="icon-slot" data-icon="arrow_upward"></span></button>
         </div>
@@ -80,6 +84,7 @@
 
 <script src="/static/vendor/marked.min.js"></script>
 <script src="/static/view.js"></script>
+<script src="/static/tasks.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

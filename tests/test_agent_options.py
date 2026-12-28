@@ -1,10 +1,10 @@
 """Session options that are load-bearing and easy to delete by accident.
 
-`permission_mode="acceptEdits"` auto-accepts file writes but NOT Bash. Without
-an explicit allowlist the agent writes to the wiki perfectly and is silently
-blocked from ever running `bd` - it asks for an approval nobody is present to
-give, and files nothing. That failure looks exactly like a working system, so
-it is pinned here.
+`permission_mode="acceptEdits"` auto-accepts file writes and nothing else.
+Without an explicit allowlist the agent writes to the wiki perfectly and is
+silently blocked from ever filing a task - it asks for an approval nobody is
+present to give, and files nothing. That failure looks exactly like a working
+system, so it is pinned here.
 
 This is a proxy: it catches the line being removed, not the SDK changing what
 `acceptEdits` covers. Only the live tier catches the latter.
@@ -17,7 +17,7 @@ from typing import cast
 
 import pytest
 
-from app import agent, interact
+from app import agent, interact, tasks
 from app.turns import Turn
 
 
@@ -33,6 +33,13 @@ def _appended(opts) -> str:
     assert isinstance(prompt, dict), f"expected a preset dict, got {type(prompt)}"
     assert prompt.get("type") == "preset", prompt
     return cast("str", prompt["append"])
+
+
+def _servers(opts) -> set[str]:
+    """`mcp_servers` is a union with str and Path; assert the dict arm."""
+    servers = opts.mcp_servers
+    assert isinstance(servers, dict), f"expected inline servers, got {type(servers)}"
+    return set(servers)
 
 
 @pytest.fixture
@@ -52,19 +59,21 @@ def isolated(tmp_path, monkeypatch):
     return fake
 
 
-def test_bd_is_allowed_without_a_permission_prompt(isolated):
+def test_the_ledger_is_allowed_without_a_permission_prompt(isolated):
+    """Filing must never prompt: on a headless turn nobody could answer it."""
     opts = agent._options("alice", None)
 
-    assert any("bd" in rule for rule in opts.allowed_tools), (
-        "bd must be allowlisted or the agent can never file a bead headlessly"
-    )
+    for name in tasks.TOOLS:
+        assert name in opts.allowed_tools, f"{name} must be allowlisted"
 
 
-def test_bash_is_not_opened_up_wholesale(isolated):
-    """The allowlist should stay scoped to bd, not grant Bash generally."""
+def test_no_shell_is_pre_approved_at_all(isolated):
+    """`Bash(bd:*)` was the only Bash entry, and it left with `bd` (ADR 0024)."""
     opts = agent._options("alice", None)
 
-    assert "Bash" not in opts.allowed_tools
+    assert not [rule for rule in opts.allowed_tools if rule.startswith("Bash")]
+    reflection = agent._reflection_options("alice", _turn(interactive=False))
+    assert not [rule for rule in reflection.allowed_tools if rule.startswith("Bash")]
 
 
 def test_filesystem_settings_are_never_loaded(isolated):
@@ -88,20 +97,25 @@ def test_each_user_gets_their_own_config_dir(isolated):
     assert a.env["CLAUDE_CONFIG_DIR"] != b.env["CLAUDE_CONFIG_DIR"]
 
 
-def test_beads_overrides_are_appended_when_bd_context_is_present(isolated):
-    """bd's own instructions contradict two decisions this deployment made."""
-    opts = agent._options("alice", None, "# Beads Workflow Context")
-    appended = _appended(opts)
+def test_the_prompt_names_every_ledger_tool_and_keeps_both_old_overrides(isolated):
+    """The tools are deferred behind tool search, so the prompt must name them.
 
-    assert "memory/CLAUDE.md" in appended
-    assert "Never run git commands" in appended
+    And the two rules `_BEADS_OVERRIDES` existed to state survive the move:
+    memory stays in the wiki, and the agent never runs git.
+    """
+    appended = _appended(agent._options("alice", None))
+
+    for name in tasks.TOOLS:
+        assert name in appended
+    assert "in AGENT_GUIDE.md" in appended
+    assert "never run git" in appended
+    assert "bd prime" not in appended
 
 
-def test_no_beads_overrides_without_bd_context(isolated):
-    """If bd is unavailable, do not tell the agent to override absent rules."""
-    opts = agent._options("alice", None)
+def test_reflection_is_told_about_the_ledger_too(isolated):
+    appended = _appended(agent._reflection_options("alice", _turn(interactive=False)))
 
-    assert "Overrides to the beads instructions" not in _appended(opts)
+    assert "mcp__tasks__add" in appended
 
 
 # --- the interaction surface, which is turn-scoped ---------------------------
@@ -118,7 +132,7 @@ def _turn(*, interactive: bool = True) -> Turn:
 
 def test_asking_a_question_never_itself_raises_a_prompt(isolated):
     """A whole-tool allowlist entry auto-approves before can_use_tool is asked."""
-    opts = agent._options("alice", None, "", _turn())
+    opts = agent._options("alice", None, turn=_turn())
 
     assert "mcp__ask__ask_user" in opts.allowed_tools
     # Consent is the Share button plus the browser's own prompt.
@@ -131,13 +145,13 @@ def test_asking_a_question_never_itself_raises_a_prompt(isolated):
 
 def test_the_broken_builtin_question_tool_is_blocked(isolated):
     """With no TTY it resolves with EMPTY answers; see anthropics/claude-code#50728."""
-    opts = agent._options("alice", None, "", _turn())
+    opts = agent._options("alice", None, turn=_turn())
 
     assert "AskUserQuestion" in opts.disallowed_tools
 
 
 def test_an_interactive_turn_can_reach_its_human(isolated):
-    opts = agent._options("alice", None, "", _turn())
+    opts = agent._options("alice", None, turn=_turn())
 
     assert opts.can_use_tool is not None
     # mcp_servers is a union: inline servers, or a path to a config file. Assert
@@ -149,20 +163,20 @@ def test_an_interactive_turn_can_reach_its_human(isolated):
 
 def test_a_machine_caller_gets_no_permission_prompt(isolated):
     """Nobody is watching an /mcp turn, so a prompt could only spend its timeout."""
-    opts = agent._options("alice", None, "", _turn(interactive=False))
+    opts = agent._options("alice", None, turn=_turn(interactive=False))
 
     assert opts.can_use_tool is None
 
 
 def test_the_agent_cannot_grant_itself_mcp_servers(isolated):
     """cwd is the agent's own writable scratch, so a .mcp.json there is reachable."""
-    opts = agent._options("alice", None, "", _turn())
+    opts = agent._options("alice", None, turn=_turn())
 
     assert opts.strict_mcp_config is True
 
 
 def test_the_named_subagents_are_declared_and_read_only_where_it_matters(isolated):
-    opts = agent._options("alice", None, "", _turn())
+    opts = agent._options("alice", None, turn=_turn())
 
     assert set(opts.agents or {}) == {"kb-query", "kb-lint", "consultant"}
     query = (opts.agents or {})["kb-query"]
@@ -208,16 +222,18 @@ def test_an_empty_consultant_model_declares_none_and_says_nothing(isolated):
 
 def test_reflection_gets_no_interaction_surface_at_all(isolated):
     """Reflection is signal-triggered: there is nobody to answer it."""
-    opts = agent._reflection_options("alice", _turn(interactive=False), "")
+    opts = agent._reflection_options("alice", _turn(interactive=False))
 
     assert opts.can_use_tool is None
-    assert not opts.mcp_servers
+    # The ledger is its one server: no `ask`, since nobody is there to answer.
+    assert _servers(opts) == {"tasks"}
+    assert opts.strict_mcp_config is True
     assert not opts.agents
 
 
 def test_reflection_still_reports_what_it_did(isolated):
     """The observer hooks ask nothing, so reflection keeps them."""
-    opts = agent._reflection_options("alice", _turn(interactive=False), "")
+    opts = agent._reflection_options("alice", _turn(interactive=False))
 
     assert "PostToolUse" in (opts.hooks or {})
     assert "SubagentStop" in (opts.hooks or {})
@@ -263,10 +279,13 @@ def test_a_capability_is_reached_only_because_the_prompt_names_it(isolated):
 
 
 def test_reflection_gets_no_search_server_either(isolated):
-    """Pinned deliberately: reflection's mcp_servers stays empty (ADR 0008)."""
-    opts = agent._reflection_options("alice", _turn(interactive=False), "")
+    """Pinned deliberately: the ledger is reflection's only server (ADR 0008).
 
-    assert not opts.mcp_servers
+    It held `Bash(bd:*)` for the same job before ADR 0024.
+    """
+    opts = agent._reflection_options("alice", _turn(interactive=False))
+
+    assert _servers(opts) == {"tasks"}
 
 
 def test_tool_search_is_set_explicitly_from_config(isolated):
@@ -281,7 +300,7 @@ def test_tool_search_is_set_explicitly_from_config(isolated):
 
 
 def test_reflection_loads_every_tool_upfront(isolated):
-    opts = agent._reflection_options("alice", _turn(interactive=False), "")
+    opts = agent._reflection_options("alice", _turn(interactive=False))
     assert opts.env["ENABLE_TOOL_SEARCH"] == "false"
 
 

@@ -180,7 +180,7 @@ def test_a_started_reflection_is_announced_and_never_joins_the_conversation(
     monkeypatch.setattr(agent, "registry", reg)
     ran: list[tuple] = []
 
-    async def fake_run(turn, user_slug, trigger, trigger_detail=""):
+    async def fake_run(turn, user_slug, trigger, trigger_detail="", **_kw):
         ran.append((turn, trigger_detail))
 
     monkeypatch.setattr(agent, "run_reflection", fake_run)
@@ -481,7 +481,7 @@ def test_a_turn_with_no_durable_record_is_still_404(route, durable):
 
 @pytest.fixture
 def git(monkeypatch, durable):
-    state = {"later": [], "undone": [], "reverted_signal": []}
+    state = {"later": [], "undone": [], "reverted_signal": [], "unsaved": []}
 
     async def savepoints_after(name):
         return state["later"]
@@ -518,7 +518,16 @@ def git(monkeypatch, durable):
     monkeypatch.setattr(main.signals, "on_revert", on_revert)
     monkeypatch.setattr(main.signals, "note_rejected_proposals", nothing)
     monkeypatch.setattr(main.search, "reindex", nothing)
+
+    async def turns_without_savepoint(since, exclude):
+        state["asked_since"] = since
+        return state["unsaved"]
+
     monkeypatch.setattr(main.conversations, "turns_by_id", turns_by_id)
+    monkeypatch.setattr(
+        main.conversations, "turns_without_savepoint", turns_without_savepoint
+    )
+    monkeypatch.setattr(main.kb, "_failed", [])
     return state
 
 
@@ -551,6 +560,36 @@ def test_a_confirmed_revert_goes_ahead(route, git):
     git["later"] = ["turn-new", "reflect-r1"]
     _revert("old", {"confirm": ["reflect-r1", "turn-new"]})
     assert git["undone"] == ["turn-old"]
+
+
+def test_a_confirmed_revert_tells_chat_search_what_went_with_it(
+    monkeypatch, route, git
+):
+    """The clicked turn is `reverted` in the ledger. The later ones are not,
+    and a reply of theirs saying "I've added it" is no longer true either."""
+    noted: list[list] = []
+
+    async def note_undone(turns):
+        noted.append(list(turns))
+
+    known = main.conversations.turn_facts
+
+    async def turn_facts(turn_id):
+        if turn_id == "new":
+            return {"conversation_id": "c2", "turn_id": "new"}
+        return await known(turn_id)
+
+    async def nothing(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(main.chat_search, "note_undone", note_undone)
+    monkeypatch.setattr(main.conversations, "turn_facts", turn_facts)
+    monkeypatch.setattr(main.questions, "reopen_after_revert", nothing)
+    git["later"] = ["turn-new", "reflect-r1"]
+
+    _revert("old", {"confirm": ["reflect-r1", "turn-new"]})
+
+    assert noted == [[("c2", "new")]]
 
 
 def test_a_turn_that_started_after_the_question_is_asked_about(route, git):
@@ -616,6 +655,84 @@ def test_a_revert_that_asks_or_fails_releases_the_instance(monkeypatch, route, g
     assert reg.running() is None
 
 
+# A turn whose own savepoint failed is in the span a reset takes, and kb.git
+# has no record of it: production went four months like that, and reverting a
+# turn from before would have undone all of it with an empty `later`.
+
+
+def _unsaved_row(turn_id, text):
+    return {
+        "turn_id": turn_id,
+        "actor_email": "laura@e.com",
+        "started_at": None,
+        "title": "Holidays",
+        "first_message": json.dumps({"text": text}),
+    }
+
+
+def test_turns_without_a_savepoint_are_named_and_marked(route, git):
+    git["unsaved"] = [_unsaved_row("gap1", "add the trip")]
+    answer = _revert("old", {})
+    assert isinstance(answer, main.JSONResponse)
+    assert answer.status_code == 409
+    body = json.loads(bytes(answer.body))
+    (only,) = body["later"]
+    assert only["savepoint"] == "turn-gap1"
+    assert only["no_savepoint"] is True
+    assert only["text"] == "add the trip"
+    assert body["unlisted"] == main.UNLISTED_NOTE  # says what it cannot list
+    assert git["undone"] == []
+
+
+def test_confirm_must_name_the_turns_without_a_savepoint_too(route, git):
+    git["later"] = ["turn-new"]
+    git["unsaved"] = [_unsaved_row("gap1", "add the trip")]
+    answer = _revert("old", {"confirm": ["turn-new"]})
+    assert isinstance(answer, main.JSONResponse)
+    assert answer.status_code == 409
+    assert git["undone"] == []
+
+    _revert("old", {"confirm": ["turn-new", "turn-gap1"]})
+    assert git["undone"] == ["turn-old"]
+
+
+def test_a_reflection_whose_savepoint_failed_in_this_process_is_named(route, git):
+    """No durable row, but this process saw it fail, so it can be listed."""
+    main.kb._failed.append(("reflect-r9", 4e9))
+    main.kb._failed.append(("turn-m1", 4e9))  # no conversation row: /mcp
+    answer = _revert("old", {})
+    assert isinstance(answer, main.JSONResponse)
+    later = json.loads(bytes(answer.body))["later"]
+    assert [(t["savepoint"], t["kind"], t["no_savepoint"]) for t in later] == [
+        ("turn-m1", "mcp", True),
+        ("reflect-r9", "reflection", True),
+    ]
+
+
+def test_a_failure_before_the_turn_started_is_not_its_business(route, git):
+    main.kb._failed.append(("turn-before", 1.0))
+    assert _revert("old", {}) == {"reverted_to": "turn-old", "signal_bead": "kb-r"}
+
+
+def test_a_revert_that_cannot_check_for_them_changes_nothing(route, git):
+    git["unsaved"] = None
+    with pytest.raises(main.HTTPException) as err:
+        _revert("old", {})
+    assert err.value.status_code == 409
+    assert git["undone"] == []
+
+
+def test_a_turn_with_a_savepoint_is_not_listed_twice(route, git):
+    """Its row may lack the savepoint if recording it failed; kb.git has it."""
+    git["later"] = ["turn-new"]
+    git["unsaved"] = [_unsaved_row("new", "msg new")]
+    answer = _revert("old", {})
+    assert isinstance(answer, main.JSONResponse)
+    later = json.loads(bytes(answer.body))["later"]
+    assert [t["savepoint"] for t in later] == ["turn-new"]
+    assert "no_savepoint" not in later[0]
+
+
 def test_savepoints_after_reads_heads_history(monkeypatch):
     log = (
         "savepoint:turn-c\n"
@@ -637,10 +754,12 @@ def test_savepoints_after_reads_heads_history(monkeypatch):
 # --- a flag's reflection waits for a busy instance, and skips no gate ---------
 
 
-def test_a_flag_waits_for_the_running_turn_then_reflects(monkeypatch, announced):
+def test_a_flag_on_a_busy_instance_is_deferred_then_started(monkeypatch, announced):
+    """It used to poll and could give up; now it is folded into the pending
+    reflection, which the outbox dispatcher starts once the instance frees -
+    note, trigger and origin intact."""
     reg = Registry()
     monkeypatch.setattr(agent, "registry", reg)
-    monkeypatch.setattr(agent, "FLAG_REFLECT_POLL_SECONDS", 0.01)
     busy = reg.begin(user_email="laura@e.com")
     started: list[dict] = []
 
@@ -655,38 +774,40 @@ def test_a_flag_waits_for_the_running_turn_then_reflects(monkeypatch, announced)
     monkeypatch.setattr(agent, "maybe_reflect", fake_maybe_reflect)
     monkeypatch.setattr(agent, "_reflection_gate", gate_must_not_be_asked)
 
-    async def go():
-        task = asyncio.create_task(
-            agent.reflect_on_flag(
-                _turn(conversation_id="c1"), "brian", "kb-1", "Flagged by Brian: x"
-            )
+    asyncio.run(
+        agent.reflect_on_flag(
+            _turn(conversation_id="c1"), "brian", "kb-1", "Flagged by Brian: x"
         )
-        await asyncio.sleep(0.05)
-        assert started == []  # still waiting
-        busy.finish(TurnState.DONE)
-        await asyncio.wait_for(task, timeout=2)
+    )
+    assert started == []
+    assert [p["state"] for _, _, p in announced] == ["waiting"]
+    assert agent.load_pending_reflection() is not None
 
-    asyncio.run(go())
+    busy.finish(TurnState.DONE)
+    assert asyncio.run(agent.start_pending_reflection()) == "r1"
     (only,) = started
     assert only["trigger"] == "flag kb-1"
     assert only["trigger_detail"] == "Flagged by Brian: x"
     assert only["origin"] == ("c1", "t1")
-    assert [p["state"] for _, _, p in announced] == ["waiting"]
+    assert agent.load_pending_reflection() is None
 
 
-def test_a_flag_gives_up_waiting_and_says_so(monkeypatch, announced):
+def test_a_flag_on_a_free_instance_reflects_at_once(monkeypatch, announced):
     reg = Registry()
-    reg.begin(user_email="laura@e.com")
     monkeypatch.setattr(agent, "registry", reg)
-    monkeypatch.setattr(agent, "FLAG_REFLECT_POLL_SECONDS", 0.01)
-    monkeypatch.setattr(agent, "FLAG_REFLECT_WAIT_SECONDS", 0.05)
+    started: list[str] = []
+
+    async def fake_maybe_reflect(user_slug, trigger, decision=None, **_kw):
+        started.append(trigger)
+        return "r1"
+
+    monkeypatch.setattr(agent, "maybe_reflect", fake_maybe_reflect)
     asyncio.run(
-        asyncio.wait_for(
-            agent.reflect_on_flag(_turn(conversation_id="c1"), "brian", "kb-1", "x"),
-            timeout=2,
-        )
+        agent.reflect_on_flag(_turn(conversation_id="c1"), "brian", "kb-1", "x")
     )
-    assert [p["state"] for _, _, p in announced] == ["waiting", "skipped"]
+    assert started == ["flag kb-1"]
+    assert agent.load_pending_reflection() is None
+    assert announced == []
 
 
 def test_the_per_skill_evidence_line_counts_flags():

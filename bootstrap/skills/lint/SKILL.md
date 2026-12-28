@@ -18,24 +18,30 @@ A lint pass finds more than one session can fix. That is expected and is why
 findings become beads rather than a list in chat: the pass is only worth doing
 if what it finds survives the conversation.
 
-> Not to be confused with `bd lint`, which checks that *beads* have adequate
-> descriptions. This skill checks the *wiki*.
+> This skill checks the *wiki*, not the task ledger.
 
 ## Check for dupes first
 
 Load what is already filed, so a weekly lint does not refile the same six
 findings every week:
 
-```bash
-bd list --status=open --json
+```
+mcp__tasks__list
+  status: "open"
+  full: true
 ```
 
 If a finding is already there, leave it alone. If it is already there and now
 worse or more urgent, raise the priority and add a note rather than filing a
 second bead:
 
-```bash
-bd update <id> --priority=1 --notes="Still present as of <date>; now also on X."
+```
+mcp__tasks__update
+  id: "<id>"
+  priority: 1
+mcp__tasks__note
+  id: "<id>"
+  text: "Still present as of <date>; now also on X."
 ```
 
 ## What to check
@@ -47,7 +53,7 @@ passages together before concluding a page is clean; it ranks by meaning as
 well as wording, which is what a grep-only pass structurally cannot do.
 
 **Contradictions.** Pages making conflicting claims about the same fact. Do not
-silently pick a winner — file it, `--type=bug`, and include both page paths and
+silently pick a winner — file it, and include both page paths and
 both claims in the description.
 
 **Orphan pages.** Pages with no inbound links from other wiki pages. Orphans are
@@ -71,10 +77,11 @@ its own page without linking to it.
 One bead per finding, not one per category. The description must stand alone
 for a reader who has never seen this wiki:
 
-```bash
-bd create --title="wiki/notes/tea.md contradicts wiki/recipes/chai.md on steep time" \
-  --description="tea.md says 3 minutes, chai.md says 5. Both cite no source. Need to decide which is right and correct the other in place." \
-  --type=bug --priority=2
+```
+mcp__tasks__add
+  title: "wiki/notes/tea.md contradicts wiki/recipes/chai.md on steep time"
+  description: "tea.md says 3 minutes, chai.md says 5. Both cite no source. Need to decide which is right and correct the other in place."
+  priority: 2
 ```
 
 Priorities: `1` for contradictions and broken links a reader would hit today,
@@ -84,8 +91,10 @@ source, `4` for nice-to-have concept stubs.
 Where one fix must precede another — a concept page must exist before other
 pages can link to it — record it:
 
-```bash
-bd dep add <blocked-id> <blocker-id>
+```
+mcp__tasks__update
+  id: "<blocked-id>"
+  blocked_by: ["<blocker-id>"]
 ```
 
 ## Fixing
