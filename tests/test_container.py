@@ -1033,10 +1033,15 @@ def test_a_shipped_bead_is_closed_once_by_the_image_that_shipped_it(tasks_ready)
         "m=pathlib.Path('/tmp/shipped.jsonl');"
         f"m.write_text(json.dumps({{'id':'{task_id}','summary':'smoke',"
         "'commit':'deadbee'})+chr(10));"
-        "kb.SHIPPED_MANIFEST=m;"
-        "asyncio.run(kb.ensure_ledger());"
-        "asyncio.run(kb.import_volume_ledgers());"
-        "print(asyncio.run(kb.reconcile_shipped_all()))"
+        "kb.SHIPPED_MANIFEST=m\n"
+        # One event loop: kb keeps one pool per process, so a second
+        # asyncio.run would find it bound to the first loop, now closed, and
+        # the import would fail quietly and leave the reconcile waiting.
+        "async def go():\n"
+        " await kb.ensure_ledger()\n"
+        " await kb.import_volume_ledgers()\n"
+        " return await kb.reconcile_shipped_all()\n"
+        "print(asyncio.run(go()))"
     )
     try:
         first = app_exec("python", "-c", script).stdout
