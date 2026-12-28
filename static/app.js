@@ -2032,6 +2032,10 @@ function finishTurn(d, failed) {
   actions.appendChild(btn);
   actions.appendChild(flagButton(d.turn_id));
   turnUI.msg.wrap.appendChild(actions);
+  // A status line drawn mid-turn (a failed savepoint) belongs under the
+  // finished turn, not above its reply.
+  const status = turnUI.msg.wrap.querySelector(':scope > .turn-status');
+  if (status) turnUI.msg.wrap.appendChild(status);
   updateStopButton();
   scroll();
 }
@@ -2044,6 +2048,13 @@ function finishTurn(d, failed) {
 // and this is where a person sees them first.
 
 function laterTurnLabel(t) {
+  const label = laterTurnName(t);
+  // Its savepoint failed: the reset undoes it all the same, and nothing in
+  // the revert history names it, so it says so (docs/decisions/0003).
+  return t.no_savepoint ? label + ' (no savepoint was saved for this turn)' : label;
+}
+
+function laterTurnName(t) {
   if (t.kind === 'reflection') return 'A reflection (the agent editing its own skills)';
   if (t.kind === 'laptop') return 'A Claude Code session editing the wiki directly';
   if (t.kind === 'mcp') return 'A turn from a connected app (MCP)';
@@ -2091,6 +2102,7 @@ function revertButton(turnId) {
     const list = el('ul');
     for (const t of body.later) list.appendChild(el('li', '', laterTurnLabel(t)));
     box.appendChild(list);
+    if (body.unlisted) box.appendChild(el('div', 'verdict', body.unlisted));
     const go = el('button', 'revert danger', body.later.length === 1 ? 'Revert both' : 'Revert all of these');
     const cancel = el('button', 'revert', 'Cancel');
     const row = el('div', 'turn-actions');
@@ -3387,6 +3399,14 @@ function wireStreamHandlers(stream) {
   // see app/agent.py's _maybe_title_conversation. Only the picker option
   // needs updating; a full loadConversations() would reorder/flicker the
   // whole list for a change that touched exactly one row.
+  // This turn's savepoint failed, said while it runs: it answers as usual
+  // but cannot be reverted. `reason` is plain words from the server, never
+  // git's own output.
+  stream.addEventListener('savepoint_failed', (e) => {
+    const d = parse(e); if (!d || !d.turn_id) return;
+    statusLine(d.turn_id, 'savepoint', 'This turn can’t be reverted: '
+      + (d.reason || 'its savepoint could not be saved') + '.');
+  });
   stream.addEventListener('signal', (e) => {
     const d = parse(e); if (!d || !d.turn_id) return;
     statusLine(d.turn_id, 'signal', 'Filed ' + (d.beads || []).join(', '));

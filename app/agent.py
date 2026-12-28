@@ -2249,6 +2249,19 @@ async def _run_turn(
                 turn.savepoint = savepoint
                 if turn.conversation_id:
                     await conversations.record_turn_savepoint(turn.id, savepoint)
+            elif turn.conversation_id:
+                # Said now, in the chat, under this turn. The turn runs on
+                # regardless; what changes is that nobody learns months later,
+                # from a Revert that has nothing to revert to, that savepoints
+                # had been failing all along (amendment in docs/decisions/0003).
+                turn.append(
+                    "savepoint_failed",
+                    interact.json_event(
+                        turn_id=turn.id,
+                        reason=kb.savepoint_health()["reason"]
+                        or "the wiki's revert history could not be written",
+                    ),
+                )
 
             if files:
                 # Prepended to the prompt itself rather than to the system prompt, so
