@@ -98,7 +98,11 @@ answers where the rest of the knowledge lives.**
   attachment or the Plan setting along with it. A fifth: the landing holds
   against writes replayed from the newest conversation, a replayed removal
   no longer refetches the tree, and the tool removes nothing in a turn
-  whose savepoint failed.
+  whose savepoint failed. Later passes: the landing ends with any message
+  sent, a failed run is remembered across an injected message's clean one,
+  an orphaned turn is always closed and only its card is retried, and
+  queued answers that are cancelled go back to the card, never into the
+  composer.
 
 The procedure is the seeded `one-on-one` skill, and the rules on what may be
 asked are the folder's `GUIDE.md`. Ordinary turns reach the skill through a

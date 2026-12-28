@@ -173,6 +173,10 @@ class Conversation:
 
 
 EDIT_KIND = "kb_edit"
+# A startup that could not read an orphaned turn's events retries the one
+# thing that depended on them, for about five minutes.
+CARD_RETRY_ATTEMPTS = 10
+CARD_RETRY_SECONDS = 30.0
 EDIT_UNDONE_KIND = "kb_edit_undone"
 
 
@@ -222,6 +226,8 @@ class ConversationRegistry:
         self._conversations: dict[str, Conversation] = {}
         self._store: PostgresSessionStore | None = None
         self._flusher_task: asyncio.Task[None] | None = None
+        # Held so a retry is not garbage-collected mid-sleep.
+        self._retries: set[asyncio.Task[None]] = set()
 
     def attach_store(self, store: PostgresSessionStore | None) -> None:
         self._store = store
@@ -440,11 +446,18 @@ class ConversationRegistry:
             try:
                 card_id = await self.card_answered_by(conversation_id, turn_id)
             except Exception:
-                # Closing it now would leave the card answered for good: the
-                # turn would no longer be an orphan, so nothing would look
-                # again. Left open, the next startup retries both.
-                log.exception("could not read turn %s; left for next start", turn_id)
-                continue
+                # The turn is closed regardless: left open, every client
+                # shows it working until the next restart. Only the card is
+                # retried, since once the turn is closed it is no longer an
+                # orphan and no later startup would look again.
+                log.exception("could not read turn %s; retrying its card", turn_id)
+                card_id = ""
+                task = asyncio.create_task(
+                    self._reopen_card_later(conversation_id, turn_id),
+                    name=f"reopen-card-{turn_id}",
+                )
+                self._retries.add(task)
+                task.add_done_callback(self._retries.discard)
             if card_id:
                 conv.append(
                     "questions_reopened",
@@ -466,6 +479,26 @@ class ConversationRegistry:
             await conv.flush(self._store, touch=False)
             closed.append(turn_id)
         return closed
+
+    async def _reopen_card_later(self, conversation_id: str, turn_id: str) -> None:
+        """Keep trying to hand back the card an orphaned turn was answering."""
+        for _ in range(CARD_RETRY_ATTEMPTS):
+            await asyncio.sleep(CARD_RETRY_SECONDS)
+            try:
+                card_id = await self.card_answered_by(conversation_id, turn_id)
+            except Exception:
+                log.exception("still cannot read turn %s", turn_id)
+                continue
+            if card_id:
+                conv = await self.get_or_load(conversation_id)
+                conv.append(
+                    "questions_reopened",
+                    json.dumps({"card_id": card_id, "turn_id": turn_id}),
+                    turn_id=turn_id,
+                )
+                await self.flush_one(conversation_id)
+            return
+        log.error("gave up reopening the card turn %s was answering", turn_id)
 
     async def card_answered_by(self, conversation_id: str, turn_id: str) -> str:
         """The question card whose answers this turn's message carried, or "".

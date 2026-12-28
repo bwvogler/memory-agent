@@ -739,6 +739,10 @@ async def _enqueue(conv: Any, item: Pending, running: Turn | None) -> JSONRespon
             actor=item.actor_email,
             **_waiting_for(running, item.conversation_id),
             position=position,
+            # Composed by the app from a card or a plan decision, not typed.
+            # Cancelled, it goes back to the card, never into the composer,
+            # where sending it would be an ordinary message with no note.
+            **({"decision": True} if item.resolution else {}),
         ),
         actor=item.actor_email,
     )

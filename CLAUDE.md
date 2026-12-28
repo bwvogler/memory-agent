@@ -422,7 +422,8 @@ A card closes when its message starts, as a plan does, but unlike a plan it
 is **handed back if that turn does not finish** (`questions.reopen`, called
 at each of the three places a conversation turn is closed, with
 `Turn.card_ref`; and `conversations.close_orphaned_turns`, which reads the
-card off the orphan's `user_message` after a restart): failed, timed out,
+card off the orphan's `user_message` after a restart, closing the turn
+either way and retrying only the card if the store cannot be read): failed, timed out,
 stopped, out of model turns or ended on an error result, the turn has not
 written everything down, and a card still reading "answered" would refuse
 the resend. "Finished" is an allowlist (`_FINISHED`), since the CLI's other

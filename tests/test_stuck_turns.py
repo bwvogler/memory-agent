@@ -359,15 +359,28 @@ def test_a_restart_hands_back_the_question_card_its_turn_was_answering():
     assert json.loads(events[0]["data"])["card_id"] == "abc123"
 
 
-def test_an_orphan_whose_events_cannot_be_read_is_left_for_the_next_start():
+def test_an_orphan_whose_events_cannot_be_read_is_still_closed(monkeypatch):
+    """Closed at once, so no client shows it working; only the card waits."""
+    monkeypatch.setattr("app.conversations.CARD_RETRY_SECONDS", 0)
     store = _OrphanStore([("conv-r", "t-dead")])
     store.unreadable = True
+    message = {"text": "My answers", "turn_id": "t-dead", "card_ref": "abc123"}
+    store.turn_events = [{"kind": "user_message", "data": json.dumps(message)}]
     registry = ConversationRegistry()
     registry.attach_store(cast("PostgresSessionStore", store))
 
-    assert asyncio.run(registry.close_orphaned_turns()) == []
-    assert store.ended == []
-    assert store.appended == []
+    async def go():
+        closed = await registry.close_orphaned_turns()
+        first = [e["kind"] for _, evs in store.appended for e in evs]
+        store.unreadable = False  # the store comes back
+        await asyncio.gather(*registry._retries)
+        return closed, first
+
+    closed, first = asyncio.run(go())
+    assert closed == ["t-dead"]
+    assert first == ["turn_failed"]
+    kinds = [e["kind"] for _, evs in store.appended for e in evs]
+    assert kinds == ["turn_failed", "questions_reopened"]
 
 
 def test_no_store_means_nothing_to_close():

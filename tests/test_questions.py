@@ -640,3 +640,16 @@ def test_one_failed_run_marks_the_turn_even_if_a_later_run_is_clean():
         signals.observe_message(turn, result("completed"))
         assert turn.terminal_reason == "completed"
         assert turn.run_failed is True
+
+
+def test_queued_answers_are_marked_so_a_cancel_does_not_refill_the_composer(
+    reg, launched
+):
+    async def go():
+        card_id = await _shown(reg)
+        reg.begin(user_email=LAURA.email, conversation_id="other", actor_email="l")
+        await _answer(card_id, [MAYA])
+
+    asyncio.run(go())
+    (queued,) = _data("c1", "queued")
+    assert queued["decision"] is True

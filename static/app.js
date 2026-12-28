@@ -2136,7 +2136,9 @@ function drawQueued(d) {
   const { wrap, body } = addMessage(isMe ? 'you' : 'them', (isMe ? 'me' : 'other') + ' queued',
                                      isMe ? null : displayNameFor(d.actor));
   wrap.dataset.queueId = d.queue_id;
-  wrap.dataset.text = d.text || '';
+  // A decision's text was composed by the app from a card; cancelled or
+  // dropped, the card is where it goes back to, not the composer.
+  wrap.dataset.text = d.decision ? '' : (d.text || '');
   if (d.text) body.appendChild(el('p', '', d.text));
   const notes = [];
   if (d.images) notes.push('image attached');
@@ -2154,7 +2156,7 @@ function drawQueued(d) {
                             + '/queue/' + encodeURIComponent(d.queue_id), { method: 'DELETE' });
       // 409: it started (or someone else cancelled it) in the meantime; the
       // stream is about to say which, so the button just stays disabled.
-      if (r.ok && isMe) putBackInComposer((await r.json()).text);
+      if (r.ok && isMe && !d.decision) putBackInComposer((await r.json()).text);
     } catch {
       cancel.disabled = false;
     }
