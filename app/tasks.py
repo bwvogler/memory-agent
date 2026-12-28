@@ -353,11 +353,11 @@ def _export_line(
         "created_at": task.get("created_at"),
         "updated_at": task.get("updated_at"),
     }
-    # Omitted, not empty, when there are none: `bd import` reads a missing
-    # key and an empty one alike as "clear the notes", and a task with none
-    # here should not wipe notes its repo copy gained some other way. With
-    # notes, the key is what carries prod's evidence and the shipped note to
-    # the repo (review of #70).
+    # The key is what carries prod's evidence and the shipped note to the
+    # repo (review of #70). It is left out when there are none only to keep
+    # the line short: `bd import` reads a missing key and an empty one alike,
+    # so a newer prod row replaces the repo copy's notes either way - the
+    # whole-row "a prod-side edit made after a local one wins" of CLAUDE.md.
     if notes:
         row["notes"] = _export_notes(notes)
     if task.get("closed_at"):

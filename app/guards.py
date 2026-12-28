@@ -501,10 +501,11 @@ def plan_guard_for(turn: Any = None) -> Any:
 # from inventing a workaround (ADR 0007). Fails open, like every guard here.
 
 _BD_COMMAND = re.compile(
-    # Where a command can start: the start of any line, after a separator, a
-    # subshell, or an opening quote (`bash -c "bd ..."`); then any of the
-    # prefixes that run the next word as a command.
-    r"(?:^|[;&|(\n\"']|\$\(|`)\s*"
+    # Where a command can start: the start of any line, after a separator or
+    # a subshell, or as the script a shell is handed (`bash -c "bd ..."`). A
+    # quote alone is not a start: `grep 'bd' x` only mentions it. Then any of
+    # the prefixes that run the next word as a command.
+    r"(?:^|[;&|(\n]|\$\(|`|\b(?:ba|z|da)?sh\s+(?:-\S+\s+)*-[a-z]*c\s+[\"'])\s*"
     r"(?:(?:\w+=\S*|env|xargs|command|exec|time|nohup|sudo)(?:\s+-\S+)*\s+)*"
     r"(?:\S+/)?bd(?:\s|$|[\"';&|)`])"
 )

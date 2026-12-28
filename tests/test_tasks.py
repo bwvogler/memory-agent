@@ -561,6 +561,7 @@ def _bash(command: str, turn: Any = None) -> dict:
         "echo start\nbd create --title=x",
         'bash -c "bd note kb-1 hi"',
         "sh -c 'bd close kb-1'",
+        'bash -lc "bd ready"',
         "echo kb-1 | xargs bd close",
         "command bd ready",
         "exec bd list",
@@ -580,7 +581,18 @@ def test_bd_is_refused_with_the_tool_that_replaced_it(command):
 
 @pytest.mark.parametrize(
     "command",
-    ["echo bd", "ls /work/bd/", "grep -r abd .", "git log", 'echo "use bd"', "bdx run"],
+    [
+        "echo bd",
+        "ls /work/bd/",
+        "grep -r abd .",
+        "git log",
+        'echo "use bd"',
+        "bdx run",
+        # Review of #70: quoting `bd` as text is not running it.
+        "grep -rn 'bd' memory/skills/",
+        'grep -c "bd " x.md',
+        'echo "bd is gone"',
+    ],
 )
 def test_other_commands_are_not_the_ledger_guards_business(command):
     assert _bash(command) == {}
