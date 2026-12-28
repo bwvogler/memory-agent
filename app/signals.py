@@ -478,7 +478,7 @@ async def _already_open(user_slug: str, title: str) -> bool:
     """
     issues = await kb.list_beads(user_slug, label=SIGNAL_LABEL)
     if issues is None:
-        # bd is unreachable. Filing will fail too, so the answer does not
+        # The ledger is unreachable. Filing will fail too, so the answer does not
         # matter much - but claim "already open" so a broken ledger cannot
         # produce a flood once it recovers.
         return True
@@ -500,7 +500,7 @@ async def _file_signal(
         return None
     footer = (
         "\n\nThis bead is evidence, not a task. It is deferred so it stays out "
-        "of `bd ready`. Read it in bulk alongside the other `signal` beads "
+        "of the ready list. Read it in bulk alongside the other `signal` beads "
         "when working kb-3sv."
     )
     return await kb.create_bead(
@@ -628,7 +628,7 @@ async def record_turn(turn: Turn, user_slug: str) -> list[str]:
                     f"did: check `allowed_tools` in `_options` in app/agent.py.\n\n"
                     f"Target: {_denial_targets(turn, tool)}\n\n"
                     f"This exact failure once made the agent silently unable to "
-                    f"run `bd` at all while looking completely healthy, which is "
+                    f"file anything at all while looking completely healthy, which is "
                     f"why it is worth a bead rather than a log line.\n\n"
                     f"Skills that turn used: {_skill_list(turn)}",
                     priority=1,
@@ -688,12 +688,12 @@ async def _file_rejection(
     user_slug: str, summary: str, how: str, where: str, *, read_skills: bool
 ) -> str | None:
     # Labelled `signal` as well as `evolution-rejected` so it arrives in the
-    # same `bd list --label signal` that reflection already reads. A rejection
+    # same `signal` label that reflection already reads. A rejection
     # nobody looks at is not immune memory, it is just a record.
     labels = (SIGNAL_LABEL, "evolution-rejected")
     footer = (
         "\n\nThis bead is evidence, not a task. It is deferred so it stays out "
-        "of `bd ready`. Read it in bulk alongside the other `signal` beads "
+        "of the ready list. Read it in bulk alongside the other `signal` beads "
         "when working kb-3sv."
     )
     return await kb.create_bead(
@@ -912,8 +912,8 @@ async def skill_last_used() -> dict[str, float] | None:
 async def evidence_summary(kb_skills: dict[str, float] | None = None) -> str:
     """Outcome rates, as text a reflection prompt can carry.
 
-    Injected rather than fetched: a reflection turn holds `Bash(bd:*)` and
-    nothing else, so it cannot call `GET /api/signals` however clearly it is
+    Injected rather than fetched: a reflection turn holds the `tasks` tools
+    and nothing else, so it cannot call `GET /api/signals` however clearly it is
     told to. An instruction the agent has no tool to follow does not merely
     fail, it burns turns being retried.
 

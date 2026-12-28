@@ -527,8 +527,8 @@ def test_the_options_resume_only_when_asked(monkeypatch, tmp_path):
     # not writable on CI.
     _scratch_work_dir(monkeypatch, tmp_path)
     turn = agent.Turn(id="r1", user_email="reflection@brian")
-    assert agent._reflection_options("brian", turn, "").resume is None
-    resumed = agent._reflection_options("brian", turn, "", resume="sess-1")
+    assert agent._reflection_options("brian", turn).resume is None
+    resumed = agent._reflection_options("brian", turn, resume="sess-1")
     assert resumed.resume == "sess-1"
 
 
@@ -565,7 +565,6 @@ def test_pausing_a_real_reflection_task_finishes_it_and_frees_the_instance(
     _scratch_work_dir(monkeypatch, tmp_path)
     monkeypatch.setattr(agent, "query", blocked_query)
     monkeypatch.setattr(agent.kb, "create_savepoint", ok)
-    monkeypatch.setattr(agent.kb, "ensure_beads", lambda *_a: _false())
     monkeypatch.setattr(agent.signals, "evidence_summary", nothing)
     monkeypatch.setattr(agent.signals, "no_skill_failures", zero)
     monkeypatch.setattr(agent.signals, "record_turn", no_beads)
@@ -674,7 +673,6 @@ def test_a_reflection_that_has_logged_its_changes_is_not_paused(
 
     monkeypatch.setattr(agent, "query", no_messages)
     monkeypatch.setattr(agent.kb, "create_savepoint", ok)
-    monkeypatch.setattr(agent.kb, "ensure_beads", lambda *_a: _false())
     monkeypatch.setattr(agent.kb, "export_backlog", nothing)
     monkeypatch.setattr(agent.signals, "evidence_summary", nothing)
     monkeypatch.setattr(agent.signals, "no_skill_failures", zero)

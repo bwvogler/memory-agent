@@ -36,6 +36,7 @@ OWNER = os.environ["KB_DATABASE_URL"]
 REAL = pathlib.Path(os.environ.get("KB_MOUNT", "/mnt/kb"))
 PROBE = pathlib.Path("/tmp/kb-mount-role-probe")
 GRANTS = pathlib.Path("/srv/scripts/kb-mount-role.sql").read_text()
+LEDGER = ("tasks", "task_blocks", "task_notes", "task_imports", "task_shipped")
 
 
 def names(root):
@@ -124,7 +125,9 @@ try:
     out["probe_public_schema"] = names(PROBE / ".schemas" / "public")
 
     # Read what the real mount wrote.
-    out["reads_seeded_memory"] = bool((PROBE / "memory" / "CLAUDE.md").read_text())
+    out["reads_seeded_memory"] = bool(
+        (PROBE / "memory" / "AGENT_GUIDE.md").read_text()
+    )
 
     # Every operation a turn performs on a page, through the restricted role,
     # each checked from the real mount rather than trusted.
@@ -168,6 +171,13 @@ try:
         lambda: (PROBE / ".build" / "mount_role_probe").write_text("markdown\n")
     )
     out["reach_kb_chunks"] = (PROBE / "kb_chunks").exists()
+    # The task ledger (docs/decisions/0024): writable rows and a droppable
+    # table if the mount could see them, and outside every savepoint.
+    out["reach_ledger"] = sorted(
+        t
+        for t in LEDGER
+        if (PROBE / t).exists() or (PROBE / ".schemas" / "public" / t).exists()
+    )
     time.sleep(1)
     out["tables_unchanged"] = asyncio.run(tables()) == before
 finally:
@@ -194,6 +204,9 @@ def mount_role(stack):
 def test_control_the_owning_role_mount_exposes_app_tables(mount_role):
     """Without this, the rest proves nothing: there must be something to hide."""
     assert "kb_chunks" in mount_role["control_real_mount_exposes"]
+    # The ledger's tables exist and the owning role's mount shows them, so the
+    # assertion below that the restricted one does not is about the role.
+    assert "tasks" in mount_role["control_real_mount_exposes"]
 
 
 def test_the_restricted_role_mounts(mount_role):
@@ -204,6 +217,18 @@ def test_the_restricted_mount_shows_only_the_wiki(mount_role):
     assert mount_role["probe_root"] == ["memory"]
     assert mount_role["probe_public_schema"] == ["memory"]
     assert mount_role["reach_kb_chunks"] is False
+
+
+def test_the_restricted_mount_cannot_see_the_task_ledger(mount_role):
+    """ADR 0024's condition: the ledger must not be on the mount.
+
+    The grants cover the `tigerfs` schema and `public.memory`; the ledger is in
+    `public` and granted to nobody, so the role cannot see it at all.
+    """
+    assert mount_role["reach_ledger"] == []
+    for table in ("tasks", "task_blocks", "task_notes"):
+        assert table not in mount_role["probe_root"]
+        assert table not in mount_role["probe_public_schema"]
 
 
 def test_the_restricted_role_reads_what_the_owner_wrote(mount_role):

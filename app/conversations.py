@@ -33,6 +33,7 @@ import json
 import logging
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -402,6 +403,25 @@ class ConversationRegistry:
         except Exception:
             log.exception("could not read %d turn(s) from the store", len(turn_ids))
             return []
+
+    async def turns_without_savepoint(
+        self, since: float, exclude: str
+    ) -> list[dict] | None:
+        """Conversation turns since `since` with no savepoint; None if unknown.
+
+        None, unlike the readers above, because a revert has to tell "none"
+        from "could not look": the second must not be read as permission to
+        undo turns nobody was shown.
+        """
+        if self._store is None:
+            return []
+        try:
+            return await self._store.conversation_turns_without_savepoint(
+                datetime.fromtimestamp(since, UTC), exclude
+            )
+        except Exception:
+            log.exception("could not read turns without a savepoint")
+            return None
 
     async def turn_events(self, conversation_id: str, turn_id: str) -> list[dict]:
         """One turn's events from Postgres, after flushing what is pending.

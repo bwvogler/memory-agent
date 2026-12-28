@@ -44,7 +44,7 @@ and this module is imported once at startup. That is only "we put it somewhere
 awkward".
 
 The second is that a catalog entry is a `command` this container executes with
-nothing in front of it. Bash is narrowed to `Bash(bd:*)` and the KB write guard
+nothing in front of it. No Bash is pre-approved at all and the KB write guard
 hangs off `matcher="Bash"` - all of it tool-call machinery. Launching a stdio
 server is the SDK spawning a subprocess before the model does anything, so no
 PreToolUse hook fires and `can_use_tool` is never consulted. A writable catalog

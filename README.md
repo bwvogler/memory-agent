@@ -239,8 +239,8 @@ means `DEV_BYPASS_AUTH` is the only thing standing between a fresh deploy and an
 open knowledge base. Never set it in production. `fly secrets list` is worth
 reading after every deploy for exactly that reason.
 
-**5. Seed the knowledge base.** Create `memory/CLAUDE.md` in the mount. The
-agent reads it at the start of every session.
+**5. Shape the knowledge base.** The first start writes `memory/AGENT_GUIDE.md`.
+It is loaded on every turn; edit it, or ask the agent to.
 
 ## What to check after deploying
 

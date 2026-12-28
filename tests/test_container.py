@@ -23,7 +23,7 @@ import pytest
 
 from app import interact, kb
 
-from .conftest import REPO_ROOT, USER_SLUG, app_exec, bd, bd_json
+from .conftest import REPO_ROOT, USER_SLUG, app_exec, ledger, ledger_ids
 
 pytestmark = pytest.mark.container
 
@@ -366,6 +366,9 @@ def test_the_outbound_mcp_servers_are_installed_and_pinned(stack):
 
 
 def test_bd_is_installed_and_pinned(stack):
+    """For one more release, and only so the import can `bd export` the old
+    volume ledgers (docs/decisions/0024). A drifted bd could migrate them
+    forward on first read, which is the one write the import must never do."""
     out = app_exec("bd", "version").stdout
 
     assert "bd version" in out
@@ -447,54 +450,48 @@ def test_the_image_skill_overlay_is_seeded_and_can_be_appended_to(stack):
     )
 
 
-def test_seeded_skills_are_the_beads_aware_versions(stack):
-    """A stale copy in the KB would leave the skills reporting into chat."""
+def test_seeded_skills_are_the_ledger_aware_versions(stack):
+    """A stale copy in the KB would leave the skills telling the agent to run
+    a `bd` that no longer reaches the ledger."""
     lint = app_exec("cat", "/mnt/kb/memory/skills/lint/SKILL.md").stdout
 
-    assert "bd create" in lint
+    assert "mcp__tasks__add" in lint
+    assert "bd create" not in lint
 
 
 def test_the_workspace_guide_is_seeded(stack):
     assert "AGENT_GUIDE.md" in app_exec("ls", "/mnt/kb/memory/").stdout
 
 
-def test_bead_graph_is_created_outside_the_kb(beads):
-    """Dolt is a binary DB; on FUSE it would risk corruption."""
-    app_exec("ls", f"/work/{USER_SLUG}/.beads")
-
-    # And must NOT be in the knowledge base.
-    listing = app_exec("ls", "-a", "/mnt/kb/memory/").stdout
-    assert ".beads" not in listing
-
-
-def test_ensure_beads_is_idempotent(beads):
-    """It runs on every single turn; a second call must not fail or reset."""
-    app_exec(
+def test_the_ledger_is_tables_beside_the_wiki_not_in_it(tasks_ready):
+    """In `public`, never `tigerfs`: the restricted mount role is granted the
+    whole `tigerfs` schema, so a table there would be on the mount."""
+    out = app_exec(
         "python",
         "-c",
-        "import asyncio;from app import kb;"
-        f"assert asyncio.run(kb.ensure_beads('{USER_SLUG}'))",
+        "import asyncio,os,asyncpg\n"
+        "async def main():\n"
+        "    c = await asyncpg.connect(os.environ['KB_DATABASE_URL'])\n"
+        "    rows = await c.fetch(\"SELECT table_schema||'.'||table_name AS t FROM "
+        "information_schema.tables WHERE table_name LIKE 'task%' ORDER BY 1\")\n"
+        "    print(sorted(r['t'] for r in rows))\n"
+        "asyncio.run(main())",
+    ).stdout
+    for table in kb.LEDGER_TABLES:
+        assert f"public.{table}" in out, out
+    assert "tigerfs." not in out, out
+    # And no new user gets a bd ledger any more.
+    assert (
+        ".beads" not in app_exec("ls", "-a", f"/work/{USER_SLUG}", check=False).stdout
     )
 
 
-def test_bd_prime_returns_context_for_the_system_prompt(beads):
-    """If this silently returns nothing the agent loses all bd instructions."""
-    out = bd("prime").stdout
-
-    assert "Beads Workflow Context" in out
-
-
-def test_backlog_page_is_exported_into_the_kb(beads):
-    """The durable, human-readable copy of a graph that lives on a volume."""
-    app_exec(
-        "python",
-        "-c",
-        "import asyncio;from app import kb;"
-        f"assert asyncio.run(kb.export_backlog('{USER_SLUG}'))",
-    )
+def test_backlog_page_is_exported_into_the_kb(tasks_ready):
+    """The human-readable projection of the ledger, in the browser for free."""
+    assert ledger("export_backlog")
 
     body = httpx.get(
-        f"{beads}/api/kb/file", params={"path": "backlog.md"}, timeout=10
+        f"{tasks_ready}/api/kb/file", params={"path": "backlog.md"}, timeout=10
     ).json()["content"]
     assert body.startswith("# Backlog")
 
@@ -943,13 +940,13 @@ def test_appending_to_a_kb_file_still_destroys_it(stack):
     assert "\\x00" in out, out
 
 
-def test_a_revert_files_a_signal_bead(beads):
+def test_a_revert_files_a_signal_bead(tasks_ready):
     """Stage 2's core path, exercised without spending a model call.
 
     Drives signals.on_revert directly with a fabricated turn. The live tier
     covers the real button; this covers the mechanism, which is what breaks.
     """
-    before = {i["id"] for i in bd_json("list", "--label", "signal")}
+    before = ledger_ids(label="signal")
 
     app_exec(
         "python",
@@ -962,24 +959,25 @@ def test_a_revert_files_a_signal_bead(beads):
         "' memory/wiki/tea.md | 2 +-')))",
     )
 
-    filed = [i for i in bd_json("list", "--label", "signal") if i["id"] not in before]
-    assert filed, "a revert filed no bead"
+    filed = [t for t in ledger("list_beads", label="signal") if t["id"] not in before]
+    assert filed, "a revert filed no signal"
     bead = filed[0]
     try:
         assert "revert" in bead["labels"]
-        # Evidence, not work: it must not show up as claimable.
+        # Evidence, not work: born deferred, never in the ready list.
         assert bead["status"] == "deferred"
-        assert bead["id"] not in {i["id"] for i in bd_json("ready")}
-        # Attribution and context both have to survive into the bead.
+        assert bead["id"] not in ledger_ids(ready=True)
+        assert bead["filed_by"] == "dev_localhost"
+        # Attribution and context both have to survive into the task.
         assert "kb-curator" in bead["description"]
         assert "oolong" in bead["description"]
         assert "tea.md" in bead["description"]
     finally:
-        bd("close", bead["id"], "--reason=smoke test cleanup", check=False)
+        ledger("update_task", bead["id"], status="closed", reason="smoke cleanup")
 
 
-def test_repeated_identical_failures_do_not_flood_the_ledger(beads):
-    """A missing allowlist entry would otherwise file one bead every turn."""
+def test_repeated_identical_failures_do_not_flood_the_ledger(tasks_ready):
+    """A missing allowlist entry would otherwise file one signal every turn."""
     snippet = (
         "import asyncio;from app import signals;from app.turns import Turn;"
         "from app.turns import TurnState;"
@@ -988,16 +986,16 @@ def test_repeated_identical_failures_do_not_flood_the_ledger(beads):
         "t.state=TurnState.DONE;"
         "asyncio.run(signals.record_turn(t,'dev_localhost'))"
     )
-    before = {i["id"] for i in bd_json("list", "--label", "signal")}
+    before = ledger_ids(label="signal")
     app_exec("python", "-c", snippet)
     app_exec("python", "-c", snippet)
 
-    filed = [i for i in bd_json("list", "--label", "signal") if i["id"] not in before]
+    filed = ledger_ids(label="signal") - before
     try:
-        assert len(filed) == 1, f"expected one deduped bead, got {len(filed)}"
+        assert len(filed) == 1, f"expected one deduped signal, got {len(filed)}"
     finally:
-        for bead in filed:
-            bd("close", bead["id"], "--reason=smoke test cleanup", check=False)
+        for task_id in filed:
+            ledger("update_task", task_id, status="closed", reason="smoke cleanup")
 
 
 def test_the_skill_ledger_records_every_turn_not_just_bad_ones(stack):
@@ -1023,45 +1021,110 @@ def test_the_shipped_manifest_is_in_the_image(stack):
     )
 
 
-def test_a_shipped_bead_is_closed_once_by_the_image_that_shipped_it(beads):
+def test_a_shipped_bead_is_closed_once_by_the_image_that_shipped_it(tasks_ready):
     """The return path for an idea the agent had about its own image.
 
-    Nothing else closes these beads: the agent cannot, and no human step runs
+    Nothing else closes these tasks: the agent cannot, and no human step runs
     at deploy time. See docs/decisions/0010.
     """
-    created = bd(
-        "create",
-        "--title=smoke shipped bead",
-        "--type=feature",
-        "--priority=3",
-        "--json",
-    ).stdout
-    bead_id = json.loads(created)["id"]
-    state = f"/work/{USER_SLUG}/.shipped-beads.json"
-
+    task_id = ledger("create_bead", "smoke", "smoke shipped task", priority=3)
     script = (
         "import asyncio,json,pathlib;from app import kb;"
         "m=pathlib.Path('/tmp/shipped.jsonl');"
-        f"m.write_text(json.dumps({{'id':'{bead_id}','summary':'smoke',"
+        f"m.write_text(json.dumps({{'id':'{task_id}','summary':'smoke',"
         "'commit':'deadbee'})+chr(10));"
-        "kb.SHIPPED_MANIFEST=m;"
-        "print(asyncio.run(kb.reconcile_shipped_all()))"
+        "kb.SHIPPED_MANIFEST=m\n"
+        # One event loop: kb keeps one pool per process, so a second
+        # asyncio.run would find it bound to the first loop, now closed, and
+        # the import would fail quietly and leave the reconcile waiting.
+        "async def go():\n"
+        " await kb.ensure_ledger()\n"
+        " await kb.import_volume_ledgers()\n"
+        " return await kb.reconcile_shipped_all()\n"
+        "print(asyncio.run(go()))"
     )
     try:
         first = app_exec("python", "-c", script).stdout
-        assert bead_id in first, first
-        assert bd_json("show", bead_id)[0]["status"] == "closed"
+        assert task_id in first, first
+        shown = ledger("get_task", task_id)
+        assert shown["status"] == "closed"
+        assert any("deadbee" in n["body"] for n in shown["notes"])
 
-        # The state file is what makes a redeploy a no-op rather than a second
-        # note - and what stops a reopened bead being closed again behind the
-        # back of whoever reopened it.
-        assert bead_id in app_exec("cat", state).stdout
-        bd("update", bead_id, "--status=open")
-        assert bead_id not in app_exec("python", "-c", script).stdout
-        assert bd_json("show", bead_id)[0]["status"] == "open"
+        # The applied record is what makes a redeploy a no-op rather than a
+        # second note - and what stops a reopened task being closed again
+        # behind the back of whoever reopened it.
+        ledger("update_task", task_id, status="open")
+        assert task_id not in app_exec("python", "-c", script).stdout
+        assert ledger("get_task", task_id)["status"] == "open"
     finally:
-        bd("close", bead_id, "--reason=smoke test cleanup", check=False)
-        app_exec("rm", "-f", state, check=False)
+        ledger("update_task", task_id, status="closed", reason="smoke cleanup")
+
+
+IMPORT_PROBE = "import-probe-user"
+
+
+def _bd_ledger(slug: str, *titles_and_ids: tuple[str, str]) -> None:
+    """A real bd ledger on the volume, as an older image left it."""
+    home = f"/work/{slug}"
+    app_exec("mkdir", "-p", home)
+    app_exec(
+        "bd",
+        "init",
+        "--init-if-missing",
+        "--non-interactive",
+        "--prefix",
+        "kb",
+        workdir=home,
+    )
+    for title, task_id in titles_and_ids:
+        app_exec("bd", "create", title, "--id", task_id, "--json", workdir=home)
+
+
+def test_a_volume_ledger_is_imported_once_with_its_ids(tasks_ready):
+    """The migration, against the pinned bd and the real table.
+
+    Ids are the join key with this repository's ledger and the shipped
+    manifest, so a changed id is a lost task. A second import must do nothing,
+    and a ledger sharing an id with what is already there must stop the import
+    rather than pick a winner.
+    """
+    slug = f"{IMPORT_PROBE}-{int(time.time())}"
+    stem = f"kb-ip{int(time.time()) % 100000}"
+    blocker, blocked = f"{stem}a", f"{stem}b"
+    _bd_ledger(slug, ("probe blocker", blocker), ("probe blocked", blocked))
+    home = f"/work/{slug}"
+    app_exec("bd", "update", blocker, "--status", "deferred", workdir=home)
+    app_exec("bd", "note", blocked, "a note from bd", workdir=home)
+    app_exec("bd", "dep", "add", blocked, blocker, workdir=home)
+    dup = f"{slug}-dup"
+    try:
+        # `ledger()` settles the import before every call, as startup does.
+        result = ledger("import_volume_ledgers")
+        assert result["import"] == "done", result
+
+        first = ledger("get_task", blocker)
+        second = ledger("get_task", blocked)
+        assert first["status"] == "deferred"
+        assert first["filed_by"] == slug
+        assert [b["id"] for b in second["blocked_by"]] == [blocker]
+        assert any("a note from bd" in n["body"] for n in second["notes"])
+        assert blocked not in ledger_ids(ready=True), "its blocker is still open"
+
+        # One-shot: the same ledger is never read twice, so its notes are not
+        # copied again by the boots `ledger()` has simulated since.
+        assert ledger("import_volume_ledgers")["import"] == "done"
+        assert len(ledger("get_task", blocked)["notes"]) == len(second["notes"])
+
+        # A second ledger holding an id the table already has stops everything.
+        _bd_ledger(dup, ("a different blocker", blocker), ("innocent", blocker + "z"))
+        blocked_result = ledger("import_volume_ledgers")
+        assert blocked_result["import"] == "blocked", blocked_result
+        assert blocker in blocked_result["detail"]
+        assert ledger("get_task", blocker + "z") is None, "nothing may be copied"
+    finally:
+        app_exec("rm", "-rf", f"/work/{dup}", check=False)
+        for task_id in (blocker, blocked):
+            ledger("update_task", task_id, status="closed", reason="smoke cleanup")
 
 
 def test_an_attachment_lands_in_scratch_and_never_in_the_kb(stack):
@@ -1133,30 +1196,53 @@ def test_an_oversized_attachment_is_refused_before_a_turn_starts(stack):
     assert "huge.bin" in response.json()["detail"]
 
 
-def test_ready_work_excludes_blocked_beads(beads):
-    """Sequencing must live in edges: `bd ready` is what a fresh session reads."""
-    blocker = bd(
-        "create", "--title=smoke blocker", "--type=task", "--priority=2", "--json"
-    ).stdout
-    blocked = bd(
-        "create", "--title=smoke blocked", "--type=task", "--priority=2", "--json"
-    ).stdout
-    blocker_id = json.loads(blocker)["id"]
-    blocked_id = json.loads(blocked)["id"]
+def test_ready_work_excludes_blocked_tasks(tasks_ready):
+    """Sequencing must live in edges: `ready` is what a fresh session reads."""
+    blocker_id = ledger("create_bead", "smoke", "smoke blocker")
+    blocked_id = ledger(
+        "create_bead", "smoke", "smoke blocked", blocked_by=[blocker_id]
+    )
 
     try:
-        bd("dep", "add", blocked_id, blocker_id)
-
-        ready = {i["id"] for i in bd_json("ready")}
+        ready = ledger_ids(ready=True)
         assert blocker_id in ready
-        assert blocked_id not in ready, "a blocked bead must not be offered as ready"
+        assert blocked_id not in ready, "a blocked task must not be offered as ready"
 
         # Closing the blocker releases it.
-        bd("close", blocker_id, "--reason=smoke test")
-        assert blocked_id in {i["id"] for i in bd_json("ready")}
+        ledger("update_task", blocker_id, status="closed", reason="smoke test")
+        assert blocked_id in ledger_ids(ready=True)
     finally:
-        bd("close", blocked_id, "--reason=smoke test cleanup", check=False)
-        bd("close", blocker_id, "--reason=smoke test cleanup", check=False)
+        for task_id in (blocked_id, blocker_id):
+            ledger("update_task", task_id, status="closed", reason="smoke cleanup")
+
+
+def test_the_laptop_routes_reach_the_table(tasks_ready):
+    """`python -m app.tasks` is how scripts/beads-pull.sh reads image ideas and
+    how a laptop session files wiki work where the household agent sees it."""
+    filed = app_exec(
+        "python",
+        "-m",
+        "app.tasks",
+        "add",
+        "--title",
+        "smoke cli",
+        "--label",
+        "image",
+        "--status",
+        "deferred",
+        workdir="/srv",
+    ).stdout.strip()
+    try:
+        assert ledger("get_task", filed)["status"] == "deferred"
+        exported = app_exec(
+            "python", "-m", "app.tasks", "export", "--label", "image", workdir="/srv"
+        ).stdout
+        rows = [
+            json.loads(line) for line in exported.splitlines() if line.startswith("{")
+        ]
+        assert filed in {r["id"] for r in rows}
+    finally:
+        ledger("update_task", filed, status="closed", reason="smoke cleanup")
 
 
 def test_a_second_turn_is_queued_not_started_by_the_real_stack(stack):
@@ -1883,6 +1969,14 @@ async def main_():
     assert rows[old]['title'] == 'Recipes' and rows[old]['started_at'], rows
     assert await s.conversation_turns_by_id([]) == []
 
+    # What a revert to `old` undoes that kb.git cannot name: turns since it
+    # with no savepoint (the amendment in docs/decisions/0003).
+    gap = await s.conversation_turns_without_savepoint(rows[old]['started_at'], old)
+    gap_rows = {r['turn_id']: r for r in gap}
+    assert old not in gap_rows and {later, bare} <= set(gap_rows), gap
+    assert json.loads(gap_rows[later]['first_message'])['text'] == 'and the bread?'
+    assert gap_rows[later]['title'] == 'Recipes', gap
+
     events = await s.read_turn_events(conv, old)
     assert [e['seq'] for e in events] == [1, 2, 3, 4, 5], events
 
@@ -1974,3 +2068,34 @@ def test_a_chat_is_listed_once_something_is_said_in_it(stack):
     assert response.status_code == 202, response.text
     assert conversation_id in listed()
     wait_until_idle(stack)
+
+
+RETIRE_PROBE = """
+from app import agent, kb
+root = kb.workspace_root()
+old, guide = root / "CLAUDE.md", root / "AGENT_GUIDE.md"
+before = guide.read_text()
+print("seeded", old.exists(), "## Notes" in before)
+notes = (
+    "# Memory\\n\\nBins go out on *Tuesday*.\\n* star bullet\\n- dash   spaced\\n"
+    "    1. nested\\n\\n| a | b |\\n|---|---|\\n| 1 | 2 |\\n\\n## App\\n\\nLast line"
+)
+old.write_text(notes)
+try:
+    agent.retire_memory_file()
+    after = guide.read_text()
+    print("moved", not old.exists(), "Bins go out" in after, "Last line" in after)
+    print("kept", after.startswith(before.rstrip()))
+finally:
+    guide.write_text(before)
+    old.unlink(missing_ok=True)
+"""
+
+
+def test_the_retired_memory_file_moves_into_the_guide_on_the_real_store(stack):
+    """The delete waits on a read-back, and the store re-serialises markdown."""
+    out = app_exec("python", "-c", RETIRE_PROBE).stdout
+
+    assert "seeded False True" in out, out
+    assert "moved True True True" in out, out
+    assert "kept True" in out, out

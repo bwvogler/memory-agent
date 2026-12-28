@@ -164,6 +164,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     else:
         log.info("KB mount healthy: %s", kb.probe_control_surface())
         agent.seed_guide()
+        agent.retire_memory_file()
         agent.seed_bootstrap()
 
     # After seeding, so a first deploy of this feature indexes the seeded
@@ -171,20 +172,27 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # search.start(); a boot backfill failure is reported at /healthz, not
     # thrown here.
     await search.start()
-    # After search.start(), so kb_chunks exists to be seen. In a thread: it is
-    # a directory listing on the FUSE mount, which blocks.
+    # The work ledger (docs/decisions/0024): tables first, then the one-shot
+    # copy of every volume ledger, before the first request can file into an
+    # empty table. Then the prefixes, so a new task follows the ids that came
+    # across, and only then the shipped reconcile, which needs to know that
+    # "not in the table" means "never existed". None of these raises.
+    await kb.ensure_ledger()
+    await kb.import_volume_ledgers()
+    await kb.refresh_ledger_prefixes()
+    # The return path for ideas the agent filed about the image it runs on -
+    # see docs/decisions/0010.
+    if closed := await kb.reconcile_shipped_all():
+        log.info("closed shipped tasks: %s", closed)
+    # After search.start() and the ledger, so their tables exist to be seen.
+    # In a thread: it is a directory listing on the FUSE mount, which blocks.
     await asyncio.to_thread(kb.exposed_tables, refresh=True)
     spawn(search.reindex(), name="search-backfill")
 
-    # Independent of the mount: the ledgers live on the volume, and a deploy
-    # that fixed something should say so even if the KB is unreachable. This is
-    # the return path for ideas the agent filed about the image it runs on -
-    # see docs/decisions/0010.
-    if closed := await kb.reconcile_shipped_all():
-        log.info("closed shipped beads: %s", closed)
-    # Before any turn can create a ledger, so the first new one already
-    # follows the volume's prefix rather than the environment's.
-    await kb.refresh_ledger_prefixes()
+    # Before any turn takes a savepoint: a HEAD git cannot read fails every
+    # one of them, and the only other symptom is a Revert with nothing to
+    # revert to. Logs an ERROR and reports `broken` at /healthz; never raises.
+    await kb.check_savepoint_head()
 
     global store  # noqa: PLW0603 - the store outlives every request
     if config.session_database_url:
@@ -289,13 +297,21 @@ async def healthz() -> JSONResponse:
             "busy": registry.any_running() or len(outbox) > 0,
             "queued": len(outbox),
             # Which household's ledger this is: the configured prefix, and the
-            # prefixes the ledgers on the volume were actually created with
-            # (read at startup; `null` if unread, `[]` if there are none yet).
+            # prefixes the ledger's ids actually use (read at startup, after
+            # the volume import; `null` if unread, `[]` if it is empty).
             # The deploy job fails unless every one of the second matches
             # deploy/households.json, since ids that drift from the registry
             # collide across households (docs/decisions/0023).
             "beads_prefix": config.beads_prefix,
             "ledger_prefixes": kb.ledger_prefixes(),
+            # The task ledger (docs/decisions/0024). `state` is the tables
+            # (`ready`, `unavailable`, `unknown`); `import` is the one-shot
+            # copy of the old volume ledgers: `done`, `none`, `blocked` (two
+            # ledgers share an id and nothing was copied - a person decides),
+            # `failed` (retried next boot) or `unknown`, with `detail`. Not part
+            # of `ok`: a turn still answers without it, and signals log their
+            # failure - but a ledger that is not recording must be visible.
+            "ledger": kb.ledger_status(),
             # Not part of `ok` either. The surface is always mounted and always
             # verified; this says whether a machine caller could get past that
             # verification, which is the difference between "MCP is off" and
@@ -332,6 +348,13 @@ async def healthz() -> JSONResponse:
             # what it did before when a decision is missing, so no restart
             # would improve anything. See docs/decisions/0022.
             "decisions": decide.status(),
+            # Whether turns are being savepointed: `ok`, `failing` (the last
+            # attempt failed), `broken` (kb.git's HEAD is unreadable - found
+            # at startup) or `unknown` (nothing tried yet). Not part of `ok`:
+            # a turn that cannot be checkpointed still answers, and a restart
+            # repairs no git object. Visible because it was not, for four
+            # months (the amendment in docs/decisions/0003).
+            "savepoints": kb.savepoint_health(),
         },
         status_code=200 if mounted else 503,
     )
@@ -1238,15 +1261,76 @@ async def _describe_savepoints(names: list[str]) -> list[dict[str, Any]]:
         entry: dict[str, Any] = {"savepoint": name, "kind": kind or "other"}
         row = rows.get(name.removeprefix("turn-")) if kind == "turn" else None
         if row:
-            entry.update(
-                who=display_name_for(row["actor_email"]),
-                when=row["started_at"].isoformat() if row["started_at"] else "",
-                conversation=row["title"] or "",
-                text=_message_text(row["first_message"])[:120],
-            )
+            entry.update(_turn_row_facts(row))
         elif kind == "turn":
             entry["kind"] = "mcp"
         out.append(entry)
+    return out
+
+
+def _turn_row_facts(row: dict[str, Any]) -> dict[str, str]:
+    return {
+        "who": display_name_for(row["actor_email"]),
+        "when": row["started_at"].isoformat() if row["started_at"] else "",
+        "conversation": row["title"] or "",
+        "text": _message_text(row["first_message"])[:120],
+    }
+
+
+# Said in the 409 whenever a revert would undo turns that took no savepoint,
+# because the list of those is only as complete as what was recorded.
+UNLISTED_NOTE = (
+    "Savepoints were failing during this stretch. Chat turns without one are "
+    "listed; a reflection or connected-app turn without one is listed only if "
+    "it ran since the server last restarted, and any earlier one would be "
+    "undone too without being named here."
+)
+
+
+async def _unsavepointed_since(
+    turn: Turn, later: list[str]
+) -> list[dict[str, Any]] | None:
+    """Turns a revert to `turn` also undoes that no savepoint names.
+
+    A savepoint that failed leaves no commit, so `savepoints_after` cannot see
+    the turn - but the reset takes its writes all the same. Conversation turns
+    are durable (`conversation_turns.savepoint IS NULL`); a reflection or /mcp
+    turn is known only from this process's own failure record. Each is named
+    by the savepoint it would have had, so `confirm` names it like any other.
+    None if the store could not be read: "none" and "could not look" must not
+    look alike to a revert.
+    """
+    rows = await conversations.turns_without_savepoint(turn.started_at, turn.id)
+    if rows is None:
+        return None
+    own = {turn.savepoint, f"turn-{turn.id}", f"reflect-{turn.id}"}
+    seen = set(later) | own
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        name = f"turn-{row['turn_id']}"
+        if name in seen:
+            continue
+        seen.add(name)
+        out.append(
+            {"savepoint": name, "kind": "turn", "no_savepoint": True}
+            | _turn_row_facts(row)
+        )
+    for name in kb.failed_savepoints_since(turn.started_at):
+        if name in seen:
+            continue
+        seen.add(name)
+        kind = next(
+            (k for prefix, k in _SAVEPOINT_KINDS if name.startswith(prefix)), ""
+        )
+        # A `turn-` failure with no conversation row is an /mcp turn, exactly
+        # as _describe_savepoints reads a `turn-` savepoint with no row.
+        out.append(
+            {
+                "savepoint": name,
+                "kind": "mcp" if kind == "turn" else kind or "other",
+                "no_savepoint": True,
+            }
+        )
     return out
 
 
@@ -1268,6 +1352,10 @@ async def revert_turn(
     what each one was - and nothing changes; the revert happens only when
     `confirm` names exactly that list. Exactly, so a turn that started
     between the question and the click is asked about rather than swept in.
+
+    The list includes turns whose own savepoint failed (`no_savepoint`), which
+    the reset undoes just the same and kb.git has no record of - see
+    `_unsavepointed_since` and the amendment in docs/decisions/0003.
     """
     turn = await _load_turn(turn_id)
     if not turn:
@@ -1304,19 +1392,29 @@ async def _revert_holding(
             "this turn's savepoint is no longer in the history - an earlier "
             "revert already rolled back past it",
         )
+    # The reset takes every write since the savepoint, and a turn whose own
+    # savepoint failed is in that span with nothing in kb.git to say so.
+    unsaved = await _unsavepointed_since(turn, later)
+    if unsaved is None:
+        raise HTTPException(
+            409,
+            "could not check which turns this revert would undo; nothing was "
+            "changed - try again shortly",
+        )
+    undoes = later + [entry["savepoint"] for entry in unsaved]
     try:
         body = await request.json()
     except ValueError:
         body = {}
     confirmed = (body or {}).get("confirm") or []
-    if later and sorted(map(str, confirmed)) != sorted(later):
-        return JSONResponse(
-            status_code=409,
-            content={
-                "detail": "reverting this turn also undoes later turns",
-                "later": await _describe_savepoints(later),
-            },
-        )
+    if undoes and sorted(map(str, confirmed)) != sorted(undoes):
+        content: dict[str, Any] = {
+            "detail": "reverting this turn also undoes later turns",
+            "later": await _describe_savepoints(later) + unsaved,
+        }
+        if unsaved:
+            content["unlisted"] = UNLISTED_NOTE
+        return JSONResponse(status_code=409, content=content)
 
     # Capture what is about to be rolled back before rolling it back: once the
     # reset lands, the working tree matches the savepoint and the diff is empty.
@@ -1346,7 +1444,7 @@ async def _revert_holding(
     # pages are back, so the card is open again - for this turn and for each
     # later conversation turn the reset took with it.
     undone = [(turn.conversation_id, turn.id)]
-    for name in later:
+    for name in undoes:
         if name.startswith("turn-"):
             facts = await conversations.turn_facts(name.removeprefix("turn-"))
             if facts:
