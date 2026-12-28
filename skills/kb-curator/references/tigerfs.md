@@ -91,6 +91,5 @@ so it is safe to use — but:
 
 The task ledger is not on the mount — it is a table the mount cannot see — so
 none of the above applies to it. Reverting the knowledge base does **not** roll
-back tasks, and `memory/backlog.md` will be stale until the next turn
-regenerates it. If a revert undid work that a task was closed for, reopen it
+back tasks. If a revert undid work that a task was closed for, reopen it
 explicitly with `mcp__tasks__update` and `status: "open"`.

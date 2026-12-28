@@ -13,6 +13,8 @@ the TigerFS workspace.
   import from the old volume ledgers
 - `app/tasks.py` — the task ledger as `mcp__tasks__*` tools for the agent, and
   `python -m app.tasks` for a laptop (`docs/decisions/0024`)
+- `app/taskview.py` — the Tasks view's filtering, sorting and hidden-counts,
+  pure (`docs/decisions/0024`); `static/tasks.js` paints it
 - `app/kbview.py` — a directory's `VIEW.md` spec: normalising it, and building
   the sorted, grouped entries its index renders (`docs/decisions/0018`)
 - `app/signals.py` — records which skills each turn used and files a task when
@@ -36,6 +38,9 @@ the TigerFS workspace.
   (`docs/decisions/0028`)
 - `app/outbox.py` — messages accepted while the instance was busy, started by
   `main._drain_outbox` the moment it frees (amendment to `docs/decisions/0017`)
+- `app/chat_search.py` — search over what was said in chat: whole messages
+  rebuilt from the event log, ranked by wording, for a turn a chat started
+  (`docs/decisions/0029`)
 - `app/conversations.py` — the durable, household-shared event log a
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
@@ -166,6 +171,13 @@ flight waited out the acquire budget (15s measured on the KB pool), which is
 the wrong thing to do to a turn someone just stopped.
 `tests/test_session_pool.py` shares the proxy with the KB test.
 
+Shutdown has the same hazard: asyncpg's graceful `Pool.close()` waits on a
+dead socket until it raises `TimeoutError`, which once failed every shutdown
+after a long idle and skipped closing the KB pool. Both pools now close
+through `app/pool_close.py` - graceful for `POOL_CLOSE_TIMEOUT_SECONDS`, then
+`terminate()`, never raising - and `main._shutdown` closes each pool even if
+the step before it failed (`tests/test_pool_shutdown.py`).
+
 `GET /api/kb/dir` costs no extra queries: `GUIDE.md` and `VIEW.md` are children
 like any other file. `GET /api/kb/spec` is the one-row subset so a *file* open
 does not pay for its directory's children. `/api/kb/file` gained `fields` — a
@@ -246,8 +258,9 @@ Reindexing is a hash diff (`body || title || headers::text`) run detached
 after every turn, after reflection, and after a revert - never awaited inline,
 since it is a network round trip to a third party and has no place between a
 turn finishing and the client seeing `done`. A no-op rewrite costs no
-embedding call; `backlog.md` is never indexed, since `kb.export_backlog`
-rewrites it after every single turn.
+embedding call; `backlog.md` is never indexed - it was the ledger's
+projection, rewritten after every turn, and a revert can still bring a stale
+copy back for a moment (see the Tasks view below).
 
 The lexical half is always on and needs no key - full-text search over data
 this app already reads is not a data-flow change. The dense half needs
@@ -358,6 +371,67 @@ and the agent's own queries were. And nothing draws the event yet: it is in
 the durable log for a chip row under the message, which is not built. No real
 agent turn has read one of these notes, so `/api/related` has summarised
 only events a test wrote.
+
+**What was said in chat is searched too, as whole messages.**
+`mcp__chats__search` and `mcp__chats__read` (`app/chat_search.py`) answer
+"what did we say about the boiler" from the conversations themselves, which
+the wiki's search never saw. The index is not on `conversation_events`, and
+that is the part to keep: a reply is stored one `text_delta` per token, so no
+row holds a word that streamed in two pieces. `build_passages` joins a turn's
+deltas back into the message a person read - a tool call in between becomes
+a paragraph break, a message sent into the turn ends the stretch - and
+`conversation_passages` holds those, with a `tsvector` over each. That
+message is filed where the agent read it, as the pane draws it: at the seq of
+the `user_message_read` naming it, or of the turn's terminal event if it was
+never read. Two read in one step share that seq and differ by `part`.
+
+A message over 1,500 characters is several passages sharing a seq, and a
+turn's whole reply is one message, so **a passage's address is `(seq, part)`**:
+search prints `part` when it is not the first, `read` takes it and bounds on
+the pair. Bounded on seq alone, `read` returned the first pieces of a long
+reply whichever had matched and left its middle unreachable.
+
+Only a turn that has ended is indexed. `conversation_index_state` keeps a mark
+per chat and a pass never moves it into a turn that may still be running,
+which can only be the one that spoke last. So a passage is written once and
+never revised. The pass is detached after every conversation turn and once at
+startup, which is also the backfill.
+
+Three choices that look arbitrary and are not. Every query term is optional
+and a passage with all of them ranks first, because a question asked in
+passing uses words the passage did not, and AND finds nothing. Each chat's
+first three matches rank ahead of any chat's fourth, but the rest follow, and
+the chat being searched from is marked rather than left out: a household that
+keeps one long chat has all its history there. And it is wording only, in the
+session database: no embedding, because sending chat to Voyage would be a new
+place household conversation goes.
+
+A turn gets the tools if a chat started it (`chat_search.available_to`): a
+turn in a conversation, and a reflection or review a conversation turn's
+signal, flag or review started - the line the wide remit is drawn on.
+Reflection has them because a signal bead quotes 600 characters of a request
+and what the person said next is the rest of the evidence; its prompt
+(`chat_search.reflection_note`) names the tools and the chats it came from,
+since it gets no `_RECALLING`. It is the only MCP server a reflection has
+besides the task ledger, and `strict_mcp_config` keeps it to those two. `/mcp`
+turns, the reflections they start, `POST /api/reflect` and the named
+subagents get neither: `kb-query` also answers `/mcp`, and a reflection's
+summary goes back to whoever called it. Every result
+says it is a record of what was said then and not a request now, and notes a
+turn that was later reverted or flagged; that framing is a prompt, not a
+guard. A turn that a revert of an *earlier* turn took with it is `ok` in
+`turn_outcomes` and stays so, since that table is the denominator for
+per-skill rates; the revert route passes those turns to
+`chat_search.note_undone` and the note comes from `conversation_turns_undone`
+instead. A NUL or lone surrogate is dropped from a passage (`_storable`),
+because one refused insert used to hold a chat's mark for good; a pass the
+database still refuses as data is written row by row, skipping the bad one
+(`_store_passages`), and a lost connection is never handled that way. The tables are created by `chat_search.start`, outside
+`session_store.SCHEMA`, so a failure turns search off rather than taking
+conversations down, and `/healthz` reports `chat_search.state`
+(`ready`/`unconfigured`/`unavailable`). A `/?c=<id>` link in a reply switches
+chat in place (`CHAT_LINK` in `static/app.js`). No model has called either
+tool yet. See `docs/decisions/0029`.
 
 **A skill is reached because the system prompt names it, and nothing else.**
 This is the load-bearing fact about skills here, and it was wrong in this file
@@ -553,9 +627,8 @@ is `public.tasks`, `task_blocks` and `task_notes` in the KB database, reached
 by the agent through the in-process `mcp__tasks__*` server (`app/tasks.py`)
 and by the app through the same `kb` functions it always called
 (`create_bead`, `list_beads`, `note_bead`). Skills file discovered work as
-tasks instead of reporting it into chat, and `memory/backlog.md` is
-regenerated from the table after every turn as a human-readable projection.
-"Ready" is one query: open, with no open blocker. Who filed a task is a
+tasks instead of reporting it into chat, and people read them in the Tasks
+view (below), not in a page in the wiki. "Ready" is one query: open, with no open blocker. Who filed a task is a
 column, which is the whole of ADR 0012's fix.
 
 The tables are in `public` and granted to nobody else **on purpose**: the
@@ -570,10 +643,37 @@ move keeps the ids. At startup, `kb.import_volume_ledgers` copies every
 image for), recorded in `task_imports` so a second boot reads nothing. An id
 held twice **blocks** the import rather than picking a winner. While it is
 blocked or failed, new tasks still file, so evidence is never dropped, but
-the backlog and the shipped reconcile wait. `/healthz` reports it under
+the shipped reconcile waits and the Tasks view says the list may be short. `/healthz` reports it under
 `ledger`. The volume ledgers are never written, which is what makes rolling
 back to an older image work, minus whatever was filed into the table since.
 See the amendment in `docs/decisions/0024`.
+
+**The ledger is read in a Tasks view, and `memory/backlog.md` is gone.** The
+page was rewritten after every turn, could not sort or filter, churned every
+savepoint, and - being inside savepoints while the table is not - was rolled
+back by a Revert into disagreeing with the ledger. Now `GET /api/tasks` and
+`GET /api/tasks/{id}` read the table, `app/taskview.py` filters, sorts and
+counts (pure, like `kbview.py`, so pytest sees it) and `static/tasks.js`
+paints (pure, like `view.js`, to the same `textContent`/`kbFmt`/`Map`/no-href
+rules). Read-only: a task is changed by asking the agent. An unreachable
+ledger is a 503 the view shows as an error, never an empty list.
+
+It is **not a fourth pane**, on purpose: the ledger is consulted, not lived
+in, so it is one icon button in the app bar (`#open-tasks`), addressable as
+`/tasks` and `/tasks/<id>`, opening in the centre pane the way a plan does
+and leaving by its own Close. The phone's navigation bar keeps its three
+items.
+
+It filters, which ADR 0018 forbids an index to do, under the condition that
+makes it acceptable: **every active filter says how many tasks it hides**,
+beside a button that removes it, and the counts add up to exactly
+`total - shown` because each hidden task is charged to the first filter in a
+fixed order that excludes it. The default hides `deferred` and
+`signal`-labelled tasks behind one toggle - most of the ledger is that
+evidence. Nothing writes `backlog.md` any more; `kb.retire_backlog_page`
+deletes the old copy at startup and after every revert (a pre-release
+savepoint still holds it), and only a file starting with the header the app
+wrote. See the last amendment in `docs/decisions/0024`.
 
 **One machine, and the reason is the volume.** `kb.git` and per-user scratch
 live on `/work`, which attaches to exactly one machine, while the KB, and now
@@ -621,6 +721,21 @@ queued behind the running turn, and its bubble names who is busy. Injection is n
 turn at a time" — it is still exactly one turn, one savepoint — it is a
 second person's message joining the turn already in flight rather than
 starting a competing one.
+
+**An injected message is placed where the agent read it, not where it
+arrived.** The CLI holds a message sent mid-turn until the current step ends -
+a whole model reply can stream in between - so placing it at arrival put text
+written before the agent saw it underneath it, as if answering it. Each
+injected message now carries a uuid to the CLI (`_content_message`), and
+`agent._mark_read` appends `user_message_read` the moment the CLI reports
+taking it in; until then the client draws it as unread at the bottom (its own
+`.unread` class, not the outbox's `.queued`), and a turn that ends first marks
+it "not answered". Measured against the pinned CLI
+with a stub Messages API, not assumed: the `--replay-user-messages` echo fires
+on pickup, not receipt, and is the only signal for a message picked up at a
+tool boundary, which the CLI folds into the tool result and no reply frame
+names. `user_message_uuid(s)` on frames and the result is the backstop.
+See `tests/test_injected_message_order.py`.
 
 It also makes `run_turn` reaching a terminal state load-bearing. An unfinished
 turn is never evicted, so a turn that raised before `finish()` would wedge
@@ -693,7 +808,7 @@ See `docs/decisions/0010`, and **The work ledger** below for the commands.
 The agent's instructions for the ledger are `agent._TASKS_GUIDE`, a short block
 this repo owns, appended to every turn's and every reflection's system prompt.
 It replaced `bd prime` and `_BEADS_OVERRIDES` and keeps both of the latter's
-rules: memory stays in `memory/CLAUDE.md`, and the agent never runs git.
+rules: memory stays in `memory/AGENT_GUIDE.md`, and the agent never runs git.
 
 **Edited skills in a wiki may still say `bd`**, because the seeder never
 overwrites a file it did not ship unchanged and reflection's only edit counts
@@ -920,7 +1035,7 @@ maps to `MCP_IDENTITY_EMAIL`; empty `MCP_CLIENT_IDS` (the default) keeps the old
 refusal exactly, and the mapped email still faces ADR 0005's allowlist.
 
 `app/mcp_server.py` mounts `ingest`, `query`, `lint` and `reflect` at `/mcp` over
-streamable HTTP. Each runs a **real turn** — savepoint, guards, signals, backlog
+streamable HTTP. Each runs a **real turn** — savepoint, guards, signals, reindex
 — so an MCP call is revertable from the web UI, and the response carries the
 savepoint name for that. `reflect` goes through `maybe_reflect` rather than
 imitating reflection. Auth there is hand-rolled because a *mounted* ASGI app does
@@ -1318,7 +1433,7 @@ reflection is carried across a pause in the pending record, because the
 resumed half is a new `Turn` - and lifted when a new trigger is folded in
 beside it, since a flag about another skill would otherwise reach a prompt
 that could only file a bead. Out of reach, as before:
-image skills, `AGENT_GUIDE.md`, `memory/CLAUDE.md`, wiki pages, `Edit` itself,
+image skills, `AGENT_GUIDE.md`, wiki pages, `Edit` itself,
 and capability - a skill is prose and cannot add a tool.
 
 The remit used to be a description rewrite and an append under `## Learned`,
@@ -1400,7 +1515,7 @@ overlay carries no frontmatter and no description, so it is data rather than a
 second skill competing for the router's attention. Reflection appends to it
 under an append-only bound (`bounded_overlay_edit`); ordinary turns rewrite it freely, which is
 what makes it prunable and is where human-stated curation preferences land
-instead of `memory/CLAUDE.md`. Because an image skill's body cannot absorb
+instead of `AGENT_GUIDE.md`. Because an image skill's body cannot absorb
 anything, its `consolidate` bead asks for a prune plus a proposed repo change
 for whatever has outgrown the overlay — the only route from a production lesson
 into a shipped skill, and it runs through a human.
@@ -1428,7 +1543,7 @@ refused" and "reflection never even tried" are different shapes:
 
 - `evolve.write_guard_for` files a **`guide-gap`** bead itself when a
   reflection turn aims a `Write` outside the skill tree entirely
-  (`AGENT_GUIDE.md`, `memory/CLAUDE.md`, a wiki page), carrying the content it
+  (`AGENT_GUIDE.md`, a wiki page), carrying the content it
   was about to write — the proposal is the valuable part, since it is the exact
   wording a human would apply. It dedupes by title and escalates priority on
   repeat, exactly like `request_consolidation`; one recurring gap is one job
@@ -1449,10 +1564,15 @@ refused" and "reflection never even tried" are different shapes:
 reflection still cannot touch `AGENT_GUIDE.md` or `agent.py`. What it can now
 do is say, durably, that the fix belongs there.
 
-**Memory.** `memory/CLAUDE.md` is short-lived accumulated notes — high-signal
-facts the agent wrote down to survive across conversations. The agent prunes it
-when it touches it. It is separate from `AGENT_GUIDE.md`, which is the stable
-operator-written schema document.
+**Memory is a section of `AGENT_GUIDE.md`, not a file of its own.** Facts that
+should affect every turn go under `## Notes` there; a preference tied to one
+activity goes in its skill or folder guide, and a fact about a person on their
+wiki page. The wiki's `CLAUDE.md` is gone. The rule is in the system prompt as
+well as in `kb-curator`, because a turn may never open that skill.
+`agent.retire_memory_file` moves an existing file's notes into the guide at
+startup, and before each conversation turn since a revert can bring the file
+back, and deletes it only after reading them back. See the amendment in
+`docs/decisions/0004`.
 
 **Proposed, not built: the Fair Play deck as the wiki's spine.** ADR 0011
 argues that a Fair Play card is a capability contract, because the system's own
@@ -1611,6 +1731,9 @@ chunk, possibly before the tree has loaded; article links are left alone.
 `linkifyKbPaths` also links a `<code>` span whose whole text is a known file
 (the agent's favourite way to name one, which the text walker rightly skips),
 and re-runs once the tree loads, so a replayed conversation is linked too.
+A tool line's argument is linked the same way (`linkifyToolArgs`), as soon as
+it arrives and only when the whole of it is a known file: a read never moves the
+pane by itself, but clicking one opens the page.
 
 **The three panes now collapse, swipe, and land in true chronological
 order — see the amendments in `docs/decisions/0016`.** The flex-row layout had
@@ -1716,7 +1839,8 @@ person twice.
 Not done in this pass, each for a stated reason in `docs/decisions/0017`:
 presence/typing indicators, the `SessionStore` SDK-protocol rewrite that
 would close `img-2jj`, and most of the Phase-5 backlog (`@agent` addressing,
-search, KB provenance links, revert-to-a-message, a context budget warning).
+KB provenance links, revert-to-a-message, a context budget warning). Search
+over the conversations came later, as `docs/decisions/0029`.
 
 **Auto-titling landed separately from that backlog, as its own small piece.**
 A titleless conversation gets a name from `agent._maybe_title_conversation`,

@@ -733,16 +733,12 @@ def _run_turn_capturing(
     async def ok(*_a, **_k):
         return True
 
-    async def nothing(*_a, **_k):
-        return ""
-
     async def no_beads(*_a, **_k):
         return []
 
     monkeypatch.setattr(agent, "query", query or no_messages)
     monkeypatch.setattr(agent, "_options", lambda *_a, **_k: None)
     monkeypatch.setattr(agent.kb, "create_savepoint", ok)
-    monkeypatch.setattr(agent.kb, "export_backlog", nothing)
     monkeypatch.setattr(agent.signals, "record_turn", no_beads)
     monkeypatch.setattr(agent, "spawn", lambda coro, **_kw: coro.close())
     monkeypatch.setattr(agent, "conversations", conversations)

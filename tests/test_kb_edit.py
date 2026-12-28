@@ -122,7 +122,7 @@ def test_an_unsafe_or_missing_path_is_not_found(workspace, path):
     assert kb.read_kb_source(path) is None
 
 
-@pytest.mark.parametrize("path", ["backlog.md", "evolution.md", "recipes/VIEW.md"])
+@pytest.mark.parametrize("path", ["evolution.md", "recipes/VIEW.md"])
 def test_app_written_files_and_view_specs_are_refused(workspace, path):
     write(workspace, path, "x\n")
     result = kb.write_kb_body(path, "y\n", sha_of(workspace, path))

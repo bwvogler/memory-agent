@@ -33,6 +33,8 @@ from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
+from .pool_close import close_pool
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from datetime import datetime
@@ -190,6 +192,149 @@ CREATE INDEX IF NOT EXISTS conversation_turns_conv_idx
 """
 
 
+# Search over what was said in chat (app/chat_search.py, docs/decisions/0029).
+# NOT part of SCHEMA, and run by its own method: SCHEMA is one statement, so a
+# failure in a search table would take conversations and transcripts down
+# with it - the reason app/search.py gives for keeping kb_chunks out too.
+#
+# A table of its own rather than an index on conversation_events, because a
+# reply is stored one `text_delta` per token: no single row holds a word that
+# was streamed in two pieces, let alone a sentence. A passage is a whole
+# message, or a paragraph-bounded piece of a long one.
+#
+# `conversation_index_state` is how far each conversation has been read. It
+# is a table rather than a column on `conversations` so everything this
+# feature owns can be dropped without touching a table something else needs.
+PASSAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS conversation_passages (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    seq BIGINT NOT NULL,
+    part INTEGER NOT NULL DEFAULT 0,
+    turn_id TEXT,
+    role TEXT NOT NULL,
+    actor TEXT,
+    said_at TIMESTAMPTZ NOT NULL,
+    content TEXT NOT NULL,
+    tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', content)) STORED,
+    PRIMARY KEY (conversation_id, seq, part)
+);
+CREATE INDEX IF NOT EXISTS conversation_passages_tsv_idx
+    ON conversation_passages USING gin (tsv);
+
+CREATE TABLE IF NOT EXISTS conversation_index_state (
+    conversation_id TEXT PRIMARY KEY
+        REFERENCES conversations(id) ON DELETE CASCADE,
+    indexed_seq BIGINT NOT NULL
+);
+
+-- A turn whose wiki writes were rolled back because an EARLIER turn was
+-- reverted. The turn someone clicked Revert on is `reverted` in
+-- turn_outcomes; the later turns its workspace-wide reset took with it are
+-- not, on purpose - nobody called them wrong, and that table is the
+-- denominator for per-skill failure rates. But a reply saying "I've added it
+-- to the boiler page" is no longer true of them either, and search must say so.
+CREATE TABLE IF NOT EXISTS conversation_turns_undone (
+    turn_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    undone_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+# Every term is optional (`any_term`), because a question asked in passing -
+# "what did we say about the boiler last month" - names words the passage
+# never used, and AND-ing them finds nothing. A passage holding all of them
+# still comes first. The OR query is built from plainto_tsquery's own text,
+# cast back rather than re-parsed, so each lexeme is stemmed exactly once.
+#
+# `within` is a passage's place among its own chat's matches. The first few
+# from each chat are ranked ahead of the rest, so one long conversation about
+# a subject does not push every other chat off the page - but the rest still
+# follow, because a household that keeps a single chat has nowhere else for
+# its matches to be. The headline is computed in the outer select, for the
+# rows returned and no others.
+# The event kinds whose payload a chat-index pass needs. Named here because
+# the query that drops every other payload is here, and a kind added to
+# `chat_search.build_passages` without being added to this arrives empty.
+INDEX_DATA_KINDS = ("user_message", "text_delta", "text", "user_message_read")
+
+_PASSAGE_SEARCH_SQL = """
+WITH q AS (
+    SELECT plainto_tsquery('english', $1) AS all_terms,
+           replace(plainto_tsquery('english', $1)::text, '&', '|')::tsquery
+               AS any_term
+),
+matched AS (
+    SELECT p.conversation_id, p.seq, p.part, p.turn_id, p.role, p.actor,
+           p.said_at, p.content,
+           (p.tsv @@ q.all_terms) AS has_all,
+           ts_rank_cd(p.tsv, q.any_term, 1)::float8 AS score
+    FROM   conversation_passages p, q
+    WHERE  p.tsv @@ q.any_term
+      AND  ($4::timestamptz IS NULL OR p.said_at >= $4)
+      AND  ($5::timestamptz IS NULL OR p.said_at < $5)
+),
+ranked AS (
+    SELECT m.*,
+           row_number() OVER (
+               PARTITION BY m.conversation_id
+               ORDER BY m.has_all DESC, m.score DESC, m.said_at DESC,
+                        m.seq, m.part
+           ) AS within
+    FROM   matched m
+)
+SELECT r.conversation_id, r.seq, r.part, r.turn_id, r.role, r.actor,
+       r.said_at, r.has_all, r.score, c.title, o.outcome,
+       (u.turn_id IS NOT NULL) AS undone,
+       ts_headline('english', r.content, q.any_term,
+           'MaxFragments=2, MinWords=8, MaxWords=30, '
+           'StartSel=**, StopSel=**, FragmentDelimiter= … ') AS snippet
+FROM   ranked r
+JOIN   conversations c ON c.id = r.conversation_id
+LEFT   JOIN turn_outcomes o ON o.turn_id = r.turn_id
+LEFT   JOIN conversation_turns_undone u ON u.turn_id = r.turn_id,
+       q
+-- A total order, for the reason app/search.py gives: without one, the rows a
+-- larger LIMIT returns first need not be the rows a smaller one returned.
+ORDER  BY (r.within <= $3) DESC, r.has_all DESC, r.score DESC,
+          r.said_at DESC, r.conversation_id, r.seq, r.part
+LIMIT  $2
+"""
+
+# The passages either side of one, oldest first. Two bounded scans of the
+# primary key rather than a window over the whole chat.
+#
+# A passage is addressed by (seq, part), never by seq alone: a message over
+# the cut is several rows sharing a seq, and a turn's whole reply is one
+# message. Bounding on seq alone returned the first pieces of a long reply
+# whichever piece had matched, and left its middle reachable from nowhere.
+_PASSAGE_AROUND_SQL = """
+(SELECT p.seq, p.part, p.turn_id, p.role, p.actor, p.said_at, p.content,
+        o.outcome, (u.turn_id IS NOT NULL) AS undone,
+        (SELECT max(x.part) FROM conversation_passages x
+         WHERE x.conversation_id = p.conversation_id AND x.seq = p.seq)
+            AS last_part
+ FROM   conversation_passages p
+ LEFT   JOIN turn_outcomes o ON o.turn_id = p.turn_id
+ LEFT   JOIN conversation_turns_undone u ON u.turn_id = p.turn_id
+ WHERE  p.conversation_id = $1 AND (p.seq, p.part) < ($2::bigint, $4::int)
+ ORDER  BY p.seq DESC, p.part DESC
+ LIMIT  $3)
+UNION ALL
+(SELECT p.seq, p.part, p.turn_id, p.role, p.actor, p.said_at, p.content,
+        o.outcome, (u.turn_id IS NOT NULL) AS undone,
+        (SELECT max(x.part) FROM conversation_passages x
+         WHERE x.conversation_id = p.conversation_id AND x.seq = p.seq)
+            AS last_part
+ FROM   conversation_passages p
+ LEFT   JOIN turn_outcomes o ON o.turn_id = p.turn_id
+ LEFT   JOIN conversation_turns_undone u ON u.turn_id = p.turn_id
+ WHERE  p.conversation_id = $1 AND (p.seq, p.part) >= ($2::bigint, $4::int)
+ ORDER  BY p.seq ASC, p.part ASC
+ LIMIT  $3 + 1)
+ORDER BY seq ASC, part ASC
+"""
+
+
 # The same hazard app/kb.py documents for the KB pool, on the pool that holds
 # conversations and transcripts: a pooled connection can go silent without
 # this process hearing (the host suspends with its sockets open and the
@@ -207,6 +352,10 @@ SESSION_COMMAND_TIMEOUT_SECONDS = 10.0
 SESSION_CONNECT_TIMEOUT_SECONDS = 15.0
 SESSION_SCHEMA_TIMEOUT_SECONDS = 120.0
 SESSION_IDLE_EXPIRE_SECONDS = 240.0
+# The one read that is not small: every event of a chat past its mark, which
+# on the first pass after a deploy is the chat's whole history. It runs
+# detached (app/chat_search.py), so nobody is waiting on it.
+SESSION_INDEX_READ_TIMEOUT_SECONDS = 60.0
 
 # What a dead or dying connection raises. A SQL error is not in here.
 _CONNECTION_FAULTS = (
@@ -271,9 +420,11 @@ class PostgresSessionStore:
         log.info("session store ready")
 
     async def close(self) -> None:
+        """Close the pool, bounded and without raising (see app/pool_close.py)."""
         if self._pool:
-            await self._pool.close()
+            pool = self._pool
             self._pool = None
+            await close_pool(pool, "session store")
 
     def _ready(self) -> asyncpg.Pool:
         """The pool, or a message saying what actually went wrong.
@@ -1256,3 +1407,195 @@ class PostgresSessionStore:
                 turn_id,
                 state,
             )
+
+    # --- search over what was said (app/chat_search.py) --------------------
+
+    async def ensure_passage_schema(self) -> None:
+        """Create the passage tables. Raises; the caller turns search off."""
+        async with self._conn() as conn:
+            await conn.execute(PASSAGE_SCHEMA, timeout=SESSION_SCHEMA_TIMEOUT_SECONDS)
+
+    @_retry_read
+    async def conversations_to_index(
+        self, conversation_id: str | None = None
+    ) -> list[tuple[str, int]]:
+        """Chats holding events past what has been read, with that mark.
+
+        One chat when named - and then it is returned even with nothing new,
+        so the caller need not tell "unknown" from "up to date".
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT c.id, coalesce(s.indexed_seq, 0) AS indexed_seq
+                FROM   conversations c
+                LEFT   JOIN conversation_index_state s ON s.conversation_id = c.id
+                WHERE  ($1::text IS NOT NULL AND c.id = $1)
+                   OR  ($1::text IS NULL AND EXISTS (
+                           SELECT 1 FROM conversation_events e
+                           WHERE  e.conversation_id = c.id
+                             AND  e.seq > coalesce(s.indexed_seq, 0)))
+                ORDER  BY c.updated_at ASC
+                """,
+                conversation_id,
+            )
+        return [(r["id"], int(r["indexed_seq"])) for r in rows]
+
+    @_retry_read
+    async def read_events_for_index(
+        self, conversation_id: str, after_seq: int
+    ) -> list[dict]:
+        """Events past a mark, carrying a payload only where it is text.
+
+        Every event is returned, since which turn it belongs to is what
+        tells where a reply breaks and whether its turn has ended. But a
+        tool result can be megabytes and none of it is indexed, so only the
+        kinds `build_passages` reads bring their `data` along
+        (`INDEX_DATA_KINDS`): the three a passage's text comes from, and
+        `user_message_read`, whose few uuids say which message was read.
+        Without the last, a message sent mid-turn is filed after the whole
+        reply - and no test with an in-memory store could see it.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT seq, turn_id, kind, actor, created_at,
+                       CASE WHEN kind = ANY($3::text[])
+                            THEN data ELSE '' END AS data
+                FROM   conversation_events
+                WHERE  conversation_id = $1 AND seq > $2
+                ORDER  BY seq ASC
+                """,
+                conversation_id,
+                after_seq,
+                list(INDEX_DATA_KINDS),
+                timeout=SESSION_INDEX_READ_TIMEOUT_SECONDS,
+            )
+        return [dict(r) for r in rows]
+
+    async def write_passages(
+        self, conversation_id: str, passages: list[dict], indexed_seq: int
+    ) -> None:
+        """Store one pass's passages and move the mark, together.
+
+        One transaction, so a pass that dies leaves the mark where it was
+        and the next pass builds the same rows again: the insert ignores a
+        row already there and the mark only ever moves forward. No passages
+        is a legitimate call: it moves the mark alone.
+        """
+        async with self._conn() as conn, conn.transaction():
+            if passages:
+                await self._insert_passages(conn, conversation_id, passages)
+            await conn.execute(
+                """
+                INSERT INTO conversation_index_state (conversation_id, indexed_seq)
+                VALUES ($1, $2)
+                ON CONFLICT (conversation_id) DO UPDATE
+                SET indexed_seq = GREATEST(
+                    conversation_index_state.indexed_seq, EXCLUDED.indexed_seq)
+                """,
+                conversation_id,
+                indexed_seq,
+            )
+
+    async def write_passage(self, conversation_id: str, passage: dict) -> None:
+        """Store one passage and leave the mark alone.
+
+        For `chat_search._store_passages`, which falls back to this when a
+        whole pass is refused: one row the database will not take must cost
+        that row, not everything said in the chat after it.
+        """
+        async with self._conn() as conn:
+            await self._insert_passages(conn, conversation_id, [passage])
+
+    async def mark_turns_undone(self, turns: list[tuple[str, str]]) -> None:
+        """Record `(conversation_id, turn_id)` pairs as rolled back by a
+        revert of an earlier turn. Idempotent."""
+        if not turns:
+            return
+        async with self._conn() as conn:
+            await conn.executemany(
+                """
+                INSERT INTO conversation_turns_undone (conversation_id, turn_id)
+                VALUES ($1, $2)
+                ON CONFLICT (turn_id) DO NOTHING
+                """,
+                turns,
+            )
+
+    @staticmethod
+    async def _insert_passages(
+        conn: Any, conversation_id: str, passages: list[dict]
+    ) -> None:
+        await conn.executemany(
+            """
+            INSERT INTO conversation_passages
+                (conversation_id, seq, part, turn_id, role, actor,
+                 said_at, content)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (conversation_id, seq, part) DO NOTHING
+            """,
+            [
+                (
+                    conversation_id,
+                    p["seq"],
+                    p["part"],
+                    p.get("turn_id"),
+                    p["role"],
+                    p.get("actor"),
+                    p["said_at"],
+                    p["content"],
+                )
+                for p in passages
+            ],
+        )
+
+    @_retry_read
+    async def search_passages(
+        self,
+        query_text: str,
+        *,
+        limit: int,
+        per_conversation: int,
+        after: Any = None,
+        before: Any = None,
+    ) -> list[dict]:
+        """Passages ranked against a query, best first."""
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                _PASSAGE_SEARCH_SQL,
+                query_text,
+                limit,
+                per_conversation,
+                after,
+                before,
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
+    async def read_passages_around(
+        self, conversation_id: str, seq: int, span: int, part: int = 0
+    ) -> tuple[dict | None, list[dict]]:
+        """A chat's row and the passages either side of `(seq, part)`,
+        oldest first."""
+        async with self._conn() as conn:
+            chat = await conn.fetchrow(
+                "SELECT id, title, created_at FROM conversations WHERE id = $1",
+                conversation_id,
+            )
+            if chat is None:
+                return None, []
+            rows = await conn.fetch(
+                _PASSAGE_AROUND_SQL, conversation_id, seq, span, part
+            )
+        return dict(chat), [dict(r) for r in rows]
+
+    @_retry_read
+    async def passage_totals(self) -> dict:
+        async with self._conn() as conn:
+            row = await conn.fetchrow(
+                "SELECT count(*) AS passages, "
+                "count(DISTINCT conversation_id) AS conversations "
+                "FROM conversation_passages"
+            )
+        return {"passages": int(row["passages"]), "chats": int(row["conversations"])}

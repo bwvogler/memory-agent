@@ -33,6 +33,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import (
     agent,
+    chat_search,
     decide,
     evolve,
     interact,
@@ -45,6 +46,7 @@ from . import (
     related,
     search,
     signals,
+    taskview,
 )
 from .auth import Identity, current_identity, display_name_for
 from .config import config
@@ -165,7 +167,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     else:
         log.info("KB mount healthy: %s", kb.probe_control_surface())
         agent.seed_guide()
+        agent.retire_memory_file()
         agent.seed_bootstrap()
+        # The ledger's old markdown projection; the Tasks tab replaced it
+        # (docs/decisions/0024). In a thread: a FUSE read and unlink block.
+        await asyncio.to_thread(kb.retire_backlog_page)
 
     # After seeding, so a first deploy of this feature indexes the seeded
     # corpus without waiting for someone to take a turn. Never raises - see
@@ -200,6 +206,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     signals.attach_store(store)
     decide.attach_store(store)
     conversations.attach_store(store)
+    # Never raises: a failure turns chat search off and /healthz says so.
+    await chat_search.start(store)
     await _relabel_search_reads()
     # Before the first request, while no turn can be running.
     if closed := await conversations.close_orphaned_turns():
@@ -209,6 +217,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     if cleared := await conversations.delete_empty():
         log.info("deleted %d conversation(s) nothing was ever said in", cleared)
     conversations.start_flusher()
+    # After the orphans above are closed, so their turns have ended and can
+    # be read. On the first deploy this is the whole backfill.
+    spawn(chat_search.index(), name="chat-search-backfill")
     dispatcher = spawn(_drain_outbox(), name="outbox")
 
     # The MCP surface is a MOUNTED sub-app, and a mount's own lifespan never
@@ -218,11 +229,26 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
 
     dispatcher.cancel()
-    # Drains anything still queued before the store closes underneath it.
-    await conversations.stop_flusher()
-    if store:
-        await store.close()
-    await kb.close_pool()
+    await _shutdown()
+
+
+async def _shutdown() -> None:
+    """Drain, then close both pools - each step even if the one before failed.
+
+    Both pool closes are bounded and never raise (app/pool_close.py); the
+    `finally` chain keeps that true here as well. A dead connection used to
+    time out the store's close, which skipped the KB pool's entirely and made
+    uvicorn report a failed shutdown.
+    """
+    try:
+        # Drains anything still queued before the store closes underneath it.
+        await conversations.stop_flusher()
+    finally:
+        try:
+            if store:
+                await store.close()
+        finally:
+            await kb.close_pool()
 
 
 # A bare POST /mcp (no trailing slash - the URL published everywhere,
@@ -324,6 +350,11 @@ async def healthz() -> JSONResponse:
             # must not be indistinguishable from outside. See
             # docs/decisions/0020.
             "search": search.status(),
+            # Search over what was said in chat (app/chat_search.py): `ready`,
+            # `unconfigured` (no session database, so no chats to search) or
+            # `unavailable` (its tables could not be created). Not part of
+            # `ok`, like the wiki's search above it.
+            "chat_search": chat_search.status(),
             # The typed-decision model (app/decide.py). `state` is `off` (no
             # TYPESAFE_API_KEY - the shipped default, and it means no request
             # is ever made), `ready`, or `unavailable` (the last call failed).
@@ -702,6 +733,9 @@ def _inject(running: Turn, conv: Any, item: Pending) -> Any:
     # needs both to detect a turn boundary and attribute the bubble without a
     # second round trip. See docs/decisions/0017.
     assert running.inbox is not None  # noqa: S101 - every conversation turn has one
+    # Sent to the CLI with the message and echoed back when it reads it,
+    # which is when agent._mark_read appends `user_message_read`.
+    message_uuid = str(uuid.uuid4())
     event = conv.append(
         "user_message",
         interact.json_event(
@@ -709,6 +743,7 @@ def _inject(running: Turn, conv: Any, item: Pending) -> Any:
             images=bool(item.images),
             turn_id=running.id,
             actor=item.actor_email,
+            message_uuid=message_uuid,
             **_plan_marks(item),
         ),
         turn_id=running.id,
@@ -724,8 +759,10 @@ def _inject(running: Turn, conv: Any, item: Pending) -> Any:
             item.actor_email,
             item.viewer_context,
             event.seq,
+            message_uuid,
         )
     )
+    running.awaiting_read.append(message_uuid)
     running.injected_by.add(item.actor_email)
     return event
 
@@ -1414,6 +1451,9 @@ async def _revert_holding(
     ok = await kb.undo_to_savepoint(savepoint)
     if not ok:
         raise HTTPException(500, "undo failed; check the server log")
+    # A savepoint from before the Tasks tab still holds the retired backlog
+    # page, and a reset to it brings the page back, stale. Remove it again.
+    await asyncio.to_thread(kb.retire_backlog_page)
 
     # A revert is a write through the mount too: every reverted file's
     # modified_at moves, so its chunks go invisible immediately (the liveness
@@ -1443,6 +1483,10 @@ async def _revert_holding(
     for conversation_id, undone_id in undone:
         if conversation_id:
             await questions.reopen_after_revert(conversation_id, undone_id)
+    # Search over what was said marks the clicked turn from the outcome
+    # ledger. The later turns the reset took with it are `ok` there, and
+    # stay so; this is what lets a result say their writes are gone too.
+    await chat_search.note_undone(undone[1:])
     return {"reverted_to": savepoint, "signal_bead": bead_id}
 
 
@@ -1895,6 +1939,80 @@ async def decision_summary() -> dict[str, Any]:
     }
 
 
+# A task id arrives in a URL. Real ones are short (`kb-3sv`); this only stops a
+# pasted essay from becoming a query parameter.
+MAX_TASK_ID_CHARS = 64
+
+
+@app.get("/api/tasks", dependencies=AUTHENTICATED)
+async def tasks_list(
+    status: str | None = None,
+    quiet: str | None = None,
+    label: str | None = None,
+    priority: str | None = None,
+    filed_by: str | None = None,
+    q: str | None = None,
+    sort: str | None = None,
+) -> dict[str, Any]:
+    """The household's task ledger for the Tasks tab, filtered and counted.
+
+    Read-only. Every task is read, closed and deferred included, and
+    `taskview.build` decides what is shown and reports what each filter hid,
+    so the counts are tested in Python rather than trusted to the client.
+
+    A ledger that cannot be reached is a 503, never an empty list: "nothing
+    to do" and "could not look" must not draw the same screen. `ledger` is
+    the import state, so the tab can say when the old volume ledgers have not
+    been copied in yet and the list is therefore incomplete.
+    """
+    filters = taskview.normalise(
+        status=status,
+        quiet=quiet,
+        label=label,
+        priority=priority,
+        filed_by=filed_by,
+        q=q,
+        sort=sort,
+    )
+    tasks = await kb.list_beads(include_closed=True)
+    if tasks is None:
+        raise HTTPException(503, "the task ledger could not be reached")
+    return {"ledger": kb.ledger_status(), **taskview.build(tasks, filters)}
+
+
+@app.get("/api/tasks/{task_id}", dependencies=AUTHENTICATED)
+async def task_detail(task_id: str) -> dict[str, Any]:
+    """One task in full: description, notes oldest first, and both directions
+    of blocking, each related task with its title and status where it exists.
+    """
+    if not task_id or len(task_id) > MAX_TASK_ID_CHARS:
+        raise HTTPException(404, "no such task")
+    try:
+        task = await kb.get_task(task_id)
+        related = (
+            [b["id"] for b in task["blocked_by"]] + list(task["blocks"]) if task else []
+        )
+        summaries = await kb.task_summaries(related)
+    except Exception as exc:
+        log.exception("could not read task %s", task_id)
+        raise HTTPException(503, "the task ledger could not be reached") from exc
+    if task is None:
+        raise HTTPException(404, "no such task")
+
+    def link(other: str) -> dict[str, Any]:
+        found = summaries.get(other)
+        return {
+            "id": other,
+            "title": found["title"] if found else None,
+            "status": found["status"] if found else None,
+        }
+
+    task["open_blockers"] = taskview.open_blockers(task)
+    task["blocked_by"] = [link(b["id"]) for b in task["blocked_by"]]
+    task["blocks"] = [link(other) for other in task["blocks"]]
+    return {"ledger": kb.ledger_status(), "task": task}
+
+
 @app.get("/api/kb/log", dependencies=AUTHENTICATED)
 async def kb_log() -> dict[str, Any]:
     """Recent knowledge-base operations, with per-user attribution."""
@@ -2233,6 +2351,8 @@ def _sse_escape(text: str) -> str:
 @app.get("/kb/{path:path}", dependencies=AUTHENTICATED)
 @app.get("/c/{conversation_id}", dependencies=AUTHENTICATED)
 @app.get("/1on1", dependencies=AUTHENTICATED)
+@app.get("/tasks", dependencies=AUTHENTICATED)
+@app.get("/tasks/{task_id}", dependencies=AUTHENTICATED)
 async def index() -> HTMLResponse:
     """The merged tree/renderer/chat page, at every URL that used to be two.
 
@@ -2249,7 +2369,8 @@ async def index() -> HTMLResponse:
     same trick for the conversation the chat pane opens - see
     docs/decisions/0017. `/1on1` is where the weekly calendar reminder
     points: the client opens the questions folder and offers a button that
-    starts the conversation. Opening it sends nothing.
+    starts the conversation. Opening it sends nothing. `/tasks` and
+    `/tasks/{task_id}` open the Tasks tab, read-only (docs/decisions/0024).
 
     `Cache-Control: no-cache` forces revalidation on every load rather than
     disabling caching outright - `ETag`/`Last-Modified` still short-circuit to

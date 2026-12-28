@@ -106,7 +106,7 @@ def test_the_prompt_names_every_ledger_tool_and_keeps_both_old_overrides(isolate
 
     for name in tasks.TOOLS:
         assert name in appended
-    assert "memory/CLAUDE.md" in appended
+    assert "in AGENT_GUIDE.md" in appended
     assert "never run git" in appended
     assert "bd prime" not in appended
 

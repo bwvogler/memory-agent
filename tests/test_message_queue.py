@@ -673,7 +673,6 @@ def test_a_reflection_that_has_logged_its_changes_is_not_paused(
 
     monkeypatch.setattr(agent, "query", no_messages)
     monkeypatch.setattr(agent.kb, "create_savepoint", ok)
-    monkeypatch.setattr(agent.kb, "export_backlog", nothing)
     monkeypatch.setattr(agent.signals, "evidence_summary", nothing)
     monkeypatch.setattr(agent.signals, "no_skill_failures", zero)
     monkeypatch.setattr(agent.signals, "record_turn", no_beads)

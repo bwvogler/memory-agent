@@ -477,16 +477,6 @@ def test_no_ledgers_at_all_is_settled(tmp_path, monkeypatch):
     assert kb.import_settled()
 
 
-def test_the_backlog_is_not_overwritten_while_the_import_is_unsettled(monkeypatch):
-    monkeypatch.setitem(kb._ledger_state, "import", "blocked")
-
-    async def must_not_list(*_a, **_k):
-        raise AssertionError("listed an unsettled ledger")
-
-    monkeypatch.setattr(kb, "list_beads", must_not_list)
-    assert asyncio.run(kb.export_backlog()) is False
-
-
 # --- the guards -----------------------------------------------------------------
 
 
