@@ -1057,7 +1057,6 @@ def reflecting(monkeypatch):
     monkeypatch.setattr(agent, "_reflection_options", lambda *_a, **_k: None)
     monkeypatch.setattr(agent, "_settle_reflection", nothing)
     monkeypatch.setattr(agent.kb, "create_savepoint", ok)
-    monkeypatch.setattr(agent.kb, "export_backlog", nothing)
     monkeypatch.setattr(agent.search, "reindex", nothing)
     monkeypatch.setattr(agent.signals, "evidence_summary", nothing)
     monkeypatch.setattr(agent.signals, "no_skill_failures", zero)
