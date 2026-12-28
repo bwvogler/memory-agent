@@ -25,10 +25,11 @@ Four rules, each of which a simpler version got wrong on paper:
 3. **A ranking, not a listing, and it says so** - ADR 0020's rule for the
    search tool, for the same reason. At most `RELATED_MAX_PAGES` pages, two
    to a folder so one busy directory cannot crowd out the rest.
-4. **`None` means "do what you did before".** No search state, a timeout, a
-   store that cannot say what was offered, an exception: no note, and the
-   turn runs exactly as it did before this existed. Nothing here may delay a
-   turn by more than `TIMEOUT_SECONDS` or stop one.
+4. **A failure is no note.** No search state, a timeout, a store that cannot
+   say what was offered, an exception: no note, and the model is sent what it
+   was sent before this existed. Nothing here may delay a turn by more than
+   `TIMEOUT_SECONDS` or stop one. A timeout and an exception still leave an
+   event, with no page in it - see the last paragraph.
 
 What is offered is decided by `select`, which is pure. The fused score cannot
 gate anything - it is built from ranks, so the best hit for "thanks, go
@@ -55,7 +56,14 @@ to the search, which leaves those files out before it ranks anything.
 
 Every message that produced candidates appends a `related` event, including
 one that offered nothing - the candidates passed over are the evidence for
-changing the rule. Nothing draws it yet.
+changing the rule. So does a lookup that timed out or raised (`status`), so
+a slow day is in the durable log and not only in a log line that is gone by
+the time anyone asks. Each event says how long the lookup took (`ms`) and
+whether a deployment with embeddings on got no dense half (`fallback`).
+`summarise` reads them back for `GET /api/related`, with which offered pages
+the agent went on to `Read` in the same turn. A message with no candidates
+leaves no event, so the summary counts lookups that found something or
+failed, not messages. Nothing draws the event yet.
 """
 
 from __future__ import annotations
@@ -65,6 +73,8 @@ import json
 import logging
 import math
 import re
+import statistics
+import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -75,7 +85,7 @@ from .config import config
 from .conversations import conversations
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from .search import Candidate
     from .turns import Turn
@@ -103,6 +113,10 @@ PASSED_OVER_KEPT = 5
 HEADING_CHARS = 120
 # The whole of it: embedding call, candidates, what was offered before, guides.
 TIMEOUT_SECONDS = 2.0
+# How a lookup ended, on its event. `ok` includes one that offered nothing.
+OK, TIMED_OUT, FAILED = "ok", "timeout", "error"
+# How many of the latest lookups `GET /api/related` summarises.
+SUMMARY_LOOKUPS = 2000
 
 GUIDE_NAME = "GUIDE.md"
 # Paths never offered, as ONE regular expression, because it is used twice:
@@ -330,10 +344,26 @@ def _figures(c: Candidate) -> dict[str, Any]:
     }
 
 
-def event_payload(turn_id: str, offer: Offer, guides: list[str], terms: int) -> str:
-    """The `related` event: what was offered, and what the rule passed over."""
+def event_payload(
+    turn_id: str,
+    offer: Offer,
+    guides: list[str],
+    terms: int,
+    *,
+    ms: int,
+    fallback: bool,
+) -> str:
+    """The `related` event: what was offered, and what the rule passed over.
+
+    `ms` is how long the lookup took. `fallback` is a lookup with embeddings
+    on that got no dense half - the embedding call was slow or refused - so
+    `mode` alone need not be read against how the deployment is configured.
+    """
     return interact.json_event(
         turn_id=turn_id,
+        status=OK,
+        ms=ms,
+        fallback=fallback,
         mode="hybrid" if offer.dense else "lexical",
         terms=terms,
         pages=[
@@ -353,19 +383,31 @@ def event_payload(turn_id: str, offer: Offer, guides: list[str], terms: int) -> 
     )
 
 
+def failure_payload(turn_id: str, status: str, ms: int) -> str:
+    """The `related` event for a lookup that gave up: no page, so it uses
+    none up, and the same keys as any other so nothing reading one trips."""
+    return interact.json_event(
+        turn_id=turn_id, status=status, ms=ms, pages=[], guides=[], passed_over=[]
+    )
+
+
 @dataclass(frozen=True)
 class Found:
     """One lookup's result: the note for the model, and the event that says
-    what it offered. `note` is "" when the rule passed everything over."""
+    what it offered. `note` is "" when the rule passed everything over, and
+    when the lookup timed out or raised."""
 
     note: str
     event: str
 
 
-async def _find(turn: Turn, text: str, open_path: str) -> Found | None:
-    conversation_id = turn.conversation_id
-    if conversation_id is None:
-        return None
+def _ms_since(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)
+
+
+async def _find(
+    turn: Turn, conversation_id: str, text: str, open_path: str, started: float
+) -> Found | None:
     candidates = await search.candidates(text[:QUERY_CHARS], never=NEVER_OFFERED)
     if not candidates:
         return None
@@ -386,7 +428,14 @@ async def _find(turn: Turn, text: str, open_path: str) -> Found | None:
         return None
     return Found(
         note=render_note(offer.pages, guides),
-        event=event_payload(turn.id, offer, guides, candidates[0].terms),
+        event=event_payload(
+            turn.id,
+            offer,
+            guides,
+            candidates[0].terms,
+            ms=_ms_since(started),
+            fallback=search.status().get("state") == "hybrid" and not offer.dense,
+        ),
     )
 
 
@@ -399,18 +448,30 @@ async def find(
     turn that is stopped while this runs is still stopped - cancellation is
     the one thing let through. The caller puts `note` in front of the message
     and calls `record` at the moment it hands that message to the model.
+
+    A lookup that timed out or raised comes back as a `Found` with no note,
+    so the message is sent as it was and `record` still leaves the event
+    that says so. Nothing else would: the log line is gone within days.
     """
-    if config.related_max_pages <= 0 or not worth_asking(text):
+    conversation_id = turn.conversation_id
+    if (
+        conversation_id is None
+        or config.related_max_pages <= 0
+        or not worth_asking(text)
+    ):
         return None
     open_path = str((viewer_context or {}).get("path") or "")
+    started = time.monotonic()
     try:
         async with asyncio.timeout(TIMEOUT_SECONDS):
-            return await _find(turn, text, open_path)
+            return await _find(turn, conversation_id, text, open_path, started)
     except TimeoutError:
         log.warning("related pages timed out; the message goes without them")
+        status = TIMED_OUT
     except Exception:
         log.exception("could not look up related pages")
-    return None
+        status = FAILED
+    return Found(note="", event=failure_payload(turn.id, status, _ms_since(started)))
 
 
 def record(turn: Turn, found: Found | None) -> None:
@@ -424,3 +485,177 @@ def record(turn: Turn, found: Found | None) -> None:
     """
     if found is not None:
         turn.append(EVENT, found.event)
+
+
+# --- reading the events back ---------------------------------------------------
+
+
+def _spread(values: list[float]) -> dict[str, Any]:
+    """How many, and where they sit. Just the count when there are none."""
+    if not values:
+        return {"n": 0}
+    return {
+        "n": len(values),
+        "min": round(min(values), 4),
+        "median": round(statistics.median(values), 4),
+        "max": round(max(values), 4),
+    }
+
+
+def _timing(values: list[float]) -> dict[str, Any]:
+    if not values:
+        return {"n": 0}
+    ordered = sorted(values)
+    # Nearest rank: with ten lookups the 90th percentile is the ninth.
+    p90 = ordered[max(0, math.ceil(len(ordered) * 0.9) - 1)]
+    return {
+        "n": len(ordered),
+        "median": round(statistics.median(ordered)),
+        "p90": round(p90),
+        "max": round(ordered[-1]),
+    }
+
+
+def as_read(path: str) -> str:
+    """How a `Read` of an offered path looks on that call's `tool_use` event.
+
+    The note gives the path under the workspace root and the event keeps
+    `describe_tool_input`'s line for it, so the same function makes both
+    sides of the comparison rather than a second copy of its trimming.
+    """
+    return interact.describe_tool_input(
+        "Read", {"file_path": str(kb.workspace_root() / path)}
+    )
+
+
+def _reads(tool_events: Iterable[str]) -> frozenset[str]:
+    """The `detail` of every Read among a turn's later `tool_use` events."""
+    out: set[str] = set()
+    for data in tool_events:
+        try:
+            payload = json.loads(data)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict) and payload.get("name") == "Read":
+            detail = payload.get("detail")
+            if isinstance(detail, str) and detail:
+                out.add(detail)
+    return frozenset(out)
+
+
+def _distance(entry: Mapping[str, Any]) -> float | None:
+    value = entry.get("distance")
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def summarise(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """What the `related` events say, for `GET /api/related`. Pure.
+
+    Each row is one event: `data`, the event's JSON; `created_at`; and
+    `tools`, the `tool_use` events that came after it in the same turn.
+
+    Three questions, one block each. Is it slow: `ms` is over lookups that
+    finished, and `outcomes` counts the ones that did not, which all took
+    the whole budget and would only flatten a median. Is the distance
+    ceiling right: `offered.by_why.near` are the pages only the ceiling let
+    in, with how many were read, and `passed_over.rule.reachable_distance`
+    are the ones a higher ceiling would add - in the dense top ten and
+    turned down. Is it used: `read` is a `Read` of the offered path later in
+    the same turn, which misses a page read in a later turn of the same
+    conversation, where the note still is.
+
+    Two limits on what it can say. A message with no candidates left no
+    event, so `lookups` is not messages. And an event keeps the first
+    `PASSED_OVER_KEPT` candidates it passed over, not all of them.
+    """
+    outcomes: Counter[str] = Counter()
+    modes: Counter[str] = Counter()
+    times: list[float] = []
+    fell_back = with_offer = guides = guides_read = 0
+    by_why: dict[str, dict[str, Any]] = {}
+    passed: dict[str, dict[str, Any]] = {}
+    stamps: list[Any] = []
+    for row in rows:
+        try:
+            event = json.loads(row.get("data") or "")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if row.get("created_at") is not None:
+            stamps.append(row["created_at"])
+        status = str(event.get("status") or OK)
+        outcomes[status] += 1
+        if status != OK:
+            continue
+        if isinstance(event.get("ms"), (int, float)):
+            times.append(float(event["ms"]))
+        if event.get("mode"):
+            modes[str(event["mode"])] += 1
+        fell_back += bool(event.get("fallback"))
+        read = _reads(row.get("tools") or ())
+        pages = [p for p in event.get("pages") or [] if isinstance(p, dict)]
+        offered_guides = [str(g) for g in event.get("guides") or [] if g]
+        with_offer += bool(pages or offered_guides)
+        guides += len(offered_guides)
+        guides_read += sum(as_read(g) in read for g in offered_guides)
+        for page in pages:
+            held = by_why.setdefault(
+                str(page.get("why") or "unknown"),
+                {"pages": 0, "read": 0, "distances": [], "read_distances": []},
+            )
+            was_read = as_read(str(page.get("path") or "")) in read
+            held["pages"] += 1
+            held["read"] += was_read
+            distance = _distance(page)
+            if distance is not None:
+                held["distances"].append(distance)
+                if was_read:
+                    held["read_distances"].append(distance)
+        for entry in event.get("passed_over") or []:
+            if not isinstance(entry, dict):
+                continue
+            held = passed.setdefault(
+                str(entry.get("reason") or "unknown"),
+                {"candidates": 0, "distances": [], "reachable": []},
+            )
+            held["candidates"] += 1
+            distance = _distance(entry)
+            if distance is not None:
+                held["distances"].append(distance)
+                rank = entry.get("dense")
+                if isinstance(rank, int) and rank <= AGREE_WITHIN:
+                    held["reachable"].append(distance)
+    return {
+        "lookups": sum(outcomes.values()),
+        "first": min(stamps).isoformat() if stamps else None,
+        "last": max(stamps).isoformat() if stamps else None,
+        "outcomes": {key: outcomes.get(key, 0) for key in (OK, TIMED_OUT, FAILED)},
+        "modes": dict(sorted(modes.items())),
+        "fell_back": fell_back,
+        "ms": _timing(times),
+        "offered": {
+            "lookups": with_offer,
+            "pages": sum(h["pages"] for h in by_why.values()),
+            "read": sum(h["read"] for h in by_why.values()),
+            "guides": guides,
+            "guides_read": guides_read,
+            "by_why": {
+                why: {
+                    "pages": h["pages"],
+                    "read": h["read"],
+                    "distance": _spread(h["distances"]),
+                    "read_distance": _spread(h["read_distances"]),
+                }
+                for why, h in sorted(by_why.items())
+            },
+        },
+        "passed_over": {
+            reason: {
+                "candidates": h["candidates"],
+                "distance": _spread(h["distances"]),
+                "reachable_distance": _spread(h["reachable"]),
+            }
+            for reason, h in sorted(passed.items())
+        },
+    }

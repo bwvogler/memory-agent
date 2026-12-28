@@ -2012,6 +2012,101 @@ def test_the_cost_ledger_and_decision_log_work_against_real_postgres(stack):
     assert decisions["estimated_cost_usd"] > 0
 
 
+# --- what the related-pages lookups did (GET /api/related) -------------------
+#
+# One statement the fast tier never executes: the latest `related` events,
+# each with the Reads that came after it in the same turn. "After" and "same
+# turn" are both in the SQL, and getting either wrong still returns rows.
+
+RELATED_SUMMARY_SCRIPT = """
+import asyncio
+import json
+import uuid
+from app import interact, kb, related
+from app.config import config
+from app.session_store import PostgresSessionStore
+
+def read(path, tool_id):
+    tool_input = {'file_path': str(kb.workspace_root() / path)}
+    return interact.json_event(
+        id=tool_id, name='Read',
+        detail=interact.describe_tool_input('Read', tool_input),
+        target={}, agent='')
+
+def offered(turn, path, distance, ms):
+    return json.dumps({
+        'turn_id': turn, 'status': 'ok', 'ms': ms, 'fallback': False,
+        'mode': 'hybrid', 'guides': [], 'passed_over': [],
+        'pages': [{'path': path, 'why': 'near', 'distance': distance}]})
+
+async def main():
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+    conv, other = uuid.uuid4().hex, uuid.uuid4().hex
+    t1, t2, t3 = (uuid.uuid4().hex for _ in range(3))
+    await s.create_conversation(conv, 'dev@localhost')
+    await s.create_conversation(other, 'dev@localhost')
+    a, b, c = 'wiki/rel/a.md', 'wiki/rel/b.md', 'wiki/rel/c.md'
+    events = [
+        # Read BEFORE the page was offered: not a read of the offer.
+        (t1, 'tool_use', read(a, 'x1')),
+        (t1, 'related', offered(t1, a, 0.41, 310)),
+        (t1, 'tool_use', interact.json_event(
+            id='x2', name='Grep', detail='Read me', target={}, agent='')),
+        (t1, 'text', 'I will Read "Read" it'),
+        # Offered in one turn, read in the next: not counted, by design.
+        (t2, 'related', offered(t2, b, 0.52, 480)),
+        (t3, 'tool_use', read(b, 'x3')),
+        (t3, 'related', offered(t3, c, 0.58, 900)),
+        (t3, 'tool_use', read(c, 'x4')),
+        (t3, 'related', json.dumps({
+            'turn_id': t3, 'status': 'timeout', 'ms': 2001,
+            'pages': [], 'guides': [], 'passed_over': []})),
+    ]
+    await s.append_conversation_events(conv, [
+        {'seq': i, 'turn_id': turn, 'kind': kind, 'data': data}
+        for i, (turn, kind, data) in enumerate(events, start=1)])
+    # The same turn id and a later seq, in ANOTHER conversation.
+    await s.append_conversation_events(other, [
+        {'seq': 99, 'turn_id': t1, 'kind': 'tool_use', 'data': read(a, 'x5')}])
+
+    rows = await s.related_lookups(4)
+    assert len(rows) == 4, rows
+    mine = [(json.loads(r['data']), r['tools']) for r in rows]
+    by_path = {e['pages'][0]['path']: tools for e, tools in mine if e['pages']}
+    assert by_path[a] == [], by_path       # before it, a Grep, another chat
+    assert by_path[b] == [], by_path       # a later turn
+    assert [json.loads(t)['id'] for t in by_path[c]] == ['x4'], by_path
+    assert [e['status'] for e, _ in mine] == ['ok', 'ok', 'ok', 'timeout'], mine
+    assert rows[0]['created_at'] is not None
+
+    out = related.summarise(rows)
+    assert out['outcomes'] == {'ok': 3, 'timeout': 1, 'error': 0}, out
+    assert out['ms'] == {'n': 3, 'median': 480, 'p90': 900, 'max': 900}, out
+    near = out['offered']['by_why']['near']
+    assert (near['pages'], near['read']) == (3, 1), near
+    assert near['read_distance']['max'] == 0.58, near
+
+    # The limit keeps the LATEST lookups, not the first ones.
+    newest = [json.loads(r['data']) for r in await s.related_lookups(1)]
+    assert [e['status'] for e in newest] == ['timeout'], newest
+    await s.close()
+
+asyncio.run(main())
+"""
+
+
+def test_the_related_pages_summary_works_against_real_postgres(stack):
+    app_exec("python", "-c", RELATED_SUMMARY_SCRIPT)
+
+    out = httpx.get(f"{stack}/api/related", timeout=10).json()
+    assert out["settings"]["timeout_ms"] == 2000
+    assert out["limit"] >= out["lookups"] >= 4
+    assert out["outcomes"]["timeout"] >= 1
+    assert out["ms"]["n"] >= 3
+    assert out["offered"]["by_why"]["near"]["read"] >= 1
+
+
 def test_healthz_reports_the_decision_model_as_off_without_a_key(stack):
     """conftest blanks TYPESAFE_API_KEY for this stack in every tier, so `off`
     is the only correct answer here - and `off` means no request is ever made.

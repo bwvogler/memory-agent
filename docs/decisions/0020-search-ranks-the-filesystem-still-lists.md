@@ -484,3 +484,69 @@ It never calls `search.start()`, which creates tables. With `--redact` it
 prints no path and no message, so the summary can be shared. Run against the
 invented wiki it reproduces the figures above; it has not yet been run
 against a real one.
+
+### What a lookup records about itself
+
+Asked before merging whether the timings or the distance would show up as a
+problem, the answer was that the distance would and the timings would not.
+Each event had the distances it saw. Nothing had how long the lookup took, a
+lookup that gave up left a warning in the host's logs and no event, and
+nothing read the events back, so checking the 0.6 meant SQL against
+production.
+
+Three things changed.
+
+1. **Every event says how long its lookup took** (`ms`) and whether a
+   deployment with embeddings on got no dense half (`fallback`). `mode`
+   already said `lexical`, but that is also what a deployment with no key
+   says, so it could only be read against the configuration of the day.
+2. **A lookup that times out or raises leaves an event**, with `status`
+   `timeout` or `error` and no page. `find` still writes nothing: it returns
+   a result with an empty note, and `record` appends the event where it
+   appends any other, when the message is handed to the model. It holds no
+   page, so it uses none up, and the message is sent exactly as it was
+   before. Cancellation is still let through and leaves nothing.
+3. **`GET /api/related` reads them back** (`related.summarise`, pure, over
+   the latest 2000 events from `store.related_lookups`). Timings are over
+   lookups that finished, with the ones that did not counted beside them:
+   every timeout took the whole budget, and folding them in would only move
+   a median toward a number that is already known. For the ceiling it gives
+   the distances of pages offered as `near`, how many of those the turn
+   then read, and the distances of candidates passed over while in the
+   dense top ten - the only ones a higher ceiling would add. The settings
+   are returned beside the figures, since both numbers being judged are
+   settings.
+
+"Read" is a `Read` of the offered path later in the same turn, taken from
+that turn's `tool_use` events. The comparison goes through
+`interact.describe_tool_input`, the function that wrote the event's line,
+so the two sides cannot be trimmed differently.
+
+What it does not see. A message with no candidates leaves no event, so the
+summary counts lookups that found something or failed, not messages, and a
+search that failed inside `search.candidates` is one of the uncounted: that
+function returns an empty list on any error. A page read in a later turn of
+the same conversation, where the note still is, is not counted as read. An
+event keeps the first five candidates it passed over, not all of them.
+
+**The query needed two indexes, and the second was found by timing it.**
+The event log is mostly text deltas, so `conversation_events_related_idx`
+(partial, on `kind = 'related'`) was added to find the lookups without
+scanning it. The first timing still failed: "the tool calls later in the
+same turn" had only the primary key to use, which is conversation and
+sequence, so each lookup walked from its event to the end of its
+conversation. On a local Postgres 16 holding one conversation of 600,000
+events and 1,500 lookups, that ran past the session pool's ten-second
+statement limit. With `conversation_events_tool_use_idx` (partial, on
+conversation, turn and sequence) the same query took 20 ms. A household
+that keeps one conversation going for months is that shape. Both indexes
+are partial, so an ordinary event's insert pays two predicates. They are
+built by the schema statement at the first startup after this deploys,
+which has 120 seconds; how long that takes on production's log was not
+measured, since the log cannot be reached from where this was written.
+
+The SQL was also broken five ways to see the container tier's script fail
+each time: reads before the event, reads in another turn, reads in another
+conversation, the oldest events kept in place of the newest, and events of
+another kind. No real lookup has written one of these events, so the
+endpoint has summarised only what a test wrote.

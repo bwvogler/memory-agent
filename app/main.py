@@ -42,6 +42,7 @@ from . import (
     mcp_server,
     plans,
     questions,
+    related,
     search,
     signals,
 )
@@ -1833,6 +1834,35 @@ async def cost_summary() -> dict[str, Any]:
         # Model calls that are not turns (conversation titles). Tokens only -
         # a direct API call reports no cost and no price table is kept here.
         "side_calls": await store.side_call_summary(),
+    }
+
+
+@app.get("/api/related", dependencies=AUTHENTICATED)
+async def related_summary() -> dict[str, Any]:
+    """What the related-pages lookups did: how long they took, how many gave
+    up, what they offered at which distance, and what the agent then read.
+
+    Read from the `related` events in the conversation log, newest
+    `related.SUMMARY_LOOKUPS` of them, so it needs no ledger of its own and
+    starts with the first lookup after a deploy. `settings` is beside the
+    figures because both numbers being judged - the distance ceiling and the
+    time budget - are settings, and a figure without the setting it was
+    measured under says nothing. See `related.summarise` for what each block
+    answers and the two things it cannot see.
+    """
+    settings = {
+        "max_pages": config.related_max_pages,
+        "max_distance": config.related_max_distance,
+        "timeout_ms": round(related.TIMEOUT_SECONDS * 1000),
+        "search": search.status().get("state"),
+    }
+    if not store:
+        return {"settings": settings, "note": "no session store configured"}
+    rows = await store.related_lookups(related.SUMMARY_LOOKUPS)
+    return {
+        "settings": settings,
+        "limit": related.SUMMARY_LOOKUPS,
+        **related.summarise(rows),
     }
 
 

@@ -7,7 +7,10 @@ module's four rules:
 - a path is offered once per conversation, derived from the event log, and
   only a message that was actually sent uses one up;
 - every message sent with candidates leaves a `related` event, offered or not;
-- any failure, and any wait past the timeout, is "no note" and never an error.
+- any failure, and any wait past the timeout, is "no note" and never an error,
+  and leaves an event that says which, with how long it took.
+
+`summarise` reads those events back for `GET /api/related`.
 
 The search itself is faked at `search.candidates` - the SQL behind it is
 covered in the container tier, against a real Postgres.
@@ -17,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import datetime as dt
 import json
 import tomllib
 from pathlib import Path
@@ -24,7 +28,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from app import agent, auth, kb, main, related, search, turns
+from app import agent, auth, interact, kb, main, related, search, turns
 from app import config as config_module
 from app.conversations import Conversation, conversations
 from app.search import Candidate
@@ -398,6 +402,14 @@ def _events() -> list[dict]:
 MESSAGE = "I have been thinking about redoing the back deck"
 
 
+def _open() -> None:
+    """Load the conversation, as a running turn's always is. A lookup that
+    gets as far as asking what was offered before loads it for itself; one
+    that fails first does not, and its event would land in the turn's
+    private buffer where no test here looks."""
+    asyncio.run(conversations.get_or_load(CONV))
+
+
 def send(turn: turns.Turn, text: str, context: dict[str, str] | None = None) -> str:
     """Look the message up and send it, as a turn does; returns the note."""
     found = asyncio.run(related.find(turn, text, context))
@@ -444,6 +456,10 @@ def test_a_message_gets_a_note_and_leaves_an_event(searched):
     assert str(root / "wiki/projects/GUIDE.md") in note
     (event,) = _events()
     assert event["turn_id"] == "t" * 32
+    assert event["status"] == "ok"
+    assert isinstance(event["ms"], int)
+    assert event["ms"] >= 0
+    assert event["fallback"] is False
     assert event["mode"] == "hybrid"
     assert event["guides"] == ["wiki/projects/GUIDE.md"]
     assert event["pages"] == [
@@ -557,19 +573,71 @@ def test_a_failure_is_no_note_and_never_an_error(searched, monkeypatch):
         raise RuntimeError(msg)
 
     monkeypatch.setattr(related.search, "candidates", broken)
+    _open()
     assert send(_turn(), MESSAGE) == ""
-    assert _events() == []
+    (event,) = _events()
+    assert event["status"] == "error"
+    assert (event["pages"], event["guides"], event["passed_over"]) == ([], [], [])
 
 
-def test_a_slow_search_is_given_up_on_and_leaves_no_event(searched, monkeypatch):
+def _slow(monkeypatch) -> None:
     async def slow(_text, **_kw):
         await asyncio.sleep(1)
         return [cand("wiki/projects/patio.md")]
 
     monkeypatch.setattr(related.search, "candidates", slow)
     monkeypatch.setattr(related, "TIMEOUT_SECONDS", 0.02)
+
+
+def test_a_slow_search_is_given_up_on_and_the_log_says_so(searched, monkeypatch):
+    """A warning in the host's logs was all a timeout left, and those are
+    gone in days. The event is what `GET /api/related` counts."""
+    _slow(monkeypatch)
+    _open()
     assert send(_turn(), MESSAGE) == ""
-    assert _events() == []
+    (event,) = _events()
+    assert event["status"] == "timeout"
+    assert event["turn_id"] == "t" * 32
+    assert event["ms"] >= 20, "the budget it waited out, in milliseconds"
+    assert event["pages"] == []
+
+
+def test_a_lookup_that_gave_up_uses_no_page_up(searched, monkeypatch):
+    with monkeypatch.context() as patched:
+        _slow(patched)
+        _open()
+        assert send(_turn(), MESSAGE) == ""
+    assert "patio.md" in send(_turn(), MESSAGE)
+    assert [e["status"] for e in _events()] == ["timeout", "ok"]
+
+
+def test_a_lookup_that_gave_up_is_not_recorded_for_a_message_never_sent(
+    searched, monkeypatch
+):
+    _slow(monkeypatch)
+    _open()
+    found = asyncio.run(related.find(_turn(), MESSAGE))
+    assert found is not None
+    assert found.note == ""
+    assert _events() == [], "`find` writes nothing; `record` does, at the send"
+
+
+def test_a_keyed_deployment_that_got_no_dense_half_says_it_fell_back(
+    searched, monkeypatch
+):
+    searched["candidates"] = [lexical("wiki/projects/patio.md", matched=4, terms=6)]
+    monkeypatch.setattr(search, "_state", "hybrid")
+    send(_turn(), MESSAGE)
+    (event,) = _events()
+    assert (event["mode"], event["fallback"]) == ("lexical", True)
+
+
+def test_a_deployment_with_no_key_is_lexical_and_not_a_fallback(searched, monkeypatch):
+    searched["candidates"] = [lexical("wiki/projects/patio.md", matched=4, terms=6)]
+    monkeypatch.setattr(search, "_state", "lexical")
+    send(_turn(), MESSAGE)
+    (event,) = _events()
+    assert (event["mode"], event["fallback"]) == ("lexical", False)
 
 
 def test_stopping_a_turn_is_not_swallowed(searched, monkeypatch):
@@ -861,3 +929,239 @@ def test_a_rate_limited_embedding_call_still_leaves_the_lexical_half(monkeypatch
     assert sql is search._CANDIDATES_LEXICAL_SQL
     assert args[0] == MESSAGE
     assert args[-1] == related.NEVER_OFFERED
+
+
+# --- reading the events back: `summarise` and GET /api/related -----------------
+
+
+def _offered(path: str, why: str, distance: float | None, **kw: Any) -> dict[str, Any]:
+    return {"path": path, "why": why, "distance": distance, **kw}
+
+
+def _row(event: dict[str, Any], *tools: str, at: int = 0) -> dict[str, Any]:
+    return {
+        "data": json.dumps(event),
+        "created_at": dt.datetime(2026, 12, 1, 9, at, tzinfo=dt.UTC),
+        "tools": list(tools),
+    }
+
+
+def _read(path: str) -> str:
+    """A Read's `tool_use` event, built the way `agent._render` builds one."""
+    tool_input = {"file_path": str(kb.workspace_root() / path)}
+    return interact.json_event(
+        id="toolu_1",
+        name="Read",
+        detail=interact.describe_tool_input("Read", tool_input),
+        target=interact.describe_tool_target("Read", tool_input),
+        agent="",
+    )
+
+
+def _ok(**kw: Any) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "status": "ok",
+        "ms": 400,
+        "fallback": False,
+        "mode": "hybrid",
+        "pages": [],
+        "guides": [],
+        "passed_over": [],
+    }
+    event.update(kw)
+    return event
+
+
+def test_nothing_recorded_is_a_summary_of_nothing():
+    out = related.summarise([])
+    assert out["lookups"] == 0
+    assert out["outcomes"] == {"ok": 0, "timeout": 0, "error": 0}
+    assert out["ms"] == {"n": 0}
+    assert out["offered"]["pages"] == 0
+    assert (out["first"], out["last"]) == (None, None)
+
+
+def test_timings_are_over_lookups_that_finished_and_the_rest_are_counted():
+    rows = [_row(_ok(ms=ms), at=i) for i, ms in enumerate([100, 200, 300, 400, 900])]
+    rows.append(_row({"status": "timeout", "ms": 2000, "pages": []}, at=6))
+    rows.append(_row({"status": "error", "ms": 3, "pages": []}, at=7))
+
+    out = related.summarise(rows)
+
+    assert out["lookups"] == 7
+    assert out["outcomes"] == {"ok": 5, "timeout": 1, "error": 1}
+    assert out["ms"] == {"n": 5, "median": 300, "p90": 900, "max": 900}
+    assert out["first"] == "2026-12-01T09:00:00+00:00"
+    assert out["last"] == "2026-12-01T09:07:00+00:00"
+
+
+def test_the_ninetieth_percentile_is_not_the_slowest_of_many():
+    out = related.summarise([_row(_ok(ms=ms)) for ms in range(100, 2100, 100)])
+    assert out["ms"] == {"n": 20, "median": 1050, "p90": 1800, "max": 2000}
+
+
+def test_a_fallback_and_each_mode_are_counted():
+    rows = [
+        _row(_ok()),
+        _row(_ok(mode="lexical", fallback=True)),
+        _row(_ok(mode="lexical")),
+    ]
+    out = related.summarise(rows)
+    assert out["fell_back"] == 1
+    assert out["modes"] == {"hybrid": 1, "lexical": 2}
+
+
+def test_a_page_counts_as_read_when_the_turn_went_on_to_read_it():
+    event = _ok(
+        pages=[
+            _offered("wiki/projects/patio.md", "both", 0.31),
+            _offered("wiki/projects/deck.md", "near", 0.52),
+            _offered("wiki/house/boiler.md", "near", 0.58),
+        ],
+        guides=["wiki/projects/GUIDE.md", "wiki/house/GUIDE.md"],
+    )
+    row = _row(
+        event,
+        _read("wiki/projects/deck.md"),
+        _read("wiki/projects/GUIDE.md"),
+        _read("wiki/elsewhere/unoffered.md"),
+        interact.json_event(id="toolu_2", name="Grep", detail="patio", target={}),
+        "not json at all",
+    )
+
+    offered = related.summarise([row, _row(_ok(), at=1)])["offered"]
+
+    assert offered["lookups"] == 1, "of two, the one that offered anything"
+    assert (offered["pages"], offered["read"]) == (3, 1)
+    assert (offered["guides"], offered["guides_read"]) == (2, 1)
+    assert offered["by_why"]["both"] == {
+        "pages": 1,
+        "read": 0,
+        "distance": {"n": 1, "min": 0.31, "median": 0.31, "max": 0.31},
+        "read_distance": {"n": 0},
+    }
+    assert offered["by_why"]["near"] == {
+        "pages": 2,
+        "read": 1,
+        "distance": {"n": 2, "min": 0.52, "median": 0.55, "max": 0.58},
+        "read_distance": {"n": 1, "min": 0.52, "median": 0.52, "max": 0.52},
+    }
+
+
+def test_a_read_is_matched_as_the_event_log_writes_one():
+    """The summary compares against `describe_tool_input`'s line, which drops
+    the mount. A literal here, so the two cannot drift together."""
+    path = "wiki/projects/patio.md"
+    mount = Path(related.config.kb_mount)
+    relative = (kb.workspace_root() / path).relative_to(mount)
+    assert related.as_read(path) == str(relative)
+    assert json.loads(_read(path))["detail"] == str(relative)
+
+
+def test_a_grep_for_an_offered_path_is_not_a_read():
+    detail = related.as_read("wiki/projects/patio.md")
+    grep = interact.json_event(id="t", name="Grep", detail=detail, target={})
+    row = _row(_ok(pages=[_offered("wiki/projects/patio.md", "both", 0.3)]), grep)
+    assert related.summarise([row])["offered"]["read"] == 0
+
+
+def test_what_a_higher_ceiling_would_add_is_told_apart_from_what_it_would_not():
+    """`reachable` is the dense top ten: the only candidates the ceiling is
+    what keeps out. One ranked eleventh is turned down whatever it is set to."""
+    event = _ok(
+        passed_over=[
+            {"path": "a.md", "reason": "rule", "dense": 2, "distance": 0.64},
+            {"path": "b.md", "reason": "rule", "dense": 11, "distance": 0.61},
+            {"path": "c.md", "reason": "rule", "dense": None, "distance": None},
+            {"path": "d.md", "reason": "cap", "dense": 1, "distance": 0.3},
+        ]
+    )
+    passed = related.summarise([_row(event)])["passed_over"]
+
+    assert passed["rule"]["candidates"] == 3
+    assert passed["rule"]["distance"] == {
+        "n": 2,
+        "min": 0.61,
+        "median": 0.625,
+        "max": 0.64,
+    }
+    assert passed["rule"]["reachable_distance"] == {
+        "n": 1,
+        "min": 0.64,
+        "median": 0.64,
+        "max": 0.64,
+    }
+    assert passed["cap"]["candidates"] == 1
+
+
+def test_an_event_from_before_the_timing_fields_is_counted_and_not_timed():
+    out = related.summarise([_row({"mode": "hybrid", "pages": [], "guides": []})])
+    assert out["outcomes"]["ok"] == 1
+    assert out["ms"] == {"n": 0}
+
+
+def test_an_unreadable_event_is_skipped_and_the_rest_are_summarised():
+    rows = [{"data": "{", "tools": []}, {"data": "[]", "tools": []}, _row(_ok())]
+    assert related.summarise(rows)["lookups"] == 1
+
+
+def test_what_the_lookup_records_is_what_the_summary_reads(searched):
+    """The two ends are written apart; this runs one into the other."""
+    searched["candidates"] = [
+        cand("wiki/projects/patio.md", distance=0.41),
+        cand("wiki/house/boiler.md", lexical_rank=None, matched=0, distance=0.66),
+    ]
+    send(_turn(), MESSAGE)
+    conv = conversations.get(CONV)
+    assert conv is not None
+    (data,) = [e.data for e in conv.events if e.kind == related.EVENT]
+
+    out = related.summarise(
+        [{"data": data, "created_at": None, "tools": [_read("wiki/projects/patio.md")]}]
+    )
+
+    assert out["outcomes"]["ok"] == 1
+    assert out["ms"]["n"] == 1
+    assert out["offered"]["by_why"]["both"]["read"] == 1
+    assert out["offered"]["by_why"]["both"]["distance"]["max"] == 0.41
+    assert out["offered"]["guides"] == 1
+    assert out["passed_over"]["rule"]["reachable_distance"]["min"] == 0.66
+
+
+class _Store:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+        self.limits: list[int] = []
+
+    async def related_lookups(self, limit: int) -> list[dict[str, Any]]:
+        self.limits.append(limit)
+        return self.rows
+
+
+def test_the_endpoint_puts_the_settings_beside_the_figures(monkeypatch):
+    store = _Store([_row(_ok(ms=350)), _row({"status": "timeout", "ms": 2000})])
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setattr(
+        main, "config", dataclasses.replace(main.config, related_max_distance=0.6)
+    )
+    monkeypatch.setattr(search, "_state", "hybrid")
+
+    out = asyncio.run(main.related_summary())
+
+    assert out["settings"] == {
+        "max_pages": main.config.related_max_pages,
+        "max_distance": 0.6,
+        "timeout_ms": 2000,
+        "search": "hybrid",
+    }
+    assert store.limits == [related.SUMMARY_LOOKUPS]
+    assert out["limit"] == related.SUMMARY_LOOKUPS
+    assert out["outcomes"] == {"ok": 1, "timeout": 1, "error": 0}
+    assert out["ms"]["median"] == 350
+
+
+def test_the_endpoint_without_a_session_store_says_so(monkeypatch):
+    monkeypatch.setattr(main, "store", None)
+    out = asyncio.run(main.related_summary())
+    assert out["note"] == "no session store configured"
+    assert "lookups" not in out

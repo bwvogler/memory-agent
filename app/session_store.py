@@ -164,6 +164,17 @@ CREATE TABLE IF NOT EXISTS conversation_events (
     PRIMARY KEY (conversation_id, seq)
 );
 
+-- GET /api/related reads the latest `related` events, and for each the tool
+-- calls later in its turn, out of a log that is mostly text deltas. Both are
+-- partial, so an ordinary event's insert pays two predicates and no entry.
+-- Without the second, "later in the same turn" walks the primary key from
+-- the event to the end of its conversation, once per lookup: measured on one
+-- 600,000-event conversation, that ran past this pool's ten seconds.
+CREATE INDEX IF NOT EXISTS conversation_events_related_idx
+    ON conversation_events (created_at) WHERE kind = 'related';
+CREATE INDEX IF NOT EXISTS conversation_events_tool_use_idx
+    ON conversation_events (conversation_id, turn_id, seq) WHERE kind = 'tool_use';
+
 CREATE TABLE IF NOT EXISTS conversation_turns (
     turn_id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -1113,6 +1124,46 @@ class PostgresSessionStore:
                 """,
                 since,
                 exclude,
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
+    async def related_lookups(self, limit: int) -> list[dict]:
+        """The latest `related` events, oldest first, for `GET /api/related`.
+
+        Each row carries `tools`: the `tool_use` events that came after it in
+        the same turn and mention `Read`, so the caller can tell which pages
+        it offered were then read. The `LIKE` only keeps the array small - a
+        turn can hold hundreds of tool calls - and `related.summarise` parses
+        each one and makes the real test. The first half reads
+        `conversation_events_related_idx` and the second
+        `conversation_events_tool_use_idx`, so neither scans a log that is
+        mostly text deltas, however long one conversation has run.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                WITH recent AS (
+                    SELECT conversation_id, seq, turn_id, data, created_at
+                    FROM   conversation_events
+                    WHERE  kind = 'related'
+                    ORDER  BY created_at DESC, conversation_id, seq DESC
+                    LIMIT  $1
+                )
+                SELECT r.data,
+                       r.created_at,
+                       ARRAY(SELECT t.data
+                             FROM   conversation_events t
+                             WHERE  t.conversation_id = r.conversation_id
+                               AND  t.turn_id = r.turn_id
+                               AND  t.kind = 'tool_use'
+                               AND  t.seq > r.seq
+                               AND  t.data LIKE '%"Read"%'
+                             ORDER  BY t.seq) AS tools
+                FROM   recent r
+                ORDER  BY r.created_at, r.conversation_id, r.seq
+                """,
+                limit,
             )
         return [dict(r) for r in rows]
 

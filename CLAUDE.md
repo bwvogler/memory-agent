@@ -327,14 +327,37 @@ passed over are in it with their ranks and distances: that is the data to fit it
 from. The event is appended when the message is handed to the model
 (`related.record`, called from `agent._input_stream`), not when the pages
 were found (`related.find`), because the event is what uses a page up: a
-turn stopped or failed in between showed nobody the note. Whether the agent went on to `Read` an offered path is derivable from
-the same turn's `tool_use` events and is not computed anywhere.
+turn stopped or failed in between showed nobody the note.
+
+**`GET /api/related` is how you tell whether the timings or the distance are
+a problem, and it reads the events, not a ledger of its own.** Each event
+carries `ms`, how long the lookup took, and `fallback`, set when embeddings
+are on and the lookup got no dense half. A lookup that times out or raises
+now leaves an event too (`status` `timeout` or `error`, no pages, so it uses
+none up): before that the only trace was a warning in the host's logs, gone
+within days. `related.summarise` is pure and answers three things from the
+latest `SUMMARY_LOOKUPS` events: timings over lookups that finished, with
+the ones that did not counted beside them; the distances of pages offered
+on meaning alone against those of candidates in the dense top ten that were
+turned down, which is what moving the ceiling would add; and how many
+offered pages the same turn went on to `Read`. That last is matched through
+`interact.describe_tool_input`, the function that wrote the `tool_use`
+line, and not a second copy of its trimming. Two things it cannot say: a
+message with no candidates leaves no event, so it counts lookups and not
+messages; and a page read in a later turn, where the note still is, is not
+counted. The query has two partial indexes of its own in
+`session_store.SCHEMA`, and the second is not optional: "later in the same
+turn" otherwise walks the primary key to the end of the conversation once
+per lookup, which on one 600,000-event conversation ran past the pool's ten
+seconds and with the index took 20 ms. Both are built at the first startup
+after the deploy, inside the schema statement's 120 seconds.
 
 Two costs. With `VOYAGE_API_KEY` set, the text of every message of four
 words or more is sent to Voyage to be embedded, where before only page text
 and the agent's own queries were. And nothing draws the event yet: it is in
 the durable log for a chip row under the message, which is not built. No real
-agent turn has read one of these notes.
+agent turn has read one of these notes, so `/api/related` has summarised
+only events a test wrote.
 
 **A skill is reached because the system prompt names it, and nothing else.**
 This is the load-bearing fact about skills here, and it was wrong in this file
