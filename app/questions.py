@@ -295,8 +295,9 @@ def _record_kept(frontmatter: str) -> str:
     if day is not None and (datetime.now(UTC).date() - day).days >= SKIP_REST_DAYS:
         return ""
     return (
-        "was skipped less than a month ago (or carries no `skipped` date), "
-        "so it has not been asked again and is a record to keep"
+        "was skipped less than a month ago (or carries no `skipped` date) and "
+        "reads as a record to keep. If the person has since answered it, "
+        "rewrite the page with `status: open` and call this again"
     )
 
 
@@ -352,6 +353,11 @@ def close(turn: Turn, args: Mapping[str, Any]) -> tuple[str, str]:
     """
     if turn.plan_mode or turn.reflection:
         return _CLOSE_REFUSED.format(why="this turn may not change the wiki"), ""
+    if not turn.savepoint:
+        # Pre-approved because Revert brings the page back. A turn whose
+        # savepoint failed has no Revert, so it deletes nothing.
+        why = "this turn has no savepoint, so a removal could not be undone"
+        return _CLOSE_REFUSED.format(why=why) + " Leave the page and say so.", ""
     raw = str(args.get("page") or "").strip()
     root = kb.workspace_root().resolve()
     folder = root / QUESTIONS_DIR
@@ -429,8 +435,9 @@ def answers_message(
         "you showed. For each answered question, write the answer onto the "
         "wiki page it belongs to, link that page to what it mentions, and "
         "then remove the question page with mcp__ask__close_question. "
-        "If a question's page is already gone, it was dealt with before: "
-        "check the page it was about instead of writing the answer twice. "
+        "If a question's page is already gone, read the page it is about: "
+        "where the answer is already there, do not write it twice; where it "
+        "is not, write it down all the same. "
         "Follow wiki/questions/GUIDE.md and the "
         "one-on-one skill. Do not ask any of these again in this "
         "conversation. If you were running a 1:1, carry on with the "

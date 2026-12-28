@@ -413,7 +413,9 @@ before trusting it and refusing in a plan-mode or reflection turn. It is
 inside the turn's savepoint, so Revert restores the page. It refuses a
 `never` page, and a `skipped` one until `SKIP_REST_DAYS` after its `skipped`
 date: those are records the household left, and a skipped question can only
-have been asked again, and so answered, once that month is up. A successful removal appends `kb_removed`,
+have been asked again, and so answered, once that month is up (one answered
+sooner is set back to `open` first). It also refuses when the turn has no
+savepoint, since being revertable is the reason it is pre-approved. A successful removal appends `kb_removed`,
 since a deletion has no `target` and the tree is otherwise loaded once.
 
 A card closes when its message starts, as a plan does, but unlike a plan it

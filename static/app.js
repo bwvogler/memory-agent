@@ -1469,6 +1469,10 @@ function openInPane(target) {
   // On mobile the centre pane is a swipe away rather than always visible, so
   // a write that navigates it needs a signal that survives being off-screen.
   markArticleDot();
+  // The 1:1 link is a destination someone chose. Opening the newest
+  // conversation replays its history, and a write replayed from last week
+  // must not take the questions and the Start button away before the tap.
+  if (oneOnOneLanding) return;
   // An agent write follows itself into the pane - but not over text someone
   // is in the middle of typing, and not behind a confirm() they did not ask
   // for. The editor says so instead, and a save will be refused if it was
@@ -3211,12 +3215,19 @@ function wireStreamHandlers(stream) {
   // and whatever is on screen then was loaded after it anyway.
   stream.addEventListener('kb_removed', (e) => {
     const d = parse(e); if (!d || !d.path) return;
-    if (!turnUI || turnUI.turnId !== d.turn_id || turnUI.finished) return;
-    loadFiles();
-    if (!currentPane || editorDirty()) return;
-    const showingDir = currentPane.kind === 'kbdir' && currentPane.path === d.dir;
-    const showingPage = currentPane.kind === 'kb' && currentPane.path === d.path;
-    if (showingDir || showingPage) openKbDir(d.dir || '', { push: false });
+    if (!turnUI || turnUI.turnId !== d.turn_id) return;
+    // Deferred and re-checked, as a plan is: in a replay each turn is
+    // current while its own events arrive, and its end follows in the same
+    // burst, so only a turn still running after the wait is live.
+    const ui = turnUI;
+    setTimeout(() => {
+      if (ui !== turnUI || ui.finished) return;
+      loadFiles();
+      if (!currentPane || editorDirty()) return;
+      const showingDir = currentPane.kind === 'kbdir' && currentPane.path === d.dir;
+      const showingPage = currentPane.kind === 'kb' && currentPane.path === d.path;
+      if (showingDir || showingPage) openKbDir(d.dir || '', { push: false });
+    }, 400);
   });
 
   stream.addEventListener('answered', (e) =>

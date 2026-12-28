@@ -95,7 +95,10 @@ answers where the rest of the knowledge lives.**
   then it can have been asked again and answered. A fourth: an error
   result and a Revert hand the card back as well, and the Start button posts
   its opener directly, so it no longer sends a half-typed draft, an
-  attachment or the Plan setting along with it.
+  attachment or the Plan setting along with it. A fifth: the landing holds
+  against writes replayed from the newest conversation, a replayed removal
+  no longer refetches the tree, and the tool removes nothing in a turn
+  whose savepoint failed.
 
 The procedure is the seeded `one-on-one` skill, and the rules on what may be
 asked are the folder's `GUIDE.md`. Ordinary turns reach the skill through a

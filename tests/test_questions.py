@@ -376,7 +376,9 @@ def wiki(tmp_path, monkeypatch):
 
 
 def _turn(**kwargs: Any) -> Turn:
-    return Turn(id="t", user_email=BRIAN.email, **kwargs)
+    turn = Turn(id="t", user_email=BRIAN.email, **kwargs)
+    turn.savepoint = "turn-t"
+    return turn
 
 
 def test_closing_removes_the_one_question_page(wiki):
@@ -595,3 +597,21 @@ def test_a_revert_leaves_a_card_a_later_turn_answered_again(reg, launched):
 
     assert asyncio.run(go()) == ""
     assert len(_data("c1", "questions_reopened")) == 1
+
+
+def test_a_turn_with_no_savepoint_removes_nothing(wiki):
+    turn = _turn()
+    turn.savepoint = None
+    said, removed = questions.close(turn, {"page": "wiki/questions/who-is-maya.md"})
+    assert said.startswith("Not removed")
+    assert removed == ""
+    assert (wiki / "wiki/questions/who-is-maya.md").exists()
+
+
+def test_a_skipped_question_answered_early_is_removed_once_set_back_to_open(wiki):
+    page = wiki / "wiki/questions/who-is-maya.md"
+    page.write_text(f"---\nskipped: {_days_ago(2)}\nstatus: skipped\n---\n# Who?\n")
+    said, _ = questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})
+    assert "status: open" in said
+    page.write_text(f"---\nskipped: {_days_ago(2)}\nstatus: open\n---\n# Who?\n")
+    assert questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})[1]
