@@ -116,8 +116,8 @@ def test_the_replay_echo_is_asked_for_only_with_injection(tmp_path, monkeypatch)
     chat = Registry().begin(user_email="a@e.com", conversation_id="c")
     mcp = Registry().begin(user_email="a@e.com")
 
-    assert "replay-user-messages" in agent._options("a", None, "", chat).extra_args
-    assert "replay-user-messages" not in agent._options("a", None, "", mcp).extra_args
+    assert "replay-user-messages" in agent._options("a", None, chat).extra_args
+    assert "replay-user-messages" not in agent._options("a", None, mcp).extra_args
 
 
 # --- recognising the moment it is read -------------------------------------
