@@ -466,7 +466,12 @@ Not measured, and it bounds all of this. The pages and the messages were
 invented by the same author, for this test, so 0.6 is a starting value that
 happens to separate them; it is not fitted on a household's wiki, whose
 pages are longer, older and messier. The real database could not be reached
-from where this was run. No real agent turn has been sent a note. And a
-question about how a folder is laid out, which matches that folder's
-`GUIDE.md` and no page in it, is offered nothing: a guide only travels with
-a page.
+from where this was run. No real agent turn has been sent a note.
+
+This section first ended by saying that a question about how a folder is
+laid out, matching that folder's `GUIDE.md` and no page in it, is offered
+nothing. That was wrong, and a review caught it: the tally behind it counted
+pages and not guides. A `GUIDE.md` chunk that meets the rule is offered by
+itself, with a note worded for that case. The message in question put its
+guide first in both halves with two shared words at a distance of 0.48,
+which meets the rule; the note it would have produced was not looked at.

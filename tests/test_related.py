@@ -18,11 +18,14 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import tomllib
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
 from app import agent, auth, kb, main, related, search, turns
+from app import config as config_module
 from app.conversations import Conversation, conversations
 from app.search import Candidate
 
@@ -400,6 +403,37 @@ def send(turn: turns.Turn, text: str, context: dict[str, str] | None = None) -> 
     found = asyncio.run(related.find(turn, text, context))
     related.record(turn, found)
     return found.note if found else ""
+
+
+def test_the_configured_distance_reaches_the_rule(searched, monkeypatch):
+    """`select` is tested with a ceiling passed by hand. This is the wire
+    from the setting to it: without it, the line in fly.toml does nothing
+    and nothing says so - `near` simply never appears in an event."""
+    paraphrase = cand(
+        "wiki/projects/deck.md", lexical_rank=None, matched=0, distance=0.46
+    )
+    searched["candidates"] = [paraphrase]
+    assert send(_turn(), MESSAGE) == ""  # the fixture's ceiling is unset
+
+    _configure(monkeypatch, related_max_distance=0.6)
+    note = send(_turn(), MESSAGE)
+    assert str(kb.workspace_root() / "wiki/projects/deck.md") in note
+    assert _events()[-1]["pages"][0]["why"] == "near"
+
+
+def test_the_distance_the_deployment_sets_is_one_the_config_reads(monkeypatch):
+    """fly.toml is where paraphrase matching is switched on, as a string in
+    `[env]`. A value the config cannot read is `None`: off, silently."""
+    fly = tomllib.loads((Path(__file__).parent.parent / "fly.toml").read_text())
+    raw = fly["env"]["RELATED_MAX_DISTANCE"]
+    monkeypatch.setenv("RELATED_MAX_DISTANCE", raw)
+    ceiling = config_module._optional_float("RELATED_MAX_DISTANCE")
+    assert ceiling is not None
+    assert 0 < ceiling < 1, "a cosine distance between a page and a message"
+    monkeypatch.setenv("RELATED_MAX_DISTANCE", "0,6")
+    assert config_module._optional_float("RELATED_MAX_DISTANCE") is None
+    monkeypatch.delenv("RELATED_MAX_DISTANCE")
+    assert config_module._optional_float("RELATED_MAX_DISTANCE") is None
 
 
 def test_a_message_gets_a_note_and_leaves_an_event(searched):
