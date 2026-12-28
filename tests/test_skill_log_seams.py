@@ -379,6 +379,29 @@ def test_a_failure_while_the_log_write_waits_keeps_the_records_it_has(
     assert len(skill_log.rows) == 1
 
 
+def test_a_retirement_whose_log_write_timed_out_still_gets_its_row(
+    workspace, skill_log, monkeypatch
+):
+    """A retirement saves its record with `skill_before` still empty."""
+    turn = Registry().begin(user_email="reflection@a", interactive=False)
+    turn.reflection = True
+    turn.skill_before = {}
+    turn.evolved = [evolve.Change("lint", "/kb/skills/lint/SKILL.md", True, 0)]
+    saved = {"id": LINT_ID, "skill": "lint", "summary": "lint: retired"}
+    turn.skill_changes = [saved]
+
+    def finalise(*_args, **_kwargs):
+        raise AssertionError("the record is already saved")
+
+    monkeypatch.setattr(evolve, "finalise_changes", finalise)
+
+    asyncio.run(agent._salvage_reflection_edits(turn, "a", "manual", logged=False))
+
+    (row,) = skill_log.rows
+    assert (row["kind"], row["change_id"]) == ("change", LINT_ID)
+    assert row["savepoint"] == f"reflect-{turn.id}"
+
+
 def test_a_failure_before_any_record_still_saves_them_once(
     workspace, skill_log, monkeypatch
 ):

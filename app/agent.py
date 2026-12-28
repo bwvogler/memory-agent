@@ -1425,7 +1425,10 @@ async def _salvage_reflection_edits(
     # task, and the cancel passes `except Exception` below: the write would
     # stay with no record, no card and no restore.
     turn.pausable = False
-    if logged or not turn.skill_before:
+    # `skill_changes` as well as `skill_before`: a retirement saves its
+    # record without ever filling `skill_before`, and its log write can time
+    # out like any other.
+    if logged or not (turn.skill_before or turn.skill_changes):
         return
     failed_trigger = f"{trigger} (the reflection failed afterwards)"
     try:
