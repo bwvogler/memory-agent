@@ -368,3 +368,28 @@ that is the whole delivery mechanism — there is no scheduler in `app/`, which 
 the Conception gap ADR 0011 names. Somebody has to open the page or query the
 endpoint. Re-authorising is a laptop-and-browser job either way, so the ceiling on
 this is a reminder, not automation.
+
+## Amendment: a reflection a chat started has one in-process server (`img-ucm`)
+
+"Reflection gets no connected service" above opens by saying
+`_reflection_options` builds no `mcp_servers` at all. That stopped being true
+with ADR 0029: a reflection or review that a conversation turn started is
+given `chats`, the two read-only tools over what was said in chat.
+
+The rule that section was protecting is unchanged, and is the one to read it
+for now: **a reflection gets no catalog server.** Nothing from
+`app/mcp_catalog.py` reaches it, no credential is resolved for it, and it
+still has no `can_use_tool`. `chats` is not a connected service in this ADR's
+sense. It is in-process, defined in the image, makes no outbound request and
+launches no command, so none of the arguments above about a `command` this
+container executes apply to it.
+
+Two things did change. A reflection now reads more than the ledger, and ADR
+0029 records why and what bounds it. And `_reflection_options` sets
+`strict_mcp_config`, which it did not need while it had no servers: its cwd
+is writable scratch, and the flag is what stops a `.mcp.json` written there
+from adding a second one. A reflection nothing in a chat started still has an
+empty `mcp_servers`, and then sends the flag alone. The bundled CLI was
+started that way and got past argument parsing to its first request, where an
+unknown flag stops it at once; no reflection has run to completion with it.
+

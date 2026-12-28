@@ -12,6 +12,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import asyncpg
 import pytest
 
 from app import agent, chat_search
@@ -460,6 +461,87 @@ def test_a_schema_that_cannot_be_created_turns_search_off_not_the_app(
 # --- what the tools say ------------------------------------------------------
 
 
+def test_what_the_database_will_not_store_is_left_out_of_a_passage():
+    """A NUL or a lone surrogate sits in the log as a JSON escape. Decoded,
+    it made the insert fail, and that chat's mark never moved again."""
+    log = Log()
+    log.add(
+        "user_message",
+        '{"text": "pasted \\u0000 text \\ud83d and \\ud83d\\ude00"}',
+        "t1",
+    )
+    log.streams("fine", "\x00", " then", turn="t1")
+    log.done("t1")
+
+    passages, _ = chat_search.build_passages(log.events)
+
+    assert [p.content for p in passages] == [
+        "pasted  text  and \U0001f600",
+        "fine then",
+    ]
+    for passage in passages:
+        passage.content.encode("utf-8")
+
+
+class Fussy(Store):
+    """A store that refuses a pass holding a passage with `bad` in it, the
+    way Postgres refuses data it cannot hold."""
+
+    error: type[Exception] = asyncpg.DataError
+
+    def __init__(self, logs: dict[str, Log]) -> None:
+        super().__init__(logs)
+        self.singles = 0
+
+    async def write_passages(self, conversation_id, passages, indexed_seq) -> None:
+        if any("bad" in p["content"] for p in passages):
+            raise self.error("invalid byte sequence")
+        await super().write_passages(conversation_id, passages, indexed_seq)
+
+    async def write_passage(self, conversation_id, passage) -> None:
+        self.singles += 1
+        if "bad" in passage["content"]:
+            raise self.error("invalid byte sequence")
+        self.passages.setdefault(conversation_id, []).append(passage)
+
+
+def _fussy(monkeypatch, error: type[Exception] = asyncpg.DataError) -> Fussy:
+    log = _chat("a bad one", "March.")
+    fake = Fussy({"a": log})
+    fake.error = error
+    monkeypatch.setattr(chat_search, "_store", fake)
+    monkeypatch.setattr(chat_search, "_state", "ready")
+    return fake
+
+
+def test_one_passage_the_database_refuses_costs_only_itself(monkeypatch):
+    """Not everything said in that chat from then on."""
+    fake = _fussy(monkeypatch)
+
+    assert asyncio.run(chat_search.index()) == 1
+
+    assert [p["content"] for p in fake.passages["a"]] == ["March."]
+    assert fake.marks["a"] == fake.logs["a"].events[-1]["seq"]
+
+    fake.logs["a"].says("and the bins?", "t2")
+    fake.logs["a"].streams("Tuesday.", turn="t2")
+    fake.logs["a"].done("t2")
+
+    assert asyncio.run(chat_search.index()) == 2
+    assert [p["content"] for p in fake.passages["a"]][-1] == "Tuesday."
+
+
+def test_a_lost_connection_is_not_mistaken_for_bad_data(monkeypatch):
+    """Skipping rows and moving the mark then would drop a whole pass."""
+    fake = _fussy(monkeypatch, ConnectionError)
+
+    assert asyncio.run(chat_search.index()) == 0
+
+    assert fake.singles == 0
+    assert "a" not in fake.marks
+    assert "a" not in fake.passages
+
+
 def _hit(**changes: Any) -> Hit:
     base: dict[str, Any] = {
         "conversation_id": "c" * 32,
@@ -548,11 +630,14 @@ def _row(seq: int, role: str, content: str, **more: Any) -> dict:
     return {
         "seq": seq,
         "part": 0,
+        "last_part": 0,
+        "undone": False,
         "role": role,
         "actor": more.get("actor", BRIAN if role == "person" else None),
         "said_at": T0,
         "content": content,
         "outcome": more.get("outcome"),
+        **{k: more[k] for k in ("part", "last_part", "undone") if k in more},
     }
 
 
@@ -579,6 +664,124 @@ def test_reading_from_the_start_of_a_chat_offers_nothing_earlier():
 
     assert "Earlier" not in text
     assert "Later: at=2." in text
+
+
+def _pieces(seq: int, parts: range, of: int) -> list[dict]:
+    """Some of the pieces a long reply at `seq` was cut into."""
+    return [_row(seq, "agent", f"piece {n}", part=n, last_part=of - 1) for n in parts]
+
+
+def test_a_match_in_a_later_piece_of_a_long_message_prints_its_part():
+    """`at` alone names the message; a turn's whole reply is one message."""
+    text = chat_search.render_results([_hit(seq=5, part=6), _hit(seq=9)], "boiler")
+
+    assert f"chat={'c' * 32} at=5 part=6\n" in text
+    assert f"chat={'c' * 32} at=9\n" in text
+    assert "its `part` when one is printed" in text
+
+
+def test_reading_a_piece_marks_that_piece_and_no_other():
+    """All of a message's pieces share a seq. Marking by seq alone put the
+    arrow on four pieces, none of them the one that matched."""
+    rows = [*_pieces(5, range(3, 10), of=10)]
+
+    text = chat_search.render_passages({"title": "Boiler"}, rows, "c" * 32, 5, 6)
+
+    assert text.count("<- the passage you asked for") == 1
+    assert "[at=5 part=6] 2026-11-03 · you (the agent) replied:  <- the" in text
+    assert "around 5 part=6," in text
+
+
+def test_reading_on_from_the_middle_of_a_message_stays_inside_it():
+    """Or its middle pieces are returned by no address at all."""
+    rows = _pieces(5, range(3, 7), of=10)
+
+    text = chat_search.render_passages({"title": "Boiler"}, rows, "c" * 32, 5, 3)
+
+    assert "Earlier: at=5 part=2. Later: at=5 part=7." in text
+
+
+def test_reading_on_from_the_end_of_a_message_moves_to_the_next():
+    rows = [_row(4, "person", "and the boiler?"), *_pieces(5, range(3), of=3)]
+
+    text = chat_search.render_passages({"title": "Boiler"}, rows, "c" * 32, 4)
+
+    assert "Earlier: at=3. Later: at=6." in text
+
+
+def test_the_read_tool_asks_the_store_for_the_piece(store, monkeypatch):
+    asked: dict = {}
+
+    async def read_passages_around(conversation_id, seq, span, part=0):
+        asked.update(chat=conversation_id, seq=seq, span=span, part=part)
+        return {"title": "Boiler"}, _pieces(5, range(6, 7), of=10)
+
+    monkeypatch.setattr(
+        store, "read_passages_around", read_passages_around, raising=False
+    )
+
+    text = asyncio.run(
+        chat_search.answer_read({"chat": "c" * 32, "at": 5, "part": 6, "span": 99})
+    )
+
+    assert asked == {"chat": "c" * 32, "seq": 5, "span": 6, "part": 6}
+    assert "<- the passage you asked for" in text
+    assert "whole numbers" in asyncio.run(
+        chat_search.answer_read({"chat": "x", "at": 5, "part": "middle"})
+    )
+
+
+def test_a_turn_swept_up_in_an_earlier_revert_says_its_writes_are_gone():
+    """It is `ok` in the ledger: nobody called it wrong. Its reply still
+    claims a page it no longer wrote."""
+    swept = chat_search.render_results([_hit(undone=True)], "boiler")
+    read = chat_search.render_passages(
+        {"title": "Boiler"}, [_row(41, "agent", "Added it.", undone=True)], "c", 41
+    )
+
+    for text in (swept, read):
+        assert "an earlier turn was later reverted" in text
+        assert "rolled back with it" in text
+
+
+def test_a_reverted_turn_is_not_told_twice_and_a_flagged_one_keeps_both():
+    reverted = chat_search.render_results(
+        [_hit(outcome="reverted", undone=True)], "boiler"
+    )
+    flagged = chat_search.render_results(
+        [_hit(outcome="flagged", undone=True)], "boiler"
+    )
+
+    assert "this turn was later reverted" in reverted
+    assert "rolled back with it" not in reverted
+    assert "someone flagged this reply as wrong" in flagged
+    assert "rolled back with it" in flagged
+
+
+def test_turns_a_revert_took_with_it_are_recorded_once_each(store, monkeypatch):
+    recorded: list = []
+
+    async def mark_turns_undone(turns):
+        recorded.append(list(turns))
+
+    monkeypatch.setattr(store, "mark_turns_undone", mark_turns_undone, raising=False)
+
+    asyncio.run(chat_search.note_undone([("c2", "new"), (None, "mcp-turn")]))
+
+    assert recorded == [[("c2", "new")]]
+
+
+def test_recording_them_never_breaks_the_revert(store, monkeypatch):
+    async def broken(_turns):
+        msg = "connection lost"
+        raise ConnectionError(msg)
+
+    monkeypatch.setattr(store, "mark_turns_undone", broken, raising=False)
+
+    asyncio.run(chat_search.note_undone([("c2", "new")]))
+    monkeypatch.setattr(chat_search, "_state", "unavailable")
+    asyncio.run(chat_search.note_undone([("c2", "new")]))
+    asyncio.run(chat_search.note_undone([]))
 
 
 def test_reading_a_chat_that_does_not_exist_says_so():

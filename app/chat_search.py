@@ -31,10 +31,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
+import asyncpg
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
 from . import auth
@@ -171,6 +173,16 @@ def split_passage(text: str, limit: int = MAX_PASSAGE_CHARS) -> list[str]:
     return pieces
 
 
+# What Postgres will not take in a text value: a NUL, and a lone surrogate,
+# which cannot be encoded as UTF-8 at all. Both survive in the event log as
+# JSON escapes (`\\u0000`), so decoding a message brings them back to life.
+_UNSTORABLE_CHARS = re.compile("[\x00\ud800-\udfff]")
+
+
+def _storable(text: str) -> str:
+    return _UNSTORABLE_CHARS.sub("", text)
+
+
 def _message_text(data: str) -> str:
     try:
         return str(json.loads(data or "{}").get("text") or "")
@@ -231,7 +243,7 @@ def build_passages(events: list[dict]) -> tuple[list[Passage], int | None]:
 
     def emit(first: dict, role: str, text: str) -> None:
         actor = first.get("actor") if role == ROLE_PERSON else None
-        for part, piece in enumerate(split_passage(text)):
+        for part, piece in enumerate(split_passage(_storable(text))):
             passages.append(
                 Passage(
                     seq=first["seq"],
@@ -299,6 +311,62 @@ async def index(conversation_id: str | None = None) -> int:
             return 0
 
 
+async def _store_passages(
+    store: PostgresSessionStore,
+    chat_id: str,
+    rows: list[dict],
+    through: int,
+) -> int:
+    """Write one pass's passages and move the mark. Returns how many landed.
+
+    All together when the database takes them, which is always, so far. If
+    it refuses the DATA - not a timeout, not a lost connection - each row is
+    tried alone and the one it will not take is skipped and logged. Without
+    this, one such message held its chat's mark for good: every later pass
+    built the same rows and failed the same way, and nothing said in that
+    chat afterwards was ever searchable. `_storable` removes the two causes
+    known today; this is for the one nobody has met yet.
+    """
+    try:
+        await store.write_passages(chat_id, rows, through)
+    except asyncpg.DataError:
+        log.warning("chat %s: a passage was refused, writing one by one", chat_id)
+    else:
+        return len(rows)
+    landed = 0
+    for row in rows:
+        try:
+            await store.write_passage(chat_id, row)
+            landed += 1
+        except asyncpg.DataError:
+            log.exception(
+                "chat %s: passage at seq %s part %s cannot be stored and is "
+                "left out of chat search",
+                chat_id,
+                row["seq"],
+                row["part"],
+            )
+    await store.write_passages(chat_id, [], through)
+    return landed
+
+
+async def note_undone(turns: list[tuple[str | None, str]]) -> None:
+    """Record turns whose wiki writes a revert of an EARLIER turn rolled
+    back, so search can say so. Never raises.
+
+    `turns` are `(conversation_id, turn_id)`; one in no conversation has no
+    passages and is dropped. The turn that was clicked is not passed here:
+    it is `reverted` in the outcome ledger already.
+    """
+    pairs = [(c, t) for c, t in turns if c]
+    if not pairs or _state != "ready" or _store is None:
+        return
+    try:
+        await _store.mark_turns_undone(pairs)
+    except Exception:
+        log.exception("could not record %d turns as rolled back", len(pairs))
+
+
 async def _index(store: PostgresSessionStore, conversation_id: str | None) -> int:
     written = 0
     for chat_id, mark in await store.conversations_to_index(conversation_id):
@@ -307,8 +375,9 @@ async def _index(store: PostgresSessionStore, conversation_id: str | None) -> in
             passages, through = build_passages(events)
             if through is None or through <= mark:
                 continue
-            await store.write_passages(chat_id, [p.as_row() for p in passages], through)
-            written += len(passages)
+            written += await _store_passages(
+                store, chat_id, [p.as_row() for p in passages], through
+            )
         except Exception:
             # One chat that cannot be read must not stop the rest. Its mark
             # has not moved, so the next pass tries it again.
@@ -337,6 +406,10 @@ class Hit:
     snippet: str
     outcome: str | None = None
     has_all: bool = True
+    # Which piece of a long message this is. With `seq`, its address.
+    part: int = 0
+    # Rolled back by a revert of an earlier turn - see `note_undone`.
+    undone: bool = False
 
 
 class BadDateError(ValueError):
@@ -394,6 +467,8 @@ async def search(
             snippet=r["snippet"] or "",
             outcome=r["outcome"],
             has_all=bool(r["has_all"]),
+            part=int(r["part"]),
+            undone=bool(r["undone"]),
         )
         for r in rows
     ]
@@ -407,6 +482,28 @@ _OUTCOME_NOTES = {
     "was rolled back",
     "flagged": "someone flagged this reply as wrong",
 }
+_UNDONE_NOTE = (
+    "an earlier turn was later reverted, and what this turn wrote to the "
+    "wiki was rolled back with it"
+)
+
+
+def _notes(outcome: str | None, undone: object) -> list[str]:
+    """What happened to a passage's turn afterwards, as lines to print.
+
+    Both can be true of one turn, and a `reverted` turn needs no second
+    line saying its writes are gone.
+    """
+    notes = [_OUTCOME_NOTES[outcome]] if outcome in _OUTCOME_NOTES else []
+    if undone and outcome != "reverted":
+        notes.append(_UNDONE_NOTE)
+    return notes
+
+
+def _addr(seq: int, part: int) -> str:
+    """A passage's address as both tools print it and `read` takes it."""
+    return f"at={seq}" if not part else f"at={seq} part={part}"
+
 
 _UNAVAILABLE = (
     "Chat search is unavailable right now, so this says nothing about what "
@@ -429,7 +526,8 @@ _HEADER = (
 )
 
 _FOLLOW_UP = (
-    "\nTo read the exchange around a passage, call `{read}` with its `chat` and `at`."
+    "\nTo read the exchange around a passage, call `{read}` with its `chat` "
+    "and `at`, and its `part` when one is printed."
 )
 _LINK_HINT = " To point the person at a chat, link it as `[its title](/?c=<chat>)`."
 # How a result from the caller's own chat is marked. A reflection is in no
@@ -498,10 +596,8 @@ def render_results(
         )
         mark = _HERE_REFLECTION if reflecting else _HERE_CHAT
         this = mark if hit.conversation_id in here else ""
-        lines.append(f"   chat={hit.conversation_id} at={hit.seq}{this}")
-        note = _OUTCOME_NOTES.get(hit.outcome or "")
-        if note:
-            lines.append(f"   [{note}]")
+        lines.append(f"   chat={hit.conversation_id} {_addr(hit.seq, hit.part)}{this}")
+        lines.extend(f"   [{note}]" for note in _notes(hit.outcome, hit.undone))
         snippet = " ".join(hit.snippet.split())
         if snippet:
             lines.append(_quoted(f"...{snippet}..."))
@@ -526,23 +622,35 @@ _READ_HEADER = (
 )
 
 
-async def read(conversation_id: str, seq: int, span: int = DEFAULT_SPAN) -> str:
+async def read(
+    conversation_id: str, seq: int, span: int = DEFAULT_SPAN, part: int = 0
+) -> str:
     """The text `mcp__chats__read` returns: the passages around one."""
     if _state != "ready" or _store is None:
         return _UNAVAILABLE
     span = max(1, min(span, MAX_SPAN))
     try:
-        chat, rows = await _store.read_passages_around(conversation_id, seq, span)
+        chat, rows = await _store.read_passages_around(
+            conversation_id, seq, span, max(part, 0)
+        )
     except Exception:
         log.exception("could not read chat %s", conversation_id)
         return _UNAVAILABLE
-    return render_passages(chat, rows, conversation_id, seq)
+    return render_passages(chat, rows, conversation_id, seq, max(part, 0))
 
 
 def render_passages(
-    chat: dict | None, rows: list[dict], conversation_id: str, seq: int
+    chat: dict | None,
+    rows: list[dict],
+    conversation_id: str,
+    seq: int,
+    part: int = 0,
 ) -> str:
-    """Pure half of `read`."""
+    """Pure half of `read`.
+
+    The one marked is the piece that was asked for, by `(seq, part)`: a long
+    message is several rows sharing a seq, and marking them all said nothing.
+    """
     if chat is None:
         return _NO_SUCH_CHAT.format(search=SEARCH_TOOL)
     title = _title(chat.get("title") or "")
@@ -554,25 +662,33 @@ def render_passages(
             chat=conversation_id,
             n=len(rows),
             s="" if len(rows) == 1 else "s",
-            seq=seq,
+            seq=_addr(seq, part).removeprefix("at="),
         )
     ]
     for row in rows:
-        mark = "  <- the passage you asked for" if row["seq"] == seq else ""
+        asked = (row["seq"], row["part"]) == (seq, part)
+        mark = "  <- the passage you asked for" if asked else ""
         lines.append(
-            f"[at={row['seq']}] {_day(row['said_at'])} · "
+            f"[{_addr(row['seq'], row['part'])}] {_day(row['said_at'])} · "
             f"{_speaker(row['role'], row['actor'])}:{mark}"
         )
-        note = _OUTCOME_NOTES.get(row.get("outcome") or "")
-        if note:
-            lines.append(f"   [{note}]")
+        lines.extend(
+            f"   [{note}]" for note in _notes(row.get("outcome"), row.get("undone"))
+        )
         lines.append(_quoted(row["content"]))
         lines.append("")
-    first, last = rows[0]["seq"], rows[-1]["seq"]
-    earlier = f"Earlier: at={first - 1}. " if first > 1 else ""
-    lines.append(
-        f"To read on, call `{READ_TOOL}` again. {earlier}Later: at={last + 1}."
-    )
+    first, last = rows[0], rows[-1]
+    # The passage just before the first shown, and just after the last,
+    # which is the next piece of the same message only if it has one.
+    if first["part"]:
+        earlier = f"Earlier: {_addr(first['seq'], first['part'] - 1)}. "
+    elif first["seq"] > 1:
+        earlier = f"Earlier: {_addr(first['seq'] - 1, 0)}. "
+    else:
+        earlier = ""
+    more = last["part"] < (last.get("last_part") or 0)
+    later = _addr(last["seq"], last["part"] + 1) if more else _addr(last["seq"] + 1, 0)
+    lines.append(f"To read on, call `{READ_TOOL}` again. {earlier}Later: {later}.")
     return "\n".join(lines)
 
 
@@ -593,7 +709,8 @@ _SEARCH_DESCRIPTION = (
 _READ_DESCRIPTION = (
     "Read the passages either side of one that mcp__chats__search returned, "
     "oldest first, to see the question an answer was given to or how an "
-    "exchange ended. Pass the `chat` and `at` values that search printed."
+    "exchange ended. Pass the `chat` and `at` values that search printed, "
+    "and `part` when it printed one."
 )
 
 
@@ -687,13 +804,14 @@ async def answer_search(
 async def answer_read(args: dict[str, Any]) -> str:
     try:
         seq = int(args.get("at") or 0)
+        part = int(args.get("part") or 0)
         span = int(args.get("span") or DEFAULT_SPAN)
     except (TypeError, ValueError):
         return _BAD_NUMBER
-    return await read(str(args.get("chat") or ""), seq, span)
+    return await read(str(args.get("chat") or ""), seq, span, part)
 
 
-_BAD_NUMBER = "`limit`, `at` and `span` must be whole numbers."
+_BAD_NUMBER = "`limit`, `at`, `part` and `span` must be whole numbers."
 
 
 def server_for(turn: Turn) -> McpSdkServerConfig:
@@ -751,6 +869,11 @@ def server_for(turn: Turn) -> McpSdkServerConfig:
                 "at": {
                     "type": "integer",
                     "description": "The `at` value a search result printed.",
+                },
+                "part": {
+                    "type": "integer",
+                    "description": "The `part` value, when the result printed "
+                    "one: which piece of a long message. Leave out otherwise.",
                 },
                 "span": {
                     "type": "integer",

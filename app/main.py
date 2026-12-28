@@ -1350,6 +1350,10 @@ async def _revert_holding(
     for conversation_id, undone_id in undone:
         if conversation_id:
             await questions.reopen_after_revert(conversation_id, undone_id)
+    # Search over what was said marks the clicked turn from the outcome
+    # ledger. The later turns the reset took with it are `ok` there, and
+    # stay so; this is what lets a result say their writes are gone too.
+    await chat_search.note_undone(undone[1:])
     return {"reverted_to": savepoint, "signal_bead": bead_id}
 
 

@@ -2124,6 +2124,142 @@ def test_what_was_said_in_chat_is_found_on_the_real_store(stack):
     app_exec("python", "-c", CHAT_SEARCH_SCRIPT)
 
 
+CHAT_SEARCH_EDGES_SCRIPT = """
+import asyncio
+import json
+import re
+import uuid
+
+import asyncpg
+
+from app import chat_search
+from app.config import config
+from app.session_store import PostgresSessionStore
+
+TOK = 'zq' + ''.join(chr(ord('a') + int(c, 16)) for c in uuid.uuid4().hex[:10])
+ids = {k: uuid.uuid4().hex for k in ('chat', 'odd', 'long', 'swept', 'stood')}
+
+
+def event(seq, turn_id, kind, data, actor=None):
+    return {'seq': seq, 'turn_id': turn_id, 'kind': kind, 'data': data,
+            'actor': actor}
+
+
+async def main_():
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+    await chat_search.start(s)
+    assert chat_search.status()['state'] == 'ready', chat_search.status()
+    chat, odd = ids['chat'], ids['odd']
+    await s.create_conversation(chat, 'dev@localhost', 'Long answers')
+    await s.create_conversation(odd, 'dev@localhost', 'Odd characters')
+
+    # 1. A reply cut into ten pieces, the word in the eighth. Search gives
+    #    the piece's address, and read returns the pieces around THAT one.
+    paragraphs = [('paragraph %d ' % n) + 'filler words ' * 105 for n in range(10)]
+    paragraphs[7] += TOK
+    await s.append_conversation_events(chat, [
+        event(1, ids['long'], 'user_message',
+              json.dumps({'text': 'tell me everything'}), 'dev@localhost'),
+        event(2, ids['long'], 'text_delta', '\\n\\n'.join(paragraphs)),
+        event(3, ids['long'], 'turn_done', '{}'),
+    ])
+    assert await chat_search.index(chat) == 11
+    (hit,) = [h for h in await chat_search.search(TOK) if h.conversation_id == chat]
+    assert (hit.seq, hit.part) == (2, 7), hit
+    _, rows = await s.read_passages_around(chat, 2, 3, 7)
+    assert [(r['seq'], r['part']) for r in rows] == [(2, n) for n in range(4, 10)], rows
+    assert {r['last_part'] for r in rows} == {9}, rows
+    text = await chat_search.read(chat, hit.seq, 3, hit.part)
+    assert text.count('the passage you asked for') == 1, text
+    marked = next(l for l in text.splitlines() if 'you asked for' in l)
+    assert marked.startswith('[at=2 part=7]'), marked
+    assert 'Earlier: at=2 part=3.' in text, text
+
+    #    And every piece is reachable by following "Later" from the start.
+    seen, addr = set(), (1, 0)
+    for _ in range(12):
+        text = await chat_search.read(chat, addr[0], 3, addr[1])
+        seen |= {int(m) for m in re.findall(r'\\[at=2 part=(\\d+)\\]', text)}
+        seen |= {0} if '[at=2]' in text else set()
+        later = re.search(r'Later: at=(\\d+)(?: part=(\\d+))?\\.', text)
+        addr = (int(later.group(1)), int(later.group(2) or 0))
+        if addr[0] > 2:
+            break
+    assert seen == set(range(10)), seen
+
+    # 2. What Postgres will not hold. It does refuse it - which is why a
+    #    passage is cleaned before it is written...
+    row = {'seq': 50, 'part': 0, 'turn_id': None, 'role': 'person',
+           'actor': 'dev@localhost', 'said_at': rows[0]['said_at'],
+           'content': 'a nul \\x00 here'}
+    try:
+        await s.write_passages(chat, [row], 50)
+    except asyncpg.DataError:
+        pass
+    else:
+        raise AssertionError('Postgres took a NUL in a text value')
+    assert (await s.conversations_to_index(chat))[0][1] == 3
+
+    #    ...so a message holding one, as the log stores it, is indexed.
+    await s.append_conversation_events(odd, [
+        event(1, ids['stood'], 'user_message',
+              json.dumps({'text': TOK + 'odd \\x00 and \\ud83d pasted'}),
+              'dev@localhost'),
+        event(2, ids['stood'], 'text_delta', 'Noted.'),
+        event(3, ids['stood'], 'turn_done', '{}'),
+    ])
+    assert await chat_search.index(odd) == 2
+    assert (await s.conversations_to_index(odd))[0][1] == 3
+    (found,) = await chat_search.search(TOK + 'odd')
+    assert found.conversation_id == odd, found
+
+    #    ...and if something still gets through, it costs one row and the
+    #    mark moves on, where it used to hold the chat's mark for good.
+    good = dict(row, seq=51, content=TOK + 'kept')
+    surrogate = dict(row, seq=52, content='half a pair \\ud83d')
+    assert await chat_search._store_passages(s, chat, [row, good, surrogate], 52) == 1
+    assert (await s.conversations_to_index(chat))[0][1] == 52
+    assert [h.seq for h in await chat_search.search(TOK + 'kept')] == [51]
+
+    # 3. A turn that a revert of an earlier one took with it says so, in
+    #    search and in read; one that stood does not. Recorded twice is once.
+    await s.append_conversation_events(chat, [
+        event(60, ids['swept'], 'user_message',
+              json.dumps({'text': 'add it'}), 'dev@localhost'),
+        event(61, ids['swept'], 'text_delta', 'Added ' + TOK + 'swept to the page.'),
+        event(62, ids['swept'], 'turn_done', '{}'),
+    ])
+    assert await chat_search.index(chat) == 2
+    for _ in range(2):
+        await chat_search.note_undone([(chat, ids['swept']), (None, 'no-chat')])
+    (swept,) = await chat_search.search(TOK + 'swept')
+    assert swept.undone and swept.outcome is None, swept
+    assert not found.undone and not hit.undone
+    text = await chat_search.read(chat, 61, 1)
+    assert text.count('rolled back with it') == 2, text  # the ask and the reply
+    assert 'rolled back with it' in chat_search.render_results([swept], TOK)
+
+    async with s._conn() as conn:
+        await conn.execute(
+            'DELETE FROM conversations WHERE id = ANY($1::text[])', [chat, odd])
+        left = await conn.fetchval(
+            'SELECT count(*) FROM conversation_turns_undone WHERE turn_id = $1',
+            ids['swept'])
+    assert left == 0, left
+    await s.close()
+
+asyncio.run(main_())
+"""
+
+
+def test_long_messages_bad_bytes_and_swept_turns_on_the_real_store(stack):
+    """Three things a review found that only a real Postgres can settle:
+    tuple bounds over a split message, what it refuses to store, and the
+    join that says a turn was rolled back."""
+    app_exec("python", "-c", CHAT_SEARCH_EDGES_SCRIPT)
+
+
 CHAT_SEARCH_LOOKUP_SCRIPT = """
 import asyncio
 import sys

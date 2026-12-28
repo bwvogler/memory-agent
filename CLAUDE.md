@@ -266,6 +266,12 @@ deltas back into the message a person read - a tool call in between becomes
 a paragraph break, a message sent into the turn ends the stretch - and
 `conversation_passages` holds those, with a `tsvector` over each.
 
+A message over 1,500 characters is several passages sharing a seq, and a
+turn's whole reply is one message, so **a passage's address is `(seq, part)`**:
+search prints `part` when it is not the first, `read` takes it and bounds on
+the pair. Bounded on seq alone, `read` returned the first pieces of a long
+reply whichever had matched and left its middle unreachable.
+
 Only a turn that has ended is indexed. `conversation_index_state` keeps a mark
 per chat and a pass never moves it into a turn that may still be running,
 which can only be the one that spoke last. So a passage is written once and
@@ -294,7 +300,14 @@ subagents get neither: `kb-query` also answers `/mcp`, and a reflection's
 summary goes back to whoever called it. Every result
 says it is a record of what was said then and not a request now, and notes a
 turn that was later reverted or flagged; that framing is a prompt, not a
-guard. The tables are created by `chat_search.start`, outside
+guard. A turn that a revert of an *earlier* turn took with it is `ok` in
+`turn_outcomes` and stays so, since that table is the denominator for
+per-skill rates; the revert route passes those turns to
+`chat_search.note_undone` and the note comes from `conversation_turns_undone`
+instead. A NUL or lone surrogate is dropped from a passage (`_storable`),
+because one refused insert used to hold a chat's mark for good; a pass the
+database still refuses as data is written row by row, skipping the bad one
+(`_store_passages`), and a lost connection is never handled that way. The tables are created by `chat_search.start`, outside
 `session_store.SCHEMA`, so a failure turns search off rather than taking
 conversations down, and `/healthz` reports `chat_search.state`
 (`ready`/`unconfigured`/`unavailable`). A `/?c=<id>` link in a reply switches

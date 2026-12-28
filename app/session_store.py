@@ -212,6 +212,18 @@ CREATE TABLE IF NOT EXISTS conversation_index_state (
         REFERENCES conversations(id) ON DELETE CASCADE,
     indexed_seq BIGINT NOT NULL
 );
+
+-- A turn whose wiki writes were rolled back because an EARLIER turn was
+-- reverted. The turn someone clicked Revert on is `reverted` in
+-- turn_outcomes; the later turns its workspace-wide reset took with it are
+-- not, on purpose - nobody called them wrong, and that table is the
+-- denominator for per-skill failure rates. But a reply saying "I've added it
+-- to the boiler page" is no longer true of them either, and search must say so.
+CREATE TABLE IF NOT EXISTS conversation_turns_undone (
+    turn_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    undone_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 
 # Every term is optional (`any_term`), because a question asked in passing -
@@ -253,12 +265,14 @@ ranked AS (
 )
 SELECT r.conversation_id, r.seq, r.part, r.turn_id, r.role, r.actor,
        r.said_at, r.has_all, r.score, c.title, o.outcome,
+       (u.turn_id IS NOT NULL) AS undone,
        ts_headline('english', r.content, q.any_term,
            'MaxFragments=2, MinWords=8, MaxWords=30, '
            'StartSel=**, StopSel=**, FragmentDelimiter= … ') AS snippet
 FROM   ranked r
 JOIN   conversations c ON c.id = r.conversation_id
-LEFT   JOIN turn_outcomes o ON o.turn_id = r.turn_id,
+LEFT   JOIN turn_outcomes o ON o.turn_id = r.turn_id
+LEFT   JOIN conversation_turns_undone u ON u.turn_id = r.turn_id,
        q
 -- A total order, for the reason app/search.py gives: without one, the rows a
 -- larger LIMIT returns first need not be the rows a smaller one returned.
@@ -269,20 +283,33 @@ LIMIT  $2
 
 # The passages either side of one, oldest first. Two bounded scans of the
 # primary key rather than a window over the whole chat.
+#
+# A passage is addressed by (seq, part), never by seq alone: a message over
+# the cut is several rows sharing a seq, and a turn's whole reply is one
+# message. Bounding on seq alone returned the first pieces of a long reply
+# whichever piece had matched, and left its middle reachable from nowhere.
 _PASSAGE_AROUND_SQL = """
 (SELECT p.seq, p.part, p.turn_id, p.role, p.actor, p.said_at, p.content,
-        o.outcome
+        o.outcome, (u.turn_id IS NOT NULL) AS undone,
+        (SELECT max(x.part) FROM conversation_passages x
+         WHERE x.conversation_id = p.conversation_id AND x.seq = p.seq)
+            AS last_part
  FROM   conversation_passages p
  LEFT   JOIN turn_outcomes o ON o.turn_id = p.turn_id
- WHERE  p.conversation_id = $1 AND p.seq < $2
+ LEFT   JOIN conversation_turns_undone u ON u.turn_id = p.turn_id
+ WHERE  p.conversation_id = $1 AND (p.seq, p.part) < ($2::bigint, $4::int)
  ORDER  BY p.seq DESC, p.part DESC
  LIMIT  $3)
 UNION ALL
 (SELECT p.seq, p.part, p.turn_id, p.role, p.actor, p.said_at, p.content,
-        o.outcome
+        o.outcome, (u.turn_id IS NOT NULL) AS undone,
+        (SELECT max(x.part) FROM conversation_passages x
+         WHERE x.conversation_id = p.conversation_id AND x.seq = p.seq)
+            AS last_part
  FROM   conversation_passages p
  LEFT   JOIN turn_outcomes o ON o.turn_id = p.turn_id
- WHERE  p.conversation_id = $1 AND p.seq >= $2
+ LEFT   JOIN conversation_turns_undone u ON u.turn_id = p.turn_id
+ WHERE  p.conversation_id = $1 AND (p.seq, p.part) >= ($2::bigint, $4::int)
  ORDER  BY p.seq ASC, p.part ASC
  LIMIT  $3 + 1)
 ORDER BY seq ASC, part ASC
@@ -1356,31 +1383,12 @@ class PostgresSessionStore:
 
         One transaction, so a pass that dies leaves the mark where it was
         and the next pass builds the same rows again: the insert ignores a
-        row already there and the mark only ever moves forward.
+        row already there and the mark only ever moves forward. No passages
+        is a legitimate call: it moves the mark alone.
         """
         async with self._conn() as conn, conn.transaction():
-            await conn.executemany(
-                """
-                INSERT INTO conversation_passages
-                    (conversation_id, seq, part, turn_id, role, actor,
-                     said_at, content)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                ON CONFLICT (conversation_id, seq, part) DO NOTHING
-                """,
-                [
-                    (
-                        conversation_id,
-                        p["seq"],
-                        p["part"],
-                        p.get("turn_id"),
-                        p["role"],
-                        p.get("actor"),
-                        p["said_at"],
-                        p["content"],
-                    )
-                    for p in passages
-                ],
-            )
+            if passages:
+                await self._insert_passages(conn, conversation_id, passages)
             await conn.execute(
                 """
                 INSERT INTO conversation_index_state (conversation_id, indexed_seq)
@@ -1392,6 +1400,58 @@ class PostgresSessionStore:
                 conversation_id,
                 indexed_seq,
             )
+
+    async def write_passage(self, conversation_id: str, passage: dict) -> None:
+        """Store one passage and leave the mark alone.
+
+        For `chat_search._store_passages`, which falls back to this when a
+        whole pass is refused: one row the database will not take must cost
+        that row, not everything said in the chat after it.
+        """
+        async with self._conn() as conn:
+            await self._insert_passages(conn, conversation_id, [passage])
+
+    async def mark_turns_undone(self, turns: list[tuple[str, str]]) -> None:
+        """Record `(conversation_id, turn_id)` pairs as rolled back by a
+        revert of an earlier turn. Idempotent."""
+        if not turns:
+            return
+        async with self._conn() as conn:
+            await conn.executemany(
+                """
+                INSERT INTO conversation_turns_undone (conversation_id, turn_id)
+                VALUES ($1, $2)
+                ON CONFLICT (turn_id) DO NOTHING
+                """,
+                turns,
+            )
+
+    @staticmethod
+    async def _insert_passages(
+        conn: Any, conversation_id: str, passages: list[dict]
+    ) -> None:
+        await conn.executemany(
+            """
+            INSERT INTO conversation_passages
+                (conversation_id, seq, part, turn_id, role, actor,
+                 said_at, content)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (conversation_id, seq, part) DO NOTHING
+            """,
+            [
+                (
+                    conversation_id,
+                    p["seq"],
+                    p["part"],
+                    p.get("turn_id"),
+                    p["role"],
+                    p.get("actor"),
+                    p["said_at"],
+                    p["content"],
+                )
+                for p in passages
+            ],
+        )
 
     @_retry_read
     async def search_passages(
@@ -1417,9 +1477,10 @@ class PostgresSessionStore:
 
     @_retry_read
     async def read_passages_around(
-        self, conversation_id: str, seq: int, span: int
+        self, conversation_id: str, seq: int, span: int, part: int = 0
     ) -> tuple[dict | None, list[dict]]:
-        """A chat's row and the passages either side of `seq`, oldest first."""
+        """A chat's row and the passages either side of `(seq, part)`,
+        oldest first."""
         async with self._conn() as conn:
             chat = await conn.fetchrow(
                 "SELECT id, title, created_at FROM conversations WHERE id = $1",
@@ -1427,7 +1488,9 @@ class PostgresSessionStore:
             )
             if chat is None:
                 return None, []
-            rows = await conn.fetch(_PASSAGE_AROUND_SQL, conversation_id, seq, span)
+            rows = await conn.fetch(
+                _PASSAGE_AROUND_SQL, conversation_id, seq, span, part
+            )
         return dict(chat), [dict(r) for r in rows]
 
     @_retry_read

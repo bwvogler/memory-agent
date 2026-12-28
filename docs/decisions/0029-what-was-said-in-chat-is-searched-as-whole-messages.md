@@ -36,6 +36,15 @@ the running turn ends the stretch, so a chat read back still alternates the
 way it happened. A long message is cut on paragraphs at 1,500 characters.
 `chat_search.build_passages` does this and is pure.
 
+**A passage's address is `(seq, part)`, never `seq` alone.** The pieces of a
+cut message share a seq, and a turn's whole reply is one message, so a
+multi-step turn is easily four pieces or more. Search prints `part` when it
+is not the first, `read` takes it, and "the passage you asked for" marks that
+piece. Addressed by seq alone, `read` returned the first pieces of a long
+reply whichever had matched, marked all of them, and left its middle
+reachable from no address. A review found that; it had shipped in this
+ADR's first commit.
+
 **Only a turn that has ended is indexed.** `conversation_index_state` keeps a
 mark per chat, and a pass never moves it into a turn that may still be
 running. Only the turn that spoke last can be: a conversation has one turn at
@@ -61,6 +70,16 @@ member can already open. Every result says it is a record of what was said
 then and not a request now, quotes each line, and says when the turn it came
 from was later reverted or flagged, read from `turn_outcomes` at query time.
 A chat link the agent writes as `/?c=<id>` switches chat in place.
+
+**A turn a revert took with it is recorded here, not in the ledger.**
+Reverting a turn resets the whole workspace, so it undoes every later turn
+too, and only the clicked one becomes `reverted` in `turn_outcomes`. A later
+turn's "I've added it to the boiler page" is then untrue and unmarked. The
+revert route passes those turns to `chat_search.note_undone`, which keeps
+them in `conversation_turns_undone`, and both tools print a second note from
+it. Marking them `reverted` in the ledger would have been one line and wrong:
+that table is the denominator for per-skill failure rates, and nobody called
+those turns wrong.
 
 **A turn gets the tools if a chat started it.** That is a turn in a
 conversation, and a reflection or review that a conversation turn's signal,
@@ -107,6 +126,17 @@ failure turns search off: `/healthz` reports `chat_search.state` as `ready`,
 
 - A passage is not revised, so nothing here removes one. A turn that was
   reverted stays findable, with a note. Deleting a chat is the only removal.
+- A NUL or a lone surrogate in a message is dropped from its passage
+  (`_storable`). Postgres refuses the first and UTF-8 cannot encode the
+  second, and both reach the log intact as JSON escapes. Before this, one
+  such message failed its chat's insert on every pass, so the mark never
+  moved and nothing said there afterwards was searchable. If the database
+  refuses a pass's data for a reason nobody has met yet, the rows are
+  written one at a time and the one it will not take is logged and left out
+  (`_store_passages`); a timeout or a lost connection is not treated that
+  way, since skipping rows then would drop a whole pass.
+- A turn swept up in a revert before this shipped has no note: nothing
+  recorded it at the time, and the savepoint history is not replayed.
 - What a person pasted into a message is indexed with the rest of it. What a
   tool returned, a thought, a subagent's words and a hand edit's diff are
   not. Coordinates from `locate_user` were never in the log (ADR 0013).
@@ -166,12 +196,21 @@ move backwards; deleting a chat removes its passages. A second test posts a
 message to the running app and finds it through a fresh connection, which is
 the only check that the app itself indexes at the end of a turn.
 
+A third covers what a review of this change found, also on the real
+Postgres: a reply cut into ten pieces is found at `part=7`, `read` returns
+pieces 4 to 9 with one mark, and following "Later" from the start reaches all
+ten; a NUL in a text value is refused with `asyncpg.DataError`, a message
+holding one is indexed once cleaned, and a pass holding two rows the
+database will not take stores the third and moves the mark; a turn passed to
+`note_undone` carries the note in both tools and goes when its chat does.
+
 Mutation-checked: nine changes to `build_passages`, the pass, the renderer
 and the option builder each fail a fast test, and three to the query and the
 delta join (every term required, no per-chat ordering, a space between
 deltas) each fail the container test. Eleven more to which reflection gets
 the tools, what its prompt says and how its results are marked each fail a
-fast test.
+fast test. Sixteen more to the fixes above each fail a test, four of them
+changes to the SQL that only the container test sees.
 
 By hand, on the same stack: two chats written straight to the log were not
 found, the app was restarted, and both were found with nothing else having
@@ -189,6 +228,8 @@ tools are deferred behind tool search like every in-process server's
 runs with tool search off, so it should see both tools outright; that an
 in-process server reaches a reflection's CLI at all is reasoned from the
 ordinary turn's, which uses the same option, and no reflection has run with
-one. The backfill
+one. A reflection nothing in a chat started sends `--strict-mcp-config` with
+no server at all; the bundled CLI started that way got past argument parsing,
+where an unknown flag stops it at once, but was not run to a result. The backfill
 has not been run against production's history, where one pass reads each
 chat's whole log.
