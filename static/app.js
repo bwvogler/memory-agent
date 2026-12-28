@@ -1708,7 +1708,9 @@ function kbLinkTo(path, text) {
   const a = document.createElement('a');
   a.href = '#';
   a.textContent = text;
-  a.onclick = (e) => { e.preventDefault(); openInPane({ kind: 'kb', path }); goToArticleOnMobile(); };
+  // openKbPath, not openInPane: that one is for the agent's own writes, and
+  // over unsaved text it says the agent changed the page and opens nothing.
+  a.onclick = (e) => { e.preventDefault(); openKbPath(path); goToArticleOnMobile(); };
   return a;
 }
 
