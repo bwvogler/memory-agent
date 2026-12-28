@@ -1469,10 +1469,6 @@ function openInPane(target) {
   // On mobile the centre pane is a swipe away rather than always visible, so
   // a write that navigates it needs a signal that survives being off-screen.
   markArticleDot();
-  // The 1:1 link is a destination someone chose. Opening the newest
-  // conversation replays its history, and a write replayed from last week
-  // must not take the questions and the Start button away before the tap.
-  if (oneOnOneLanding) return;
   // An agent write follows itself into the pane - but not over text someone
   // is in the middle of typing, and not behind a confirm() they did not ask
   // for. The editor says so instead, and a save will be refused if it was
@@ -2871,7 +2867,12 @@ function wireStreamHandlers(stream) {
     }
     if (d.ok) {
       const target = turnUI.toolTargets.get(d.id);
-      if (target) openInPane(target);
+      // The 1:1 link is a destination someone chose. Opening the newest
+      // conversation replays its history, and a write replayed from last
+      // week must not take the questions and the Start button away. Only
+      // this, the agent's own writes: a link someone clicks still opens.
+      // The landing ends with the first message sent, by Start or by hand.
+      if (target && !oneOnOneLanding) openInPane(target);
     }
   });
 
@@ -3410,6 +3411,18 @@ newChatBtn.addEventListener('click', async () => {
   openConversation(conversation_id);
 });
 
+// The landing is over once a message goes out: a reload should show the
+// folder, not offer to start a second session, and from here the agent's
+// writes follow into the pane as they do anywhere else.
+function endOneOnOneLanding() {
+  if (!oneOnOneLanding) return;
+  oneOnOneLanding = false;
+  updateOneOnOneBar();
+  if (location.pathname === ONE_ON_ONE_URL) {
+    history.replaceState({}, '', pathToKbUrl(ONE_ON_ONE_PATH) + location.search);
+  }
+}
+
 startOneOnOneBtn.addEventListener('click', async () => {
   startOneOnOneBtn.disabled = true;
   try {
@@ -3418,11 +3431,7 @@ startOneOnOneBtn.addEventListener('click', async () => {
     const { conversation_id } = await res.json();
     await loadConversations();
     openConversation(conversation_id);
-    // The landing is over: a reload should show the folder, not offer to
-    // start a second session.
-    oneOnOneLanding = false;
-    updateOneOnOneBar();
-    history.replaceState({}, '', pathToKbUrl(ONE_ON_ONE_PATH) + location.search);
+    endOneOnOneLanding();
     // Posted directly, not through the composer: that would send whatever
     // draft, attachment or Plan setting it happened to hold along with it.
     const context = buildViewerContext();
@@ -3614,6 +3623,8 @@ form.addEventListener('submit', async (e) => {
     });
     if (res.ok) {
       try { const sent = await res.clone().json(); if (sent.turn_id) sentTurns.add(sent.turn_id); } catch {}
+      // Typed "let's do our 1:1" instead of pressing Start: same thing.
+      endOneOnOneLanding();
     }
     if (!res.ok) {
       // Surface the server's own reason. A rejected attachment answers 400

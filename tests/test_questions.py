@@ -16,9 +16,10 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from claude_agent_sdk import ResultMessage
 from fastapi import HTTPException
 
-from app import agent, auth, main, questions
+from app import agent, auth, main, questions, signals
 from app.conversations import conversations
 from app.turns import Registry, Turn, TurnState
 
@@ -548,7 +549,7 @@ def test_a_turn_that_ended_on_an_error_result_hands_its_card_back(reg, launched)
         await asyncio.sleep(0)
         turn = launched[0]["turn"]
         turn.terminal_reason = "completed"
-        turn.result_error = True
+        turn.run_failed = True
         turn.finish(TurnState.DONE)
         questions.reopen(turn)
         return card_id
@@ -615,3 +616,27 @@ def test_a_skipped_question_answered_early_is_removed_once_set_back_to_open(wiki
     assert "status: open" in said
     page.write_text(f"---\nskipped: {_days_ago(2)}\nstatus: open\n---\n# Who?\n")
     assert questions.close(_turn(), {"page": "wiki/questions/who-is-maya.md"})[1]
+
+
+def test_one_failed_run_marks_the_turn_even_if_a_later_run_is_clean():
+    def result(reason: str, *, is_error: bool = False) -> ResultMessage:
+        return ResultMessage(
+            subtype="success",
+            duration_ms=1,
+            duration_api_ms=1,
+            is_error=is_error,
+            num_turns=1,
+            session_id="s",
+            terminal_reason=reason,
+        )
+
+    clean = _turn()
+    signals.observe_message(clean, result("completed"))
+    assert clean.run_failed is False
+
+    for first in (result("max_turns"), result("completed", is_error=True)):
+        turn = _turn()
+        signals.observe_message(turn, first)
+        signals.observe_message(turn, result("completed"))
+        assert turn.terminal_reason == "completed"
+        assert turn.run_failed is True

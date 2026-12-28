@@ -315,7 +315,11 @@ def observe_message(turn: Turn, message: object) -> None:
             turn.terminal_reason = message.terminal_reason or (
                 OUTCOME_MAX_TURNS if message.subtype == "error_max_turns" else None
             )
-            turn.result_error = bool(message.is_error)
+            turn.run_failed = (
+                turn.run_failed
+                or bool(message.is_error)
+                or turn.terminal_reason not in (None, "completed")
+            )
             turn.permission_denials = [
                 _denied_tool(d) for d in (message.permission_denials or [])
             ]

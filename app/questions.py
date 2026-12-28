@@ -249,7 +249,7 @@ def reopen(turn: Turn) -> None:
     if (
         turn.state.value == "done"
         and turn.terminal_reason in _FINISHED
-        and not turn.result_error
+        and not turn.run_failed
     ):
         return
     card_id, turn.card_ref = turn.card_ref, ""

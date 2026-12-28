@@ -184,8 +184,11 @@ class Turn:
     # The question card this turn carries the answers to, if any. If the
     # turn does not finish, the card is handed back (app/questions.py).
     card_ref: str = ""
-    # The CLI's latest result said `is_error`. Such a turn still ends DONE.
-    result_error: bool = False
+    # Some run of this turn ended on an error result or short of
+    # "completed". Sticky: a turn with an injected message has several runs,
+    # and a clean last one says nothing about the first. Such a turn still
+    # ends DONE.
+    run_failed: bool = False
 
     # Signal capture (app/signals.py). The prompt is kept because the revert
     # handler needs it long after run_turn has returned, and skills because
