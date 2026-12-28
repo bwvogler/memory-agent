@@ -863,6 +863,8 @@ details.activity.failed > summary { color: inherit; }
 
 .tool { font: var(--md-sys-typescale-body-medium); color: var(--md-sys-color-on-surface-variant); margin: 4px 0; overflow-wrap: anywhere; }
 .tool .detail { font: .8125rem/1.4 var(--md-ref-typeface-mono); }
+.tool .args a { color: var(--md-sys-color-primary); text-underline-offset: 2px; }
+.tool.failed .args a, details.activity.failed .tool .args a { color: inherit; }
 /* A failed tool call has to look different from a successful one. It used to
    not: results arrive on a message the server dropped, so a Write that blew
    up and a Write that worked rendered identically. */
