@@ -1864,6 +1864,7 @@ function continueAgentBubble(userWrap) {
   const prev = turnUI.msg.wrap;
   const said = [...prev.children].some((c) =>
     !c.classList.contains('role') && c !== turnUI.working
+    && !c.classList.contains('turn-status')
     && !(c.classList.contains('body') && !c.textContent.trim() && !c.children.length));
   if (!said) {
     chatLog.insertBefore(prev, userWrap.nextSibling);
