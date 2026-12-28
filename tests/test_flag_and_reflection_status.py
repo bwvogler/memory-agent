@@ -481,7 +481,7 @@ def test_a_turn_with_no_durable_record_is_still_404(route, durable):
 
 @pytest.fixture
 def git(monkeypatch, durable):
-    state = {"later": [], "undone": [], "reverted_signal": []}
+    state = {"later": [], "undone": [], "reverted_signal": [], "unsaved": []}
 
     async def savepoints_after(name):
         return state["later"]
@@ -518,7 +518,16 @@ def git(monkeypatch, durable):
     monkeypatch.setattr(main.signals, "on_revert", on_revert)
     monkeypatch.setattr(main.signals, "note_rejected_proposals", nothing)
     monkeypatch.setattr(main.search, "reindex", nothing)
+
+    async def turns_without_savepoint(since, exclude):
+        state["asked_since"] = since
+        return state["unsaved"]
+
     monkeypatch.setattr(main.conversations, "turns_by_id", turns_by_id)
+    monkeypatch.setattr(
+        main.conversations, "turns_without_savepoint", turns_without_savepoint
+    )
+    monkeypatch.setattr(main.kb, "_failed", [])
     return state
 
 
@@ -614,6 +623,84 @@ def test_a_revert_that_asks_or_fails_releases_the_instance(monkeypatch, route, g
         _revert("old", {})
     assert err.value.status_code == 500
     assert reg.running() is None
+
+
+# A turn whose own savepoint failed is in the span a reset takes, and kb.git
+# has no record of it: production went four months like that, and reverting a
+# turn from before would have undone all of it with an empty `later`.
+
+
+def _unsaved_row(turn_id, text):
+    return {
+        "turn_id": turn_id,
+        "actor_email": "laura@e.com",
+        "started_at": None,
+        "title": "Holidays",
+        "first_message": json.dumps({"text": text}),
+    }
+
+
+def test_turns_without_a_savepoint_are_named_and_marked(route, git):
+    git["unsaved"] = [_unsaved_row("gap1", "add the trip")]
+    answer = _revert("old", {})
+    assert isinstance(answer, main.JSONResponse)
+    assert answer.status_code == 409
+    body = json.loads(bytes(answer.body))
+    (only,) = body["later"]
+    assert only["savepoint"] == "turn-gap1"
+    assert only["no_savepoint"] is True
+    assert only["text"] == "add the trip"
+    assert body["unlisted"] == main.UNLISTED_NOTE  # says what it cannot list
+    assert git["undone"] == []
+
+
+def test_confirm_must_name_the_turns_without_a_savepoint_too(route, git):
+    git["later"] = ["turn-new"]
+    git["unsaved"] = [_unsaved_row("gap1", "add the trip")]
+    answer = _revert("old", {"confirm": ["turn-new"]})
+    assert isinstance(answer, main.JSONResponse)
+    assert answer.status_code == 409
+    assert git["undone"] == []
+
+    _revert("old", {"confirm": ["turn-new", "turn-gap1"]})
+    assert git["undone"] == ["turn-old"]
+
+
+def test_a_reflection_whose_savepoint_failed_in_this_process_is_named(route, git):
+    """No durable row, but this process saw it fail, so it can be listed."""
+    main.kb._failed.append(("reflect-r9", 4e9))
+    main.kb._failed.append(("turn-m1", 4e9))  # no conversation row: /mcp
+    answer = _revert("old", {})
+    assert isinstance(answer, main.JSONResponse)
+    later = json.loads(bytes(answer.body))["later"]
+    assert [(t["savepoint"], t["kind"], t["no_savepoint"]) for t in later] == [
+        ("turn-m1", "mcp", True),
+        ("reflect-r9", "reflection", True),
+    ]
+
+
+def test_a_failure_before_the_turn_started_is_not_its_business(route, git):
+    main.kb._failed.append(("turn-before", 1.0))
+    assert _revert("old", {}) == {"reverted_to": "turn-old", "signal_bead": "kb-r"}
+
+
+def test_a_revert_that_cannot_check_for_them_changes_nothing(route, git):
+    git["unsaved"] = None
+    with pytest.raises(main.HTTPException) as err:
+        _revert("old", {})
+    assert err.value.status_code == 409
+    assert git["undone"] == []
+
+
+def test_a_turn_with_a_savepoint_is_not_listed_twice(route, git):
+    """Its row may lack the savepoint if recording it failed; kb.git has it."""
+    git["later"] = ["turn-new"]
+    git["unsaved"] = [_unsaved_row("new", "msg new")]
+    answer = _revert("old", {})
+    assert isinstance(answer, main.JSONResponse)
+    later = json.loads(bytes(answer.body))["later"]
+    assert [t["savepoint"] for t in later] == ["turn-new"]
+    assert "no_savepoint" not in later[0]
 
 
 def test_savepoints_after_reads_heads_history(monkeypatch):
