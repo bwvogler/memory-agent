@@ -122,6 +122,15 @@ Finish what you were asked to do, then follow that skill's first section - one
 line noted, said in a clause, nothing proposed unasked. If `wiki/ideas/` does
 not exist in this wiki, skip this.
 
+### When someone or something comes up that the wiki cannot explain
+
+A name dropped in passing, a school, a club, a place: if a search finds no
+page for it, that is how the wiki learns about the household, and the
+`one-on-one` skill is the procedure. Finish what you were asked to do, then
+follow that skill's first section - a stub holding only what was said, at most
+one question filed for the weekly 1:1, said in a clause, and nothing asked on
+the spot. If `wiki/questions/` does not exist in this wiki, skip this.
+
 ## Read before you write
 
 Search first, always, with `mcp__wiki__search`. It ranks passages from across

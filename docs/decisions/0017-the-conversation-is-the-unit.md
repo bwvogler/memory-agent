@@ -285,3 +285,29 @@ freed, and a reload that replayed the same screen. It was not run on the
 Docker stack: the image build cannot reach nodejs.org through this
 environment's proxy. Not exercised: resuming a real reflection session
 against the real CLI, which needs `--live`.
+
+## Amendment: a chat nobody used is never saved
+
+"New chat" wrote a `conversations` row on the click, so every chat opened and
+abandoned stayed in the picker as "Untitled", and nothing removed it.
+
+`POST /api/conversations` now only makes up an id. `main._ensure_saved` writes
+the row before the first event, from a message or a hand edit, and `created_by`
+is whoever did that. The page lists the unsaved chat as "New chat" and drops
+the entry when you leave it. Hiding empty rows from the list was the smaller
+change, and was rejected because the rows would still pile up and use up the
+list's limit of 100.
+
+Rows left from before are deleted at startup (`delete_empty_conversations`):
+no events, no turns, no agent session, no title. It runs before any request is
+served because a row is written just ahead of its first event, so while the
+app is running a chat in use can look empty for a moment.
+
+One behaviour follows from the foreign key. If the store is down, the first
+message of a new chat is refused and goes back to the composer, where a
+message in an existing chat is still accepted and its events flushed later.
+
+Verified in the fast tier (`tests/test_unused_conversations.py`), in the
+container tier in CI (the sweep's SQL, and a chat listed only once something
+is said in it), and in a browser against a local Postgres with the agent
+stubbed.

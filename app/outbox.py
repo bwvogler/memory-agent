@@ -57,12 +57,16 @@ class Pending:
     # carries the plan it is about here. Never drawn, and behind the prompt
     # in `turn.prompt` (agent.with_edit_note).
     note: str = ""
-    # The plan this message decides, if it is a decision.
+    # The plan this message decides, if it is a decision - or the question
+    # card it answers (app/questions.py), which travels the same way.
     plan_ref: str = ""
     # The `plan_resolved` payload a decision appends when its turn actually
     # starts - not when it is queued, or a cancelled or dropped decision
     # would leave a plan that says approved and did nothing.
     resolution: str = ""
+    # The event kind `resolution` is appended as. A question card's answers
+    # close the card with `questions_resolved` instead.
+    resolution_kind: str = "plan_resolved"
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     queued_at: float = field(default_factory=time.time)
 

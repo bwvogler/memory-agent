@@ -742,6 +742,9 @@ class _SlowStore:
     async def get_conversation(self, _conversation_id):
         await self.release.wait()
 
+    async def create_conversation(self, _conversation_id, _created_by):
+        """Every first message saves its chat; nothing to wait for here."""
+
 
 def test_a_message_sent_while_a_queued_turn_launches_does_not_overtake(
     reg, launched, monkeypatch
@@ -864,3 +867,11 @@ def test_a_queued_message_that_fails_to_start_is_dropped_after_starting(
         "queue_dropped",
     ]
     assert reg.running() is None
+
+
+def test_a_turns_first_message_says_when_the_turn_started(reg, launched):
+    """The page's elapsed clock counts from it, whenever the chat is opened."""
+    asyncio.run(_post("c1", {"message": "hi"}))
+    (only,) = launched
+    (sent,) = _data("c1", "user_message")
+    assert sent["started_at"] == only["turn"].started_at

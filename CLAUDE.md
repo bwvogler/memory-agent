@@ -28,6 +28,9 @@ the TigerFS workspace.
 - `app/related.py` — pages the wiki already holds about a message, put in
   front of it as a model-only note and logged as a `related` event (last
   amendment to `docs/decisions/0020`)
+- `app/questions.py` — the question card: several short questions shown at
+  once for the weekly 1:1, answered by the conversation's next message
+  (`docs/decisions/0028`)
 - `app/outbox.py` — messages accepted while the instance was busy, started by
   `main._drain_outbox` the moment it frees (amendment to `docs/decisions/0017`)
 - `app/conversations.py` — the durable, household-shared event log a
@@ -41,7 +44,7 @@ the TigerFS workspace.
   a key (`docs/decisions/0022`)
 - `app/config.py` — all config read from environment variables
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
-- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas) plus example wiki folders; editable in the KB
+- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one) plus example wiki folders; editable in the KB
 - `static/` — web UI (chat at `/`, wiki view at `/kb`); `view.js` is the
   directory-index renderer, kept pure so a browser check can call it directly
 
@@ -262,7 +265,8 @@ front of it: paths and headings of a few pages, and the `GUIDE.md` nearest
 above each. It costs no model round. The note travels with the hand-edit note
 (`agent.with_edit_note`): in front of the request for the model, behind it in
 `turn.prompt`. `_launch` asks for it for every message except a plan
-decision, whose text is "approved" and not a subject; an injected message
+decision, whose text is "approved" and not a subject (a question card's
+answers are sent the same way and get none either); an injected message
 gets its own in `agent._input_stream`; reflection and `/mcp` turns get none.
 
 Four things to keep. **Pointers, never passages** - a path and a heading,
@@ -356,7 +360,7 @@ this whole mechanism exists to end, so `tests/test_skill_listing.py` asserts
 every shipped skill actually offers one.
 
 **Bootstrap skills.** `bootstrap/skills/` contains example skills (ingest, lint,
-reflect, views, ideas) seeded into `memory/skills/` at startup. They live in the KB so
+reflect, views, ideas, one-on-one) seeded into `memory/skills/` at startup. They live in the KB so
 the human can edit and improve them over time. `app/mcp_server.py` and the
 `kb-lint` subagent also name them by path directly, which is the same mechanism
 applied to one caller rather than to the prompt.
@@ -427,6 +431,96 @@ What it does not have: a scheduler, so an idea only develops when someone
 talks to the agent, and a `trying` idea's review date is a bead; and any
 enforcement, so the tone rules are a prompt and nothing more. No real turn has
 used it yet.
+
+**The agent asks, once a week, and the reminder is a calendar event.**
+`wiki/questions/` is seeded beside `wiki/ideas/`, and the `one-on-one` skill is
+the procedure: when a person, place, school or club comes up that the wiki
+cannot explain, an ordinary turn writes a stub page holding only what was said
+and files at most one question; a weekly 1:1 asks up to seven of them and
+writes the answers onto the pages they belong to. The aim is a map of the
+household built from passing mentions, so questions are ranked by what the
+wiki is missing (an unlinked name, a stub without the basics, two pages an
+answer would join), never by a use the agent can name in advance.
+
+A question page is temporary. Answered, it is deleted, and the answer lives
+on the page it is about; `skipped` and `never` are the only states that stay.
+There is no session log and no running list, deliberately: the first draft
+kept one, and the household's objection was that everything else here is
+structured in place.
+
+Nothing in `app/` runs on a timer and the machine suspends when idle, so the
+notification is a recurring Google Calendar event the agent creates on
+request (a permission card, since calendar writes are not auto-approved)
+whose description links to `/1on1`. That route serves the same page as `/`;
+the client (`ONE_ON_ONE_URL` in `static/app.js`) opens `wiki/questions` in
+the centre pane with the cards above the guide, lands on that pane on a
+phone, and shows one button. **Opening the link sends nothing.** The
+conversation starts on the click, because a URL that posted a message would
+let any link make the agent act as whoever tapped it. After the click the URL
+is rewritten to the folder's own, so a reload does not offer a second session.
+
+The same three limits as the ideas folder: ordinary turns reach the skill
+through a subsection of `skills/kb-curator/SKILL.md`, in the image; the rules
+on what may be asked about children and other third parties are prose in the
+folder's `GUIDE.md`, not a guard; and nothing seeds a people or places folder,
+since production already has pages for some and the skill is told to follow
+what it finds.
+
+The quick factual gaps go on a **question card**, and it is the plan card's
+sibling for the plan card's reason: ten small questions take minutes, and
+`ask_user` would hold the instance on a future the whole time.
+`mcp__ask__question_card` (`app/questions.py`) appends a `questions` event and
+returns at once; `POST /api/conversations/{id}/questions/{card_id}` turns the
+answers into the conversation's next message through `main._submit`, with the
+page each question came from as a `Pending.note`. It travels on
+`Pending.plan_ref`/`resolution` with a `resolution_kind`, so the card closes
+on `questions_resolved` when its message *starts*, a cancelled queue hands it
+back, and the id shares `Conversation.decided_plans`. Two differences from a
+plan, both on purpose: showing a card does not make the turn read-only, and a
+newer card does not supersede an older one. A question left blank is neither
+answered nor skipped; its page stays open. `plan_ref` on a `user_message`
+stays plan-only, since `agent._decided_plans` follows it back to a plan, so a
+card's answers carry `card_ref`. In the client a card lives in `planCards`
+and opens in the centre pane through `openPlan`.
+
+**The agent can delete exactly one kind of file.** An answered question's
+page has to go, and nothing here could remove a file: the only pre-approved
+shell is `bd`, so `rm` is a permission card at best and a denial when nobody
+is watching, after which the page stays `open` and is asked again next week.
+`mcp__ask__close_question` (`questions.close`) unlinks one `.md` page directly
+inside `wiki/questions/`, never `GUIDE.md` or `VIEW.md`, resolving the path
+before trusting it and refusing in a plan-mode or reflection turn. It is
+inside the turn's savepoint, so Revert restores the page. It refuses a
+`never` page, and a `skipped` one until `SKIP_REST_DAYS` after its `skipped`
+date: those are records the household left, and a skipped question can only
+have been asked again, and so answered, once that month is up (one answered
+sooner is set back to `open` first). It also refuses when the turn has no
+savepoint, since being revertable is the reason it is pre-approved. A successful removal appends `kb_removed`,
+since a deletion has no `target` and the tree is otherwise loaded once.
+
+A card closes when its message starts, as a plan does, but unlike a plan it
+is **handed back if that turn does not finish** (`questions.reopen`, called
+at each of the three places a conversation turn is closed, with
+`Turn.card_ref`; and `conversations.close_orphaned_turns`, which reads the
+card off the orphan's `user_message` after a restart, closing the turn
+either way and retrying only the card if the store cannot be read): failed, timed out,
+stopped, out of model turns or ended on an error result, the turn has not
+written everything down, and a card still reading "answered" would refuse
+the resend. "Finished" is an allowlist (`_FINISHED`), since the CLI's other
+endings are not ours to list. Reverting the turn that filed the answers
+hands the card back too (`questions.reopen_after_revert`), unless a later
+turn that stands answered it again.
+`questions_reopened` makes `find` read the card as unanswered again, and the
+client keeps what was typed. A skip or a refusal of a question that had no
+page is told to write one, because the page is the only memory of it. A
+skipped page
+carries a `skipped` date, since `since` is when the question first came up
+and would bring a skip back the following week.
+
+The landing view and the card were checked in a headless browser against a
+stubbed API, on desktop and with a phone profile. No real turn has run the
+skill, called the tool or created the calendar event. See
+`docs/decisions/0028`.
 
 **Task state lives in beads.** `bd` (pinned in the Dockerfile) keeps a
 dependency-aware issue graph per user at `$WORK_DIR/{user_slug}/.beads`, on the
@@ -1084,6 +1178,22 @@ enough, since the reset is the slow part, and a turn admitted during it would
 savepoint a half-reset tree. While it holds, a message gets the usual 409, a
 flag's waiting reflection keeps waiting, and a deploy waits.
 
+**A savepoint that fails is said, and Revert names what no savepoint
+does.** Failing open is still the rule - the turn answers - but a crash once
+left HEAD's commit object zero bytes and every savepoint failed for four
+months with nothing on screen. Now a conversation turn appends
+`savepoint_failed` (a plain-words reason, never git output) and the chat
+draws it under the turn; `/healthz` reports `savepoints`
+(`ok`/`failing`/`broken`/`unknown`, not in `ok`); startup runs `git cat-file
+-e HEAD^{commit}` (`kb.check_savepoint_head`) because `rev-parse` alone
+passed on the broken repository; and a failed `git add` fails the savepoint
+rather than committing an index that is not the workspace. Revert's `later`
+also lists every conversation turn since the target with no savepoint, and
+any reflection or `/mcp` savepoint this process saw fail, marked
+`no_savepoint` and named `turn-<id>`/`reflect-<id>` so `confirm` must name
+them; `unlisted` says what cannot be named. See the amendment in
+`docs/decisions/0003`.
+
 **What happens after `turn_done` is told to the conversation.** Signals are
 recorded, and reflection starts, after the turn has already streamed `done` -
 so until this nothing on screen said a bead was filed or a reflection ran.
@@ -1519,6 +1629,15 @@ holding an SSE connection open through a multi-minute model call), which
 conversation turn its `events` are filtered out of the conversation's own
 buffer by `turn_id`, since `turn.events` itself stays empty once a turn has a
 `conversation_id`.
+
+**A chat is saved when something first happens in it, not when it is opened.**
+`POST /api/conversations` returns an id and writes nothing;
+`main._ensure_saved` writes the row before the first event, from a message or
+a hand edit. Anything new that appends to a possibly unused conversation must
+call it first: events have a foreign key to that row, and a flush that fails
+on it is retried forever. Startup deletes the empty rows an earlier version
+left (`conversations.delete_empty`), and a tab still open on one keeps working
+because its first message writes the row again.
 
 Ownership checks on `/revert`, `/answer` and `/permission` are dropped, not
 narrowed: any allowlisted household member can watch, answer, or revert any

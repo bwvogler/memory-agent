@@ -796,8 +796,9 @@ def test_subdirectories_are_listed_so_a_folder_never_reports_itself_empty(
         f"{dir_probe}/api/kb/dir", params={"path": "wiki"}, timeout=10
     ).json()
 
-    assert [d["name"] for d in body["dirs"]] == ["ideas", "recipes"]
-    assert [d["path"] for d in body["dirs"]] == ["wiki/ideas", "wiki/recipes"]
+    names = ["ideas", "questions", "recipes"]
+    assert [d["name"] for d in body["dirs"]] == names
+    assert [d["path"] for d in body["dirs"]] == [f"wiki/{n}" for n in names]
     assert [e["path"] for g in body["groups"] for e in g["entries"]] == []
 
 
@@ -2072,6 +2073,14 @@ async def main_():
     assert rows[old]['title'] == 'Recipes' and rows[old]['started_at'], rows
     assert await s.conversation_turns_by_id([]) == []
 
+    # What a revert to `old` undoes that kb.git cannot name: turns since it
+    # with no savepoint (the amendment in docs/decisions/0003).
+    gap = await s.conversation_turns_without_savepoint(rows[old]['started_at'], old)
+    gap_rows = {r['turn_id']: r for r in gap}
+    assert old not in gap_rows and {later, bare} <= set(gap_rows), gap
+    assert json.loads(gap_rows[later]['first_message'])['text'] == 'and the bread?'
+    assert gap_rows[later]['title'] == 'Recipes', gap
+
     events = await s.read_turn_events(conv, old)
     assert [e['seq'] for e in events] == [1, 2, 3, 4, 5], events
 
@@ -2109,3 +2118,57 @@ def test_flag_and_revert_rebuild_a_turn_from_real_postgres(stack):
     assert "no longer in the history" in response.json()["detail"]
     missing = httpx.post(f"{stack}/api/turns/no-such-turn/revert", json={}, timeout=30)
     assert missing.status_code == 404, missing.text
+
+
+EMPTY_SWEEP_SCRIPT = """
+import asyncio
+import uuid
+
+from app.config import config
+from app.session_store import PostgresSessionStore
+
+
+async def main_():
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+    ids = {k: uuid.uuid4().hex for k in ('empty', 'event', 'turn', 'session', 'title')}
+    for key, conv in ids.items():
+        await s.create_conversation(
+            conv, 'dev@localhost', 'Soup' if key == 'title' else None)
+    await s.append_conversation_events(
+        ids['event'], [{'seq': 1, 'kind': 'kb_edit', 'data': '{}'}])
+    await s.create_conversation_turn(uuid.uuid4().hex, ids['turn'], 'dev@localhost')
+    await s.set_conversation_session(ids['session'], 'some-session')
+    deleted = await s.delete_empty_conversations()
+    assert deleted >= 1, deleted
+    left = {k for k, conv in ids.items() if await s.get_conversation(conv)}
+    assert left == {'event', 'turn', 'session', 'title'}, left
+    assert await s.delete_empty_conversations() == 0
+    await s.close()
+
+asyncio.run(main_())
+"""
+
+
+def test_only_conversations_holding_nothing_are_swept(stack):
+    app_exec("python", "-c", EMPTY_SWEEP_SCRIPT)
+
+
+def test_a_chat_is_listed_once_something_is_said_in_it(stack):
+    def listed() -> set[str]:
+        body = httpx.get(f"{stack}/api/conversations", timeout=10).json()
+        return {c["id"] for c in body["conversations"]}
+
+    wait_until_idle(stack)
+    conversation_id = httpx.post(f"{stack}/api/conversations", timeout=10).json()[
+        "conversation_id"
+    ]
+    assert conversation_id not in listed()
+    response = httpx.post(
+        f"{stack}/api/conversations/{conversation_id}/messages",
+        json={"message": "hello"},
+        timeout=30,
+    )
+    assert response.status_code == 202, response.text
+    assert conversation_id in listed()
+    wait_until_idle(stack)

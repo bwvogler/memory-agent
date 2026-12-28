@@ -33,6 +33,7 @@ import json
 import logging
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -70,6 +71,8 @@ class Conversation:
     # Plans proposed here that nobody has decided yet, and plans a decision
     # is being recorded for - app/plans.py. In memory only: both are derived
     # caches of the event log, which is what a restart reads instead.
+    # `decided_plans` also holds question cards whose answers are on their
+    # way (app/questions.py): the same "a message deciding this exists".
     open_plans: list[str] = field(default_factory=list, repr=False)
     decided_plans: set[str] = field(default_factory=set, repr=False)
     _pending: list[ConvEvent] = field(default_factory=list, repr=False)
@@ -183,7 +186,25 @@ class Conversation:
 
 
 EDIT_KIND = "kb_edit"
+# A startup that could not read an orphaned turn's events retries the one
+# thing that depended on them, for about five minutes.
+CARD_RETRY_ATTEMPTS = 10
+CARD_RETRY_SECONDS = 30.0
 EDIT_UNDONE_KIND = "kb_edit_undone"
+
+
+def _card_ref(events: Iterable[dict]) -> str:
+    """The question card a turn's `user_message` events name, or ""."""
+    for event in events:
+        if event.get("kind") != "user_message":
+            continue
+        try:
+            card_id = json.loads(event.get("data") or "{}").get("card_ref")
+        except ValueError:
+            continue
+        if card_id:
+            return str(card_id)
+    return ""
 
 
 def pending_edits(events: Iterable[tuple[str, str]]) -> list[dict]:
@@ -232,6 +253,8 @@ class ConversationRegistry:
         self._conversations: dict[str, Conversation] = {}
         self._store: PostgresSessionStore | None = None
         self._flusher_task: asyncio.Task[None] | None = None
+        # Held so a retry is not garbage-collected mid-sleep.
+        self._retries: set[asyncio.Task[None]] = set()
 
     def attach_store(self, store: PostgresSessionStore | None) -> None:
         self._store = store
@@ -393,6 +416,25 @@ class ConversationRegistry:
             log.exception("could not read %d turn(s) from the store", len(turn_ids))
             return []
 
+    async def turns_without_savepoint(
+        self, since: float, exclude: str
+    ) -> list[dict] | None:
+        """Conversation turns since `since` with no savepoint; None if unknown.
+
+        None, unlike the readers above, because a revert has to tell "none"
+        from "could not look": the second must not be read as permission to
+        undo turns nobody was shown.
+        """
+        if self._store is None:
+            return []
+        try:
+            return await self._store.conversation_turns_without_savepoint(
+                datetime.fromtimestamp(since, UTC), exclude
+            )
+        except Exception:
+            log.exception("could not read turns without a savepoint")
+            return None
+
     async def turn_events(self, conversation_id: str, turn_id: str) -> list[dict]:
         """One turn's events from Postgres, after flushing what is pending.
 
@@ -444,6 +486,30 @@ class ConversationRegistry:
         closed = []
         for conversation_id, turn_id in orphans:
             conv = await self.get_or_load(conversation_id)
+            # A question card closes when its message starts. This turn never
+            # finished, so the card is open again - the fourth place a
+            # conversation turn is closed, and the one with no Turn object.
+            try:
+                card_id = await self.card_answered_by(conversation_id, turn_id)
+            except Exception:
+                # The turn is closed regardless: left open, every client
+                # shows it working until the next restart. Only the card is
+                # retried, since once the turn is closed it is no longer an
+                # orphan and no later startup would look again.
+                log.exception("could not read turn %s; retrying its card", turn_id)
+                card_id = ""
+                task = asyncio.create_task(
+                    self._reopen_card_later(conversation_id, turn_id),
+                    name=f"reopen-card-{turn_id}",
+                )
+                self._retries.add(task)
+                task.add_done_callback(self._retries.discard)
+            if card_id:
+                conv.append(
+                    "questions_reopened",
+                    json.dumps({"card_id": card_id, "turn_id": turn_id}),
+                    turn_id=turn_id,
+                )
             conv.append(
                 "turn_failed",
                 json.dumps(
@@ -459,6 +525,48 @@ class ConversationRegistry:
             await conv.flush(self._store, touch=False)
             closed.append(turn_id)
         return closed
+
+    async def _reopen_card_later(self, conversation_id: str, turn_id: str) -> None:
+        """Keep trying to hand back the card an orphaned turn was answering."""
+        for _ in range(CARD_RETRY_ATTEMPTS):
+            await asyncio.sleep(CARD_RETRY_SECONDS)
+            try:
+                card_id = await self.card_answered_by(conversation_id, turn_id)
+            except Exception:
+                log.exception("still cannot read turn %s", turn_id)
+                continue
+            if card_id:
+                conv = await self.get_or_load(conversation_id)
+                conv.append(
+                    "questions_reopened",
+                    json.dumps({"card_id": card_id, "turn_id": turn_id}),
+                    turn_id=turn_id,
+                )
+                await self.flush_one(conversation_id)
+            return
+        log.error("gave up reopening the card turn %s was answering", turn_id)
+
+    async def card_answered_by(self, conversation_id: str, turn_id: str) -> str:
+        """The question card whose answers this turn's message carried, or "".
+
+        Raises if the store cannot be read: "no card" and "could not tell"
+        lead to different things, and the caller decides which.
+        """
+        conv = await self.get_or_load(conversation_id)
+        # The tail first: it is all there is without a store.
+        found = _card_ref(
+            {"kind": e.kind, "data": e.data}
+            for e in conv.events
+            if e.turn_id == turn_id
+        )
+        # "Not in the tail" is an answer only when the tail is the whole
+        # conversation. It keeps the last EVENT_BUFFER_MAX events, so it can
+        # hold a message injected into this turn and not the first one,
+        # which is the one that names the card.
+        if found or self._store is None or conv.earliest_buffered_seq == 0:
+            return found
+        await conv.flush(self._store, touch=False)
+        return _card_ref(await self._store.read_turn_events(conversation_id, turn_id))
 
     async def close_orphaned_queued(self) -> list[str]:
         """Append `queue_dropped` to every message still queued at a restart.
@@ -491,6 +599,21 @@ class ConversationRegistry:
             await conv.flush(self._store, touch=False)
             dropped.append(queue_id)
         return dropped
+
+    async def delete_empty(self) -> int:
+        """Delete conversations that were opened and never used.
+
+        Rows from when "New chat" saved one on the click. Startup only: a row
+        is written just before its first event, so mid-run a conversation in
+        use can look empty for a moment.
+        """
+        if self._store is None:
+            return 0
+        try:
+            return await self._store.delete_empty_conversations()
+        except Exception:
+            log.exception("could not delete empty conversations")
+            return 0
 
     async def needs_title(self, conversation_id: str) -> bool:
         """Whether this conversation has no title yet - the gate agent.py

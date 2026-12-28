@@ -1087,6 +1087,48 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 .prose .plan-card.decided .plan-block .plan-block { margin-right: 0; }
 .prose .plan-card.decided .plan-body > ol > li { padding-right: 0; }
 
+/* A card of questions: the plan card's frame around a list of short
+   questions, each with a field, optional answers to tap, and two ways out. */
+.prose .q-list { display: flex; flex-direction: column; gap: 12px; padding: 0 4px; }
+.prose .q-item {
+  padding: 16px; border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+}
+.prose .q-item .q-text { font: var(--md-sys-typescale-title-medium); margin: 0 0 4px; overflow-wrap: anywhere; }
+.prose .q-item .q-context {
+  margin: 0 0 12px; font: var(--md-sys-typescale-body-medium);
+  color: var(--md-sys-color-on-surface-variant);
+}
+.prose .q-options, .prose .q-pass { display: flex; flex-wrap: wrap; gap: 8px; }
+.prose .q-options { margin: 8px 0 12px; }
+.prose .q-pass { margin-top: 8px; }
+.prose .q-option, .prose .q-toggle {
+  min-height: 32px; padding: 0 12px; cursor: pointer;
+  border-radius: var(--md-sys-shape-corner-small);
+  font: var(--md-sys-typescale-label-large);
+}
+.prose .q-option {
+  border: 1px solid var(--md-sys-color-outline);
+  background: transparent; color: var(--md-sys-color-on-surface);
+}
+.prose .q-option[aria-pressed="true"], .prose .q-toggle[aria-pressed="true"] {
+  border-color: transparent;
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+.prose .q-toggle {
+  border: 1px solid transparent; background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+}
+.prose .q-option:hover:not(:disabled), .prose .q-toggle:hover:not(:disabled) { background: var(--state-hover); }
+.prose .q-option[aria-pressed="true"]:hover:not(:disabled),
+.prose .q-toggle[aria-pressed="true"]:hover:not(:disabled) { background: var(--md-sys-color-secondary-container); }
+.prose .q-option:disabled, .prose .q-toggle:disabled { cursor: default; }
+.prose .q-item.passed .q-text { color: var(--md-sys-color-on-surface-variant); }
+.prose .q-item.passed textarea, .prose .q-item.passed .q-options { display: none; }
+.question-card.decided .q-pass .q-toggle:not([aria-pressed="true"]) { display: none; }
+
 /* The composer's plan-mode switch: a filter chip, selected when on. */
 .plan-toggle {
   flex: none; align-self: center; height: 32px; padding: 0 12px; cursor: pointer;
@@ -1140,6 +1182,10 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 /* What happened after the turn: beads filed, a flag, a reflection. Muted,
    because it is bookkeeping about the reply rather than part of it. */
 .turn-status { margin: 4px 4px 0; display: flex; flex-direction: column; gap: 2px; }
+.stopped-note {
+  margin: 4px 4px 0;
+  font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
+}
 .turn-status .status-line {
   font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
   overflow-wrap: anywhere;
@@ -1155,6 +1201,16 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 .text-btn:hover:not(:disabled) { background: var(--state-hover); }
 .filled-btn { background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); }
 .text-btn:disabled, .filled-btn:disabled { opacity: .38; cursor: default; }
+/* The weekly 1:1's landing bar: shown only at /1on1, above the questions
+   folder, until the conversation is started. */
+.one-on-one-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  margin: 0 0 20px; padding: 12px 16px;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container);
+  font: var(--md-sys-typescale-body-large);
+}
+.one-on-one-bar[hidden] { display: none; }
 /* Floated so it sits beside the page's first line instead of pushing the
    whole article down by a row that is empty for anyone not editing. */
 .edit-page { float: right; margin: -8px -12px 8px 16px; }

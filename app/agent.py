@@ -49,6 +49,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -77,6 +78,7 @@ from . import (
     kb,
     mcp_catalog,
     plans,
+    questions,
     related,
     search,
     signals,
@@ -582,6 +584,16 @@ comments as one marked `[Plan review]` - answer that with a revised plan, not
 with a defence of the old one. `EnterPlanMode` and `ExitPlanMode` are blocked;
 this tool replaces both.
 
+`mcp__ask__question_card` shows several short questions at once for the person
+to answer when they like - who someone is, a date, which school. It is for the
+weekly 1:1's factual gaps, and the `one-on-one` skill says when. It returns at
+once, so end the turn; the answers arrive as a message marked
+`[Question card answered]`. For a single question this turn cannot go on
+without, use `mcp__ask__ask_user`. `mcp__ask__close_question` removes one
+answered question page from `wiki/questions/` once its answer is written
+down elsewhere; it is the only way you delete a file, and it deletes nothing
+else.
+
 --- Delegating ---
 
 `Task` runs a subagent with its own context, which is how you read widely
@@ -851,6 +863,13 @@ def _options(
             # permission prompt in front of it would ask twice. See
             # app/plans.py.
             "mcp__ask__propose_plan",
+            # A form to fill in, not an action: nothing is written and
+            # nothing leaves the app. See app/questions.py.
+            "mcp__ask__question_card",
+            # One deletion, of one kind of page, inside the savepoint. Without
+            # it an answered question needs `rm`, which is a permission card
+            # or a denial. See app/questions.py.
+            "mcp__ask__close_question",
             # A ranking, never a write - see app/search.py. Allowlisted for
             # the same reason as the two entries above it: it must never
             # itself raise a permission prompt, including on a non-
@@ -2195,6 +2214,7 @@ def _announce_failure(turn: Turn) -> None:
     idempotent, so a duplicate is harmless; a missing one is not.
     """
     if turn.conversation_id:
+        questions.reopen(turn)
         turn.append(
             "turn_failed",
             interact.json_event(turn_id=turn.id, error=turn.error or ""),
@@ -2242,6 +2262,19 @@ async def _run_turn(
                 turn.savepoint = savepoint
                 if turn.conversation_id:
                     await conversations.record_turn_savepoint(turn.id, savepoint)
+            elif turn.conversation_id:
+                # Said now, in the chat, under this turn. The turn runs on
+                # regardless; what changes is that nobody learns months later,
+                # from a Revert that has nothing to revert to, that savepoints
+                # had been failing all along (amendment in docs/decisions/0003).
+                turn.append(
+                    "savepoint_failed",
+                    interact.json_event(
+                        turn_id=turn.id,
+                        reason=kb.savepoint_health()["reason"]
+                        or "the wiki's revert history could not be written",
+                    ),
+                )
 
             if files:
                 # Prepended to the prompt itself rather than to the system prompt, so
@@ -2333,8 +2366,20 @@ async def _run_turn(
             # event to know THIS turn reached a terminal state. Appended
             # before the flush below so it is covered by the same guarantee.
             kind = "turn_done" if turn.state is TurnState.DONE else "turn_failed"
+            # A card whose answers this turn carried is open again unless
+            # the turn finished: failed, timed out or stopped, it has
+            # usually written nothing down.
+            questions.reopen(turn)
             turn.append(
-                kind, interact.json_event(turn_id=turn.id, error=turn.error or "")
+                kind,
+                interact.json_event(
+                    turn_id=turn.id,
+                    error=turn.error or "",
+                    # For the "Stopped after 42s" line: a stopped turn that had
+                    # only been thinking otherwise reads as one with no answer.
+                    stopped=turn.terminal_reason == signals.OUTCOME_STOPPED,
+                    seconds=round(time.time() - turn.started_at),
+                ),
             )
             await conversations.record_turn_end(turn.id, turn.state.value)
             # Awaited, not left to the background flusher: a client told this

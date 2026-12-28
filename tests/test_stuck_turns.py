@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from app import agent, auth, kb, main
-from app.conversations import ConversationRegistry, conversations
+from app.conversations import Conversation, ConversationRegistry, conversations
 from app.turns import Registry, TurnState
 
 if TYPE_CHECKING:
@@ -263,6 +263,11 @@ def test_stopping_a_turn_in_setup_tells_the_conversation(monkeypatch, quiet_tail
     assert reg.running() is None
     kinds = _kinds("conv-stop", turn.id)
     assert "turn_done" in kinds or "turn_failed" in kinds
+    conv = conversations.get("conv-stop")
+    assert conv is not None
+    done = json.loads(next(e.data for e in conv.events if e.kind == "turn_done"))
+    assert done["stopped"] is True
+    assert done["seconds"] == 0
 
 
 # --- the injection window ----------------------------------------------------
@@ -301,6 +306,8 @@ class _OrphanStore:
         self.orphans = orphans
         self.appended: list[tuple[str, list[dict]]] = []
         self.ended: list[tuple[str, str]] = []
+        self.turn_events: list[dict] = []
+        self.unreadable = False
 
     async def unfinished_conversation_turns(self):
         return self.orphans
@@ -314,6 +321,11 @@ class _OrphanStore:
 
     async def finish_conversation_turn(self, turn_id, state):
         self.ended.append((turn_id, state))
+
+    async def read_turn_events(self, _conversation_id, _turn_id):
+        if self.unreadable:
+            raise TimeoutError
+        return self.turn_events
 
 
 def test_a_turn_orphaned_by_a_restart_is_closed_at_startup():
@@ -333,6 +345,47 @@ def test_a_turn_orphaned_by_a_restart_is_closed_at_startup():
     assert event["seq"] == 8
     assert event["kind"] == "turn_failed"
     assert json.loads(event["data"])["turn_id"] == "t-dead"
+
+
+def test_a_restart_hands_back_the_question_card_its_turn_was_answering():
+    store = _OrphanStore([("conv-r", "t-dead")])
+    message = {"text": "My answers", "turn_id": "t-dead", "card_ref": "abc123"}
+    store.turn_events = [
+        {"kind": "user_message", "data": json.dumps(message)},
+        {"kind": "questions_resolved", "data": json.dumps({"card_id": "abc123"})},
+    ]
+    registry = ConversationRegistry()
+    registry.attach_store(cast("PostgresSessionStore", store))
+
+    asyncio.run(registry.close_orphaned_turns())
+
+    [(_, events)] = store.appended
+    assert [e["kind"] for e in events] == ["questions_reopened", "turn_failed"]
+    assert json.loads(events[0]["data"])["card_id"] == "abc123"
+
+
+def test_an_orphan_whose_events_cannot_be_read_is_still_closed(monkeypatch):
+    """Closed at once, so no client shows it working; only the card waits."""
+    monkeypatch.setattr("app.conversations.CARD_RETRY_SECONDS", 0)
+    store = _OrphanStore([("conv-r", "t-dead")])
+    store.unreadable = True
+    message = {"text": "My answers", "turn_id": "t-dead", "card_ref": "abc123"}
+    store.turn_events = [{"kind": "user_message", "data": json.dumps(message)}]
+    registry = ConversationRegistry()
+    registry.attach_store(cast("PostgresSessionStore", store))
+
+    async def go():
+        closed = await registry.close_orphaned_turns()
+        first = [e["kind"] for _, evs in store.appended for e in evs]
+        store.unreadable = False  # the store comes back
+        await asyncio.gather(*registry._retries)
+        return closed, first
+
+    closed, first = asyncio.run(go())
+    assert closed == ["t-dead"]
+    assert first == ["turn_failed"]
+    kinds = [e["kind"] for _, evs in store.appended for e in evs]
+    assert kinds == ["turn_failed", "questions_reopened"]
 
 
 def test_no_store_means_nothing_to_close():
@@ -482,6 +535,12 @@ def test_a_store_blip_before_spawn_still_starts_the_turn(monkeypatch):
             msg = "connection lost"
             raise ConnectionError(msg)
 
+    # A chat already in use. The first message of a new one needs the store.
+    monkeypatch.setitem(
+        conversations._conversations,
+        "conv-blip",
+        Conversation(id="conv-blip", next_seq=1),
+    )
     monkeypatch.setattr(main, "store", _Down())
     started: list[str] = []
 
@@ -528,3 +587,39 @@ def test_a_failure_before_spawn_ends_the_turn_and_says_so(monkeypatch):
     conv = conversations.get("conv-nospawn")
     assert conv is not None
     assert [e.kind for e in conv.events][-1] == "turn_failed"
+
+
+def test_a_tail_holding_only_a_later_message_does_not_answer_for_the_first():
+    """The tail keeps the newest events, so it can hold a message injected
+    into a turn and not the one that started it - the one naming the card."""
+    store = _OrphanStore([])
+    first = {"text": "My answers", "turn_id": "t-long", "card_ref": "abc123"}
+    store.turn_events = [
+        {"kind": "user_message", "data": json.dumps(first)},
+        {"kind": "user_message", "data": json.dumps({"text": "and one more"})},
+    ]
+    registry = ConversationRegistry()
+    registry.attach_store(cast("PostgresSessionStore", store))
+
+    async def go():
+        conv = await registry.get_or_load("conv-r")  # seq 7 is durable already
+        conv.append(
+            "user_message", json.dumps({"text": "and one more"}), turn_id="t-long"
+        )
+        return await registry.card_answered_by("conv-r", "t-long")
+
+    assert asyncio.run(go()) == "abc123"
+
+
+def test_a_tail_that_is_the_whole_conversation_is_not_second_guessed():
+    store = _OrphanStore([])
+    store.unreadable = True  # reading it would raise
+    registry = ConversationRegistry()
+
+    async def go():
+        conv = await registry.get_or_load("conv-new")
+        registry.attach_store(cast("PostgresSessionStore", store))
+        conv.append("user_message", json.dumps({"text": "hello"}), turn_id="t-1")
+        return await registry.card_answered_by("conv-new", "t-1")
+
+    assert asyncio.run(go()) == ""

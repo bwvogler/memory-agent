@@ -41,6 +41,7 @@ from . import (
     mcp_catalog,
     mcp_server,
     plans,
+    questions,
     search,
     signals,
 )
@@ -175,6 +176,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await asyncio.to_thread(kb.exposed_tables, refresh=True)
     spawn(search.reindex(), name="search-backfill")
 
+    # Before any turn takes a savepoint: a HEAD git cannot read fails every
+    # one of them, and the only other symptom is a Revert with nothing to
+    # revert to. Logs an ERROR and reports `broken` at /healthz; never raises.
+    await kb.check_savepoint_head()
+
     # Independent of the mount: the ledgers live on the volume, and a deploy
     # that fixed something should say so even if the KB is unreachable. This is
     # the return path for ideas the agent filed about the image it runs on -
@@ -197,6 +203,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         log.warning("closed %d turn(s) orphaned by a restart: %s", len(closed), closed)
     if dropped := await conversations.close_orphaned_queued():
         log.warning("dropped %d message(s) queued before a restart", len(dropped))
+    if cleared := await conversations.delete_empty():
+        log.info("deleted %d conversation(s) nothing was ever said in", cleared)
     conversations.start_flusher()
     dispatcher = spawn(_drain_outbox(), name="outbox")
 
@@ -314,6 +322,13 @@ async def healthz() -> JSONResponse:
             # what it did before when a decision is missing, so no restart
             # would improve anything. See docs/decisions/0022.
             "decisions": decide.status(),
+            # Whether turns are being savepointed: `ok`, `failing` (the last
+            # attempt failed), `broken` (kb.git's HEAD is unreadable - found
+            # at startup) or `unknown` (nothing tried yet). Not part of `ok`:
+            # a turn that cannot be checkpointed still answers, and a restart
+            # repairs no git object. Visible because it was not, for four
+            # months (the amendment in docs/decisions/0003).
+            "savepoints": kb.savepoint_health(),
         },
         status_code=200 if mounted else 503,
     )
@@ -454,13 +469,27 @@ async def list_conversations(identity: CurrentUser) -> dict[str, Any]:  # noqa: 
 
 
 @app.post("/api/conversations")
-async def create_conversation(identity: CurrentUser) -> JSONResponse:
-    """Start a new, empty conversation. The explicit "New chat" kb-nb4 asked for."""
+async def create_conversation(identity: CurrentUser) -> JSONResponse:  # noqa: ARG001
+    """Start a new, empty conversation. The explicit "New chat" kb-nb4 asked for.
+
+    Only an id: the row is written by the first thing that happens in it
+    (`_ensure_saved`), so a chat opened and never used leaves nothing behind.
+    """
     conversation_id = uuid.uuid4().hex
-    if store:
-        await store.create_conversation(conversation_id, identity.email)
     await conversations.get_or_load(conversation_id)
     return JSONResponse({"conversation_id": conversation_id}, status_code=201)
+
+
+async def _ensure_saved(conv: Any, created_by: str) -> None:
+    """Write the conversation's row if nothing has been logged in it yet.
+
+    Before the first event or turn, because both have a foreign key to it: an
+    event flushed without one fails, and is retried forever. Raises if the
+    store does, so the browser puts the message back in the composer. Also
+    what keeps a tab left open on a chat `delete_empty` removed working.
+    """
+    if store is not None and conv.next_seq == 0:
+        await store.create_conversation(conv.id, created_by)
 
 
 @app.patch("/api/conversations/{conversation_id}")
@@ -567,6 +596,7 @@ async def post_message(
     viewer_context = _resolve_viewer_context(body.get("context"))
 
     conv = await conversations.get_or_load(conversation_id)
+    await _ensure_saved(conv, identity.email)
     item = Pending(
         conversation_id=conversation_id,
         actor_email=identity.email,
@@ -626,7 +656,7 @@ def _record_decision(conv: Any, item: Pending) -> None:
     making it has a turn. Synchronous: it sits beside the user_message."""
     if not item.resolution:
         return
-    conv.append(plans.RESOLVED_KIND, item.resolution, actor=item.actor_email)
+    conv.append(item.resolution_kind, item.resolution, actor=item.actor_email)
     if item.plan_ref in conv.open_plans:
         conv.open_plans.remove(item.plan_ref)
 
@@ -643,8 +673,14 @@ def _plan_marks(item: Pending) -> dict[str, Any]:
     marks: dict[str, Any] = {}
     if item.plan:
         marks["plan"] = True
-    if item.plan_ref:
+    # Only a plan decision: `plan_ref` on a message is what the review digest
+    # follows back to a plan, and a question card's answers are not one.
+    if item.plan_ref and item.resolution_kind == plans.RESOLVED_KIND:
         marks["plan_ref"] = item.plan_ref
+    elif item.plan_ref:
+        # A question card's answers: the server composed the text, so the
+        # bubble may render it as markdown, as it does a plan decision.
+        marks["card_ref"] = item.plan_ref
     return marks
 
 
@@ -732,6 +768,10 @@ async def _enqueue(conv: Any, item: Pending, running: Turn | None) -> JSONRespon
             actor=item.actor_email,
             **_waiting_for(running, item.conversation_id),
             position=position,
+            # Composed by the app from a card or a plan decision, not typed.
+            # Cancelled, it goes back to the card, never into the composer,
+            # where sending it would be an ordinary message with no note.
+            **({"decision": True} if item.resolution else {}),
         ),
         actor=item.actor_email,
     )
@@ -778,12 +818,17 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
                 images=bool(item.images),
                 turn_id=turn.id,
                 actor=item.actor_email,
+                # The elapsed clock counts from here, so it is the turn's age
+                # on any page that opens the chat, not the page's.
+                started_at=turn.started_at,
                 **_plan_marks(item),
             ),
             turn_id=turn.id,
             actor=item.actor_email,
         )
         _record_decision(conv, item)
+        if item.resolution_kind == questions.RESOLVED_KIND:
+            turn.card_ref = item.plan_ref
         # After the append, bounded by its seq: a queued message is told about
         # edits made while it waited, and nothing it sent is what clears them.
         # Never raises, so it cannot strand the turn.
@@ -832,7 +877,10 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
                 viewer_context=item.viewer_context,
                 edit_note=note,
                 # Not for a plan decision: its text is "approved" and the
-                # plan, which is nothing a person said about the wiki.
+                # plan, which is nothing a person said about the wiki. A
+                # question card's answers carry `plan_ref` too, so they get
+                # none either. That falls out of the flag, and was not
+                # decided for them.
                 offer_related=not item.plan_ref,
             ),
             name=f"turn-{turn.id}",
@@ -840,6 +888,7 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
     except BaseException:
         if not turn.finished:
             turn.finish(TurnState.ERROR, error="the turn could not be started")
+            questions.reopen(turn)
             turn.append(
                 "turn_failed",
                 interact.json_event(turn_id=turn.id, error=turn.error or ""),
@@ -1192,15 +1241,76 @@ async def _describe_savepoints(names: list[str]) -> list[dict[str, Any]]:
         entry: dict[str, Any] = {"savepoint": name, "kind": kind or "other"}
         row = rows.get(name.removeprefix("turn-")) if kind == "turn" else None
         if row:
-            entry.update(
-                who=display_name_for(row["actor_email"]),
-                when=row["started_at"].isoformat() if row["started_at"] else "",
-                conversation=row["title"] or "",
-                text=_message_text(row["first_message"])[:120],
-            )
+            entry.update(_turn_row_facts(row))
         elif kind == "turn":
             entry["kind"] = "mcp"
         out.append(entry)
+    return out
+
+
+def _turn_row_facts(row: dict[str, Any]) -> dict[str, str]:
+    return {
+        "who": display_name_for(row["actor_email"]),
+        "when": row["started_at"].isoformat() if row["started_at"] else "",
+        "conversation": row["title"] or "",
+        "text": _message_text(row["first_message"])[:120],
+    }
+
+
+# Said in the 409 whenever a revert would undo turns that took no savepoint,
+# because the list of those is only as complete as what was recorded.
+UNLISTED_NOTE = (
+    "Savepoints were failing during this stretch. Chat turns without one are "
+    "listed; a reflection or connected-app turn without one is listed only if "
+    "it ran since the server last restarted, and any earlier one would be "
+    "undone too without being named here."
+)
+
+
+async def _unsavepointed_since(
+    turn: Turn, later: list[str]
+) -> list[dict[str, Any]] | None:
+    """Turns a revert to `turn` also undoes that no savepoint names.
+
+    A savepoint that failed leaves no commit, so `savepoints_after` cannot see
+    the turn - but the reset takes its writes all the same. Conversation turns
+    are durable (`conversation_turns.savepoint IS NULL`); a reflection or /mcp
+    turn is known only from this process's own failure record. Each is named
+    by the savepoint it would have had, so `confirm` names it like any other.
+    None if the store could not be read: "none" and "could not look" must not
+    look alike to a revert.
+    """
+    rows = await conversations.turns_without_savepoint(turn.started_at, turn.id)
+    if rows is None:
+        return None
+    own = {turn.savepoint, f"turn-{turn.id}", f"reflect-{turn.id}"}
+    seen = set(later) | own
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        name = f"turn-{row['turn_id']}"
+        if name in seen:
+            continue
+        seen.add(name)
+        out.append(
+            {"savepoint": name, "kind": "turn", "no_savepoint": True}
+            | _turn_row_facts(row)
+        )
+    for name in kb.failed_savepoints_since(turn.started_at):
+        if name in seen:
+            continue
+        seen.add(name)
+        kind = next(
+            (k for prefix, k in _SAVEPOINT_KINDS if name.startswith(prefix)), ""
+        )
+        # A `turn-` failure with no conversation row is an /mcp turn, exactly
+        # as _describe_savepoints reads a `turn-` savepoint with no row.
+        out.append(
+            {
+                "savepoint": name,
+                "kind": "mcp" if kind == "turn" else kind or "other",
+                "no_savepoint": True,
+            }
+        )
     return out
 
 
@@ -1222,6 +1332,10 @@ async def revert_turn(
     what each one was - and nothing changes; the revert happens only when
     `confirm` names exactly that list. Exactly, so a turn that started
     between the question and the click is asked about rather than swept in.
+
+    The list includes turns whose own savepoint failed (`no_savepoint`), which
+    the reset undoes just the same and kb.git has no record of - see
+    `_unsavepointed_since` and the amendment in docs/decisions/0003.
     """
     turn = await _load_turn(turn_id)
     if not turn:
@@ -1258,19 +1372,29 @@ async def _revert_holding(
             "this turn's savepoint is no longer in the history - an earlier "
             "revert already rolled back past it",
         )
+    # The reset takes every write since the savepoint, and a turn whose own
+    # savepoint failed is in that span with nothing in kb.git to say so.
+    unsaved = await _unsavepointed_since(turn, later)
+    if unsaved is None:
+        raise HTTPException(
+            409,
+            "could not check which turns this revert would undo; nothing was "
+            "changed - try again shortly",
+        )
+    undoes = later + [entry["savepoint"] for entry in unsaved]
     try:
         body = await request.json()
     except ValueError:
         body = {}
     confirmed = (body or {}).get("confirm") or []
-    if later and sorted(map(str, confirmed)) != sorted(later):
-        return JSONResponse(
-            status_code=409,
-            content={
-                "detail": "reverting this turn also undoes later turns",
-                "later": await _describe_savepoints(later),
-            },
-        )
+    if undoes and sorted(map(str, confirmed)) != sorted(undoes):
+        content: dict[str, Any] = {
+            "detail": "reverting this turn also undoes later turns",
+            "later": await _describe_savepoints(later) + unsaved,
+        }
+        if unsaved:
+            content["unlisted"] = UNLISTED_NOTE
+        return JSONResponse(status_code=409, content=content)
 
     # Capture what is about to be rolled back before rolling it back: once the
     # reset lands, the working tree matches the savepoint and the diff is empty.
@@ -1296,6 +1420,18 @@ async def _revert_holding(
     # If this was a reflection turn, the revert is also a rejection of the
     # self-edit it made. Recorded so the loop cannot re-propose it forever.
     await signals.note_rejected_proposals(turn, identity.slug)
+    # The answers a question card's turn wrote are gone and its question
+    # pages are back, so the card is open again - for this turn and for each
+    # later conversation turn the reset took with it.
+    undone = [(turn.conversation_id, turn.id)]
+    for name in undoes:
+        if name.startswith("turn-"):
+            facts = await conversations.turn_facts(name.removeprefix("turn-"))
+            if facts:
+                undone.append((facts["conversation_id"], facts["turn_id"]))
+    for conversation_id, undone_id in undone:
+        if conversation_id:
+            await questions.reopen_after_revert(conversation_id, undone_id)
     return {"reverted_to": savepoint, "signal_bead": bead_id}
 
 
@@ -1460,6 +1596,75 @@ async def decide_plan(
 
     await conversations.flush_one(conversation_id)
     return {"plan_id": plan_id, "decision": decision["decision"], **sent}
+
+
+@app.post("/api/conversations/{conversation_id}/questions/{card_id}")
+async def answer_questions(
+    conversation_id: str, card_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Send a person's answers to a card of questions.
+
+    `decide_plan`'s shape, for `decide_plan`'s reason: the turn that showed
+    the card has usually finished, so the card is read from the durable log
+    and the answers become the conversation's next MESSAGE, started or queued
+    as a typed one would be. See app/questions.py.
+
+    Any household member may answer any card. 409 for one already answered.
+    """
+    if not questions.CARD_ID.match(card_id):
+        raise HTTPException(404, "no such card")
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "expected a JSON object")
+
+    conv = await conversations.get_or_load(conversation_id)
+    card, resolution = await questions.state(conversation_id, card_id)
+    if card is None:
+        raise HTTPException(404, "no such card")
+    try:
+        answers = questions.parse_answers(body, card)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    # No await between this check and the add: two people sending answers to
+    # one card must not start two turns. `decided_plans` is the same set a
+    # plan decision uses - ids are random, and it means "a message deciding
+    # this is on its way".
+    if resolution is not None:
+        raise HTTPException(409, "that card has already been answered")
+    if card_id in conv.decided_plans:
+        raise HTTPException(
+            409, "answers to that card are already queued; cancel them to change them"
+        )
+    conv.decided_plans.add(card_id)
+    try:
+        text, note = questions.answers_message(card, answers)
+        response = await _submit(
+            conv,
+            Pending(
+                conversation_id=conversation_id,
+                actor_email=identity.email,
+                user_slug=identity.slug,
+                prompt=text,
+                note=note,
+                plan_ref=card_id,
+                # Appended by `_launch` when this message gets its turn.
+                resolution=interact.json_event(
+                    card_id=card_id,
+                    actor=identity.email,
+                    answered=sum(a["status"] == questions.ANSWER for a in answers),
+                    passed=sum(a["status"] != questions.ANSWER for a in answers),
+                ),
+                resolution_kind=questions.RESOLVED_KIND,
+            ),
+        )
+        sent = json.loads(bytes(response.body))
+    except BaseException:
+        # Nothing was started (a full queue, say), so the card is still open.
+        conv.decided_plans.discard(card_id)
+        raise
+
+    await conversations.flush_one(conversation_id)
+    return {"card_id": card_id, **sent}
 
 
 @app.post("/api/reflect")
@@ -1727,16 +1932,15 @@ async def _log_edit(conversation_id: str, kind: str, **payload: object) -> None:
     """Append a hand-edit event to the conversation it was made beside.
 
     Standalone, with no turn id: the edit did not happen in a turn, and the
-    client must not mistake it for part of one. An unknown conversation id is
-    skipped rather than created - the save has already succeeded, and a card
-    in a conversation nobody can open is not worth failing it for.
+    client must not mistake it for part of one. An edit made beside a chat
+    nothing has been said in yet is what saves that chat: its row is only
+    written once something happens in it.
     """
     if not conversation_id or not _TURN_ID.match(conversation_id):
         return
-    if store is not None and await store.get_conversation(conversation_id) is None:
-        return
     conv = await conversations.get_or_load(conversation_id)
     actor = str(payload.get("actor") or "") or None
+    await _ensure_saved(conv, actor or "")
     conv.append(kind, interact.json_event(**payload), actor=actor)
 
 
@@ -1988,6 +2192,7 @@ def _sse_escape(text: str) -> str:
 @app.get("/kb", dependencies=AUTHENTICATED)
 @app.get("/kb/{path:path}", dependencies=AUTHENTICATED)
 @app.get("/c/{conversation_id}", dependencies=AUTHENTICATED)
+@app.get("/1on1", dependencies=AUTHENTICATED)
 async def index() -> HTMLResponse:
     """The merged tree/renderer/chat page, at every URL that used to be two.
 
@@ -2002,7 +2207,9 @@ async def index() -> HTMLResponse:
     initial centre pane. Serving the same document rather than redirecting
     means a copied URL is the URL you land on. `/c/{conversation_id}` is the
     same trick for the conversation the chat pane opens - see
-    docs/decisions/0017.
+    docs/decisions/0017. `/1on1` is where the weekly calendar reminder
+    points: the client opens the questions folder and offers a button that
+    starts the conversation. Opening it sends nothing.
 
     `Cache-Control: no-cache` forces revalidation on every load rather than
     disabling caching outright - `ETag`/`Last-Modified` still short-circuit to

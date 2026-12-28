@@ -27,6 +27,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -231,26 +232,158 @@ async def _reap(proc: asyncio.subprocess.Process, argv: tuple[str, ...]) -> None
         _clear_index_lock()
 
 
+# What a savepoint failure tells /healthz and the chat. In memory, like every
+# other health verdict here: it describes this process, and a restart that
+# fixed nothing will rediscover the fault on its first savepoint - or sooner,
+# at check_savepoint_head().
+#
+# It exists because a failure was silent for four months. A crash left the
+# commit object HEAD named as a zero-byte file, every later commit failed on
+# "object file ... is empty", and the only symptom anywhere was a Revert
+# answering "this turn has no savepoint" (the amendment in
+# docs/decisions/0003).
+SAVEPOINT_ERROR_CHARS = 200
+
+_savepoints: dict[str, Any] = {
+    "state": "unknown",
+    "consecutive_failures": 0,
+    "last_ok_at": None,
+    "last_failed_at": None,
+    "last_error": None,
+    "reason": None,
+}
+# (name, unix time) of every failure this process saw, newest last. The durable
+# record of an unsavepointed turn is conversation_turns.savepoint IS NULL; this
+# is the only record a reflection or /mcp turn's failure has, so a revert can
+# name it. Deliberately uncapped: a cap shared with chat turns dropped exactly
+# the entries nothing else records, during a long outage - the case it is for.
+# One short tuple per failed turn, and a restart empties it.
+_failed: list[tuple[str, float]] = []
+
+
+def savepoint_health() -> dict[str, Any]:
+    """The /healthz `savepoints` block: state ok|failing|broken|unknown.
+
+    `unknown` until this process has tried a savepoint, so a fresh deploy
+    says so rather than vouching for a repository nothing has written to.
+    """
+    out = dict(_savepoints)
+    for key in ("last_ok_at", "last_failed_at"):
+        if out[key] is not None:
+            out[key] = datetime.fromtimestamp(out[key], UTC).isoformat()
+    return out
+
+
+def _plain_reason(rc: int, err: str) -> str:
+    """Why a savepoint failed, in words for the chat - never raw git output."""
+    if rc == TIMED_OUT:
+        return "saving the wiki's revert history timed out"
+    lowered = err.lower()
+    if any(s in lowered for s in ("is empty", "corrupt", "bad object", "missing")):
+        return "the wiki's revert history on the server is damaged"
+    if "index.lock" in lowered:
+        return "the wiki's revert history was locked by an earlier step"
+    return "the wiki's revert history could not be written"
+
+
+def _first_line(err: str) -> str:
+    line = next((ln.strip() for ln in err.splitlines() if ln.strip()), "")
+    return line[:SAVEPOINT_ERROR_CHARS]
+
+
+def _savepoint_ok() -> None:
+    _savepoints.update(
+        state="ok", consecutive_failures=0, last_ok_at=time.time(), reason=None
+    )
+
+
+def _savepoint_failed(name: str, rc: int, err: str) -> None:
+    now = time.time()
+    _savepoints.update(
+        # A HEAD found unreadable at startup stays `broken` until a savepoint
+        # succeeds: one more failure is not news that it has got better.
+        state="broken" if _savepoints["state"] == "broken" else "failing",
+        consecutive_failures=_savepoints["consecutive_failures"] + 1,
+        last_failed_at=now,
+        last_error=_first_line(err) or f"git exited {rc}",
+        reason=_plain_reason(rc, err),
+    )
+    _failed.append((name, now))
+
+
+def failed_savepoints_since(since: float) -> list[str]:
+    """Savepoints this process failed to take at or after `since`, newest first."""
+    return [name for name, at in reversed(_failed) if at >= since]
+
+
+async def check_savepoint_head() -> dict[str, Any]:
+    """At startup: does kb.git's HEAD name a commit git can actually read?
+
+    `git rev-parse` alone would say yes in the production failure - the ref
+    file was fine, the object it named was zero bytes - so this asks for the
+    object itself. A repository with no commits yet is not broken; it stays
+    `unknown` until its first savepoint.
+    """
+    git = ["git", f"--git-dir={GIT_DIR}"]
+    if not await asyncio.to_thread(Path(GIT_DIR).is_dir):
+        _mark_broken(f"{GIT_DIR} does not exist")
+        return savepoint_health()
+    try:
+        rc, _, _ = await _run(*git, "rev-parse", "-q", "--verify", "HEAD")
+        if rc != 0:
+            # Unborn HEAD: `git init --bare` and nothing committed yet.
+            return savepoint_health()
+        rc, _, err = await _run(*git, "cat-file", "-e", "HEAD^{commit}")
+    except OSError as exc:  # no git binary: every savepoint fails the same way
+        _mark_broken(str(exc))
+        return savepoint_health()
+    if rc != 0:
+        _mark_broken(_first_line(err) or "HEAD does not resolve to a commit")
+    return savepoint_health()
+
+
+def _mark_broken(error: str) -> None:
+    _savepoints.update(
+        state="broken",
+        last_error=error[:SAVEPOINT_ERROR_CHARS],
+        reason="the wiki's revert history on the server is damaged",
+    )
+    log.error(
+        "kb.git is unusable (%s): every savepoint will fail and no turn can be "
+        "reverted until it is repaired by hand",
+        error,
+    )
+
+
 async def create_savepoint(name: str) -> bool:
     """Commit the current KB state as a named savepoint.
 
     Failure is logged and swallowed: a turn that cannot be checkpointed should
     still run, it just will not be revertible. The alternative - refusing to
-    answer because bookkeeping failed - is worse.
+    answer because bookkeeping failed - is worse. Swallowed is not silent,
+    though: every outcome is recorded for /healthz (`savepoint_health`), and
+    the caller tells the conversation.
+
+    A failed `git add` fails the savepoint, as a timeout always did. It used to
+    be ignored and the commit made anyway, which records an index that is not
+    the workspace: reverting to it would put the files `add` could not read
+    back to some older version, and call that the state before the turn.
     """
     rc, _, err = await _run(*_git_args(), "add", "-A")
-    if rc == TIMED_OUT:
-        # _run has killed that git and cleared its lock. Committing now would
-        # record a half-staged index as the savepoint, so skip it instead.
-        log.warning("savepoint %s skipped: %s", name, err)
+    if rc != 0:
+        # On a timeout _run has killed that git and cleared its lock.
+        log.warning("savepoint %s skipped, git add failed: %s", name, err)
+        _savepoint_failed(name, rc, err)
         return False
     rc, _, err = await _run(
         *_git_args(), "commit", "-m", f"savepoint:{name}", "--allow-empty"
     )
     if rc != 0:
         log.warning("savepoint commit failed: %s", err)
+        _savepoint_failed(name, rc, err)
         return False
     log.info("created savepoint %s", name)
+    _savepoint_ok()
     return True
 
 

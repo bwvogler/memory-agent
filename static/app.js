@@ -1225,7 +1225,30 @@ function pathToKbUrl(path) {
   return '/kb/' + path.split('/').map(encodeURIComponent).join('/');
 }
 
+// --- the weekly 1:1's landing view --------------------------------------
+//
+// /1on1 is where the calendar reminder points. It opens the questions folder
+// in the centre pane with one button above it. Opening the link sends
+// nothing: a URL that posted a message would let any link make the agent act
+// as whoever tapped it, so the conversation starts on a click and not before.
+const ONE_ON_ONE_URL = '/1on1';
+const ONE_ON_ONE_PATH = 'wiki/questions';
+const ONE_ON_ONE_OPENER = "Let's do our 1:1.";
+const oneOnOneBar = document.getElementById('one-on-one-bar');
+const oneOnOneNote = document.getElementById('one-on-one-note');
+const startOneOnOneBtn = document.getElementById('start-one-on-one');
+let oneOnOneLanding = location.pathname === ONE_ON_ONE_URL;
+
+// Read off `currentPane`, and called wherever that is assigned: the tree,
+// search and a card all change the pane without going through openKbPath,
+// and a bar left above some other page would start a 1:1 from the wrong view.
+function updateOneOnOneBar() {
+  oneOnOneBar.hidden = !(oneOnOneLanding && currentPane
+    && currentPane.kind === 'kbdir' && currentPane.path === ONE_ON_ONE_PATH);
+}
+
 function initialKbPathFromUrl() {
+  if (location.pathname === ONE_ON_ONE_URL) return ONE_ON_ONE_PATH;
   const m = location.pathname.match(/^\/kb\/(.+)$/);
   if (m) return decodeURIComponent(m[1]);
   const hash = decodeURIComponent(location.hash.slice(1));
@@ -1293,6 +1316,7 @@ async function openKbFile(path, opts) {
   if (!leaveEditor()) return;
   const seq = ++paneSeq;
   currentPane = { kind: 'kb', path, filePath: path };
+  updateOneOnOneBar();
   renderViewerContextChip();
   clearPendingSelection();
   setActiveTreeLink(path);
@@ -1336,6 +1360,7 @@ async function openKbDir(path, opts) {
   const dir = (path || '').replace(/^\/+|\/+$/g, '');
   const seq = ++paneSeq;
   currentPane = { kind: 'kbdir', path: dir, filePath: null };
+  updateOneOnOneBar();
   renderViewerContextChip();
   clearPendingSelection();
   setActiveTreeLink(dir);
@@ -1369,6 +1394,12 @@ async function openKbDir(path, opts) {
   renderViewerContextChip();
 
   content.innerHTML = '';
+  const openEntry = (p) => { openKbPath(p); goToArticleOnMobile(); };
+  // Arriving for the 1:1, the questions are what the link promised: the
+  // index goes above the folder's guide, which is otherwise several screens
+  // of rules on a phone before the first question.
+  const indexFirst = oneOnOneLanding && dir === ONE_ON_ONE_PATH;
+  if (indexFirst) renderDirView(data, content, openEntry);
   if (data.guide && data.guide.content) {
     const prose = el('div', 'prose');
     prose.innerHTML = marked.parse(data.guide.content);
@@ -1376,7 +1407,7 @@ async function openKbDir(path, opts) {
     wireRelativeKbLinks(prose, dir);
     content.appendChild(prose);
   }
-  renderDirView(data, content, (p) => { openKbPath(p); goToArticleOnMobile(); });
+  if (!indexFirst) renderDirView(data, content, openEntry);
 }
 
 const UPLOAD_IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
@@ -1393,6 +1424,7 @@ function extOf(name) {
 async function openUpload({ url, name }) {
   if (!leaveEditor()) return;
   currentPane = { kind: 'upload', url, name, filePath: null };
+  updateOneOnOneBar();
   renderViewerContextChip();
   clearPendingSelection();
   setActiveTreeLink(null);
@@ -1701,8 +1733,8 @@ function addMessage(role, cls, who) {
 
 function freshTurnUI(turnId) {
   return {
-    turnId, finished: false,
-    msg: null, working: null, tick: null, startedAt: null,
+    turnId, finished: false, stopped: false,
+    msg: null, working: null, tick: null,
     toolLines: new Map(),   // tool_use id -> its .tool div - turn-scoped: a
                              // tool_result can land long after its run closed
     toolTargets: new Map(), // tool_use id -> its {kind, path}, if any
@@ -1739,7 +1771,15 @@ function updateStopButton() {
   stopBtn.hidden = !(turnUI && !turnUI.finished);
 }
 
-function startAgentBubble() {
+function formatElapsed(seconds) {
+  // Never negative, for a device whose clock is behind the server's.
+  const s = Math.max(0, Math.round(seconds));
+  return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+}
+
+// `startedAt` is the server's start time in ms: a page that joins partway, by
+// switching back or reloading, shows how long the turn has really been running.
+function startAgentBubble(startedAt) {
   const msg = addMessage('agent', '');
   turnUI.msg = msg;
   // How a signal, flag or reflection that lands after the turn finished -
@@ -1768,11 +1808,11 @@ function startAgentBubble() {
   // tool call leaves it empty, which app.css hides (`.msg .body:empty`).
   turnUI.currentBody = msg.body;
   turnUI.currentRaw = '';
-  turnUI.startedAt = Date.now();
-  turnUI.tick = setInterval(() => {
-    const s = Math.round((Date.now() - turnUI.startedAt) / 1000);
-    elapsed.textContent = s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's';
-  }, 1000);
+  const showElapsed = () => {
+    elapsed.textContent = formatElapsed((Date.now() - startedAt) / 1000);
+  };
+  showElapsed();
+  turnUI.tick = setInterval(showElapsed, 1000);
   updateStopButton();
 }
 
@@ -1906,6 +1946,12 @@ function finishTurn(d, failed) {
   if (failed) {
     turnUI.msg.wrap.appendChild(el('div', 'body err', d.error || 'the turn failed'));
   }
+  // Where the clock was. Turns stopped before `stopped` was sent say so only
+  // through their `status` event, and without a time.
+  if (d.stopped || turnUI.stopped) {
+    turnUI.msg.wrap.appendChild(el('div', 'stopped-note',
+      d.stopped ? 'Stopped after ' + formatElapsed(d.seconds) : 'Stopped'));
+  }
   linkifyKbPaths(turnUI.msg.wrap);
   // Every turn is wrapped in a TigerFS savepoint, so reverting is atomic —
   // and the undo is itself reversible.
@@ -1914,6 +1960,10 @@ function finishTurn(d, failed) {
   actions.appendChild(btn);
   actions.appendChild(flagButton(d.turn_id));
   turnUI.msg.wrap.appendChild(actions);
+  // A status line drawn mid-turn (a failed savepoint) belongs under the
+  // finished turn, not above its reply.
+  const status = turnUI.msg.wrap.querySelector(':scope > .turn-status');
+  if (status) turnUI.msg.wrap.appendChild(status);
   updateStopButton();
   scroll();
 }
@@ -1926,6 +1976,13 @@ function finishTurn(d, failed) {
 // and this is where a person sees them first.
 
 function laterTurnLabel(t) {
+  const label = laterTurnName(t);
+  // Its savepoint failed: the reset undoes it all the same, and nothing in
+  // the revert history names it, so it says so (docs/decisions/0003).
+  return t.no_savepoint ? label + ' (no savepoint was saved for this turn)' : label;
+}
+
+function laterTurnName(t) {
   if (t.kind === 'reflection') return 'A reflection (the agent editing its own skills)';
   if (t.kind === 'laptop') return 'A Claude Code session editing the wiki directly';
   if (t.kind === 'mcp') return 'A turn from a connected app (MCP)';
@@ -1973,6 +2030,7 @@ function revertButton(turnId) {
     const list = el('ul');
     for (const t of body.later) list.appendChild(el('li', '', laterTurnLabel(t)));
     box.appendChild(list);
+    if (body.unlisted) box.appendChild(el('div', 'verdict', body.unlisted));
     const go = el('button', 'revert danger', body.later.length === 1 ? 'Revert both' : 'Revert all of these');
     const cancel = el('button', 'revert', 'Cancel');
     const row = el('div', 'turn-actions');
@@ -2104,7 +2162,9 @@ function drawQueued(d) {
   const { wrap, body } = addMessage(isMe ? 'you' : 'them', (isMe ? 'me' : 'other') + ' queued',
                                      isMe ? null : displayNameFor(d.actor));
   wrap.dataset.queueId = d.queue_id;
-  wrap.dataset.text = d.text || '';
+  // A decision's text was composed by the app from a card; cancelled or
+  // dropped, the card is where it goes back to, not the composer.
+  wrap.dataset.text = d.decision ? '' : (d.text || '');
   if (d.text) body.appendChild(el('p', '', d.text));
   const notes = [];
   if (d.images) notes.push('image attached');
@@ -2122,7 +2182,7 @@ function drawQueued(d) {
                             + '/queue/' + encodeURIComponent(d.queue_id), { method: 'DELETE' });
       // 409: it started (or someone else cancelled it) in the meantime; the
       // stream is about to say which, so the button just stays disabled.
-      if (r.ok && isMe) putBackInComposer((await r.json()).text);
+      if (r.ok && isMe && !d.decision) putBackInComposer((await r.json()).text);
     } catch {
       cancel.disabled = false;
     }
@@ -2501,6 +2561,184 @@ function reopenPlanFor(queueId) {
   }
 }
 
+// --- a card of questions (mcp__ask__question_card) -----------------------
+//
+// The plan card's sibling, for the weekly 1:1's small factual gaps: several
+// short questions answered at a person's own pace. Like a plan it outlives
+// its turn and is answered by a POST that becomes the conversation's next
+// message, so it lives in `planCards` - which gives it the reading pane, the
+// queued-and-cancelled handback and the reset on a conversation switch for
+// nothing. Only `questions_resolved` closes one. Every string from the
+// agent goes in with textContent.
+
+function buildQuestionCard(d) {
+  const box = el('article', 'plan-card question-card');
+  const hero = el('div', 'plan-hero');
+  const eyebrow = el('div', 'plan-eyebrow');
+  eyebrow.appendChild(el('span', 'plan-tag', 'Questions'));
+  const status = el('span', 'plan-status verdict', 'waiting for you');
+  eyebrow.appendChild(status);
+  hero.appendChild(eyebrow);
+  hero.appendChild(el('h1', 'plan-title', d.title || 'A few questions'));
+  hero.appendChild(el('p', 'plan-lede',
+    'Answer what you can. Anything left blank stays on the list for another time.'));
+  box.appendChild(hero);
+
+  const card = { box, decided: false, planId: d.card_id, status,
+                 conversationId: activeConversationId };
+  const chip = el('button', 'plan-chip');
+  chip.type = 'button';
+  chip.appendChild(el('span', 'plan-tag', 'Questions'));
+  chip.appendChild(el('span', 'plan-chip-title', d.title || 'A few questions'));
+  const chipStatus = el('span', 'plan-chip-status', 'waiting for you');
+  chip.appendChild(chipStatus);
+  chip.onclick = () => { openPlan(d.card_id); goToArticleOnMobile(); };
+  card.chip = chip;
+  card.chipStatus = chipStatus;
+
+  const rows = [];
+  const send = el('button', 'allow', 'Send answers');
+  send.type = 'button';
+  const touched = (row) => row.status !== 'answer' || row.field.value.trim() !== '';
+  const refresh = () => {
+    for (const row of rows) {
+      row.item.classList.toggle('passed', row.status !== 'answer');
+      row.field.disabled = row.status !== 'answer';
+      row.skip.setAttribute('aria-pressed', row.status === 'skip' ? 'true' : 'false');
+      row.never.setAttribute('aria-pressed', row.status === 'never' ? 'true' : 'false');
+      for (const o of row.options) {
+        const on = row.status === 'answer' && row.field.value.trim() === o.textContent;
+        o.setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+    }
+    send.disabled = card.sending || !rows.some(touched);
+  };
+
+  const list = el('div', 'q-list');
+  for (const q of Array.isArray(d.questions) ? d.questions : []) {
+    const item = el('section', 'q-item');
+    item.appendChild(el('h2', 'q-text', q.question || ''));
+    if (q.context) item.appendChild(el('p', 'q-context', q.context));
+    const field = document.createElement('textarea');
+    field.rows = 1;
+    field.placeholder = 'Your answer';
+    field.setAttribute('aria-label', q.question || 'Answer');
+    const row = { id: q.id, status: 'answer', field, item, options: [] };
+    const choices = Array.isArray(q.options) ? q.options : [];
+    if (choices.length) {
+      const opts = el('div', 'q-options');
+      for (const choice of choices) {
+        const o = el('button', 'q-option', String(choice));
+        o.type = 'button';
+        o.onclick = () => {
+          row.status = 'answer';
+          row.field.value = row.field.value.trim() === o.textContent ? '' : o.textContent;
+          refresh();
+        };
+        row.options.push(o);
+        opts.appendChild(o);
+      }
+      item.appendChild(opts);
+    }
+    field.addEventListener('input', refresh);
+    item.appendChild(field);
+    const pass = el('div', 'q-pass');
+    row.skip = el('button', 'q-toggle', 'Skip for now');
+    row.never = el('button', 'q-toggle', "Don't ask about this");
+    row.skip.type = row.never.type = 'button';
+    row.skip.onclick = () => { row.status = row.status === 'skip' ? 'answer' : 'skip'; refresh(); };
+    row.never.onclick = () => { row.status = row.status === 'never' ? 'answer' : 'never'; refresh(); };
+    pass.appendChild(row.skip);
+    pass.appendChild(row.never);
+    item.appendChild(pass);
+    rows.push(row);
+    list.appendChild(item);
+  }
+  box.appendChild(list);
+
+  const footer = el('div', 'plan-footer');
+  const msg = el('div', 'plan-msg');
+  msg.hidden = true;
+  const actions = el('div', 'actions');
+  send.onclick = async () => {
+    if (card.decided || card.sending) return;
+    card.sending = true;
+    refresh();
+    msg.hidden = false;
+    msg.textContent = 'Sending…';
+    let ok = false; let detail = '';
+    try {
+      const r = await fetch('/api/conversations/' + card.conversationId + '/questions/' + d.card_id, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          answers: rows.filter(touched).map((row) => ({
+            id: row.id, status: row.status,
+            text: row.status === 'answer' ? row.field.value.trim() : '',
+          })),
+        }),
+      });
+      ok = r.ok;
+      if (!ok) { try { detail = (await r.json()).detail || ''; } catch {} }
+      else { try { card.pendingQueue = (await r.json()).queue_id || null; } catch {} }
+    } catch {
+      detail = 'could not reach the server';
+    }
+    if (ok) {
+      // The card closes on `questions_resolved`, the same for whoever sent
+      // as for everyone else watching. Answers that had to queue are not
+      // sent yet, and cancelling them in the chat hands the card back.
+      msg.textContent = card.pendingQueue && !card.decided
+        ? 'Queued - this is sent when the agent is free. Cancel it in the chat to change your answers.'
+        : 'Sent.';
+      return;
+    }
+    msg.textContent = detail || 'could not send that';
+    card.sending = false;
+    refresh();
+  };
+  card.reopen = (why) => {
+    card.sending = false;
+    refresh();
+    msg.hidden = false;
+    msg.textContent = why || 'That was not sent, so these are still waiting for you.';
+  };
+  // Undo `resolveQuestionCard`: the turn carrying the answers did not
+  // finish, so what was typed is still here and can be sent again.
+  card.unresolve = (reverted) => {
+    card.decided = false;
+    card.pendingQueue = null;
+    box.classList.remove('decided');
+    box.querySelectorAll('.q-option, .q-toggle').forEach((n) => { n.disabled = false; });
+    status.textContent = chipStatus.textContent = 'waiting for you';
+    delete status.dataset.decision;
+    chip.classList.remove('decided');
+    card.reopen(reverted
+      ? 'The turn that filed these was reverted, so they are here to change and send again.'
+      : 'The agent did not finish with your answers, so they are here to send again.');
+  };
+  actions.appendChild(send);
+  footer.appendChild(msg);
+  footer.appendChild(actions);
+  box.appendChild(footer);
+  refresh();
+  return card;
+}
+
+function resolveQuestionCard(d) {
+  const card = planCards.get(d.card_id);
+  if (!card || card.decided) return;
+  card.decided = true;
+  card.box.classList.add('decided');
+  card.box.querySelectorAll('textarea, .q-option, .q-toggle').forEach((n) => { n.disabled = true; });
+  let note = 'answered';
+  if (d.actor && d.actor !== myEmail) note += ` (by ${displayNameFor(d.actor)})`;
+  card.status.textContent = note;
+  card.status.dataset.decision = 'approve';
+  card.chip.classList.add('decided');
+  card.chipStatus.textContent = note;
+}
+
 // Show a plan in the centre pane. The card's own node is moved there, not
 // rebuilt, so comments typed before navigating away are still on it.
 function openPlan(planId) {
@@ -2508,6 +2746,7 @@ function openPlan(planId) {
   if (!card || !leaveEditor()) return;
   ++paneSeq; // an article still loading must not land on top of the plan
   currentPane = { kind: 'plan', planId, filePath: null };
+  updateOneOnOneBar();
   renderViewerContextChip();
   clearPendingSelection();
   setActiveTreeLink(null);
@@ -2656,7 +2895,12 @@ function wireStreamHandlers(stream) {
     }
     if (d.ok) {
       const target = turnUI.toolTargets.get(d.id);
-      if (target) openInPane(target);
+      // The 1:1 link is a destination someone chose. Opening the newest
+      // conversation replays its history, and a write replayed from last
+      // week must not take the questions and the Start button away. Only
+      // this, the agent's own writes: a link someone clicks still opens.
+      // The landing ends with the first message sent, by Start or by hand.
+      if (target && !oneOnOneLanding) openInPane(target);
     }
   });
 
@@ -2699,10 +2943,11 @@ function wireStreamHandlers(stream) {
     const isNewTurn = !turnUI || turnUI.turnId !== d.turn_id;
     const { wrap, body } = addMessage(isMe ? 'you' : 'them', isMe ? 'me' : 'other',
                                        isMe ? null : displayNameFor(d.actor));
-    if (d.text && d.plan_ref) {
+    if (d.text && (d.plan_ref || d.card_ref)) {
       // A decision on a plan: the server composed it from the comments, with
       // each commented passage as a blockquote. Through the same sanitizer
-      // as everything else rendered here.
+      // as everything else rendered here. Answers to a question card are
+      // composed the same way, each question in bold above its answer.
       renderMarkdownInto(body, d.text);
     } else if (d.text) {
       const p = document.createElement('p');
@@ -2728,7 +2973,8 @@ function wireStreamHandlers(stream) {
     // bubble keeps the working indicator forever.
     if (isNewTurn && turnUI && !turnUI.finished) retireTurn(turnUI);
     ensureTurnUI(d.turn_id);
-    if (isNewTurn) startAgentBubble();
+    // No start time on turns logged before it was sent; those are all over.
+    if (isNewTurn) startAgentBubble(d.started_at ? d.started_at * 1000 : Date.now());
     else turnUI.newParaNext = true; // an injected message is a paragraph break too
   });
 
@@ -2968,6 +3214,51 @@ function wireStreamHandlers(stream) {
   stream.addEventListener('plan_resolved', (e) => {
     const d = parse(e); if (d) resolvePlanCard(d);
   });
+  // A card of questions: the same life as a plan, down to following itself
+  // into the reading pane only when it has just arrived.
+  stream.addEventListener('questions', (e) => {
+    const d = parse(e); if (!d || !d.card_id || planCards.has(d.card_id)) return;
+    const card = buildQuestionCard(d);
+    planCards.set(d.card_id, card);
+    const live = turnUI && turnUI.msg && turnUI.turnId === d.turn_id;
+    if (live) insertTop(card.chip);
+    else { chatLog.appendChild(card.chip); scroll(); }
+    const ui = turnUI;
+    setTimeout(() => {
+      if (!live || ui !== turnUI || ui.finished || card.decided) return;
+      if (planCards.get(d.card_id) !== card) return;
+      markArticleDot();
+      if (editorDirty()) return;
+      openPlan(d.card_id);
+    }, 400);
+  });
+  stream.addEventListener('questions_resolved', (e) => {
+    const d = parse(e); if (d) resolveQuestionCard(d);
+  });
+  stream.addEventListener('questions_reopened', (e) => {
+    const d = parse(e); if (!d) return;
+    const card = planCards.get(d.card_id);
+    if (card && card.decided && card.unresolve) card.unresolve(d.reverted);
+  });
+  // The agent removed a page (an answered question). Only while its turn is
+  // live: a replayed conversation must not refetch for every old deletion,
+  // and whatever is on screen then was loaded after it anyway.
+  stream.addEventListener('kb_removed', (e) => {
+    const d = parse(e); if (!d || !d.path) return;
+    if (!turnUI || turnUI.turnId !== d.turn_id) return;
+    // Deferred and re-checked, as a plan is: in a replay each turn is
+    // current while its own events arrive, and its end follows in the same
+    // burst, so only a turn still running after the wait is live.
+    const ui = turnUI;
+    setTimeout(() => {
+      if (ui !== turnUI || ui.finished) return;
+      loadFiles();
+      if (!currentPane || editorDirty()) return;
+      const showingDir = currentPane.kind === 'kbdir' && currentPane.path === d.dir;
+      const showingPage = currentPane.kind === 'kb' && currentPane.path === d.path;
+      if (showingDir || showingPage) openKbDir(d.dir || '', { push: false });
+    }, 400);
+  });
 
   stream.addEventListener('answered', (e) =>
     closeForm(e, 'nobody answered in time; the agent carried on', () => 'answered'));
@@ -3003,6 +3294,9 @@ function wireStreamHandlers(stream) {
     const d = parse(e); if (d) markEditUndone(d.edit_id, d.actor);
   });
 
+  stream.addEventListener('status', (e) => {
+    if (e.data === 'stopped' && turnUI) turnUI.stopped = true;
+  });
   stream.addEventListener('turn_done', (e) => finishTurn(parse(e), false));
   stream.addEventListener('turn_failed', (e) => finishTurn(parse(e), true));
 
@@ -3010,6 +3304,14 @@ function wireStreamHandlers(stream) {
   // see app/agent.py's _maybe_title_conversation. Only the picker option
   // needs updating; a full loadConversations() would reorder/flicker the
   // whole list for a change that touched exactly one row.
+  // This turn's savepoint failed, said while it runs: it answers as usual
+  // but cannot be reverted. `reason` is plain words from the server, never
+  // git's own output.
+  stream.addEventListener('savepoint_failed', (e) => {
+    const d = parse(e); if (!d || !d.turn_id) return;
+    statusLine(d.turn_id, 'savepoint', 'This turn can’t be reverted: '
+      + (d.reason || 'its savepoint could not be saved') + '.');
+  });
   stream.addEventListener('signal', (e) => {
     const d = parse(e); if (!d || !d.turn_id) return;
     statusLine(d.turn_id, 'signal', 'Filed ' + (d.beads || []).join(', '));
@@ -3042,7 +3344,7 @@ function wireStreamHandlers(stream) {
 
   stream.addEventListener('title', (e) => {
     const d = parse(e); if (!d || !d.title) return;
-    const opt = conversationPicker.querySelector(`option[value="${CSS.escape(activeConversationId)}"]`);
+    const opt = conversationOption(activeConversationId);
     if (opt) opt.textContent = d.title;
   });
 
@@ -3096,7 +3398,11 @@ function setConversationUrlParam(id) {
 async function loadConversations() {
   try {
     const { conversations } = await (await fetch('/api/conversations')).json();
-    conversationPicker.innerHTML = '';
+    // A chat whose first message is still uploading is not in the list yet.
+    const listed = new Set(conversations.map((c) => c.id));
+    const kept = [...conversationPicker.querySelectorAll('option[data-used]')]
+      .filter((opt) => !listed.has(opt.value));
+    conversationPicker.replaceChildren(...kept);
     for (const c of conversations) {
       const opt = document.createElement('option');
       opt.value = c.id;
@@ -3109,9 +3415,34 @@ async function loadConversations() {
   }
 }
 
+function conversationOption(id) {
+  return conversationPicker.querySelector(`option[value="${CSS.escape(id)}"]`);
+}
+
+// The server saves a chat when something first happens in it, so one the list
+// does not have is taken to be unused until an event or a send says otherwise.
+// It may also be an old one the list leaves out, hence the plainer label.
+function markConversationUsed(id) {
+  const opt = conversationOption(id);
+  if (!opt || !('unused' in opt.dataset)) return;
+  delete opt.dataset.unused;
+  opt.dataset.used = '';
+  opt.textContent = 'This conversation';
+}
+// The only events that can be a conversation's first.
+const FIRST_EVENTS = ['user_message', 'queued', 'kb_edit', 'kb_edit_undone'];
+
 function openConversation(id) {
   if (es) { es.close(); es = null; }
+  // Leaving a chat nothing happened in: it was never saved, so its entry goes.
+  if (activeConversationId && activeConversationId !== id) {
+    const left = conversationOption(activeConversationId);
+    if (left && 'unused' in left.dataset) left.remove();
+  }
   activeConversationId = id;
+  // The clock goes with the bubble it is drawn in. Coming back replays the
+  // turn and counts from its real start.
+  if (turnUI) clearInterval(turnUI.tick);
   turnUI = null;
   lastYouBubble = null;
   editCards = new Map();
@@ -3122,18 +3453,23 @@ function openConversation(id) {
   chatLog.innerHTML = '';
   stopBtn.hidden = true;
   setConversationUrlParam(id);
-  if (!conversationPicker.querySelector(`option[value="${CSS.escape(id)}"]`)) {
+  if (!conversationOption(id)) {
     // A direct link to a conversation the list happened not to include yet
     // (e.g. one just created, or a bookmark) - <select>.value silently
     // ignores an id with no matching <option>, so give it one.
     const opt = document.createElement('option');
     opt.value = id;
-    opt.textContent = 'This conversation';
-    conversationPicker.appendChild(opt);
+    opt.textContent = 'New chat';
+    opt.dataset.unused = '';
+    conversationPicker.prepend(opt);
   }
   conversationPicker.value = id;
 
   es = new EventSource('/api/conversations/' + id + '/events');
+  // Before the handlers, so a replayed `title` has the last word on the label.
+  for (const kind of FIRST_EVENTS) {
+    es.addEventListener(kind, () => markConversationUsed(id), { once: true });
+  }
   wireStreamHandlers(es);
 }
 
@@ -3147,6 +3483,62 @@ newChatBtn.addEventListener('click', async () => {
   const { conversation_id } = await res.json();
   await loadConversations();
   openConversation(conversation_id);
+});
+
+// The landing is over once a message goes out: a reload should show the
+// folder, not offer to start a second session, and from here the agent's
+// writes follow into the pane as they do anywhere else.
+function endOneOnOneLanding() {
+  if (!oneOnOneLanding) return;
+  oneOnOneLanding = false;
+  updateOneOnOneBar();
+  if (location.pathname === ONE_ON_ONE_URL) {
+    history.replaceState({}, '', pathToKbUrl(ONE_ON_ONE_PATH) + location.search);
+  }
+}
+
+// Kept across a failed start, so pressing the button again sends the opener
+// to the conversation already made for it and does not leave an empty one.
+let oneOnOneConversation = null;
+
+startOneOnOneBtn.addEventListener('click', async () => {
+  startOneOnOneBtn.disabled = true;
+  try {
+    if (!oneOnOneConversation) {
+      const res = await fetch('/api/conversations', { method: 'POST' });
+      if (!res.ok) throw new Error('could not start a conversation: ' + res.status);
+      oneOnOneConversation = (await res.json()).conversation_id;
+      await loadConversations();
+    }
+    const conversation_id = oneOnOneConversation;
+    if (activeConversationId !== conversation_id) openConversation(conversation_id);
+    // Posted directly, not through the composer: that would send whatever
+    // draft, attachment or Plan setting it happened to hold along with it.
+    const context = buildViewerContext();
+    // A highlight belongs to the message someone is composing, not to this.
+    if (context) delete context.selection;
+    const sent = await fetch('/api/conversations/' + conversation_id + '/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: ONE_ON_ONE_OPENER,
+        ...(context ? { context } : {}),
+      }),
+    });
+    if (!sent.ok) {
+      let detail = '';
+      try { detail = (await sent.json()).detail || ''; } catch {}
+      throw new Error(detail || 'could not start the 1:1: ' + sent.status);
+    }
+    try { const d = await sent.json(); if (d.turn_id) sentTurns.add(d.turn_id); } catch {}
+    // Only now: until the opener is accepted the bar is where a failure is
+    // said, and the button is how to try again.
+    endOneOnOneLanding();
+    if (MOBILE_QUERY.matches) goToPane('chat');
+  } catch (err) {
+    oneOnOneNote.textContent = String(err.message || err);
+    startOneOnOneBtn.disabled = false;
+  }
 });
 
 async function boot() {
@@ -3189,25 +3581,19 @@ async function boot() {
   loadFiles();
   openKbPath(initialKbPath || '', { push: false });
 
-  let conversationList = await loadConversations();
+  const conversationList = await loadConversations();
   let target = initialConversationIdFromUrl() || (conversationList[0] && conversationList[0].id);
   if (!target) {
     const res = await fetch('/api/conversations', { method: 'POST' });
-    if (res.ok) {
-      target = (await res.json()).conversation_id;
-      // The picker's <option>s come from this list - setting .value to an id
-      // with no matching option is silently ignored by the browser, so a
-      // freshly created conversation has to be reloaded into it before
-      // openConversation() below can select it.
-      conversationList = await loadConversations();
-    }
+    if (res.ok) target = (await res.json()).conversation_id;
   }
   if (target) openConversation(target);
 
   // Chat is the pane you came for; land there rather than on the tree, which
   // is what an unscrolled carousel would otherwise show. No smooth-scroll -
   // this is the initial position, not a navigation.
-  if (MOBILE_QUERY.matches) layout.scrollLeft = layout.scrollWidth;
+  // The 1:1 link is the exception: what it came to show is the questions.
+  if (MOBILE_QUERY.matches) layout.scrollLeft = oneOnOneLanding ? mainPane.offsetLeft : layout.scrollWidth;
   updateActiveTab();
 }
 
@@ -3288,16 +3674,19 @@ form.addEventListener('submit', async (e) => {
   const images = pendingImages.slice();
   const files = pendingFiles.slice();
   const context = buildViewerContext();
-  if ((!text && !images.length && !files.length) || !activeConversationId) return;
+  const conversationId = activeConversationId;
+  if ((!text && !images.length && !files.length) || !conversationId) return;
   input.value = '';
   resizeTextarea();
   pendingImages = [];
   pendingFiles = [];
   previews.innerHTML = '';
   send.disabled = true;
+  // Now, not when the answer arrives: it can be left while this is in flight.
+  markConversationUsed(conversationId);
 
   try {
-    const res = await fetch('/api/conversations/' + activeConversationId + '/messages', {
+    const res = await fetch('/api/conversations/' + conversationId + '/messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -3310,6 +3699,8 @@ form.addEventListener('submit', async (e) => {
     });
     if (res.ok) {
       try { const sent = await res.clone().json(); if (sent.turn_id) sentTurns.add(sent.turn_id); } catch {}
+      // Typed "let's do our 1:1" instead of pressing Start: same thing.
+      endOneOnOneLanding();
     }
     if (!res.ok) {
       // Surface the server's own reason. A rejected attachment answers 400
