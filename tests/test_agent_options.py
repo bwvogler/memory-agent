@@ -203,10 +203,27 @@ def test_the_consultant_is_a_stronger_model_that_can_only_read(isolated):
     assert consultant.maxTurns == agent.CONSULTANT_MAX_TURNS
 
 
+def test_the_consultant_searches_the_chats_only_where_the_turn_may(isolated):
+    """Never wider than its caller: an /mcp turn has no chat tools to lend."""
+    in_chat = _turn()
+    in_chat.conversation_id = "c1"
+    lent = agent._options("alice", None, in_chat).agents or {}
+    alone = agent._options("alice", None, _turn(interactive=False)).agents or {}
+
+    names = {agent.chat_search.SEARCH_TOOL, agent.chat_search.READ_TOOL}
+    assert names <= set(lent["consultant"].tools or [])
+    assert agent.chat_search.SEARCH_TOOL in lent["consultant"].prompt
+    assert not names & set(alone["consultant"].tools or [])
+    assert agent.chat_search.SEARCH_TOOL not in alone["consultant"].prompt
+    assert not names & set(lent["kb-query"].tools or []), (
+        "kb-query answers from the wiki, not from what was said in passing"
+    )
+
+
 def test_the_prompt_names_the_consultant_or_it_is_never_asked(isolated):
     """Same rule as skills and search: declared but unnamed is unreachable."""
     isolated.consultant_model = "claude-opus-5-5"
-    opts = agent._options("alice", None, "", _turn())
+    opts = agent._options("alice", None, _turn())
 
     assert "`consultant`" in _appended(opts)
 
@@ -214,7 +231,7 @@ def test_the_prompt_names_the_consultant_or_it_is_never_asked(isolated):
 def test_an_empty_consultant_model_declares_none_and_says_nothing(isolated):
     """Off has to mean off in both places, or the prompt names a ghost."""
     isolated.consultant_model = ""
-    opts = agent._options("alice", None, "", _turn())
+    opts = agent._options("alice", None, _turn())
 
     assert "consultant" not in (opts.agents or {})
     assert agent._CONSULTING not in _appended(opts)

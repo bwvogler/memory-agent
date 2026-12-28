@@ -901,7 +901,9 @@ nothing predicts difficulty, and a turn that never asks is the turn it was
 before. Read-only, capped at `CONSULTANT_MAX_TURNS` rounds, and it starts cold:
 it sees the brief the main model writes and nothing of the conversation, which
 is why `_CONSULTING` in the prompt spends its words on what a brief must hold.
-Only its final message comes back. Set the variable empty and it is neither
+Only its final message comes back. It is the one subagent lent the chat
+search tools, and only on a turn that has them itself (the amendment in
+`docs/decisions/0029`). Set the variable empty and it is neither
 declared nor named. Its spend is its own line under `models` in `/api/costs`.
 
 Switching `Task` on alone would have corrupted the transcript: `_render`

@@ -1039,6 +1039,7 @@ def isolated(tmp_path, monkeypatch):
         agent_model="claude-sonnet-4-6",
         max_turns=30,
         tool_search="true",
+        consultant_model="claude-opus-5-5",
     )
     monkeypatch.setattr(agent, "config", fake)
     monkeypatch.setattr(agent.kb, "scratch_dir_for", lambda slug: tmp_path / slug)
@@ -1259,9 +1260,14 @@ def test_the_prompt_of_a_reflection_nobody_in_a_chat_started_does_not(reflecting
     assert "mcp__chats__" not in prompt
 
 
-def test_neither_named_subagent_is_handed_the_chats(isolated):
-    """`kb-query` also answers `/mcp`, which must not reach them."""
+def test_neither_wiki_subagent_is_handed_the_chats(isolated):
+    """`kb-query` also answers `/mcp`, which must not reach them.
+
+    The consultant is the exception, and only on a turn that has the tools
+    itself - see test_the_consultant_searches_the_chats_only_where_the_turn_may.
+    """
     opts = agent._options("alice", None, _turn("c" * 32))
 
-    for definition in (opts.agents or {}).values():
-        assert not any("mcp__chats__" in t for t in definition.tools or [])
+    for name in ("kb-query", "kb-lint"):
+        tools = (opts.agents or {})[name].tools or []
+        assert not any("mcp__chats__" in t for t in tools), name

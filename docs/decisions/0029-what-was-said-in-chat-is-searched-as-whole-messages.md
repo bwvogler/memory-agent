@@ -270,3 +270,22 @@ and the container tier indexes a log holding a read marker.
 Measured: the fast tier, with a mutation for each of the five branches and
 for the dropped payload, and the container tier against a real Postgres. Not
 measured: a real turn with an injected message.
+
+## Amendment: the consultant is lent the tools, on the turns that have them
+
+"The named subagents are not handed the tools" was written when there were two,
+both of which answer from the wiki, and its reason was `/mcp`. A third now
+exists: `consultant`, a stronger model the main one asks about a hard decision
+(`agent._consultant`). It is given `search` and `read` exactly when
+`chat_search.tool_names(turn)` gives them to the turn that calls it, so an
+`/mcp` turn's consultant has neither and the rule's reason still holds.
+`kb-query` and `kb-lint` are unchanged, and a test says so by name.
+
+The reason to lend them: a consultant starts cold and sees only the brief it
+is written, and what the household already said about a decision is the part
+a brief most often leaves out. The same limit applies to it as to the caller -
+the turn in progress is not indexed until it ends - so the brief still carries
+that.
+
+Measured: the fast tier only. Not measured: a real turn in which the
+consultant calls either tool.
