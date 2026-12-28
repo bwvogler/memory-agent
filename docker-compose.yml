@@ -56,6 +56,9 @@ services:
       TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
       JEV_PURPOSES: ${JEV_PURPOSES-reflect,search,deferral}
       JEV_ENFORCE: ${JEV_ENFORCE:-}
+      # How many turns that went well may be reviewed for something worth
+      # keeping, per 24 hours. Each is a whole agent turn; 0 turns it off.
+      REVIEW_MAX_PER_DAY: ${REVIEW_MAX_PER_DAY:-3}
     ports: ["8080:8080"]
     cap_add: ["SYS_ADMIN"]
     devices: ["/dev/fuse"]

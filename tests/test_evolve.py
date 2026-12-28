@@ -1,10 +1,16 @@
 """The self-modification remit.
 
-`bounded_skill_edit` is the whole policy: everything a reflection turn is
+`evolve.check_edit` is the whole policy: everything a reflection turn is
 allowed to do to its own instructions. It is enforced in a hook rather than an
 instruction because ADR 0007 records two rules the model agreed with and broke
 anyway, and this is the worst place to rely on a promise - a bad self-edit
 damages every later turn, silently.
+
+There are two bounds. The wide one (`evolvable_skill_edit`) lets a reflection
+rewrite or create a skill and holds on only to what keeps it a skill. The
+narrow one (`bounded_skill_edit`) is what every skill had before each change
+could be undone on its own, and is still the rule for the `reflect` skill and
+for overlays.
 
 So the refusals below are not paranoia, they are the specification. The
 allowances matter just as much: a remit so tight that nothing useful fits
@@ -15,6 +21,9 @@ wastes a turn every time a signal arrives.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
+
+import pytest
 
 from app import evolve
 
@@ -139,6 +148,147 @@ def test_smuggling_a_body_edit_under_a_learned_heading_is_refused():
     assert refuse(SKILL, proposed) is not None
 
 
+# --- the wide bound: rewriting and creating ---------------------------------
+#
+# Allowed because each change is now recorded, shown and undone on its own
+# (tests/test_skill_changes.py). What is left to refuse is whatever would make
+# the result unreachable, unevolvable or expensive on every later turn.
+
+STORED = """\
+---
+description: Check the wiki for defects.
+name: lint
+---
+
+# Linting the wiki
+
+Read every page and look for contradictions.
+"""
+
+
+def wide(current: str | None, proposed: str, skill: str = "lint") -> str | None:
+    return evolve.evolvable_skill_edit(current, proposed, skill)
+
+
+def test_rewriting_the_instructions_is_allowed():
+    proposed = SKILL.replace(
+        "Read every page and look for contradictions.",
+        "Read the pages changed this week, then their neighbours.",
+    )
+    assert wide(SKILL, proposed) is None
+
+
+def test_folding_lessons_into_the_instructions_is_allowed():
+    """The narrow bound could only ever add to `## Learned`. Absorbing an
+    entry into the body and dropping it is the point of the wide one."""
+    learned = SKILL + "\n## Learned\n\n- Date every claim.\n"
+    folded = SKILL.replace("- Undated claims.", "- Undated claims: date each one.")
+    assert wide(learned, folded) is None
+
+
+def test_the_stored_key_order_is_as_good_as_the_shipped_one():
+    """The store sorts frontmatter keys. A bound that compared order would
+    refuse every skill the moment it had been saved once."""
+    assert wide(STORED, STORED.replace("defects", "defects and gaps")) is None
+    assert wide(SKILL, STORED.replace("Read every", "Read each")) is None
+
+
+def test_creating_a_skill_is_allowed():
+    assert wide(None, SKILL) is None
+
+
+@pytest.mark.parametrize("name", ["X", "Has Space", "../up", "-lead", "a" * 42])
+def test_a_new_skill_needs_a_usable_name(name):
+    proposed = SKILL.replace("name: lint", f"name: {name}")
+    assert "not a usable skill name" in (wide(None, proposed, name) or "")
+
+
+def test_the_name_must_be_the_directory():
+    """`name` is how the skill is listed and attributed. A file claiming to be
+    another skill would have its failures counted against that one."""
+    assert "must be `lint`" in (
+        wide(SKILL, SKILL.replace("name: lint", "name: x")) or ""
+    )
+    assert "must be `new`" in (wide(None, SKILL, "new") or "")
+
+
+def test_a_third_frontmatter_key_is_refused():
+    proposed = SKILL.replace("name: lint", "name: lint\nallowed-tools: Bash")
+    assert "exactly two frontmatter keys" in (wide(SKILL, proposed) or "")
+
+
+def test_a_skill_without_frontmatter_is_refused():
+    assert "frontmatter" in (wide(SKILL, "# Just a page\n") or "")
+    assert "frontmatter" in (wide(None, "---\nname: lint\n") or "")
+
+
+def test_an_empty_description_is_refused():
+    """A skill with no description is left out of the listing, so it would be
+    written, logged, and never once reached."""
+    proposed = SKILL.replace("  Check the wiki for defects.\n", "")
+    assert "description is empty" in (wide(SKILL, proposed) or "")
+
+
+def test_an_overlong_description_is_refused():
+    proposed = SKILL.replace("Check the wiki", "x" * evolve.MAX_SKILL_DESCRIPTION_CHARS)
+    assert "the limit is" in (wide(SKILL, proposed) or "")
+
+
+def test_a_description_and_nothing_else_is_refused():
+    head = SKILL.split("# Linting", maxsplit=1)[0]
+    assert "no instructions" in (wide(SKILL, head) or "")
+
+
+def test_overlong_instructions_name_where_the_detail_goes():
+    proposed = SKILL + "x" * evolve.MAX_SKILL_BODY_CHARS
+    assert "references/" in (wide(SKILL, proposed) or "")
+
+
+def test_invisible_characters_are_refused():
+    """Text that reads one way in the diff a person is shown and another to
+    the model that loads the skill."""
+    assert "control characters" in (wide(SKILL, SKILL + "do\u200b this\n") or "")
+    assert "control characters" in (wide(None, SKILL + "\u202e\n") or "")
+    assert "control characters" in (
+        evolve.bounded_reference_edit(None, "a\u2066b\n") or ""
+    )
+
+
+def test_a_wide_no_op_is_refused():
+    assert "changes nothing" in (wide(SKILL, SKILL) or "")
+    assert "changes nothing" in (wide(SKILL, SKILL.rstrip("\n") + "\n\n") or "")
+
+
+def test_a_reference_is_bounded_only_by_size_and_substance():
+    assert evolve.bounded_reference_edit(None, "# Checks\n") is None
+    assert evolve.bounded_reference_edit("# Checks\n", "# Checks\n\nMore.\n") is None
+    assert "empty" in (evolve.bounded_reference_edit(None, " \n") or "")
+    assert "changes nothing" in (evolve.bounded_reference_edit("a\n", "a\n") or "")
+    big = "x" * (evolve.MAX_REFERENCE_CHARS + 1)
+    assert "Split it" in (evolve.bounded_reference_edit(None, big) or "")
+
+
+def test_a_rewrite_is_described_as_a_rewrite():
+    path = Path("/kb/skills/lint/SKILL.md")
+    learned = SKILL + "\n## Learned\n\n- Date every claim.\n"
+    folded = SKILL.replace("- Undated claims.", "- Undated claims: date each one.")
+    change = evolve.describe_edit(learned, folded, path)
+    assert (change.described, change.rewrote, change.learned) == (False, True, 0)
+    assert change.summary() == "lint: rewrote its instructions"
+
+
+def test_a_cut_off_write_is_told_from_one_the_store_reformatted():
+    """A pause re-checks each edit. Under the wide bound a truncated skill is
+    still a valid skill, so the only thing that catches it is what was sent."""
+    assert evolve.landed_whole(SKILL, STORED + "\n") is False  # different body
+    stored = SKILL.replace(
+        "name: lint\ndescription: >\n  Check the wiki for defects.\n",
+        "description: Check the wiki for defects.\nname: lint\n",
+    )
+    assert evolve.landed_whole(SKILL, stored + "\n") is True
+    assert evolve.landed_whole(SKILL, SKILL[: len(SKILL) - 20]) is False
+
+
 # --- the overlay for a skill that ships in the image ------------------------
 #
 # An image skill's text is code, so its lessons live beside it in the KB. Same
@@ -200,8 +350,16 @@ def test_only_kb_skill_files_are_writable(monkeypatch, tmp_path):
 
     assert evolve.mutable_skill_path(str(skills / "SKILL.md")) is not None
     assert evolve.mutable_skill_path(str(skills / evolve.OVERLAY_FILE)) is not None
-    # Reference material next to a skill is not the skill.
-    assert evolve.mutable_skill_path(str(skills / "references" / "x.md")) is None
+    # Reference material beside a skill is part of it - markdown, one level.
+    assert evolve.mutable_skill_path(str(skills / "references" / "x.md")) is not None
+    assert evolve.mutable_skill_path(str(skills / "references" / "x.sh")) is None
+    assert evolve.mutable_skill_path(str(skills / "references" / "a" / "x.md")) is None
+    # Exactly one depth: a SKILL.md nested anywhere else is not a skill.
+    assert evolve.mutable_skill_path(str(skills / "references" / "SKILL.md")) is None
+    assert evolve.mutable_skill_path(str(tmp_path / "skills" / "SKILL.md")) is None
+    # The conventions document and the seeding state are not skills either.
+    assert evolve.mutable_skill_path(str(tmp_path / "skills" / "GUIDE.md")) is None
+    assert evolve.mutable_skill_path(str(skills / "notes.md")) is None
     # The human's schema document.
     assert evolve.mutable_skill_path(str(tmp_path / "AGENT_GUIDE.md")) is None
     # Wiki content is not reflection's business.
@@ -232,6 +390,7 @@ class _Turn:
         self.evolved = []
         self.guard_denials = []
         self.guide_gap_filed = False
+        self.skill_before: dict[str, str | None] = {}
 
 
 def _run(guard, tool: str, tool_input: dict) -> dict:
@@ -324,17 +483,113 @@ def test_the_hook_refuses_a_write_outside_the_remit(monkeypatch, tmp_path):
     assert "file a bead" in reason.lower()
 
 
-def test_the_hook_refuses_creating_a_new_skill(monkeypatch, tmp_path):
-    """Reflection improves what exists. A new skill is a human's decision."""
+def _write(guard, path, content) -> dict:
+    return _run(guard, "Write", {"file_path": str(path), "content": content})
+
+
+def _reason(out: dict) -> str:
+    return out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_the_hook_lets_a_reflection_create_a_skill(monkeypatch, tmp_path):
+    """A new skill was a human's decision until each change could be undone
+    on its own. The record must say it was created, not rewritten."""
     monkeypatch.setattr(evolve.kb, "workspace_root", lambda: tmp_path)
     (tmp_path / "skills").mkdir(parents=True)
-    guard = evolve.write_guard_for(_Turn())
-    out = _run(
-        guard,
-        "Write",
-        {"file_path": str(tmp_path / "skills/new/SKILL.md"), "content": SKILL},
+    turn = _Turn()
+    path = tmp_path / "skills" / "new" / "SKILL.md"
+    created = SKILL.replace("name: lint", "name: new")
+
+    assert _write(evolve.write_guard_for(turn), path, created) == {}
+    (change,) = turn.evolved
+    assert (change.skill, change.created) == ("new", True)
+    assert change.summary() == "new: created the skill"
+    assert turn.skill_before == {str(path): None}
+
+
+def test_a_new_skill_may_not_hide_behind_one_the_app_ships(monkeypatch, tmp_path):
+    """agent._skill_dirs lets the image copy win, so a knowledge-base skill of
+    the same name is a skill nothing can ever reach."""
+    monkeypatch.setattr(evolve.kb, "workspace_root", lambda: tmp_path)
+    image = tmp_path / "image-skills"
+    (image / "kb-curator").mkdir(parents=True)
+    monkeypatch.setattr(evolve, "IMAGE_SKILLS_DIR", image)
+    (tmp_path / "skills").mkdir()
+    out = _write(
+        evolve.write_guard_for(_Turn()),
+        tmp_path / "skills" / "kb-curator" / "SKILL.md",
+        SKILL.replace("name: lint", "name: kb-curator"),
     )
-    assert "does not exist" in out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert evolve.OVERLAY_FILE in _reason(out)
+
+
+def test_the_number_of_skills_is_bounded(monkeypatch, tmp_path):
+    monkeypatch.setattr(evolve.kb, "workspace_root", lambda: tmp_path)
+    monkeypatch.setattr(evolve, "MAX_KB_SKILLS", 1)
+    existing = tmp_path / "skills" / "lint" / "SKILL.md"
+    existing.parent.mkdir(parents=True)
+    existing.write_text(SKILL, encoding="utf-8")
+    out = _write(
+        evolve.write_guard_for(_Turn()),
+        tmp_path / "skills" / "new" / "SKILL.md",
+        SKILL.replace("name: lint", "name: new"),
+    )
+    assert "already holds 1 skills" in _reason(out)
+
+
+def test_one_reflection_changes_one_skill(monkeypatch, tmp_path):
+    """The undo is per skill and so is the card. A reflection that rewrote
+    three skills would be three changes read as one."""
+    monkeypatch.setattr(evolve.kb, "workspace_root", lambda: tmp_path)
+    for name in ("lint", "ingest"):
+        path = tmp_path / "skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(SKILL.replace("name: lint", f"name: {name}"), encoding="utf-8")
+    turn = _Turn()
+    guard = evolve.write_guard_for(turn)
+
+    first = tmp_path / "skills" / "lint" / "SKILL.md"
+    assert _write(guard, first, SKILL.replace("Check the", "Check all the")) == {}
+    out = _write(
+        guard,
+        tmp_path / "skills" / "ingest" / "SKILL.md",
+        SKILL.replace("name: lint", "name: ingest").replace("Check", "Recheck"),
+    )
+    assert "One skill per reflection" in _reason(out)
+    assert turn.guard_denials == ["Write"]
+    # The same skill again, and a reference beside it, are still that skill.
+    ref = tmp_path / "skills" / "lint" / "references" / "checks.md"
+    assert _write(guard, ref, "# Checks\n\n- Undated claims.\n") == {}
+    assert turn.evolved[-1].summary() == "lint: added references/checks.md"
+
+
+def test_a_reference_needs_a_skill_to_belong_to(monkeypatch, tmp_path):
+    """kb-curator's knowledge-base directory holds only its overlay; a
+    references/ there would be read by nothing."""
+    monkeypatch.setattr(evolve.kb, "workspace_root", lambda: tmp_path)
+    (tmp_path / "skills" / "kb-curator").mkdir(parents=True)
+    out = _write(
+        evolve.write_guard_for(_Turn()),
+        tmp_path / "skills" / "kb-curator" / "references" / "x.md",
+        "# X\n",
+    )
+    assert "Write the skill first" in _reason(out)
+
+
+def test_the_reflect_skill_keeps_the_narrow_bound(monkeypatch, tmp_path):
+    """The procedure for changing skills is the one skill a reflection may
+    not rewrite; it can still be described and appended to."""
+    monkeypatch.setattr(evolve.kb, "workspace_root", lambda: tmp_path)
+    reflect = SKILL.replace("name: lint", "name: reflect")
+    path = tmp_path / "skills" / "reflect" / "SKILL.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(reflect, encoding="utf-8")
+    guard = evolve.write_guard_for(_Turn())
+
+    rewritten = reflect.replace("Read every page", "Skim a few pages")
+    assert "byte-identical" in _reason(_write(guard, path, rewritten))
+    described = reflect.replace("Check the wiki", "Check the whole wiki")
+    assert _write(guard, path, described) == {}
 
 
 def test_reading_is_untouched(monkeypatch, tmp_path):
@@ -444,8 +699,8 @@ def test_appending_a_lesson_asks_for_it_to_be_folded_back_in(monkeypatch):
     assert title == evolve.consolidation_title("lint")
     assert priority == evolve.FIRST_PRIORITY
     # The bead is the only context a future turn gets - it must say why
-    # reflection did not just do this itself.
-    assert "remit withholds" in body
+    # this is filed as work rather than left for a later reflection.
+    assert "nothing makes it" in body
     assert "read-modify-write" in body
 
 

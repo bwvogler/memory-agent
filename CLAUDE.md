@@ -9,7 +9,7 @@ the TigerFS workspace.
 - `app/main.py` — FastAPI app, routes, startup lifespan
 - `app/agent.py` — agent construction: system prompt, skill loading, session options
 - `app/kb.py` — TigerFS helpers: mount health, SQL queries, scratch dirs, savepoints,
-  and the beads task ledger
+  hand edits to a page's body, and the beads task ledger
 - `app/kbview.py` — a directory's `VIEW.md` spec: normalising it, and building
   the sorted, grouped entries its index renders (`docs/decisions/0018`)
 - `app/signals.py` — records which skills each turn used and files a bead when
@@ -18,9 +18,18 @@ the TigerFS workspace.
   shell command may corrupt a KB file, and no turn may defer work without
   filing it
 - `app/evolve.py` — bounded self-evolution: what a reflection turn may change
-  about its own skills, enforced as a hook, plus the evolution log
+  about its own skills, enforced as a hook, plus the evolution log and the
+  per-change records that let one change be undone alone
 - `app/interact.py` — the round-trips to the human (a question tool, a
   permission callback) and the hooks that report tool results and subagents
+- `app/plans.py` — plan mode: the `propose_plan` tool, and turning a person's
+  decision on a plan into the conversation's next message
+  (`docs/decisions/0027`)
+- `app/questions.py` — the question card: several short questions shown at
+  once for the weekly 1:1, answered by the conversation's next message
+  (`docs/decisions/0028`)
+- `app/outbox.py` — messages accepted while the instance was busy, started by
+  `main._drain_outbox` the moment it frees (amendment to `docs/decisions/0017`)
 - `app/conversations.py` — the durable, household-shared event log a
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
@@ -32,7 +41,7 @@ the TigerFS workspace.
   a key (`docs/decisions/0022`)
 - `app/config.py` — all config read from environment variables
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
-- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect); editable in the KB
+- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one) plus example wiki folders; editable in the KB
 - `static/` — web UI (chat at `/`, wiki view at `/kb`); `view.js` is the
   directory-index renderer, kept pure so a browser check can call it directly
 
@@ -181,6 +190,39 @@ through `kb.resolve_kb_path`, the same containment posture as
 `resolve_upload_path` - a client-controlled string, checked against
 `workspace_root()` rather than trusted.
 
+**A person can edit the open page by hand, outside the turn system, and the
+diff goes to the chat.** `PUT /api/kb/file` (`kb.write_kb_body`) replaces one
+page's *body*; the frontmatter block is read from the mount and written back
+byte for byte, for the `headers` full-replace reason above, and the editor
+never sees it. It does not call `Registry.begin`, so it works while the agent
+is working, and therefore takes no savepoint either: a savepoint is a
+workspace-wide `git add -A`, so one taken mid-turn would capture the agent's
+half-written files. Two things stand in. `base_sha`, the hash of the body the
+editor started from, turns "the page moved underneath you" into a 409 instead
+of an overwrite - which is why the editor loads from `GET /api/kb/source` (the
+mount) and not `/api/kb/file` (SQL): the hash must be of the bytes the write
+compares against. And undo is per edit: the replaced body is kept in
+`$WORK_DIR/.edits/` and `POST /api/kb/edits/{id}/undo` writes it back only if
+the page still holds what that edit wrote.
+
+The diff is a `kb_edit` conversation event with **no turn id**, drawn by
+`buildEditCard` in `static/app.js` with `textContent` per line. The agent
+hears about it with the next message, new turn or injected:
+`conversations.unseen_edits` derives "edits since the last `user_message`"
+from the event log, bounded by the seq of the message the note rides on and
+computed only once that message is appended - in `_launch`, or in
+`agent._input_stream` from the seq an inbox item carries - because since the
+message queue a message can wait, and an edit made while it waited is its news
+(so a restart loses nothing; an edit undone before the
+message is dropped, and an undo of one already told about is reported), and
+`agent.edit_note` puts them in front of what the model gets - but *behind* the
+request in `turn.prompt` (`agent.with_edit_note`), since a revert bead quotes
+that record's first 600 characters. What stays true and is only warned about:
+reverting an agent *turn* is still a workspace-wide reset and takes later hand
+edits with it, so the Revert button asks `GET /api/turns/{id}/revert-preview`
+- the server, because an edit is logged in whichever conversation its editor
+had open - and names them. See `docs/decisions/0026`.
+
 **Search ranks; it never lists.** `mcp__wiki__search` (`app/search.py`, an
 in-process SDK MCP tool registered in `agent._options` and allowlisted there)
 fuses a pgvector HNSW nearest-neighbour search with a Postgres `tsvector` GIN
@@ -238,7 +280,7 @@ this whole mechanism exists to end, so `tests/test_skill_listing.py` asserts
 every shipped skill actually offers one.
 
 **Bootstrap skills.** `bootstrap/skills/` contains example skills (ingest, lint,
-reflect, views) seeded into `memory/skills/` at startup. They live in the KB so
+reflect, views, ideas, one-on-one) seeded into `memory/skills/` at startup. They live in the KB so
 the human can edit and improve them over time. `app/mcp_server.py` and the
 `kb-lint` subagent also name them by path directly, which is the same mechanism
 applied to one caller rather than to the prompt.
@@ -251,17 +293,17 @@ state file are never touched, since we cannot tell whether they were edited.
 Two constraints shape what a skill here may look like, and `bootstrap/skills/GUIDE.md`
 states both because neither is visible in the file that violates it. **Exactly
 two frontmatter keys, `name` and `description`, and nothing else** —
-`evolve.bounded_skill_edit` refuses any key added, removed or reordered, so a
-third key locks the skill out of the one change reflection is allowed to make
-to it, and the refusal surfaces months later inside a reflection turn rather
+`evolve.check_edit` refuses any other set of keys, and a `name` that is not
+the skill's directory, so a third key locks the skill out of every change
+reflection is allowed to make to it, and the refusal surfaces months later inside a reflection turn rather
 than at seed time. `test_every_bootstrap_skill_can_still_be_evolved` pins it
 for every skill, not just today's.
 
 The *set*, not the order — and that was measured rather than assumed, by a
 container test written to assert the wrong thing. **The store sorts frontmatter
 keys**, so a skill shipped `name` then `description` is stored `description`
-then `name`; the guard's reorder check is satisfied because both sides of its
-comparison come from the store and are normalised identically. This is also why
+then `name`; the wide bound compares the set, and the narrow one's reorder
+check is satisfied because both sides of its comparison come from the store. This is also why
 `shipped_source` in `tests/test_seed_bootstrap.py` writes them description-first,
 a detail that reads as arbitrary until you know. The fast tier cannot see any
 of it: its double simulates the folded-block collapse and not the sort.
@@ -283,6 +325,122 @@ two-level nesting under `skills/` was an unexercised seeding path until now
 (`_seed_tree`'s `mkdir(parents=True)` is the whole of it), and it is covered in
 both the fast and container tiers, because a reference that silently failed to
 seed reads as the agent ignoring an instruction.
+
+**The agent has a place to think about the household, and it is files, not
+code.** `wiki/ideas/` is seeded with a `GUIDE.md`, a `VIEW.md` and a notebook,
+and the `ideas` skill is the procedure: note a dated observation when someone
+says something about how home life is going, turn a few into a hypothesis page
+when asked what it has noticed, put each to the household once, and record the
+answer. Nothing in `app/` knows the folder exists. That is the design for this
+first version, taken deliberately: whether the observations are any good is
+the open question, and it is cheaper to answer with a skill than with a new
+turn kind.
+
+Three things it relies on. Ordinary turns reach it through one subsection of
+`skills/kb-curator/SKILL.md`, in the image, because the seeded
+`kb-curator/LEARNED.md` and `wiki/GUIDE.md` are files a household has usually
+edited and the seeder will not replace those. An idea carries no score: a count of observations was tried and dropped
+before it shipped, because it measures who talks to the agent most. Its
+frontmatter says who raised it and when it was `last` noticed, and how much
+it matters is the household's answer. And the
+rules on what may be written about people live in the folder's `GUIDE.md`
+rather than a guard: routines and arrangements, never a verdict on a person,
+and nothing that is private to one member, which a shared wiki cannot keep.
+
+What it does not have: a scheduler, so an idea only develops when someone
+talks to the agent, and a `trying` idea's review date is a bead; and any
+enforcement, so the tone rules are a prompt and nothing more. No real turn has
+used it yet.
+
+**The agent asks, once a week, and the reminder is a calendar event.**
+`wiki/questions/` is seeded beside `wiki/ideas/`, and the `one-on-one` skill is
+the procedure: when a person, place, school or club comes up that the wiki
+cannot explain, an ordinary turn writes a stub page holding only what was said
+and files at most one question; a weekly 1:1 asks up to seven of them and
+writes the answers onto the pages they belong to. The aim is a map of the
+household built from passing mentions, so questions are ranked by what the
+wiki is missing (an unlinked name, a stub without the basics, two pages an
+answer would join), never by a use the agent can name in advance.
+
+A question page is temporary. Answered, it is deleted, and the answer lives
+on the page it is about; `skipped` and `never` are the only states that stay.
+There is no session log and no running list, deliberately: the first draft
+kept one, and the household's objection was that everything else here is
+structured in place.
+
+Nothing in `app/` runs on a timer and the machine suspends when idle, so the
+notification is a recurring Google Calendar event the agent creates on
+request (a permission card, since calendar writes are not auto-approved)
+whose description links to `/1on1`. That route serves the same page as `/`;
+the client (`ONE_ON_ONE_URL` in `static/app.js`) opens `wiki/questions` in
+the centre pane with the cards above the guide, lands on that pane on a
+phone, and shows one button. **Opening the link sends nothing.** The
+conversation starts on the click, because a URL that posted a message would
+let any link make the agent act as whoever tapped it. After the click the URL
+is rewritten to the folder's own, so a reload does not offer a second session.
+
+The same three limits as the ideas folder: ordinary turns reach the skill
+through a subsection of `skills/kb-curator/SKILL.md`, in the image; the rules
+on what may be asked about children and other third parties are prose in the
+folder's `GUIDE.md`, not a guard; and nothing seeds a people or places folder,
+since production already has pages for some and the skill is told to follow
+what it finds.
+
+The quick factual gaps go on a **question card**, and it is the plan card's
+sibling for the plan card's reason: ten small questions take minutes, and
+`ask_user` would hold the instance on a future the whole time.
+`mcp__ask__question_card` (`app/questions.py`) appends a `questions` event and
+returns at once; `POST /api/conversations/{id}/questions/{card_id}` turns the
+answers into the conversation's next message through `main._submit`, with the
+page each question came from as a `Pending.note`. It travels on
+`Pending.plan_ref`/`resolution` with a `resolution_kind`, so the card closes
+on `questions_resolved` when its message *starts*, a cancelled queue hands it
+back, and the id shares `Conversation.decided_plans`. Two differences from a
+plan, both on purpose: showing a card does not make the turn read-only, and a
+newer card does not supersede an older one. A question left blank is neither
+answered nor skipped; its page stays open. `plan_ref` on a `user_message`
+stays plan-only, since `agent._decided_plans` follows it back to a plan, so a
+card's answers carry `card_ref`. In the client a card lives in `planCards`
+and opens in the centre pane through `openPlan`.
+
+**The agent can delete exactly one kind of file.** An answered question's
+page has to go, and nothing here could remove a file: the only pre-approved
+shell is `bd`, so `rm` is a permission card at best and a denial when nobody
+is watching, after which the page stays `open` and is asked again next week.
+`mcp__ask__close_question` (`questions.close`) unlinks one `.md` page directly
+inside `wiki/questions/`, never `GUIDE.md` or `VIEW.md`, resolving the path
+before trusting it and refusing in a plan-mode or reflection turn. It is
+inside the turn's savepoint, so Revert restores the page. It refuses a
+`never` page, and a `skipped` one until `SKIP_REST_DAYS` after its `skipped`
+date: those are records the household left, and a skipped question can only
+have been asked again, and so answered, once that month is up (one answered
+sooner is set back to `open` first). It also refuses when the turn has no
+savepoint, since being revertable is the reason it is pre-approved. A successful removal appends `kb_removed`,
+since a deletion has no `target` and the tree is otherwise loaded once.
+
+A card closes when its message starts, as a plan does, but unlike a plan it
+is **handed back if that turn does not finish** (`questions.reopen`, called
+at each of the three places a conversation turn is closed, with
+`Turn.card_ref`; and `conversations.close_orphaned_turns`, which reads the
+card off the orphan's `user_message` after a restart, closing the turn
+either way and retrying only the card if the store cannot be read): failed, timed out,
+stopped, out of model turns or ended on an error result, the turn has not
+written everything down, and a card still reading "answered" would refuse
+the resend. "Finished" is an allowlist (`_FINISHED`), since the CLI's other
+endings are not ours to list. Reverting the turn that filed the answers
+hands the card back too (`questions.reopen_after_revert`), unless a later
+turn that stands answered it again.
+`questions_reopened` makes `find` read the card as unanswered again, and the
+client keeps what was typed. A skip or a refusal of a question that had no
+page is told to write one, because the page is the only memory of it. A
+skipped page
+carries a `skipped` date, since `since` is when the question first came up
+and would bring a skip back the following week.
+
+The landing view and the card were checked in a headless browser against a
+stubbed API, on desktop and with a phone profile. No real turn has run the
+skill, called the tool or created the calendar event. See
+`docs/decisions/0028`.
 
 **Task state lives in beads.** `bd` (pinned in the Dockerfile) keeps a
 dependency-aware issue graph per user at `$WORK_DIR/{user_slug}/.beads`, on the
@@ -312,19 +470,28 @@ reverting either roll back both. Each caller keeps its own *answer* — 409 for
 a browser, a `Busy` payload for a machine, a quiet skip for reflection — but
 none keeps its own rule.
 
-This is a refusal, not a queue: a queued turn hands the browser a turn id that
-streams nothing until the turn ahead finishes, which is the "it looked hung"
-failure this UI has already been fixed for once. The UI restores the composer
-on a 409 so a refusal never eats a typed message.
+For a browser message the answer is now a **queue**, not a refusal
+(`app/outbox.py`, the amendment to `docs/decisions/0017`). The old objection -
+a queued turn hands the browser a turn id that streams nothing, "it looked
+hung" - no longer applies, because a conversation is a durable log and the
+queued message is *drawn*: a `queued` event with why it waits, a Cancel
+(`DELETE /api/conversations/{id}/queue/{queue_id}`), then `queue_started`,
+`queue_cancelled` or `queue_dropped`. `main._drain_outbox` calls `begin()` for
+the head of the queue when `Turn.finish` wakes it
+(`turns.notify_instance_change`), and injects that conversation's next
+attachment-free messages into the same turn. The queue lives in memory, because
+attachments are not persisted before a turn stages them. A restart therefore
+marks queued messages dropped (`conversations.close_orphaned_queued`), and
+`/healthz` `busy` counts the queue so a deploy waits for it. `/mcp`, manual
+reflect and revert still refuse.
 
 That refusal is instance-wide, not conversation-wide, and stays that way —
 what changed with conversations (`docs/decisions/0017`) is what a caller does
 *before* reaching it. `POST /api/conversations/{id}/messages` checks whether
 the turn already running belongs to the SAME conversation; if so the message
 is injected into it (`turns.Turn.inbox`, `agent._input_stream`) instead of
-calling `begin()` a second time. A turn running for a *different*
-conversation still gets the refusal above, now naming who is busy instead of
-repeating the bare `BUSY` text. Injection is not a second exemption from "one
+calling `begin()` a second time. A message for a *different* conversation is
+queued behind the running turn, and its bubble names who is busy. Injection is not a second exemption from "one
 turn at a time" — it is still exactly one turn, one savepoint — it is a
 second person's message joining the turn already in flight rather than
 starting a competing one.
@@ -335,8 +502,9 @@ a whole model reply can stream in between - so placing it at arrival put text
 written before the agent saw it underneath it, as if answering it. Each
 injected message now carries a uuid to the CLI (`_content_message`), and
 `agent._mark_read` appends `user_message_read` the moment the CLI reports
-taking it in; until then the client draws it as queued at the bottom, and a
-turn that ends first marks it "not answered". Measured against the pinned CLI
+taking it in; until then the client draws it as unread at the bottom (its own
+`.unread` class, not the outbox's `.queued`), and a turn that ends first marks
+it "not answered". Measured against the pinned CLI
 with a stub Messages API, not assumed: the `--replay-user-messages` echo fires
 on pickup, not receipt, and is the only signal for a message picked up at a
 tool boundary, which the CLI folds into the tool result and no reply frame
@@ -372,8 +540,8 @@ durable log, so startup closes every such turn
 `conversation_turns`, which a turn stalled in setup never wrote, and without
 touching `updated_at`); an orphan earlier in a conversation's history is retired
 client-side when the next turn starts (`retireTurn` in `static/app.js`). Once the
-input stream has queued its closing `None`, a new message is refused with a 409
-rather than shown and dropped (`Turn.inbox_closed`) — and *when* to close is
+input stream has queued its closing `None`, a new message is queued for the
+next turn rather than shown and dropped (`Turn.inbox_closed`) — and *when* to close is
 subtler than "inbox empty" (`agent._after_result`): an injected message leaves
 the inbox the moment the CLI takes it, and the CLI may answer it in the current
 run or a run of its own, so a pending prompt closes the stream only after a
@@ -504,6 +672,48 @@ The two timeouts resolve in **opposite** directions, which is the part to
 preserve. An unanswered question returns text telling the agent to proceed and
 say that it did; an unanswered permission request is denied. A stalled turn is
 the worse failure for the first, and a wasted turn budget for the second.
+
+**A plan is a card, and approving it is the next message, not an answer into
+a running turn.** The `Plan` chip in the composer sends a message in plan
+mode: `Turn.plan_mode` is set, `guards.plan_guard_for` refuses every
+file-editing tool for the whole turn, and the agent ends it by calling
+`mcp__ask__propose_plan` (`app/plans.py`), which appends a `plan` event and
+returns at once. Nothing waits on a future, on purpose: reading a plan takes
+minutes, a waiting turn holds the whole instance, and neither direction of a
+timeout suits a plan someone is halfway through. So `POST
+/api/conversations/{id}/plans/{plan_id}` reads the plan from the durable log
+and makes the decision a message through `main._submit`, the path a typed one
+takes - an ordinary turn for `approve`, another plan-mode turn for `revise`,
+nothing for `reject` - with the plan text as a model-only `Pending.note`, so
+it works after a restart and does not depend on `resume`. The executed work
+is its own turn with its own savepoint.
+
+Five things to keep. `plan_mode` is also set by `propose_plan` itself, so a
+plan volunteered mid-turn cannot then be carried out anyway. A plan-mode
+message or a decision is never injected into a turn that may write, and an
+ordinary message is never injected into one that may not, where it would be
+read-only without saying so (`Pending.joins`). The check that a plan is
+undecided has no `await` before `decided_plans.add`, or two approvals start
+the work twice. `plan_resolved` is appended when the decision's message
+*starts* (`_record_decision` in `_launch`), not when it is queued: a queued
+approval that is cancelled, dropped or lost to a restart hands the plan back
+instead of leaving one that says approved and did nothing. And in plan mode
+the only shell command allowed is a single `bd` (`guards.plan_mode_shell_ok`,
+an allowlist of characters - three blocklists each had a hole),
+read-only or not, because the CLI approves some shell commands ahead of any
+permission card and `mv` on a wiki page is an edit the guard would never see. It is this app's own tool rather than the
+CLI's `permission_mode="plan"` because that could not be measured headlessly
+where this was written, and `EnterPlanMode`/`ExitPlanMode` are disallowed so
+there is one path. No real agent turn has exercised any of it. See
+`docs/decisions/0027`.
+
+The plan is read in the centre pane, not in chat: the chat holds a one-line
+chip (`.plan-chip`) and `openPlan` in `static/app.js` moves the card's own
+node into the pane, so comments typed before navigating away are still on it.
+A plan that has just arrived opens there by itself; a replayed one does not
+(the check is deferred 400 ms and requires its turn to be still running), or
+every reload would take the pane away from the page someone opened. The card
+posts to the conversation it was built in, since it can outlive a switch.
 
 **The same server carries `mcp__ask__locate_user`, which asks the person's
 device where it is.** Same future, different answerer: a `locate` event draws a
@@ -856,11 +1066,25 @@ and nobody has to repeat it in the thread.
 `reflect_on_flag` differs from the signal path twice, both found in review.
 It skips the Jev gate: `signals.describe` reads the commonest flagged turn as
 a clean `ok`, and a cheap model guessing from that must not overrule a person
-saying "that was wrong". And it **waits** for a busy instance (polling, up to
-`FLAG_REFLECT_WAIT_SECONDS`, announcing `waiting`) rather than skipping, since
-a flag usually arrives while someone's turn, or the flagged turn's own
-reflection, still holds it - and a skip would lose the note from the prompt.
-A restart during the wait loses the wait, not the bead.
+saying "that was wrong". And it **waits** for a busy instance rather than skipping, since a flag
+usually arrives while someone's turn, or the flagged turn's own reflection,
+still holds it - and a skip would lose the note from the prompt. It used to
+poll and could give up. Now it is folded into the one pending reflection
+(`agent.defer_reflection`, a JSON file on the volume), which survives a restart
+and starts once nothing is queued.
+
+**Reflection yields to people.** A message sent while a reflection runs is
+queued and pauses the reflection (`agent.preempt_reflection`). The reflection
+re-checks each skill file it touched against its own savepoint, using the
+write guard's bound and not a content hash, since the store re-serialises
+markdown. If every file is intact, its edits are kept and logged to
+`evolution.md` as paused, and it later resumes its own session. If any file
+is torn, it is rolled back and restarts from scratch. A signal reflection that
+finds a message queued is deferred the same way. A pause records
+`signals.OUTCOME_PREEMPTED`, which files no bead, since a bead would start
+another reflection. Stop refuses a reflection, because the task it holds is
+only there so a message can pause it. See the amendments to
+`docs/decisions/0008` and `0017`.
 
 **Flag and Revert work on turns from before a restart.** The `Registry` is a
 dict in this process, so every deploy emptied it while the conversation -
@@ -940,19 +1164,101 @@ store now retries at startup and `/healthz` reports `transcripts` as `ready`,
 turn that cannot reach its ledger should still answer the user, but never again
 invisible. `_wait_for_health` in the test suite gates on it.
 
-**The agent rewrites its own skills, within a remit it cannot exceed.** A
-reflection turn may rewrite one skill's `description` and append under a
-`## Learned` heading. That is the entire vocabulary of self-modification, and
-`app/evolve.py` enforces it by comparing the file on disk against the content
-about to be written — image skills, `AGENT_GUIDE.md`, new skills and `Edit`
-itself are all out of reach.
+**The agent rewrites its own skills without asking, and the bound is that
+each change is shown and undone alone.** A reflection turn may change ONE
+knowledge-base skill: rewrite its description and its instructions, add
+markdown files in its `references/`, create it if it does not exist, or retire
+it. `app/evolve.py` enforces that as a `PreToolUse` hook over the whole
+proposed file (`check_edit`), never by instruction. **Only a reflection a
+conversation started gets that remit** (`evolve.wide_remit`, set from
+`_origins(turn)` in `run_reflection`): `/mcp` `reflect`, `POST /api/reflect`
+and a signal from an `/mcp` turn have nowhere to show a card, so they keep
+the old narrow bound, and the real `Turn` defaults to narrow. One skill per
+reflection is carried across a pause in the pending record, because the
+resumed half is a new `Turn` - and lifted when a new trigger is folded in
+beside it, since a flag about another skill would otherwise reach a prompt
+that could only file a bead. Out of reach, as before:
+image skills, `AGENT_GUIDE.md`, `memory/CLAUDE.md`, wiki pages, `Edit` itself,
+and capability - a skill is prose and cannot add a tool.
+
+The remit used to be a description rewrite and an append under `## Learned`,
+nothing else, because the only undo was Revert on the reflection turn and a
+savepoint is the whole workspace. Smallness stood in for a narrower undo.
+Now `evolve.finalise_changes` saves a record per skill
+(`$WORK_DIR/.skill-changes/`): each file as it was before the first write, and
+a hash of the file **as it reads back**, never of the text sent - the store
+re-serialises markdown, so a record keyed on the sent text would call every
+undo a conflict. The reflection's conversation gets a `skill_change` card
+(`buildSkillChangeCard` in `static/app.js`), and
+`POST /api/skills/changes/{id}/undo` restores those files only if each still
+holds what the change left - newest first, or a 409. An undo files the same
+`REJECTED self-edit` bead a Revert does. It runs outside the turn system and
+takes no savepoint, for the reason a hand edit does not (ADR 0026) - and with
+the same cost: reverting a turn that started before the undo brings the
+change back, so `revert-preview` returns `skill_undos`
+(`evolve.undone_since`) and the Revert button names them.
+
+What the wide bound (`evolvable_skill_edit`) still refuses is whatever would
+make a skill unreachable or unevolvable: frontmatter other than `name` and
+`description`, a `name` that is not its directory, an empty or over-long
+description, a body over 16k, a new skill named like an image skill (that copy
+would shadow it), more than 40 skills. Two files keep the old narrow bound:
+every `LEARNED.md` overlay, and the `reflect` skill's own `SKILL.md` - the
+procedure for changing skills is the one skill a reflection does not rewrite.
+
+Widening it lost a check the narrow bound gave for free. A write cut off
+halfway used to fail "the text above `## Learned` is byte-identical"; now a
+truncated skill is still a valid skill. So the guard keeps the last text it
+approved (`Turn.skill_proposed`) and `evolve.landed_whole` compares bodies,
+ignoring the store's reformatting. And a reflection that times out or raises
+after a write no longer leaves it unrecorded (`agent._salvage_reflection_edits`):
+intact edits get their record and card, torn ones are put back, and a
+half-written *new* skill is removed - `git reset --hard` to the savepoint
+would not do that, since a file created after a savepoint is untracked.
+
+**Reflection also starts from a turn that went well.** A signal is a failure,
+so a turn that worked out a good procedure taught the skills nothing.
+`agent.review_turn` runs after a chat turn that filed no signal;
+`signals.worth_reviewing` passes the few worth it without asking a model (8+
+tool calls, a failed tool call recovered from, a message added partway), and
+never a plan-mode turn, which reads at length and has shown nothing to work.
+The turn that carries an approved plan out is offered, and its digest is given
+the plan (`agent._decided_plans`), since the approval itself is one line. A
+review is a reflection with `Turn.review` set: its own prompt
+(`evolve.REVIEW_PROMPT`, whose expected answer is "nothing worth keeping"),
+its own `review` kind in the cost ledger, and no Jev gate. It is a whole agent
+turn nobody asked for, so `REVIEW_MAX_PER_DAY` caps it, counted from
+`turn_outcomes`; a ledger that cannot count means no review, and the test
+stack sets it to 0. The digest it reads (`agent.turn_digest`) is the least
+trusted text a reflection is handed - a turn that read an email quotes it -
+so `evolve.review_detail` fences it and defangs its closing marker. That is
+hygiene; what bounds an injection is the remit and the Undo.
+
+**Retiring is the one change with a floor in code.** A reflection writes
+`retired: <why>` as a skill's whole `SKILL.md`; the guard *denies* that write
+with a message saying it was recorded, so the marker never lands, and the
+files move to `memory/retired-skills/<name>/` when the reflection finishes.
+Refused for a skill the image or the seeder ships, for one changed or read in
+the last 30 days, and outright when the ledger cannot say. "Read" is by an
+ordinary turn: `skill_signal_summary`'s `last_used` leaves out `reflection`
+and `review` rows (that column only - the counts keep every kind, as
+`turn_totals` does), since one of those opening a `SKILL.md` to judge it made
+an unread skill "used today" and renewed the 30 days on every look. The
+evidence block
+lists knowledge-base skills no recorded turn has read, which are otherwise
+invisible there. `GET /api/skills` shows every skill's tier, usage and recent
+changes.
+
+Nothing here is evidence that reflection improves the skills; `kb-3sv`'s gate
+is overridden a second time, and replay-testing a change before keeping it
+(`kb-56n`) is still not built. See the last amendment in `docs/decisions/0008`.
 
 A skill shipped in the image is still unwritable, but its *lessons* are not: it
 keeps an overlay at `memory/skills/<skill>/LEARNED.md`, seeded from
 `bootstrap/` like any other file, which its body tells the agent to read. The
 overlay carries no frontmatter and no description, so it is data rather than a
 second skill competing for the router's attention. Reflection appends to it
-under the same append-only bound; ordinary turns rewrite it freely, which is
+under an append-only bound (`bounded_overlay_edit`); ordinary turns rewrite it freely, which is
 what makes it prunable and is where human-stated curation preferences land
 instead of `memory/CLAUDE.md`. Because an image skill's body cannot absorb
 anything, its `consolidate` bead asks for a prune plus a proposed repo change
@@ -966,7 +1272,7 @@ change lands in `memory/evolution.md`, written by the application rather than
 the agent, because the failure mode to design against is not a bad edit but an
 unnoticed one.
 
-It fires on a Stage-2 signal, and can be triggered directly with
+It fires on a Stage-2 signal or a turn worth reviewing, and can be triggered directly with
 `POST /api/reflect`. The manual path is not a convenience: bead `kb-3sv` gated
 Stage 3 on real signal data, the ledger held 6 turns and 0 reverts, and the
 user chose to proceed anyway — so a signal-only trigger would have shipped
@@ -1029,6 +1335,102 @@ explicitly one household rather than many tenants.
 
 Neither is implemented. Both are `**Status:** proposed`.
 
+**A second household is a second deployment, and the pipeline now knows
+there can be several.** ADR 0023 answers "could someone else have their own
+wiki" with a whole second copy of this deployment - Fly app, volume, both
+databases, secrets, Access application - rather than a tenant inside the
+process. The tenant key is the hostname and that deployment's own
+`ALLOWED_EMAILS`, not a login email, because the unit here is the household.
+The reason is isolation: in one process two wikis are two directories in one
+filesystem namespace, kept apart only by permissions and hooks.
+
+Its two prerequisites have landed (the amendment in ADR 0023), and no second
+household exists yet. `deploy/households.json` is the registry, one entry per
+deployment with its app, GitHub environment, URL, host and bead prefix.
+`scripts/deploy_plan.py` replaces the inline `plan deploy` step and diffs each
+household against the last commit *its own* environment deployed; `fly deploy`
+is a matrix over the households it selects. `BEADS_PREFIX` (default `kb`) is
+validated by `config.validate()` against the same rule the registry uses,
+passed by the deploy with `--env` and reported by `/healthz`. It decides
+only a household's *first* ledger: after that the volume decides, since a
+prefix is fixed at creation. Startup reads every ledger's prefix, a new
+ledger takes the volume's, and the deploy fails if `/healthz`'s
+`ledger_prefixes` disagree with the registry - so a registry edit, or a hand
+`fly deploy` that drops the flag and falls back to `kb`, cannot start new
+users on a second prefix. The order is the owner's: several households on Fly first, then
+any one of them able to graduate to a home host. That is why each registry
+entry names its own `host` rather than one `deploy/target` for the repository,
+as the unmerged Pi branch has it.
+
+The registry is public, because this repository is, and so are the logs that
+deploy each household. That is accepted while the only household is the
+owner's. A second amendment in ADR 0023 rejects hiding it in a secret here
+(GitHub withholds secret-derived job outputs, which is what the matrix is
+built from). The fix it records for when another household joins is a
+private deployment repository that holds the registry, the deploy workflow and
+the tokens, and checks this one out. It also records two things no
+arrangement changes: every household runs what main holds, and the operator
+can reach every household's data until that household hosts itself.
+
+**Proposed, not built: the work ledger becomes a table.** ADR 0024 would move
+the deployed ledger from `bd` on the volume to `tasks` tables in the KB
+database, reached through an in-process `mcp__tasks__*` server, and drop
+`Bash(bd:*)` - the agent's only pre-approved shell. One graph per household
+replaces ADR 0012's fix, and existing `kb-` ids are preserved. The KB database
+rather than the session one, because the session store is optional and signal
+evidence must not depend on it. This repo's own `img` ledger stays on `bd`.
+The consequence most likely to be missed: seeded skills in each wiki carry
+`bd` commands in prose, and the seeder will not replace one that reflection
+has already edited.
+
+**The mount is the whole database, and only `memory/` is the wiki.** TigerFS
+shows every table its role can see as a directory at the mount root, each row
+a directory of column files, and plain file writes update, insert and delete
+rows - and drop the table, through `<table>/.delete/sql` then `.commit`. A
+second schema does not hide a table; a mount role without rights on it does.
+`add_dirs` is the whole mount under `acceptEdits` and savepoints cover only
+`memory/`, so `kb_chunks` was reachable by `Write`. Measured on TigerFS 0.7.0,
+which is what production runs, against a local Postgres 16; never through a
+real agent turn. See the two amendments in `docs/decisions/0024`.
+
+Three things stand in front of it. TigerFS is **pinned** in the Dockerfile,
+because what the mount exposes is that binary's behaviour. `guards.
+workspace_guard_for` refuses a file-editing tool aimed inside the mount but
+outside `memory/`, or at `memory/.delete/`, which drops the wiki's own table the
+same way - a lexical path check that fails open, so a stopgap. Until the role
+below is live, a write through any spelling it misses still reaches the
+database as the owner. And
+`KB_MOUNT_DATABASE_URL` lets `entrypoint.sh` mount as a different database
+role from the app's pool, which is the actual fix. `scripts/kb-mount-role.sql`
+is the five grants that role needs, and `tests/test_mount_role.py` runs that
+file in the container tier: mounted a second time as the role, the wiki reads,
+writes, renames and deletes, the root shows only `memory`, and DROP and
+workspace creation are refused by the database. One grant names
+`public.memory`, because a workspace is a `tigerfs` table presented through a
+view in `public` - "rights on the `tigerfs` schema only" does not mount a
+wiki. What is not yet done is production: the role does not exist there, and
+the app has never *booted* on a restricted mount, only been probed beside one.
+`/healthz` reports `mount_exposes` - the names beside `memory/` at the mount
+root - so `[]` is how you know it worked.
+
+**A permission card shows the whole call.** `describe_tool_input` is one
+argument clipped to 200 characters, which is right for a tool line and was
+all a person saw when approving - for an email draft, the start of the body
+and neither recipient nor subject. The `permission` event now also carries
+`arguments` (`interact.describe_tool_arguments`): every argument, each up to
+`MAX_ARGUMENT_CHARS`, with `omitted` counting any cut so a truncation is
+never silent. The card draws them with `textContent`. Not yet looked at in a
+browser.
+
+**Proposed, not built: image ideas filed as GitHub issues.** ADR 0025 would
+replace the pull for new image ideas with one single-purpose in-process tool,
+`mcp__ideas__file`, that is never auto-approved: a person reads the exact text
+on the permission card first, and a turn with nobody present only writes a
+draft. The target must be private - this repository is public - and the app
+checks. Deterministic leak checks and Jev run before the card and can only
+hold a draft back, never clear one, because the text they read is what an
+injection would shape.
+
 **One page, three panes: tree, renderer, chat.** `/`, `/kb` and
 `/kb/{path:path}` now serve the same `static/index.html`; the old
 `static/kb.html` navigated away from the chat entirely, which lost the
@@ -1048,6 +1450,18 @@ now renders uploaded documents too, not just agent-written wiki pages — see
 docs/decisions/0016, including the reload-resume bug that first cut of this
 shipped with (`onerror` clearing the same localStorage marker a page reload
 needs intact) and the fix (clear only on an authoritative `done`/`failed`).
+
+**The page names its scripts and stylesheet by their contents.** `index()`
+serves `index.html` through `main._stamped_index`, which adds `?v=<hash>` to
+each `.css` and `.js` it loads. `Cache-Control: no-cache` was the whole
+defence, and it is a request: after the plan-mode deploy Chrome on a phone
+showed the new page with the previous `app.css` and `app.js`, so the new Plan
+button was unstyled and did nothing. The holder was the browser's own HTTP
+cache - purging Cloudflare and clearing the site's cookies and data changed
+nothing, and deleting "cached images and files" fixed it. Why Chrome kept a
+`no-cache` response without revalidating was not found; the origin answered
+200 with the new file to every conditional request tried. The font keeps its
+plain URL, since `app.css` fetches it by that.
 
 **A chat link is normalised before it is followed, because the agent's paths
 drift.** The prompt once told it to use "the exact path you used in your tool
@@ -1134,6 +1548,15 @@ holding an SSE connection open through a multi-minute model call), which
 conversation turn its `events` are filtered out of the conversation's own
 buffer by `turn_id`, since `turn.events` itself stays empty once a turn has a
 `conversation_id`.
+
+**A chat is saved when something first happens in it, not when it is opened.**
+`POST /api/conversations` returns an id and writes nothing;
+`main._ensure_saved` writes the row before the first event, from a message or
+a hand edit. Anything new that appends to a possibly unused conversation must
+call it first: events have a foreign key to that row, and a flush that fails
+on it is retried forever. Startup deletes the empty rows an earlier version
+left (`conversations.delete_empty`), and a tab still open on one keeps working
+because its first message writes the row again.
 
 Ownership checks on `/revert`, `/answer` and `/permission` are dropped, not
 narrowed: any allowlisted household member can watch, answer, or revert any
@@ -1284,6 +1707,10 @@ request — the UI mirrors the first of these, and the server is the authority),
 `ASK_TIMEOUT_SECONDS` / `PERMISSION_TIMEOUT_SECONDS` (600 / 300 — how long a turn
 waits for a person, and they resolve in opposite directions).
 `LOCATE_TIMEOUT_SECONDS` (60) is how long `locate_user` waits for a device.
+`MAX_EDIT_BYTES` (1 MB) caps the body a hand edit may save.
+`REVIEW_MAX_PER_DAY` (3) is how many turns that went well may be reviewed for
+a skill worth keeping per 24 hours; each is a whole agent turn, and 0 turns
+reviews off without touching reflection on failures.
 
 Outbound MCP servers (`app/mcp_catalog.py`) add their own variables, one set per
 entry in `CATALOG`, named by the entry rather than listed in `config.py`. Today
@@ -1300,6 +1727,12 @@ tokens allowed in, and the household member every machine call acts as. Leaving
 `MCP_CLIENT_IDS` empty (the default) refuses every machine caller exactly as
 before. `/healthz` reports `mcp` so "off" is distinguishable from "on and
 refusing everything".
+
+`KB_MOUNT_DATABASE_URL` is the connection string TigerFS mounts with, when it
+should differ from the app's own: a role granted by
+`scripts/kb-mount-role.sql`, so app tables such as `kb_chunks` do not appear
+on the mount. Unset
+mounts with `KB_DATABASE_URL`, as before, and logs a warning.
 
 `MCP_OAUTH_EMAILS` enables the same surface for a second, non-collapsing path:
 real per-person OAuth login via Cloudflare Access's Managed OAuth, gated
@@ -1328,8 +1761,9 @@ wedged and a restart is the cure), runs `flyctl deploy --remote-only`, and fails
 unless `/healthz` then reports `kb_mounted` and `transcripts: ready`.
 
 The part to preserve is what `plan deploy` diffs against: **the last commit
-actually deployed**, read from the `production` environment's deployment
-history, never the previous push. Main's runs are not cancelled once started,
+actually deployed**, read from each household's own environment's deployment
+history (`deploy/households.json`; today one household, on `production`),
+never the previous push. Main's runs are not cancelled once started,
 but GitHub keeps only one *pending* run per concurrency group and a newer one
 replaces it - so an app change whose run was replaced, or whose run failed,
 would otherwise be merged, skipped by the next docs-only merge with a green
@@ -1341,8 +1775,9 @@ re-checks that its commit is still main's head - failing, not passing, if not
 - because "Re-run failed jobs" reuses the plan's old answer. Re-running an old
 main run is therefore harmless rather than a rollback.
 
-The token lives on the `production` environment rather than the repo, so no
-other job can read it. It is a deploy token scoped to this one app:
+The token lives on the household's environment (`production` for today's
+one) rather than the repo, so no other job can read it. It is a deploy token
+scoped to that one app:
 
 ```sh
 fly tokens create deploy -a memory-agent-proud-island-3747

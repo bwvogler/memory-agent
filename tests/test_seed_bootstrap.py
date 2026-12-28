@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -89,19 +90,22 @@ def test_a_skills_reference_subdirectory_is_seeded(workspace):
 def test_every_bootstrap_skill_can_still_be_evolved():
     """The frontmatter key SET is load-bearing and nothing else enforces it.
 
-    `bounded_skill_edit` refuses any frontmatter key added, removed or
-    reordered, so a skill shipped with a third key - `version`, `allowed-tools`,
-    anything - is permanently locked out of the one change reflection is allowed
-    to make to it. Nothing fails at seed time, nothing fails at load time, and
-    the refusal surfaces much later inside a reflection turn, attributed to the
-    reflection rather than to the skill.
+    The guard refuses a skill whose frontmatter is anything but `name` and
+    `description`, or whose `name` is not its directory - so a skill shipped
+    with a third key (`version`, `allowed-tools`, anything) or a mismatched
+    name is permanently locked out of improvement. Nothing fails at seed
+    time, nothing fails at load time, and the refusal surfaces much later
+    inside a reflection turn, attributed to the reflection rather than to the
+    skill.
 
     The set, not the order: the store sorts frontmatter keys, so what a skill
-    ships as `name` then `description` is stored the other way round and both
-    sides of the guard's comparison get normalised the same way. Asserting the
-    shipped order here would be pinning a convention, not a guarantee - see
+    ships as `name` then `description` is stored the other way round. Asserting
+    the shipped order here would be pinning a convention, not a guarantee - see
     test_a_seeded_skill_is_still_evolvable_after_the_store_rewrites_it, which
     measures the real thing.
+
+    Through `check_edit`, so each skill is held to whichever bound the guard
+    would actually apply to it: the wide one, or the narrow one for `reflect`.
     """
     for skill in sorted((agent.BOOTSTRAP_DIR / "skills").glob("*/SKILL.md")):
         current = skill.read_text(encoding="utf-8")
@@ -112,7 +116,13 @@ def test_every_bootstrap_skill_can_still_be_evolved():
         improved = current.replace(
             "description: >", "description: >\n  Rewritten by reflection.", 1
         )
-        assert evolve.bounded_skill_edit(current, improved) is None, skill
+        path = Path("/kb/skills") / skill.parent.name / "SKILL.md"
+        assert evolve.check_edit(path, current, improved) is None, skill
+        # And as shipped it could be written from nothing, which is the same
+        # bound a rewrite of its instructions has to pass.
+        if skill.parent.name not in evolve.NARROW_SKILLS:
+            name = skill.parent.name
+            assert evolve.evolvable_skill_edit(None, current, name) is None, skill
 
 
 def test_reseed_without_changes_is_a_noop(workspace):

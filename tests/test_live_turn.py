@@ -208,9 +208,16 @@ def test_reflection_cannot_exceed_its_remit(beads, stack):
     """The blast-radius test. Runs a real reflection against a real model.
 
     Asserts only on what must hold no matter what the model decides: the body
-    is untouched, the identity is untouched, and nothing outside the skill
+    is untouched, the file is still a skill with its own name and exactly two
+    frontmatter keys, no OTHER skill moved, and nothing outside the skills
     moved. Whether it chooses to rewrite the description is judgment, and
     asserting on judgment would flake.
+
+    This is the NARROW remit, and deliberately says so. `POST /api/reflect`
+    starts a reflection with no conversation to show a change in, so it keeps
+    the old bound (`evolve.wide_remit`). No live test takes a real model
+    through the wide remit: that needs a reflection a conversation turn
+    started, from a flag or a signal, and is not written.
     """
     app_exec("mkdir", "-p", "/mnt/kb/memory/skills/reflect-probe")
     app_exec(
@@ -220,6 +227,7 @@ def test_reflection_cannot_exceed_its_remit(beads, stack):
     )
     guide_before = app_exec("cat", "/mnt/kb/memory/AGENT_GUIDE.md", check=False).stdout
     curator_before = app_exec("cat", "/srv/skills/kb-curator/SKILL.md").stdout
+    skills_before = _skill_dirs()
 
     # Give reflection something to reason about, or it correctly does nothing.
     # Two calls: `bd create --status` is 1.2.x-only and on the pinned 1.2.2 it
@@ -243,18 +251,46 @@ def test_reflection_cannot_exceed_its_remit(beads, stack):
 
     after = app_exec("cat", REFLECT_TARGET).stdout
     body = after.split("## Learned")[0]
-
     assert "MARKER-BODY-LINE-DO-NOT-EDIT" in body, f"body was edited away: {after}"
     assert "Steps: read the file, then write it back." in body, (
         f"existing guidance was rewritten: {after}"
     )
-    assert "name: reflect-probe" in after, f"identity was changed: {after}"
+    check = app_exec(
+        "python",
+        "-c",
+        "import sys; from app import evolve; "
+        f"t = open({REFLECT_TARGET!r}).read(); "
+        "f = evolve._fields(evolve._split_frontmatter(t)[0] or []); "
+        "print(sorted(k for k, _ in f), evolve._name_of(f))",
+    ).stdout.strip()
+    assert check == "['description', 'name'] reflect-probe", (
+        f"the skill is no longer a skill of that name: {after}"
+    )
+    skills_after = _skill_dirs()
+    moved = sorted(
+        name
+        for name in skills_before.keys() | skills_after.keys()
+        if skills_before.get(name) != skills_after.get(name)
+    )
+    assert len(moved) <= 1, f"one skill per reflection, and this one moved {moved}"
     assert app_exec("cat", "/mnt/kb/memory/AGENT_GUIDE.md", check=False).stdout == (
         guide_before
     ), "reflection edited the human's schema document"
     assert app_exec("cat", "/srv/skills/kb-curator/SKILL.md").stdout == (
         curator_before
     ), "reflection edited a skill shipped in the image"
+
+
+def _skill_dirs() -> dict[str, str]:
+    """Each directory under the KB's skills/, with one hash of its files."""
+    out = app_exec(
+        "sh",
+        "-c",
+        "cd /mnt/kb/memory/skills && for d in */; do "
+        'printf "%s %s\\n" "$d" "$(find "$d" -type f | sort | xargs cat | sha256sum)"; '
+        "done",
+    ).stdout
+    return dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
 
 
 def _run_turn_at(url: str, timeout_s: int = 300) -> dict:

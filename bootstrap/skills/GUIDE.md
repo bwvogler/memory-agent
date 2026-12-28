@@ -14,13 +14,13 @@ supporting reference material in a `references/` subdirectory next to its
 Four conventions, each for a reason that is not obvious from the file:
 
 **Exactly two frontmatter keys: `name` and `description`, and nothing else.**
-The guard that lets a reflection turn improve a skill refuses any frontmatter
-key added, removed or reordered, so a third key is permanent — it locks the
-skill out of its own evolution, and the refusal happens months later, somewhere
-else, attributed to the reflection rather than to the skill. Write them `name`
-then `description` for consistency, but do not read anything into the order you
-see in a stored file: the store sorts the keys, so what ships one way is stored
-the other.
+The guard that lets a reflection turn improve a skill refuses any other set of
+keys, so a third key is permanent — it locks the skill out of its own
+evolution, and the refusal happens months later, somewhere else, attributed to
+the reflection rather than to the skill. `name` is the directory's name. Write
+them `name` then `description` for consistency, but do not read anything into
+the order you see in a stored file: the store sorts the keys, so what ships
+one way is stored the other.
 
 **The description is the whole of the routing.** It is what decides whether the
 skill is reached at all, so it says what the skill does, when to use it, and
@@ -40,9 +40,13 @@ permission — every time, and a turn with nobody watching is refused rather
 than asked. Write checks the skill can perform by reading, grepping and
 searching instead.
 
-Skills that ship with the image (`ingest`, `lint`, `reflect`, `views`, and
-`kb-curator`, which is the one loaded on every turn) can carry a `LEARNED.md`
-overlay recording lessons picked up over time — that file is data, not a second
-skill, and has no frontmatter of its own. A skill that lives here rather than
-in the image does not need one: reflection can append to its `SKILL.md`
+A reflection turn - the agent reviewing its own recent turns - may rewrite or
+create a skill here, one per reflection, inside the same conventions. Each such
+change appears in the conversation with its diff and an Undo button, and in
+`evolution.md`.
+
+`kb-curator`, the skill loaded on every turn, ships with the app and cannot be
+edited here. It carries a `LEARNED.md` overlay recording lessons picked up over
+time — that file is data, not a second skill, and has no frontmatter of its
+own. A skill that lives here does not need one: its `SKILL.md` can be improved
 directly.

@@ -112,6 +112,25 @@ description is the whole of your case: write what you were doing, what was
 awkward, and what you wanted instead. You are the only user of this product who
 sees it from the inside, and nobody can ask you a follow-up question later.
 
+### When what you notice is about the household, not the wiki
+
+A third kind of noticing is not a defect in anything. Someone mentions a
+friction that keeps coming back, something that went well, a wish for how home
+life could run. That is neither a bead nor a wiki fix: it is evidence for the
+`ideas` skill, which keeps it in `wiki/ideas/` where the household can read it.
+Finish what you were asked to do, then follow that skill's first section - one
+line noted, said in a clause, nothing proposed unasked. If `wiki/ideas/` does
+not exist in this wiki, skip this.
+
+### When someone or something comes up that the wiki cannot explain
+
+A name dropped in passing, a school, a club, a place: if a search finds no
+page for it, that is how the wiki learns about the household, and the
+`one-on-one` skill is the procedure. Finish what you were asked to do, then
+follow that skill's first section - a stub holding only what was said, at most
+one question filed for the weekly 1:1, said in a clause, and nothing asked on
+the spot. If `wiki/questions/` does not exist in this wiki, skip this.
+
 ## Read before you write
 
 Search first, always, with `mcp__wiki__search`. It ranks passages from across
@@ -198,12 +217,12 @@ that only matters while ingesting documents is overpriced there and correctly
 priced in the `ingest` skill. The test is one question: *would I want this to
 apply while doing something else?* If yes, it is memory.
 
-`## Learned` is append-only *to a reflection turn*, so a reflection revises a
-preference by adding an entry that says it supersedes the earlier one — a later
-entry wins. You are an ordinary turn and may rewrite these sections and overlays
-outright, which is the point: do not let them grow unbounded. Pruning them, and
-folding what is durable back into a skill's body, is ordinary work, and there is
-usually a `consolidate` bead already asking for it.
+An overlay is append-only *to a reflection turn*, so a reflection revises a
+preference there by adding an entry that says it supersedes the earlier one — a
+later entry wins. You are an ordinary turn and may rewrite these sections and
+overlays outright, which is the point: do not let them grow unbounded. Pruning
+them, and folding what is durable back into a skill's body, is ordinary work,
+and there is usually a `consolidate` bead already asking for it.
 
 ## Version history and undo
 

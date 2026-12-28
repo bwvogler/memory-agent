@@ -44,6 +44,28 @@ async def main():
     hit = [r for r in rows if r['skill'] == 'lint'][0]
     assert hit['turns'] == 2, hit
     assert hit['reverted'] == 1, hit
+    # A plain number, recent: what tells a skill nothing reaches from one
+    # that works, and what a retirement is refused on.
+    import time
+    assert abs(time.time() - hit['last_used']) < 3600, hit
+    # A reflection or review opening a SKILL.md to judge it is not the skill
+    # being used: counted, one look made an unread skill "used today" and
+    # refused its retirement for another 30 days.
+    for n, kind in enumerate(('reflection', 'review')):
+        await s.record_turn_outcome(
+            f'led-r{n}', 'r@dev', 'ok', None, ['lint', 'only-judged'], kind=kind)
+    rows = {r['skill']: r for r in await s.skill_signal_summary()}
+    # Only `last_used`: the counts keep every kind, as turn_totals does.
+    assert rows['lint']['turns'] == 4, rows['lint']
+    assert abs(time.time() - rows['lint']['last_used']) < 3600, rows['lint']
+    assert rows['only-judged']['turns'] == 2, rows
+    assert rows['only-judged']['last_used'] is None, rows
+    # The daily cap on reviews is this count, and only a real Postgres can
+    # say whether the interval arithmetic is right.
+    before = await s.reviews_since(86400.0)
+    await s.record_turn_outcome('led-3', 'r@dev', 'ok', None, [], kind='review')
+    assert await s.reviews_since(86400.0) == before + 1
+    assert await s.reviews_since(0.0) == 0
     await s.close()
 
 asyncio.run(main())
@@ -65,6 +87,7 @@ if reason:
 
 SEEDED_SKILL_FRONTMATTER_SCRIPT = """
 import sys
+from pathlib import Path
 from app import evolve
 
 path = "/mnt/kb/memory/skills/views/SKILL.md"
@@ -73,21 +96,162 @@ fields = evolve._fields(evolve._split_frontmatter(current)[0] or [])
 keys = sorted(k for k, _ in fields)
 # Sorted, because the store reorders keys on the way in: a skill shipped
 # `name` then `description` is stored `description` then `name`. Only the SET
-# is load-bearing - the order the store picks is stable, which is all
-# bounded_skill_edit's reorder check needs.
+# is load-bearing, and it is the set the guard compares.
 if keys != ["description", "name"]:
     print(f"stored frontmatter is {keys}")
     sys.exit(1)
 
 # One word, because the store unfolds the `>` block and a multi-word anchor
 # could be re-wrapped across the join. A no-op replace needs no guard of its
-# own: bounded_skill_edit refuses an unchanged rewrite, so this still fails.
+# own: the bound refuses an unchanged rewrite, so this still fails.
 improved = current.replace("rendering", "layout", 1)
-reason = evolve.bounded_skill_edit(current, improved)
+reason = evolve.check_edit(Path(path), current, improved)
+if reason:
+    print(reason)
+    sys.exit(1)
+# The stored text is itself a writable skill: what the store did to the
+# frontmatter must not be something the wide bound refuses.
+reason = evolve.evolvable_skill_edit(None, current, "views")
 if reason:
     print(reason)
     sys.exit(1)
 """
+
+
+SKILL_CHANGE_SCRIPT = """
+import asyncio, sys
+from pathlib import Path
+from app import evolve
+
+class Reflection:
+    def __init__(self, id):
+        self.id = id
+        self.evolved, self.guard_denials, self.guide_gap_filed = [], [], False
+        self.skill_before, self.skill_proposed = {}, {}
+
+def fail(why):
+    print(why)
+    sys.exit(1)
+
+async def write(turn, path, content):
+    out = await evolve.write_guard_for(turn)(
+        {"tool_name": "Write",
+         "tool_input": {"file_path": str(path), "content": content}}, None, None)
+    if out:
+        fail(f"refused: {out}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+home = Path("/mnt/kb/memory/skills/ct-probe")
+skill, ref = home / "SKILL.md", home / "references" / "detail.md"
+sent = (
+    "---\\nname: ct-probe\\ndescription: >\\n  Probe skill for the container"
+    " tier.\\n---\\n\\n# Probe\\n\\nDo the thing, then check it.\\n"
+)
+try:
+    first = Reflection("ct-create")
+    asyncio.run(write(first, skill, sent))
+    asyncio.run(write(first, ref, "# Detail\\n\\nThe long part.\\n"))
+    stored = skill.read_text()
+    # A pause re-checks an edit against what was sent. If the store reshaped
+    # the BODY this would call every intact write torn.
+    if not evolve.landed_whole(sent, stored):
+        fail(f"an intact write reads back as torn: {stored!r}")
+    created = evolve.finalise_changes(first, "container", "dev")
+    if len(created) != 1 or [f["created"] for f in created[0]["shown"]] != [True, True]:
+        fail(f"creating a skill is not one change: {created}")
+
+    second = Reflection("ct-rewrite")
+    rewritten = stored.replace("Do the thing, then check it.", "Check, then do it.")
+    asyncio.run(write(second, skill, rewritten))
+    (rewrote,) = evolve.finalise_changes(second, "container", "dev")
+    if rewrote["summary"] != "ct-probe: rewrote its instructions":
+        fail(rewrote["summary"])
+
+    # Newest first, or not at all.
+    if evolve.undo_change(created[0]["id"])[0] != evolve.UNDO_CONFLICT:
+        fail("the older change was undone over the newer one")
+    if evolve.undo_change(rewrote["id"])[0] != evolve.UNDO_DONE:
+        fail("the rewrite could not be undone")
+    # The undo wrote the old text back through the store. If it does not read
+    # back as what the first change left, that change is stranded for good.
+    status = evolve.undo_change(created[0]["id"])[0]
+    if status != evolve.UNDO_DONE:
+        fail(f"undoing the creation after undoing the rewrite: {status}")
+    if skill.exists() or ref.exists():
+        fail("undoing a created skill left its files on the mount")
+    if home.exists():
+        fail("undoing a created skill left an empty directory in the wiki")
+
+    # Retiring: a move made of writes and removals, and a floor that reads a
+    # file's mtime off the mount.
+    third = Reflection("ct-retire")
+    asyncio.run(write(third, skill, sent))
+    asyncio.run(write(third, ref, "# Detail\\n\\nThe long part.\\n"))
+    evolve.finalise_changes(third, "container", "dev")
+    import time
+    age = time.time() - skill.stat().st_mtime
+    if not -5 < age < 300:
+        fail(f"the mount's mtime for a file just written is {age:.0f}s old")
+
+    async def unread():
+        return {}
+
+    async def retire(turn):
+        return await evolve.write_guard_for(turn, "dev", unread)(
+            {"tool_name": "Write",
+             "tool_input": {"file_path": str(skill), "content": "retired: unused"}},
+            None, None)
+
+    fourth = Reflection("ct-too-soon")
+    said = asyncio.run(retire(fourth))["hookSpecificOutput"]["permissionDecisionReason"]
+    if "too soon" not in said:
+        fail(f"a skill written a moment ago was not refused retirement: {said}")
+
+    evolve.RETIRE_UNUSED_DAYS = 0
+    said = asyncio.run(retire(fourth))["hookSpecificOutput"]["permissionDecisionReason"]
+    if not said.startswith("Recorded"):
+        fail(f"retirement refused: {said}")
+    (gone,) = evolve.finalise_changes(fourth, "container", "dev")
+    archive = Path("/mnt/kb/memory") / evolve.RETIRED_DIR / "ct-probe"
+    if home.exists() or not (archive / "SKILL.md").exists():
+        fail("retiring did not move the skill to the archive")
+    if not (archive / "references" / "detail.md").exists():
+        fail("retiring left the skill's reference behind")
+    if evolve.undo_change(gone["id"])[0] != evolve.UNDO_DONE:
+        fail("the retirement could not be undone")
+    if not skill.exists() or not ref.exists() or archive.exists():
+        fail("undoing a retirement did not put the skill back and clear the archive")
+finally:
+    import shutil
+    shutil.rmtree("/mnt/kb/memory/retired-skills/ct-probe", ignore_errors=True)
+    try:
+        Path("/mnt/kb/memory/retired-skills").rmdir()
+    except OSError:
+        pass
+    for path in (ref, skill):
+        path.unlink(missing_ok=True)
+    for path in (ref.parent, home):
+        try:
+            path.rmdir()
+        except OSError:
+            pass
+"""
+
+
+def test_a_skill_is_created_rewritten_retired_and_undone_on_the_real_store(stack):
+    """What the fast tier assumes about the mount and cannot check.
+
+    A change record compares the file as it reads back, so everything here
+    turns on what the store does to a skill between a write and a read: that
+    an intact write is not mistaken for a torn one, that an undo's own write
+    reads back as the text the earlier record hashed, and that a file - and a
+    directory - can be removed through the mount at all. The last had no
+    caller before a reflection could create a skill.
+    """
+    out = app_exec("python", "-c", SKILL_CHANGE_SCRIPT, check=False)
+
+    assert out.returncode == 0, f"{out.stdout}\n{out.stderr}"
 
 
 def wait_until_idle(stack, timeout: float = 60.0) -> None:
@@ -250,10 +414,10 @@ def test_a_seeded_skill_is_still_evolvable_after_the_store_rewrites_it(stack):
 
     That makes the ORDER in a bootstrap file cosmetic and the key SET the only
     load-bearing part: a third key is what locks a skill out of reflection
-    forever. `bounded_skill_edit`'s reorder check is satisfied because the store
-    normalises both sides identically, and this asserts that end to end rather
-    than reasoning about it. The fast tier cannot: its double only simulates the
-    folded-block collapse, not the sort.
+    forever. The guard compares the set, never the order, and this asserts
+    that end to end against a stored file rather than reasoning about it. The
+    fast tier cannot: its double only simulates the folded-block collapse, not
+    the sort.
     """
     out = app_exec("python", "-c", SEEDED_SKILL_FRONTMATTER_SCRIPT, check=False)
 
@@ -624,7 +788,7 @@ def test_a_directory_name_holding_like_wildcards_returns_only_its_own_children(
 def test_subdirectories_are_listed_so_a_folder_never_reports_itself_empty(
     dir_probe,
 ):
-    """`wiki/` holds one GUIDE.md and one subdirectory. Without `dirs` its
+    """`wiki/` holds one GUIDE.md and its subdirectories. Without `dirs` its
     index rendered "Nothing here yet." over a `recipes/` the reader could see
     in the tree beside it - the same lie as a filter, reached by omission.
     """
@@ -632,8 +796,9 @@ def test_subdirectories_are_listed_so_a_folder_never_reports_itself_empty(
         f"{dir_probe}/api/kb/dir", params={"path": "wiki"}, timeout=10
     ).json()
 
-    assert [d["name"] for d in body["dirs"]] == ["recipes"]
-    assert body["dirs"][0]["path"] == "wiki/recipes"
+    names = ["ideas", "questions", "recipes"]
+    assert [d["name"] for d in body["dirs"]] == names
+    assert [d["path"] for d in body["dirs"]] == [f"wiki/{n}" for n in names]
     assert [e["path"] for g in body["groups"] for e in g["entries"]] == []
 
 
@@ -994,8 +1159,8 @@ def test_ready_work_excludes_blocked_beads(beads):
         bd("close", blocker_id, "--reason=smoke test cleanup", check=False)
 
 
-def test_a_second_turn_is_refused_by_the_real_stack(stack):
-    """The img-lsp regression, end to end: two tabs used to both get a 202.
+def test_a_second_turn_is_queued_not_started_by_the_real_stack(stack):
+    """The img-lsp regression, end to end: two tabs used to both START a turn.
 
     Only the real stack proves this. A unit test can hold Registry.begin to the
     rule, but the rule is worthless if the route reaches it after a stray await
@@ -1008,9 +1173,9 @@ def test_a_second_turn_is_refused_by_the_real_stack(stack):
     files into the wrong savepoint and reverting either rolls back both.
 
     A message for the SAME conversation is deliberately not this case any
-    more - see docs/decisions/0017's turn-taking-by-injection. Only a
-    DIFFERENT conversation's message still hits the refusal, which is what
-    this test now has to construct to keep exercising it.
+    more - see docs/decisions/0017's turn-taking-by-injection. A DIFFERENT
+    conversation's message is no longer refused either: it is queued
+    (app/outbox.py), which still never starts a second turn while one runs.
     """
     wait_until_idle(stack)
     conv_a = httpx.post(f"{stack}/api/conversations", timeout=10).json()[
@@ -1028,15 +1193,16 @@ def test_a_second_turn_is_refused_by_the_real_stack(stack):
     assert first.status_code == 202, first.text
     turn_id = first.json()["turn_id"]
 
-    # A different conversation still refuses outright.
+    # A different conversation is queued behind it, not started beside it.
     second = httpx.post(
         f"{stack}/api/conversations/{conv_b}/messages",
         json={"message": "also hello"},
         timeout=30,
     )
-    assert second.status_code == 409, second.text
-    # The UI renders `detail` verbatim, so it has to explain itself.
-    assert "already running" in second.json()["detail"]
+    assert second.status_code == 202, second.text
+    queued = second.json()
+    assert queued["queued"] is True, queued
+    assert "turn_id" not in queued, queued
 
     # The SAME conversation, in contrast, is injected into the running turn
     # rather than refused - the whole point of docs/decisions/0017.
@@ -1051,9 +1217,12 @@ def test_a_second_turn_is_refused_by_the_real_stack(stack):
     assert payload["injected"] is True, payload
     assert isinstance(payload["seq"], int) and payload["seq"] > 0, payload
 
-    # And the refusal is temporary, not a wedge: the gate reopens on its own.
+    # And the queue is not a wedge: it drains on its own, and `busy` (which
+    # counts it, so a deploy waits) clears once it has.
     wait_until_idle(stack)
-    assert httpx.get(f"{stack}/healthz", timeout=10).json()["busy"] is False
+    health = httpx.get(f"{stack}/healthz", timeout=10).json()
+    assert health["busy"] is False, health
+    assert health["queued"] == 0, health
 
 
 # --- the interaction surface, against the real image -------------------------
@@ -1582,6 +1751,74 @@ def test_healthz_reports_the_decision_model_as_off_without_a_key(stack):
     }
 
 
+EDIT_PROBE_SCRIPT = """
+from pathlib import Path
+
+root = Path('/mnt/kb/memory/edit-probe')
+root.mkdir(parents=True, exist_ok=True)
+(root / 'page.md').write_text(
+    '---\\ntitle: Ragu\\ncuisine: italian\\nholder: [brian, laura]\\n---\\n'
+    '# Ragu\\n\\nSlow.\\n'
+)
+print('written')
+"""
+
+
+def test_a_hand_edit_keeps_the_frontmatter_on_the_real_store(stack):
+    """The one thing the fast tier cannot show about `kb.write_kb_body`.
+
+    `headers` is full-replace on every write, and the store re-renders
+    frontmatter on the way out (sorted keys, `title` in its own column). A
+    body edit hands back the block exactly as the mount served it, and this
+    asserts the store agrees that is the same fields - against a real mount,
+    because the fast tier's double is an ordinary directory that would keep
+    any bytes at all. Then the undo, through the same write.
+    """
+    app_exec("python", "-c", EDIT_PROBE_SCRIPT)
+    path = "edit-probe/page.md"
+
+    def fields():
+        res = httpx.get(f"{stack}/api/kb/file", params={"path": path}, timeout=10)
+        return res.json()
+
+    before = fields()
+    source = httpx.get(f"{stack}/api/kb/source", params={"path": path}, timeout=10)
+    assert source.status_code == 200, source.text
+    assert "cuisine" not in source.json()["body"], "frontmatter reached the editor"
+
+    saved = httpx.put(
+        f"{stack}/api/kb/file",
+        json={
+            "path": path,
+            "body": source.json()["body"].replace("Slow.", "Slower."),
+            "base_sha": source.json()["sha"],
+        },
+        timeout=20,
+    )
+    assert saved.status_code == 200, saved.text
+
+    after = fields()
+    assert "Slower." in after["content"]
+    assert after["fields"] == before["fields"]
+    assert after["fields"]["holder"] == ["brian", "laura"]
+
+    stale = httpx.put(
+        f"{stack}/api/kb/file",
+        json={"path": path, "body": "mine\n", "base_sha": source.json()["sha"]},
+        timeout=20,
+    )
+    assert stale.status_code == 409
+
+    undone = httpx.post(
+        f"{stack}/api/kb/edits/{saved.json()['edit_id']}/undo", json={}, timeout=20
+    )
+    assert undone.status_code == 200, undone.text
+    restored = fields()
+    assert "Slow." in restored["content"]
+    assert "Slower." not in restored["content"]
+    assert restored["fields"] == before["fields"]
+
+
 RESTART_REBUILD_SCRIPT = """
 import asyncio
 import json
@@ -1683,3 +1920,57 @@ def test_flag_and_revert_rebuild_a_turn_from_real_postgres(stack):
     assert "no longer in the history" in response.json()["detail"]
     missing = httpx.post(f"{stack}/api/turns/no-such-turn/revert", json={}, timeout=30)
     assert missing.status_code == 404, missing.text
+
+
+EMPTY_SWEEP_SCRIPT = """
+import asyncio
+import uuid
+
+from app.config import config
+from app.session_store import PostgresSessionStore
+
+
+async def main_():
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+    ids = {k: uuid.uuid4().hex for k in ('empty', 'event', 'turn', 'session', 'title')}
+    for key, conv in ids.items():
+        await s.create_conversation(
+            conv, 'dev@localhost', 'Soup' if key == 'title' else None)
+    await s.append_conversation_events(
+        ids['event'], [{'seq': 1, 'kind': 'kb_edit', 'data': '{}'}])
+    await s.create_conversation_turn(uuid.uuid4().hex, ids['turn'], 'dev@localhost')
+    await s.set_conversation_session(ids['session'], 'some-session')
+    deleted = await s.delete_empty_conversations()
+    assert deleted >= 1, deleted
+    left = {k for k, conv in ids.items() if await s.get_conversation(conv)}
+    assert left == {'event', 'turn', 'session', 'title'}, left
+    assert await s.delete_empty_conversations() == 0
+    await s.close()
+
+asyncio.run(main_())
+"""
+
+
+def test_only_conversations_holding_nothing_are_swept(stack):
+    app_exec("python", "-c", EMPTY_SWEEP_SCRIPT)
+
+
+def test_a_chat_is_listed_once_something_is_said_in_it(stack):
+    def listed() -> set[str]:
+        body = httpx.get(f"{stack}/api/conversations", timeout=10).json()
+        return {c["id"] for c in body["conversations"]}
+
+    wait_until_idle(stack)
+    conversation_id = httpx.post(f"{stack}/api/conversations", timeout=10).json()[
+        "conversation_id"
+    ]
+    assert conversation_id not in listed()
+    response = httpx.post(
+        f"{stack}/api/conversations/{conversation_id}/messages",
+        json={"message": "hello"},
+        timeout=30,
+    )
+    assert response.status_code == 202, response.text
+    assert conversation_id in listed()
+    wait_until_idle(stack)

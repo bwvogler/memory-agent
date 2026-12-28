@@ -431,6 +431,18 @@ class PostgresSessionStore:
 
         `reverted` alone says nothing: a skill loaded on every turn is present
         in every revert. `turns` is what makes the rate meaningful.
+
+        `last_used` is the epoch time of the latest turn that read the skill -
+        a number rather than a timestamp so the row stays plain JSON. It is
+        what tells a skill nothing reaches any more from one that works.
+
+        `last_used` leaves reflection and review turns out, and is NULL for a
+        skill only they have read. One of them opening a SKILL.md to judge it
+        is not the skill being used, and counting it made a skill nothing
+        reads look "used today" after a single look - which also refused its
+        retirement for another 30 days, every time. Only that column: the
+        counts beside it keep every kind, as `turn_totals` does, so the two
+        share a denominator. A row from before `kind` existed counts as chat.
         """
         async with self._conn() as conn:
             rows = await conn.fetch(
@@ -440,7 +452,11 @@ class PostgresSessionStore:
                        count(*) FILTER (WHERE o.outcome = 'reverted')  AS reverted,
                        count(*) FILTER (WHERE o.outcome = 'error')     AS errored,
                        count(*) FILTER (WHERE o.outcome = 'max_turns') AS max_turns,
-                       count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged
+                       count(*) FILTER (WHERE o.outcome = 'flagged')   AS flagged,
+                       extract(epoch FROM max(o.recorded_at) FILTER (
+                           WHERE coalesce(o.kind, 'chat')
+                                 NOT IN ('reflection', 'review')
+                       ))::float8                                      AS last_used
                 FROM   turn_skill_uses u
                 JOIN   turn_outcomes o ON o.turn_id = u.turn_id
                 GROUP  BY u.skill
@@ -712,6 +728,23 @@ class PostgresSessionStore:
         return sum(1 for r in rows if r["changed"])
 
     @_retry_read
+    async def reviews_since(self, seconds: float) -> int:
+        """How many review turns were recorded in the last `seconds`.
+
+        The daily cap in agent.review_turn reads this. From the ledger, not a
+        counter in memory, so a deploy does not hand out a fresh allowance.
+        """
+        async with self._conn() as conn:
+            return await conn.fetchval(
+                """
+                SELECT count(*) FROM turn_outcomes
+                WHERE  kind = 'review'
+                  AND  recorded_at > now() - make_interval(secs => $1)
+                """,
+                float(seconds),
+            )
+
+    @_retry_read
     async def reflect_skips_since_reflection(self) -> int:
         """Reflections Jev's answer skipped since a reflection turn last ran.
 
@@ -788,6 +821,23 @@ class PostgresSessionStore:
                 created_by,
                 title,
             )
+
+    async def delete_empty_conversations(self) -> int:
+        """Delete every conversation holding nothing at all; returns how many.
+        A title or an agent session counts as something."""
+        async with self._conn() as conn:
+            result = await conn.execute(
+                """
+                DELETE FROM conversations c
+                WHERE c.session_id IS NULL
+                  AND coalesce(c.title, '') = ''
+                  AND NOT EXISTS (SELECT 1 FROM conversation_events e
+                                  WHERE e.conversation_id = c.id)
+                  AND NOT EXISTS (SELECT 1 FROM conversation_turns t
+                                  WHERE t.conversation_id = c.id)
+                """
+            )
+        return int(result.split()[-1])
 
     @_retry_read
     async def list_conversations(self, *, limit: int = 100) -> list[dict]:
@@ -914,6 +964,50 @@ class PostgresSessionStore:
                 )
 
     @_retry_read
+    async def read_edit_events_since_last_message(
+        self, conversation_id: str, *, before_seq: int
+    ) -> list[dict]:
+        """Hand-edit events after this conversation's last `user_message`.
+
+        The narrow read `conversations.unseen_edits` needs when its in-memory
+        tail does not reach back that far: a handful of rows by kind, rather
+        than replaying a whole conversation of `text_delta` to find them.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                "SELECT seq, kind, data FROM conversation_events "
+                "WHERE conversation_id = $1 "
+                "AND kind IN ('kb_edit', 'kb_edit_undone') AND seq < $2 "
+                "AND seq > coalesce((SELECT max(seq) FROM conversation_events "
+                "WHERE conversation_id = $1 AND kind = 'user_message' "
+                "AND seq < $2), 0) "
+                "ORDER BY seq ASC",
+                conversation_id,
+                before_seq,
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
+    async def read_events_of_kinds(
+        self, conversation_id: str, kinds: list[str], *, mentioning: str
+    ) -> list[dict]:
+        """Events of a few kinds whose payload mentions one id, in order.
+
+        For `conversations.events_of_kinds`: finding one plan and its
+        resolution without replaying a whole conversation to do it.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                "SELECT seq, kind, data FROM conversation_events "
+                "WHERE conversation_id = $1 AND kind = ANY($2::text[]) "
+                "AND position($3 in data) > 0 ORDER BY seq ASC",
+                conversation_id,
+                kinds,
+                mentioning,
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
     async def read_conversation_events(
         self, conversation_id: str, after_seq: int = 0
     ) -> list[dict]:
@@ -1036,6 +1130,40 @@ class PostgresSessionStore:
                 """
             )
         return [(r["conversation_id"], r["turn_id"]) for r in rows]
+
+    @_retry_read
+    async def unfinished_queued_messages(self) -> list[tuple[str, str]]:
+        """(conversation_id, queue_id) for every `queued` event with no
+        `queue_started`, `queue_cancelled` or `queue_dropped` after it.
+
+        `data` is TEXT and only these four kinds are known to hold JSON, so
+        the cast sits inside a CASE on the kind: a filter alone does not stop
+        the planner evaluating the cast on a `text_delta` row first.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                WITH q AS (
+                    SELECT conversation_id, kind,
+                           CASE WHEN kind IN ('queued', 'queue_started',
+                                              'queue_cancelled', 'queue_dropped')
+                                THEN (data::jsonb ->> 'queue_id') END AS queue_id
+                    FROM conversation_events
+                    WHERE kind IN ('queued', 'queue_started',
+                                   'queue_cancelled', 'queue_dropped')
+                )
+                SELECT DISTINCT s.conversation_id, s.queue_id
+                FROM q s
+                WHERE s.kind = 'queued' AND s.queue_id IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM q e
+                      WHERE e.conversation_id = s.conversation_id
+                        AND e.queue_id = s.queue_id
+                        AND e.kind <> 'queued'
+                  )
+                """
+            )
+        return [(r["conversation_id"], r["queue_id"]) for r in rows]
 
     async def finish_conversation_turn(self, turn_id: str, state: str) -> None:
         async with self._conn() as conn:

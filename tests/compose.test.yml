@@ -14,3 +14,8 @@ services:
       # The smoke tier makes no model calls, so it must not require a real key.
       # A live run overrides this from the environment.
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-unused-by-the-smoke-tier}
+      # No reviews of turns that went well (agent.review_turn). In the live
+      # tier a long turn would otherwise start one: a whole extra agent turn,
+      # billed, holding the instance while the next test tries to post, and
+      # asserted on by nothing.
+      REVIEW_MAX_PER_DAY: "0"
