@@ -63,6 +63,9 @@ MAX_PASSAGE_CHARS = 1500
 # repeats the deltas when there were any (see main._reply_text).
 _DELTA, _TEXT, _MESSAGE = "text_delta", "text", "user_message"
 _CONTENT = frozenset({_DELTA, _TEXT, _MESSAGE})
+# Appended when the CLI takes in a message sent into a running turn - see
+# agent._mark_read. It names the messages by the uuid their event carries.
+_READ = "user_message_read"
 _TERMINAL = frozenset({"turn_done", "turn_failed"})
 
 ROLE_PERSON = "person"
@@ -190,6 +193,25 @@ def _message_text(data: str) -> str:
         return ""
 
 
+def _read_uuids(data: str) -> list[str]:
+    try:
+        uuids = json.loads(data or "{}").get("message_uuids") or []
+    except (TypeError, ValueError, AttributeError):
+        return []
+    return [str(u) for u in uuids] if isinstance(uuids, list) else []
+
+
+def _injected_uuid(event: dict) -> str | None:
+    """The uuid of a message sent into a running turn; only those carry one."""
+    if event["turn_id"] is None:
+        return None
+    try:
+        uuid = json.loads(event["data"] or "{}").get("message_uuid")
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return str(uuid) if uuid else None
+
+
 def _settled_through(events: list[dict]) -> int:
     """The last seq a pass may read up to without entering a running turn.
 
@@ -231,6 +253,13 @@ def build_passages(events: list[dict]) -> tuple[list[Passage], int | None]:
     break, so "Reading the file." and "Here is what it says" do not run
     together; a message someone sent into the turn ends the stretch, so a
     chat read back in order still alternates the way it happened.
+
+    That message is placed where the agent READ it, not where it arrived, as
+    the chat pane places it: the CLI holds it until the current step ends,
+    and the words streamed meanwhile were written without it. So it waits
+    for the `user_message_read` naming it and takes that event's seq, and
+    one the turn ended without reading goes last, at the turn's terminal
+    event. A message logged before uuids existed stays where it arrived.
     """
     if not events:
         return [], None
@@ -241,12 +270,21 @@ def build_passages(events: list[dict]) -> tuple[list[Passage], int | None]:
     passages: list[Passage] = []
     open_replies: dict[str | None, _Reply] = {}
 
-    def emit(first: dict, role: str, text: str) -> None:
+    # Injected messages not yet read, by uuid, in the order they arrived.
+    waiting: dict[str, dict] = {}
+    # The next free part at a seq: two messages read in one step share the
+    # read event's seq, and `(seq, part)` is a passage's whole address.
+    parts: dict[int, int] = {}
+
+    def emit(first: dict, role: str, text: str, at: int | None = None) -> None:
         actor = first.get("actor") if role == ROLE_PERSON else None
-        for part, piece in enumerate(split_passage(_storable(text))):
+        seq = first["seq"] if at is None else at
+        for piece in split_passage(_storable(text)):
+            part = parts.get(seq, 0)
+            parts[seq] = part + 1
             passages.append(
                 Passage(
-                    seq=first["seq"],
+                    seq=seq,
                     part=part,
                     turn_id=first["turn_id"],
                     role=role,
@@ -261,11 +299,34 @@ def build_passages(events: list[dict]) -> tuple[list[Passage], int | None]:
         if reply is not None:
             emit(reply.first, ROLE_AGENT, reply.text)
 
+    def place(uuids: list[str], turn_id: str | None, at: int | None) -> None:
+        """Put waiting messages after everything the turn has said so far."""
+        found = [waiting.pop(u) for u in uuids if u in waiting]
+        if not found:
+            return
+        close(turn_id)
+        for message in found:
+            emit(message, ROLE_PERSON, _message_text(message["data"]), at=at)
+
+    def unread_in(turn_id: str | None) -> list[str]:
+        return [u for u, e in waiting.items() if e["turn_id"] == turn_id]
+
     for event in events:
         kind, turn_id = event["kind"], event["turn_id"]
         if kind == _MESSAGE:
+            uuid = _injected_uuid(event)
+            if uuid:
+                waiting[uuid] = event
+                continue
             close(turn_id)
             emit(event, ROLE_PERSON, _message_text(event["data"]))
+            continue
+        if kind == _READ:
+            place(_read_uuids(event["data"]), turn_id, event["seq"])
+            continue
+        if kind in _TERMINAL:
+            # Never read: the pane draws it last, marked not answered.
+            place(unread_in(turn_id), turn_id, event["seq"])
             continue
         spoken = kind == _DELTA or (kind == _TEXT and turn_id not in streamed)
         if not spoken:
@@ -283,6 +344,10 @@ def build_passages(events: list[dict]) -> tuple[list[Passage], int | None]:
         reply.broken = False
         reply.text += event["data"]
 
+    # A turn overtaken without a terminal event: its unread messages have
+    # nowhere better to go than where they arrived.
+    for uuid in list(waiting):
+        place([uuid], waiting[uuid]["turn_id"], None)
     for turn_id in list(open_replies):
         close(turn_id)
     passages.sort(key=lambda p: (p.seq, p.part))

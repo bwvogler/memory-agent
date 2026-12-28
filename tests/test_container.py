@@ -2373,6 +2373,31 @@ async def main_():
     assert text.count('rolled back with it') == 2, text  # the ask and the reply
     assert 'rolled back with it' in chat_search.render_results([swept], TOK)
 
+    # 4. A message sent mid-turn is filed where the agent read it. The read
+    #    marker's payload has to survive the query that drops most payloads.
+    mid = uuid.uuid4().hex
+    await s.append_conversation_events(chat, [
+        event(70, mid, 'user_message',
+              json.dumps({'text': 'plan the weekend'}), 'dev@localhost'),
+        event(71, mid, 'text_delta', 'Saturday '),
+        event(72, mid, 'user_message',
+              json.dumps({'text': TOK + 'lunch', 'message_uuid': 'u1'}),
+              'dev@localhost'),
+        event(73, mid, 'text_delta', 'looks free.'),
+        event(74, mid, 'user_message_read',
+              json.dumps({'turn_id': mid, 'message_uuids': ['u1']})),
+        event(75, mid, 'text_delta', 'Then Saturday it is.'),
+        event(76, mid, 'turn_done', '{}'),
+    ])
+    assert await chat_search.index(chat) == 4
+    _, rows = await s.read_passages_around(chat, 70, 4)
+    assert [(r['seq'], r['content']) for r in rows if r['seq'] >= 70] == [
+        (70, 'plan the weekend'),
+        (71, 'Saturday looks free.'),
+        (74, TOK + 'lunch'),
+        (75, 'Then Saturday it is.'),
+    ], rows
+
     async with s._conn() as conn:
         await conn.execute(
             'DELETE FROM conversations WHERE id = ANY($1::text[])', [chat, odd])

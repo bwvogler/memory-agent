@@ -17,6 +17,7 @@ import pytest
 
 from app import agent, chat_search
 from app.chat_search import Hit, build_passages, split_passage
+from app.session_store import INDEX_DATA_KINDS
 from app.turns import Turn
 
 T0 = datetime(2026, 11, 3, 9, 0, tzinfo=UTC)
@@ -46,6 +47,16 @@ class Log:
 
     def says(self, text: str, turn: str, actor: str = BRIAN) -> int:
         return self.add("user_message", json.dumps({"text": text}), turn, actor=actor)
+
+    def injects(self, text: str, turn: str, uuid: str, actor: str = BRIAN) -> int:
+        """A message sent into a running turn, as `main._inject` logs it."""
+        data = json.dumps({"text": text, "message_uuid": uuid})
+        return self.add("user_message", data, turn, actor=actor)
+
+    def reads(self, turn: str, *uuids: str) -> int:
+        """The CLI taking those messages in, as `agent._mark_read` logs it."""
+        data = json.dumps({"turn_id": turn, "message_uuids": list(uuids)})
+        return self.add("user_message_read", data, turn)
 
     def streams(self, *pieces: str, turn: str) -> None:
         for piece in pieces:
@@ -151,6 +162,143 @@ def test_a_message_sent_into_a_running_turn_ends_the_stretch_before_it():
         ("agent", None, "Then Saturday it is."),
     ]
     assert [p.seq for p in passages] == sorted(p.seq for p in passages)
+
+
+def _order(passages) -> list[tuple[str, str]]:
+    assert [(p.seq, p.part) for p in passages] == sorted(
+        (p.seq, p.part) for p in passages
+    )
+    assert len({(p.seq, p.part) for p in passages}) == len(passages)
+    return _contents(passages)
+
+
+def test_a_message_sent_mid_turn_is_filed_where_the_agent_read_it():
+    """The CLI holds it until the step ends; words streamed meanwhile were
+    written without it, and the chat pane shows them above it."""
+    log = Log()
+    log.says("plan the weekend", "t1")
+    log.streams("Saturday ", turn="t1")
+    arrived = log.injects("not Sunday, we have lunch", "t1", "u1", actor=LAURA)
+    log.streams("looks free.", turn="t1")
+    read = log.reads("t1", "u1")
+    log.streams("Then Saturday it is.", turn="t1")
+    log.done("t1")
+
+    passages, _ = build_passages(log.events)
+
+    assert _order(passages) == [
+        ("person", "plan the weekend"),
+        ("agent", "Saturday looks free."),
+        ("person", "not Sunday, we have lunch"),
+        ("agent", "Then Saturday it is."),
+    ]
+    laura = passages[2]
+    assert (laura.seq, laura.actor) == (read, LAURA)
+    # When it was said is still when it was sent.
+    assert laura.said_at == log.events[arrived - 1]["created_at"]
+
+
+def test_words_begun_after_it_arrived_but_before_it_was_read_come_first():
+    """The case arrival order got wrong: the reply had said nothing yet."""
+    log = Log()
+    log.says("plan the weekend", "t1")
+    log.add("tool_use", "{}", "t1")
+    log.injects("not Sunday", "t1", "u1")
+    log.streams("Saturday looks free.", turn="t1")
+    log.reads("t1", "u1")
+    log.streams("Saturday it is.", turn="t1")
+    log.done("t1")
+
+    passages, _ = build_passages(log.events)
+
+    assert _order(passages) == [
+        ("person", "plan the weekend"),
+        ("agent", "Saturday looks free."),
+        ("person", "not Sunday"),
+        ("agent", "Saturday it is."),
+    ]
+
+
+def test_two_messages_read_in_one_step_keep_their_order_and_their_speakers():
+    """They share the read event's seq, so the part tells them apart."""
+    log = Log()
+    log.says("plan the weekend", "t1")
+    log.injects("not Sunday", "t1", "u1", actor=LAURA)
+    log.injects("and not before ten", "t1", "u2", actor=BRIAN)
+    log.streams("Saturday looks free.", turn="t1")
+    read = log.reads("t1", "u1", "u2")
+    log.streams("Saturday at ten.", turn="t1")
+    log.done("t1")
+
+    passages, _ = build_passages(log.events)
+
+    assert _order(passages)[1:] == [
+        ("agent", "Saturday looks free."),
+        ("person", "not Sunday"),
+        ("person", "and not before ten"),
+        ("agent", "Saturday at ten."),
+    ]
+    assert [(p.seq, p.part, p.actor) for p in passages[2:4]] == [
+        (read, 0, LAURA),
+        (read, 1, BRIAN),
+    ]
+
+
+def test_a_message_the_turn_never_read_goes_last_in_it():
+    """The pane draws it at the bottom, marked not answered."""
+    log = Log()
+    log.says("plan the weekend", "t1")
+    log.streams("Saturday ", turn="t1")
+    log.injects("not Sunday", "t1", "u1")
+    log.streams("looks free.", turn="t1")
+    done = log.done("t1")
+    log.says("did you see that", "t2")
+    log.streams("I had not.", turn="t2")
+    log.done("t2")
+
+    passages, _ = build_passages(log.events)
+
+    assert _order(passages) == [
+        ("person", "plan the weekend"),
+        ("agent", "Saturday looks free."),
+        ("person", "not Sunday"),
+        ("person", "did you see that"),
+        ("agent", "I had not."),
+    ]
+    assert passages[2].seq == done
+
+
+def test_an_unread_message_in_a_turn_that_never_ended_is_still_indexed():
+    """Overtaken without a terminal event: it stays where it arrived."""
+    log = Log()
+    log.says("plan the weekend", "t1")
+    arrived = log.injects("not Sunday", "t1", "u1")
+    log.says("hello again", "t2")
+    log.streams("Hello.", turn="t2")
+    log.done("t2")
+
+    passages, _ = build_passages(log.events)
+
+    assert ("person", "not Sunday") in _contents(passages)
+    assert next(p for p in passages if p.content == "not Sunday").seq == arrived
+
+
+def test_a_read_marker_that_cannot_be_parsed_loses_no_message():
+    log = Log()
+    log.says("plan the weekend", "t1")
+    log.injects("not Sunday", "t1", "u1")
+    log.add("user_message_read", "not json", "t1")
+    log.add("user_message_read", json.dumps({"message_uuids": "u1"}), "t1")
+    log.streams("Saturday.", turn="t1")
+    log.done("t1")
+
+    passages, _ = build_passages(log.events)
+
+    assert _order(passages) == [
+        ("person", "plan the weekend"),
+        ("agent", "Saturday."),
+        ("person", "not Sunday"),
+    ]
 
 
 def test_only_what_was_said_is_indexed():
@@ -326,7 +474,11 @@ class Store:
         if conversation_id in self.unreadable:
             msg = "connection lost"
             raise ConnectionError(msg)
-        return self.logs[conversation_id].after(after_seq)
+        # As the real query does: a payload only for the kinds it names.
+        return [
+            e if e["kind"] in INDEX_DATA_KINDS else {**e, "data": ""}
+            for e in self.logs[conversation_id].after(after_seq)
+        ]
 
     async def write_passages(self, conversation_id, passages, indexed_seq) -> None:
         self.writes += 1
@@ -370,6 +522,32 @@ def test_a_pass_indexes_every_chat_and_a_second_pass_writes_nothing(store):
         assert await chat_search.index() == 0
         assert store.writes == writes
         assert chat_search.status()["passages"] == 4
+
+    asyncio.run(scenario())
+
+
+def test_a_pass_through_the_store_still_knows_which_message_was_read(store):
+    """The store drops most payloads, and once dropped this one: the message
+    then waited for the turn's end and landed after the words answering it."""
+    log = Log()
+    log.says("plan the weekend", "t1")
+    log.streams("Saturday ", turn="t1")
+    log.injects("not Sunday", "t1", "u1")
+    log.streams("looks free.", turn="t1")
+    log.reads("t1", "u1")
+    log.streams("Then Saturday it is.", turn="t1")
+    log.done("t1")
+    store.logs["c"] = log
+
+    async def scenario() -> None:
+        assert await chat_search.index("c") == 4
+        held = sorted(store.passages["c"], key=lambda p: (p["seq"], p["part"]))
+        assert [p["content"] for p in held] == [
+            "plan the weekend",
+            "Saturday looks free.",
+            "not Sunday",
+            "Then Saturday it is.",
+        ]
 
     asyncio.run(scenario())
 
