@@ -239,8 +239,8 @@ def test_a_turn_that_fails_before_the_agent_loop_still_finishes(monkeypatch):
     An unfinished turn is never evicted (only finished ones are) and now blocks
     admission, so `run_turn` reaching a terminal state on every path is what
     stops one bad savepoint from making a turn the last one this process runs.
-    The three awaits that used to sit above the try - create_savepoint,
-    ensure_beads, bd_prime - are exactly the ones this covers.
+    The awaits that used to sit above the try - create_savepoint, and the bd
+    setup ADR 0024 later removed - are exactly the ones this covers.
     """
     turn = registry._create(user_email="a@e.com")
 

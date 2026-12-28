@@ -289,14 +289,13 @@ def test_a_plan_mode_turn_may_still_file_a_bead(command):
     assert _shell(turn, command) == {}
 
 
-def test_plan_mode_allows_the_command_the_deferral_guard_dictates():
-    # The Stop guard counts an attempted `bd create` as filed whether or not
-    # it ran, so refusing the shape it hands the model would lose the bead.
-    shown = guards._FILE_IT[guards._FILE_IT.index("bd create") :]
-    command = shown.split("\n\n")[0]
-    assert "--priority" in command, "the whole command, continuations included"
+def test_plan_mode_allows_the_tool_the_deferral_guard_dictates():
+    # The Stop guard asks for `mcp__tasks__add`; refusing it in plan mode would
+    # lose the work it exists to save.
+    assert "mcp__tasks__add" in guards._FILE_IT
     turn = Turn(id="t", user_email="b@e.com", plan_mode=True)
-    assert _shell(turn, command) == {}
+    for tool in sorted(guards.FILING_TOOLS):
+        assert _call(turn, tool) == {}
 
 
 def test_an_ordinary_turn_keeps_its_shell():
