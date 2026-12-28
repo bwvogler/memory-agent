@@ -879,7 +879,7 @@ def _appended(opts) -> str:
 
 
 def test_a_turn_in_a_chat_can_search_the_chats_without_a_prompt(isolated):
-    opts = agent._options("alice", None, "", _turn("c" * 32))
+    opts = agent._options("alice", None, _turn("c" * 32))
 
     assert isinstance(opts.mcp_servers, dict)
     assert "chats" in opts.mcp_servers
@@ -893,7 +893,7 @@ def test_a_turn_in_a_chat_can_search_the_chats_without_a_prompt(isolated):
 @pytest.mark.parametrize("turn", [None, _turn(None)], ids=["no-turn", "mcp-turn"])
 def test_a_turn_outside_any_chat_cannot(isolated, turn):
     """A machine caller was given the wiki, not what the household said."""
-    opts = agent._options("alice", None, "", turn)
+    opts = agent._options("alice", None, turn)
 
     assert isinstance(opts.mcp_servers, dict)
     assert "chats" not in opts.mcp_servers
@@ -927,10 +927,11 @@ def _reflection(origin=None, extra=()) -> Turn:
 def test_a_reflection_a_chat_started_can_search_the_chats(isolated):
     """What the person said after the 600 characters a bead quotes is the
     rest of the evidence."""
-    opts = agent._reflection_options("alice", _reflection(("c" * 32, "t1")), "")
+    opts = agent._reflection_options("alice", _reflection(("c" * 32, "t1")))
 
     assert isinstance(opts.mcp_servers, dict)
-    assert list(opts.mcp_servers) == ["chats"]
+    # The ledger every reflection has, and this one beside it.
+    assert sorted(opts.mcp_servers) == sorted(["chats", agent.tasks.SERVER])
     assert chat_search.SEARCH_TOOL in opts.allowed_tools
     assert chat_search.READ_TOOL in opts.allowed_tools
     # cwd is writable scratch: without this a `.mcp.json` there adds servers.
@@ -941,9 +942,10 @@ def test_a_reflection_nothing_in_a_chat_started_cannot(isolated):
     """`/mcp` reflect, a signal from an `/mcp` turn and `POST /api/reflect`:
     the summary goes back to whoever called, and a machine caller was not
     given what the household said."""
-    opts = agent._reflection_options("alice", _reflection(), "")
+    opts = agent._reflection_options("alice", _reflection())
 
-    assert not opts.mcp_servers
+    assert isinstance(opts.mcp_servers, dict)
+    assert list(opts.mcp_servers) == [agent.tasks.SERVER]
     assert "mcp__chats__" not in " ".join(opts.allowed_tools or [])
     assert opts.strict_mcp_config is True
     assert chat_search.reflection_note(_reflection()) == ""
@@ -1055,7 +1057,6 @@ def reflecting(monkeypatch):
     monkeypatch.setattr(agent, "_reflection_options", lambda *_a, **_k: None)
     monkeypatch.setattr(agent, "_settle_reflection", nothing)
     monkeypatch.setattr(agent.kb, "create_savepoint", ok)
-    monkeypatch.setattr(agent.kb, "ensure_beads", no)
     monkeypatch.setattr(agent.kb, "export_backlog", nothing)
     monkeypatch.setattr(agent.search, "reindex", nothing)
     monkeypatch.setattr(agent.signals, "evidence_summary", nothing)
@@ -1083,7 +1084,7 @@ def test_the_prompt_of_a_reflection_nobody_in_a_chat_started_does_not(reflecting
 
 def test_neither_named_subagent_is_handed_the_chats(isolated):
     """`kb-query` also answers `/mcp`, which must not reach them."""
-    opts = agent._options("alice", None, "", _turn("c" * 32))
+    opts = agent._options("alice", None, _turn("c" * 32))
 
     for definition in (opts.agents or {}).values():
         assert not any("mcp__chats__" in t for t in definition.tools or [])

@@ -262,7 +262,7 @@ def reopen(turn: Turn) -> None:
 # --- closing an answered question --------------------------------------------
 #
 # An answered question's page is deleted (wiki/questions/GUIDE.md), and the
-# agent has no way to delete a file: its only pre-approved shell is `bd`, so
+# agent has no way to delete a file: it has no pre-approved shell, so
 # an `rm` is a permission card at best and a denial when nobody is looking -
 # after which the page stays `open` and the same thing is asked next week.
 # This is that one deletion and nothing wider: a markdown page directly inside

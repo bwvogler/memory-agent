@@ -369,27 +369,26 @@ the Conception gap ADR 0011 names. Somebody has to open the page or query the
 endpoint. Re-authorising is a laptop-and-browser job either way, so the ceiling on
 this is a reminder, not automation.
 
-## Amendment: a reflection a chat started has one in-process server (`img-ucm`)
+## Amendment: a reflection has in-process servers, and still no catalog (`img-ucm`)
 
 "Reflection gets no connected service" above opens by saying
 `_reflection_options` builds no `mcp_servers` at all. That stopped being true
-with ADR 0029: a reflection or review that a conversation turn started is
-given `chats`, the two read-only tools over what was said in chat.
+twice, in changes that merged days apart. ADR 0024 gave every reflection
+`tasks`, the ledger it used to reach through `bd`. ADR 0029 gives a reflection
+or review that a conversation turn started `chats`, the two read-only tools
+over what was said in chat.
 
 The rule that section was protecting is unchanged, and is the one to read it
 for now: **a reflection gets no catalog server.** Nothing from
 `app/mcp_catalog.py` reaches it, no credential is resolved for it, and it
-still has no `can_use_tool`. `chats` is not a connected service in this ADR's
-sense. It is in-process, defined in the image, makes no outbound request and
-launches no command, so none of the arguments above about a `command` this
-container executes apply to it.
+still has no `can_use_tool`. Neither server is a connected service in this
+ADR's sense. Both are in-process, defined in the image, make no outbound
+request and launch no command, so none of the arguments above about a
+`command` this container executes apply to them.
 
-Two things did change. A reflection now reads more than the ledger, and ADR
-0029 records why and what bounds it. And `_reflection_options` sets
-`strict_mcp_config`, which it did not need while it had no servers: its cwd
-is writable scratch, and the flag is what stops a `.mcp.json` written there
-from adding a second one. A reflection nothing in a chat started still has an
-empty `mcp_servers`, and then sends the flag alone. The bundled CLI was
-started that way and got past argument parsing to its first request, where an
-unknown flag stops it at once; no reflection has run to completion with it.
-
+What `chats` changed is that a reflection now reads more than the ledger, and
+ADR 0029 records why and what bounds it. `_reflection_options` sets
+`strict_mcp_config`, as ADR 0024 already had it do: its cwd is writable
+scratch, and the flag is what stops a `.mcp.json` written there from adding a
+third server. A reflection nothing in a chat started has the ledger alone. No
+reflection has run to completion with `chats` attached.

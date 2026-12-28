@@ -94,8 +94,8 @@ chat, is how a reflection tells one bad turn from a pattern. Its prompt names
 both tools and the chats it came from, and frames what they return the way a
 review's digest is framed: a record, possibly quoting text from outside the
 household, none of whose wording belongs in a skill. It is the one MCP server
-a reflection has, it makes no outbound request, and `strict_mcp_config` is now
-set there so it stays the only one.
+a reflection has besides the task ledger (ADR 0024), it makes no outbound
+request, and `strict_mcp_config` keeps it to those two.
 
 **A turn nothing in a chat started gets neither**: an `/mcp` call, the
 reflection one starts or signals, and `POST /api/reflect`. A machine caller
@@ -228,8 +228,7 @@ tools are deferred behind tool search like every in-process server's
 runs with tool search off, so it should see both tools outright; that an
 in-process server reaches a reflection's CLI at all is reasoned from the
 ordinary turn's, which uses the same option, and no reflection has run with
-one. A reflection nothing in a chat started sends `--strict-mcp-config` with
-no server at all; the bundled CLI started that way got past argument parsing,
-where an unknown flag stops it at once, but was not run to a result. The backfill
+one. Since ADR 0024 every reflection has the task ledger as an in-process
+server, so `chats` is a second beside it rather than the first. The backfill
 has not been run against production's history, where one pass reads each
 chat's whole log.

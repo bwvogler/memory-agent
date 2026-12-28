@@ -242,8 +242,6 @@ def quiet_turn(monkeypatch):
     async def nothing(*_args, **_kwargs):
         return None
 
-    monkeypatch.setattr(agent.kb, "ensure_beads", ok)
-    monkeypatch.setattr(agent.kb, "bd_prime", empty)
     monkeypatch.setattr(agent.kb, "export_backlog", ok)
     monkeypatch.setattr(agent.signals, "record_turn", no_signals)
     monkeypatch.setattr(agent.search, "reindex", nothing)

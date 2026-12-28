@@ -301,7 +301,7 @@ def test_the_block_names_the_phrase_and_the_command_to_run(tmp_path):
     )
     assert out["decision"] == "block"
     assert "follow-up" in out["reason"]
-    assert "bd create" in out["reason"]
+    assert "mcp__tasks__add" in out["reason"]
     # A bare "you must file it" with no escape hatch is how a model ends up
     # filing junk beads to get past the guard.
     assert "no durable work" in out["reason"]

@@ -165,6 +165,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     else:
         log.info("KB mount healthy: %s", kb.probe_control_surface())
         agent.seed_guide()
+        agent.retire_memory_file()
         agent.seed_bootstrap()
 
     # After seeding, so a first deploy of this feature indexes the seeded
@@ -172,8 +173,20 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # search.start(); a boot backfill failure is reported at /healthz, not
     # thrown here.
     await search.start()
-    # After search.start(), so kb_chunks exists to be seen. In a thread: it is
-    # a directory listing on the FUSE mount, which blocks.
+    # The work ledger (docs/decisions/0024): tables first, then the one-shot
+    # copy of every volume ledger, before the first request can file into an
+    # empty table. Then the prefixes, so a new task follows the ids that came
+    # across, and only then the shipped reconcile, which needs to know that
+    # "not in the table" means "never existed". None of these raises.
+    await kb.ensure_ledger()
+    await kb.import_volume_ledgers()
+    await kb.refresh_ledger_prefixes()
+    # The return path for ideas the agent filed about the image it runs on -
+    # see docs/decisions/0010.
+    if closed := await kb.reconcile_shipped_all():
+        log.info("closed shipped tasks: %s", closed)
+    # After search.start() and the ledger, so their tables exist to be seen.
+    # In a thread: it is a directory listing on the FUSE mount, which blocks.
     await asyncio.to_thread(kb.exposed_tables, refresh=True)
     spawn(search.reindex(), name="search-backfill")
 
@@ -181,16 +194,6 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # one of them, and the only other symptom is a Revert with nothing to
     # revert to. Logs an ERROR and reports `broken` at /healthz; never raises.
     await kb.check_savepoint_head()
-
-    # Independent of the mount: the ledgers live on the volume, and a deploy
-    # that fixed something should say so even if the KB is unreachable. This is
-    # the return path for ideas the agent filed about the image it runs on -
-    # see docs/decisions/0010.
-    if closed := await kb.reconcile_shipped_all():
-        log.info("closed shipped beads: %s", closed)
-    # Before any turn can create a ledger, so the first new one already
-    # follows the volume's prefix rather than the environment's.
-    await kb.refresh_ledger_prefixes()
 
     global store  # noqa: PLW0603 - the store outlives every request
     if config.session_database_url:
@@ -285,13 +288,21 @@ async def healthz() -> JSONResponse:
             "busy": registry.any_running() or len(outbox) > 0,
             "queued": len(outbox),
             # Which household's ledger this is: the configured prefix, and the
-            # prefixes the ledgers on the volume were actually created with
-            # (read at startup; `null` if unread, `[]` if there are none yet).
+            # prefixes the ledger's ids actually use (read at startup, after
+            # the volume import; `null` if unread, `[]` if it is empty).
             # The deploy job fails unless every one of the second matches
             # deploy/households.json, since ids that drift from the registry
             # collide across households (docs/decisions/0023).
             "beads_prefix": config.beads_prefix,
             "ledger_prefixes": kb.ledger_prefixes(),
+            # The task ledger (docs/decisions/0024). `state` is the tables
+            # (`ready`, `unavailable`, `unknown`); `import` is the one-shot
+            # copy of the old volume ledgers: `done`, `none`, `blocked` (two
+            # ledgers share an id and nothing was copied - a person decides),
+            # `failed` (retried next boot) or `unknown`, with `detail`. Not part
+            # of `ok`: a turn still answers without it, and signals log their
+            # failure - but a ledger that is not recording must be visible.
+            "ledger": kb.ledger_status(),
             # Not part of `ok` either. The surface is always mounted and always
             # verified; this says whether a machine caller could get past that
             # verification, which is the difference between "MCP is off" and
