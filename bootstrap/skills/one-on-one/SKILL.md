@@ -136,7 +136,7 @@ When asked to schedule the 1:1:
 
 1. Agree a time. A weekday evening is the usual choice; ask.
 2. You need the address this app is opened at, to build the link. If
-   `memory/CLAUDE.md` does not record it, ask the person to paste it from
+   `memory/AGENT_GUIDE.md` does not record it, ask the person to paste it from
    their browser, and note it there.
 3. Create one weekly recurring event on the household calendar, about fifteen
    minutes long, with the person as a guest so their own phone notifies them,

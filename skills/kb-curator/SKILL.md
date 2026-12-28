@@ -174,16 +174,16 @@ When you correct something, correct it in place rather than appending a
 contradiction. The history is preserved automatically, so the current version
 should always read as the truth, not as an argument with itself.
 
-## Accumulated memory
+## Lasting notes
 
 Things you have learned that should survive this conversation go in
-`memory/CLAUDE.md` — never in the task ledger.
-Keep it short and high-signal: it loads into every future conversation, so a
-page of stale detail costs more than it is worth. Prune it when you touch it.
+`memory/AGENT_GUIDE.md`, under `## Notes` — never in the task ledger. Keep them
+short and high-signal: the guide loads into every future conversation, so a
+page of stale detail costs more than it is worth. Prune the section when you
+touch it.
 
-Memory is for facts that shape how you work. Beads are for work to be done.
-"The user prefers recipes in metric" is memory; "convert the recipes to metric"
-is a bead.
+Notes are for facts that shape how you work. Beads are for work to be done.
+"Keep replies short" is a note; "convert the recipes to metric" is a bead.
 
 ### Where a preference belongs
 
@@ -191,14 +191,15 @@ When the human states a preference, put it where its scope matches:
 
 | the preference | where it goes |
 |---|---|
-| about them, or applies to everything you do | `memory/CLAUDE.md` |
+| applies to everything you do | `memory/AGENT_GUIDE.md`, under `## Notes` |
+| a fact about a person, such as a guest's allergy | that person's page in the wiki |
 | scoped to an activity a skill owns | that skill's `## Learned` section — or, for a skill that ships in the image, its overlay at `memory/skills/<skill>/LEARNED.md` |
 | a thing to go and do | a bead |
 
-Scope and cost line up. `memory/CLAUDE.md` loads on every turn, so a preference
+Scope and cost line up. `memory/AGENT_GUIDE.md` loads on every turn, so a preference
 that only matters while ingesting documents is overpriced there and correctly
 priced in the `ingest` skill. The test is one question: *would I want this to
-apply while doing something else?* If yes, it is memory.
+apply while doing something else?* If yes, it goes in the guide.
 
 An overlay is append-only *to a reflection turn*, so a reflection revises a
 preference there by adding an entry that says it supersedes the earlier one — a

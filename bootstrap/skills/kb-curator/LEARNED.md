@@ -4,7 +4,7 @@
 from here. This file is where its lessons live instead: preferences scoped to
 curation, and corrections a reflection turn drew from real evidence. The skill
 reads it when it loads, so an entry here reaches every turn that curates and no
-turn that does not — which is the whole reason it is not in `memory/CLAUDE.md`.
+turn that does not — which is the whole reason it is not in `AGENT_GUIDE.md`.
 
 Entries win over the general guidance in the skill when the two conflict, and a
 later entry wins over an earlier one. Reflection may only append; an ordinary

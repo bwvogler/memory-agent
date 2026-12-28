@@ -312,13 +312,6 @@ if [[ ! -d "$KB_MOUNT/memory" ]]; then
   [[ -d "$KB_MOUNT/memory" ]] || log "WARNING: memory workspace did not appear — check TigerFS logs"
 fi
 
-if [[ -d "$KB_MOUNT/memory" && ! -f "$KB_MOUNT/memory/CLAUDE.md" ]]; then
-  log "seeding memory/CLAUDE.md"
-  printf '# Memory\n\nThis is the agent knowledge base. Add notes here.\n' \
-    > "$KB_MOUNT/memory/CLAUDE.md" \
-    || log "WARNING: could not seed CLAUDE.md"
-fi
-
 # Initialise git savepoint repo (mirrors entrypoint.sh exactly).
 GIT_DIR_PATH="$WORK_DIR/kb.git"
 if [[ -d "$GIT_DIR_PATH" && ! -f "$GIT_DIR_PATH/HEAD" ]]; then

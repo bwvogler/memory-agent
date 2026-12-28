@@ -71,10 +71,9 @@ def workspace_root() -> Path:
 def is_mounted() -> bool:
     """True if the KB mount looks live.
 
-    A missing CLAUDE.md is silently ignored by the agent SDK, and a missing
-    knowledge base just makes the agent quietly less useful with no error
-    anywhere. So we assert the mount up front rather than discovering it later
-    from confused answers. See docs/decisions/0004.
+    A missing knowledge base just makes the agent quietly less useful, with no
+    error anywhere. So we assert the mount up front rather than discovering it
+    later from confused answers. See docs/decisions/0004.
     """
     root = mount_root()
     try:

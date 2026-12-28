@@ -590,7 +590,7 @@ See `docs/decisions/0010`, and **The work ledger** below for the commands.
 The agent's instructions for the ledger are `agent._TASKS_GUIDE`, a short block
 this repo owns, appended to every turn's and every reflection's system prompt.
 It replaced `bd prime` and `_BEADS_OVERRIDES` and keeps both of the latter's
-rules: memory stays in `memory/CLAUDE.md`, and the agent never runs git.
+rules: memory stays in `memory/AGENT_GUIDE.md`, and the agent never runs git.
 
 **Edited skills in a wiki may still say `bd`**, because the seeder never
 overwrites a file it did not ship unchanged and reflection's only edit counts
@@ -1215,7 +1215,7 @@ reflection is carried across a pause in the pending record, because the
 resumed half is a new `Turn` - and lifted when a new trigger is folded in
 beside it, since a flag about another skill would otherwise reach a prompt
 that could only file a bead. Out of reach, as before:
-image skills, `AGENT_GUIDE.md`, `memory/CLAUDE.md`, wiki pages, `Edit` itself,
+image skills, `AGENT_GUIDE.md`, wiki pages, `Edit` itself,
 and capability - a skill is prose and cannot add a tool.
 
 The remit used to be a description rewrite and an append under `## Learned`,
@@ -1297,7 +1297,7 @@ overlay carries no frontmatter and no description, so it is data rather than a
 second skill competing for the router's attention. Reflection appends to it
 under an append-only bound (`bounded_overlay_edit`); ordinary turns rewrite it freely, which is
 what makes it prunable and is where human-stated curation preferences land
-instead of `memory/CLAUDE.md`. Because an image skill's body cannot absorb
+instead of `AGENT_GUIDE.md`. Because an image skill's body cannot absorb
 anything, its `consolidate` bead asks for a prune plus a proposed repo change
 for whatever has outgrown the overlay — the only route from a production lesson
 into a shipped skill, and it runs through a human.
@@ -1325,7 +1325,7 @@ refused" and "reflection never even tried" are different shapes:
 
 - `evolve.write_guard_for` files a **`guide-gap`** bead itself when a
   reflection turn aims a `Write` outside the skill tree entirely
-  (`AGENT_GUIDE.md`, `memory/CLAUDE.md`, a wiki page), carrying the content it
+  (`AGENT_GUIDE.md`, a wiki page), carrying the content it
   was about to write — the proposal is the valuable part, since it is the exact
   wording a human would apply. It dedupes by title and escalates priority on
   repeat, exactly like `request_consolidation`; one recurring gap is one job
@@ -1346,10 +1346,15 @@ refused" and "reflection never even tried" are different shapes:
 reflection still cannot touch `AGENT_GUIDE.md` or `agent.py`. What it can now
 do is say, durably, that the fix belongs there.
 
-**Memory.** `memory/CLAUDE.md` is short-lived accumulated notes — high-signal
-facts the agent wrote down to survive across conversations. The agent prunes it
-when it touches it. It is separate from `AGENT_GUIDE.md`, which is the stable
-operator-written schema document.
+**Memory is a section of `AGENT_GUIDE.md`, not a file of its own.** Facts that
+should affect every turn go under `## Notes` there; a preference tied to one
+activity goes in its skill or folder guide, and a fact about a person on their
+wiki page. The wiki's `CLAUDE.md` is gone. The rule is in the system prompt as
+well as in `kb-curator`, because a turn may never open that skill.
+`agent.retire_memory_file` moves an existing file's notes into the guide at
+startup, and before each conversation turn since a revert can bring the file
+back, and deletes it only after reading them back. See the amendment in
+`docs/decisions/0004`.
 
 **Proposed, not built: the Fair Play deck as the wiki's spine.** ADR 0011
 argues that a Fair Play card is a capability contract, because the system's own

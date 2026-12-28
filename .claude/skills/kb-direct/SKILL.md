@@ -93,8 +93,7 @@ this work.
    `AGENT_GUIDE.md`, the skill listing and `bd prime` appended to its system
    prompt. This session gets none of it. Read, at minimum:
    ```
-   mnt/kb/memory/AGENT_GUIDE.md          # the operator-written schema document
-   mnt/kb/memory/CLAUDE.md               # accumulated notes
+   mnt/kb/memory/AGENT_GUIDE.md          # conventions and lasting notes
    mnt/kb/memory/<dir>/GUIDE.md          # per-directory format rules
    mnt/kb/memory/skills/kb-curator/LEARNED.md
    ```
