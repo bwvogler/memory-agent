@@ -1923,6 +1923,8 @@ function freshTurnUI(turnId) {
     currentRaw: '',          // raw markdown source accumulated for currentBody
     newParaNext: true,      // insert a paragraph break before the next chunk
     hasTextDelta: false,    // true once the CLI streams at least one token
+    unread: new Map(),      // message_uuid -> bubble of an injected message the
+                            // agent has not read yet - see markUnread
   };
 }
 
@@ -1986,6 +1988,79 @@ function startAgentBubble(startedAt) {
   showElapsed();
   turnUI.tick = setInterval(showElapsed, 1000);
   updateStopButton();
+}
+
+// A message sent mid-turn waits in the CLI until the agent's current step
+// ends, which can be a whole reply. Until `user_message_read` says the agent
+// has taken it in, it is drawn as unread at the bottom of the log - true, and
+// it keeps the reply still streaming above it from reading as an answer to it.
+function markUnread(wrap, messageUuid) {
+  wrap.classList.add('unread');
+  wrap.appendChild(el('div', 'unread-note', 'Waiting: the agent will read this when it finishes its current step'));
+  turnUI.unread.set(messageUuid, wrap);
+  keepUnreadLast();
+}
+
+// Unread messages stay below everything else, including an agent bubble a
+// read message just opened.
+function keepUnreadLast() {
+  for (const wrap of turnUI.unread.values()) chatLog.appendChild(wrap);
+  scroll();
+}
+
+// A turn that ended without reading an injected message never answered it -
+// stopped, timed out, or failed - and the bubble says so rather than
+// sitting there looking like it is still on its way.
+function settleUnread(ui) {
+  for (const wrap of ui.unread.values()) {
+    wrap.classList.remove('unread');
+    wrap.classList.add('unanswered');
+    const note = wrap.querySelector(':scope > .unread-note');
+    if (note) note.textContent = 'Not answered: the turn ended before the agent read this';
+  }
+  ui.unread.clear();
+}
+
+// Once a message is placed where the agent read it (or where it arrived, for
+// a conversation logged before message_uuid existed), everything the agent
+// says next was said after it - often in answer to it. So the turn carries on in a NEW agent bubble below
+// the message rather than back-filling the one above it, which used to leave
+// the person's message at the very bottom, under the reply to it.
+//
+// The bubbles share one turnUI (one turn, one savepoint, one Stop), and each
+// carries data-turn-id so turnWrap can find the turn's LAST one for the
+// Revert/Flag actions and status lines. A bubble that had said nothing yet is
+// moved below the message instead of being left behind as an empty shell.
+function continueAgentBubble(userWrap) {
+  if (!turnUI || !turnUI.msg || turnUI.finished) return;
+  const prev = turnUI.msg.wrap;
+  const said = [...prev.children].some((c) =>
+    !c.classList.contains('role') && c !== turnUI.working
+    && !c.classList.contains('turn-status')
+    && !(c.classList.contains('body') && !c.textContent.trim() && !c.children.length));
+  if (!said) {
+    chatLog.insertBefore(prev, userWrap.nextSibling);
+    turnUI.currentActivity = null;
+    turnUI.newParaNext = true;
+    scroll();
+    return;
+  }
+  linkifyKbPaths(prev);
+  const msg = addMessage('agent', '');
+  msg.wrap.dataset.turnId = turnUI.turnId;
+  if (turnUI.working) msg.wrap.appendChild(turnUI.working); // moves it
+  // A status line drawn mid-turn (a failed savepoint) qualifies the whole
+  // turn, so it follows the turn's last bubble, as finishTurn expects.
+  const status = prev.querySelector(':scope > .turn-status');
+  if (status) msg.wrap.appendChild(status);
+  turnUI.msg = msg;
+  turnUI.currentBody = msg.body;
+  turnUI.currentActivity = null;
+  turnUI.currentRaw = '';
+  turnUI.newParaNext = false;
+  turnUI.thought = null;
+  turnUI.todos = null;
+  scroll();
 }
 
 function appendText(raw) {
@@ -2101,6 +2176,7 @@ function displayNameFor(email) {
 // stops the clock and says the turn ended.
 function retireTurn(ui) {
   ui.finished = true;
+  settleUnread(ui);
   clearInterval(ui.tick);
   if (ui.working) ui.working.remove();
   if (ui.msg) ui.msg.wrap.appendChild(el('div', 'body err', 'this turn was interrupted'));
@@ -2113,6 +2189,7 @@ function finishTurn(d, failed) {
   // the WRONG bubble.
   if (!d || !turnUI || turnUI.turnId !== d.turn_id || turnUI.finished) return;
   turnUI.finished = true;
+  settleUnread(turnUI);
   clearInterval(turnUI.tick);
   if (turnUI.working) turnUI.working.remove();
   if (failed) {
@@ -2231,8 +2308,11 @@ function revertButton(turnId) {
 // replay - so it finds its turn by id rather than through turnUI, which by
 // then belongs to some other turn.
 
+// The LAST bubble of the turn: one with an injected message has several
+// (continueAgentBubble), and its actions and status lines go under the end.
 function turnWrap(turnId) {
-  return chatLog.querySelector(`.msg[data-turn-id="${CSS.escape(turnId)}"]`);
+  const all = chatLog.querySelectorAll(`.msg[data-turn-id="${CSS.escape(turnId)}"]`);
+  return all.length ? all[all.length - 1] : null;
 }
 
 function turnStatusBox(turnId) {
@@ -3147,7 +3227,27 @@ function wireStreamHandlers(stream) {
     ensureTurnUI(d.turn_id);
     // No start time on turns logged before it was sent; those are all over.
     if (isNewTurn) startAgentBubble(d.started_at ? d.started_at * 1000 : Date.now());
-    else turnUI.newParaNext = true; // an injected message is a paragraph break too
+    else if (d.message_uuid && !turnUI.finished) markUnread(wrap, d.message_uuid);
+    else continueAgentBubble(wrap); // from before message_uuid existed
+  });
+
+  // The CLI has started reading an injected message - see agent._mark_read.
+  // Everything after this event was said after the agent saw it, so the
+  // message moves here and the reply continues below it.
+  stream.addEventListener('user_message_read', (e) => {
+    const d = parse(e);
+    if (!d || !turnUI || turnUI.turnId !== d.turn_id) return;
+    for (const id of d.message_uuids || []) {
+      const wrap = turnUI.unread.get(id);
+      if (!wrap) continue;
+      turnUI.unread.delete(id);
+      wrap.classList.remove('unread');
+      const note = wrap.querySelector(':scope > .unread-note');
+      if (note) note.remove();
+      chatLog.appendChild(wrap);
+      continueAgentBubble(wrap);
+    }
+    keepUnreadLast();
   });
 
   // A message accepted while the agent was busy (app/outbox.py): drawn as a

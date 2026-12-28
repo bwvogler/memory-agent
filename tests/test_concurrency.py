@@ -178,7 +178,8 @@ def test_an_injected_message_carries_viewer_context(clean_registry):
 
     item = running.inbox.get_nowait()
     # The fifth element is the user_message's seq, which bounds the hand-edit
-    # note `agent._input_stream` adds (docs/decisions/0026).
+    # note `agent._input_stream` adds (docs/decisions/0026); the sixth is the
+    # uuid `agent._mark_read` matches (tests/test_injected_message_order.py).
     assert item[:4] == (
         "hello",
         None,
@@ -186,6 +187,8 @@ def test_an_injected_message_carries_viewer_context(clean_registry):
         {"selection": "some highlighted text"},
     )
     assert isinstance(item[4], int)
+    assert isinstance(item[5], str)
+    assert item[5]
 
 
 def test_the_reflect_route_answers_409(clean_registry):

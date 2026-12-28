@@ -165,6 +165,13 @@ flight waited out the acquire budget (15s measured on the KB pool), which is
 the wrong thing to do to a turn someone just stopped.
 `tests/test_session_pool.py` shares the proxy with the KB test.
 
+Shutdown has the same hazard: asyncpg's graceful `Pool.close()` waits on a
+dead socket until it raises `TimeoutError`, which once failed every shutdown
+after a long idle and skipped closing the KB pool. Both pools now close
+through `app/pool_close.py` - graceful for `POOL_CLOSE_TIMEOUT_SECONDS`, then
+`terminate()`, never raising - and `main._shutdown` closes each pool even if
+the step before it failed (`tests/test_pool_shutdown.py`).
+
 `GET /api/kb/dir` costs no extra queries: `GUIDE.md` and `VIEW.md` are children
 like any other file. `GET /api/kb/spec` is the one-row subset so a *file* open
 does not pay for its directory's children. `/api/kb/file` gained `fields` — a
@@ -547,6 +554,21 @@ queued behind the running turn, and its bubble names who is busy. Injection is n
 turn at a time" — it is still exactly one turn, one savepoint — it is a
 second person's message joining the turn already in flight rather than
 starting a competing one.
+
+**An injected message is placed where the agent read it, not where it
+arrived.** The CLI holds a message sent mid-turn until the current step ends -
+a whole model reply can stream in between - so placing it at arrival put text
+written before the agent saw it underneath it, as if answering it. Each
+injected message now carries a uuid to the CLI (`_content_message`), and
+`agent._mark_read` appends `user_message_read` the moment the CLI reports
+taking it in; until then the client draws it as unread at the bottom (its own
+`.unread` class, not the outbox's `.queued`), and a turn that ends first marks
+it "not answered". Measured against the pinned CLI
+with a stub Messages API, not assumed: the `--replay-user-messages` echo fires
+on pickup, not receipt, and is the only signal for a message picked up at a
+tool boundary, which the CLI folds into the tool result and no reply frame
+names. `user_message_uuid(s)` on frames and the result is the backstop.
+See `tests/test_injected_message_order.py`.
 
 It also makes `run_turn` reaching a terminal state load-bearing. An unfinished
 turn is never evicted, so a turn that raised before `finish()` would wedge

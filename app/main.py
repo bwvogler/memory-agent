@@ -222,11 +222,26 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
 
     dispatcher.cancel()
-    # Drains anything still queued before the store closes underneath it.
-    await conversations.stop_flusher()
-    if store:
-        await store.close()
-    await kb.close_pool()
+    await _shutdown()
+
+
+async def _shutdown() -> None:
+    """Drain, then close both pools - each step even if the one before failed.
+
+    Both pool closes are bounded and never raise (app/pool_close.py); the
+    `finally` chain keeps that true here as well. A dead connection used to
+    time out the store's close, which skipped the KB pool's entirely and made
+    uvicorn report a failed shutdown.
+    """
+    try:
+        # Drains anything still queued before the store closes underneath it.
+        await conversations.stop_flusher()
+    finally:
+        try:
+            if store:
+                await store.close()
+        finally:
+            await kb.close_pool()
 
 
 # A bare POST /mcp (no trailing slash - the URL published everywhere,
@@ -706,6 +721,9 @@ def _inject(running: Turn, conv: Any, item: Pending) -> Any:
     # needs both to detect a turn boundary and attribute the bubble without a
     # second round trip. See docs/decisions/0017.
     assert running.inbox is not None  # noqa: S101 - every conversation turn has one
+    # Sent to the CLI with the message and echoed back when it reads it,
+    # which is when agent._mark_read appends `user_message_read`.
+    message_uuid = str(uuid.uuid4())
     event = conv.append(
         "user_message",
         interact.json_event(
@@ -713,6 +731,7 @@ def _inject(running: Turn, conv: Any, item: Pending) -> Any:
             images=bool(item.images),
             turn_id=running.id,
             actor=item.actor_email,
+            message_uuid=message_uuid,
             **_plan_marks(item),
         ),
         turn_id=running.id,
@@ -728,8 +747,10 @@ def _inject(running: Turn, conv: Any, item: Pending) -> Any:
             item.actor_email,
             item.viewer_context,
             event.seq,
+            message_uuid,
         )
     )
+    running.awaiting_read.append(message_uuid)
     running.injected_by.add(item.actor_email)
     return event
 
