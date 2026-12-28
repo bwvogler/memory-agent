@@ -12,7 +12,8 @@ where one is reachable: a laptop with `.env` filled in.
 
 `messages.txt` holds one message per line, as you would type it to the agent.
 After ` => ` goes the page it should find, or `-` for a message that should
-find nothing. A line with neither is reported and not scored.
+find nothing. A line with neither is reported and not scored. A message
+under four words is left out, as the app never looks one up.
 
     the boiler pressure is reading low again => wiki/house/boiler.md
     it feels like I always do the bins => wiki/ideas/chore-rotation.md
@@ -31,8 +32,8 @@ What it does, and does not do:
   for every message of four words or more. Page text is not sent: the pages'
   embeddings are read from the database.
 - **Prints page paths.** They are your wiki's. `--redact` replaces every path
-  with `page-01`, `page-02`, ... and every message with its number, and the
-  summary is as useful without them.
+  with `page-01`, `page-02`, ... and every message with its number, withholds
+  the database's name, and the summary is as useful without them.
 
 Needs `KB_DATABASE_URL` and `VOYAGE_API_KEY`, from the environment or `.env`.
 Without the key only the lexical half runs, which has no distances to fit.
@@ -85,6 +86,19 @@ class Probe:
 
     text: str
     expect: str | None = None
+
+
+@dataclass(frozen=True)
+class Warning:  # noqa: A001 - a line of this report, never raised
+    """Something about the messages file. `private` is a path or a message."""
+
+    what: str
+    private: str = ""
+
+    def text(self, *, redact: bool) -> str:
+        if not self.private:
+            return self.what
+        return f"{self.what}: {'(withheld)' if redact else self.private}"
 
 
 @dataclass
@@ -161,6 +175,26 @@ def nearest(candidates: list[Candidate]) -> list[tuple[str, float]]:
     return sorted(best.items(), key=lambda item: item[1])
 
 
+def reachable(candidates: list[Candidate], path: str) -> float | None:
+    """The distance at which a ceiling would offer this page, or None.
+
+    The rule offers on distance only from the dense half's top
+    `AGREE_WITHIN` chunks. A page ranked below that is offered at no ceiling,
+    however near it is, so its distance says nothing about where to set one.
+    """
+    from app import related  # noqa: PLC0415 - after .env is loaded
+
+    within = [
+        c.distance
+        for c in candidates
+        if c.path == path
+        and c.distance is not None
+        and c.dense_rank is not None
+        and c.dense_rank <= related.AGREE_WITHIN
+    ]
+    return min(within, default=None)
+
+
 def offered(candidates: list[Candidate], ceiling: float | None, max_pages: int) -> dict:
     """What `related.select` offers: every path, with why (a guide has none)."""
     from app import related  # noqa: PLC0415 - after .env is loaded
@@ -192,7 +226,7 @@ def summarise(
     right = []
     unseen = 0
     for r in wanted:
-        at = dict(nearest(r.candidates)).get(r.probe.expect or "")
+        at = reachable(r.candidates, r.probe.expect or "")
         if at is None:
             unseen += 1
         else:
@@ -201,7 +235,7 @@ def summarise(
     lines.append(f"messages with a page to find: {len(wanted)}")
     lines.append(f"  distance to that page: {_span(right)}")
     if unseen:
-        lines.append(f"  not among the dense half's candidates at all: {unseen}")
+        lines.append(f"  outside the dense top ten, so offered at no ceiling: {unseen}")
     lines.append(f"messages that should find nothing: {len(nothing)}")
     lines.append(f"  distance to the nearest page: {_span(floor)}")
     if right and floor:
@@ -209,6 +243,7 @@ def summarise(
             lines.append(
                 f"  a ceiling between {max(right):.3f} and {min(floor):.3f} "
                 "separates the two groups"
+                + (f", apart from the {unseen} no ceiling reaches" if unseen else "")
             )
         else:
             lines.append(
@@ -296,7 +331,7 @@ def describe(number: int, r: Result, names: Names, ceiling: float | None) -> lis
     return lines
 
 
-async def measure(probes: list[Probe], url: str) -> tuple[list[Result], list[str]]:
+async def measure(probes: list[Probe], url: str) -> tuple[list[Result], list[Warning]]:
     """Run every probe through `search.candidates` on a read-only connection.
 
     Returns the results and any warnings about the probes themselves.
@@ -336,16 +371,23 @@ async def measure(probes: list[Probe], url: str) -> tuple[list[Result], list[str
         # A page that is not there, or that the rule never offers, cannot be
         # found at any ceiling. Scoring it would lower every row alike, so
         # the message is still run and reported, and left out of the count.
-        warnings = []
+        # A message under four words is one the app never looks up or
+        # embeds (`related.worth_asking`), so it is not sent here either.
+        warnings: list[Warning] = []
         scored = []
         for p in probes:
+            if not related.worth_asking(p.text):
+                warnings.append(
+                    Warning("too short for the app to look up, so not sent", p.text)
+                )
+                continue
             problem = ""
             if p.expect and p.expect not in known:
                 problem = "no such page in this wiki"
             elif p.expect and not related._offerable(p.expect):  # noqa: SLF001
                 problem = "never offered, by design"
             if problem:
-                warnings.append(f"{problem}, so not scored: {p.expect}")
+                warnings.append(Warning(f"{problem}, so not scored", p.expect or ""))
             scored.append(Probe(p.text) if problem else p)
         probes = scored
 
@@ -360,10 +402,9 @@ async def measure(probes: list[Probe], url: str) -> tuple[list[Result], list[str
             "hybrid" if embed.enabled() and embedded else "lexical"
         )
         if search._state == "lexical":  # noqa: SLF001
+            why = "VOYAGE_API_KEY is not set" if embedded else "no chunk is embedded"
             warnings.append(
-                "lexical only: "
-                + ("VOYAGE_API_KEY is not set" if embedded else "no chunk is embedded")
-                + ", so there are no distances to fit"
+                Warning(f"lexical only ({why}), so there are no distances to fit")
             )
         results = []
         for p in probes:
@@ -422,17 +463,19 @@ def main(argv: list[str] | None = None) -> int:
     ceiling = args.ceiling if args.ceiling is not None else configured_ceiling()
 
     logging.basicConfig(level=logging.WARNING)
-    print(f"database: {describe_database(config.kb_database_url)} (read-only)")
+    # Which database was measured is for the person running this. Output
+    # made to be shared does not say.
+    database = (
+        "(withheld)" if args.redact else describe_database(config.kb_database_url)
+    )
+    print(f"database: {database} (read-only)")
     print(f"embedding model: {config.voyage_model}")
-    print(f"{len(probes)} messages, each sent to Voyage to be embedded")
 
     results, warnings = asyncio.run(measure(probes, config.kb_database_url))
+    print(f"{len(results)} messages, each sent to Voyage to be embedded")
     names = Names(redact=args.redact)
     for warning in warnings:
-        text = warning
-        if args.redact and ", so not scored: " in warning:
-            text = warning.split(": ")[0] + ": (path withheld)"
-        print(f"warning: {text}")
+        print(f"warning: {warning.text(redact=args.redact)}")
     for number, result in enumerate(results, 1):
         print("\n".join(describe(number, result, names, ceiling)))
     print("\n".join(summarise(results, ceiling=ceiling, max_pages=MAX_PAGES)))

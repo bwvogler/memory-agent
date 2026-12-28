@@ -8,6 +8,7 @@ never writes. A fake connection records every statement it is given.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import importlib.util
 import sys
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any
 import asyncpg
 import pytest
 
+from app import config as config_module
 from app import kb, related, search
 from app.search import Candidate
 
@@ -239,7 +241,83 @@ def test_a_page_that_cannot_be_found_is_run_but_not_scored(connected):
     ]
     results, warnings = asyncio.run(fit.measure(probes, "postgresql://x@db/kb"))
     assert [r.probe.expect for r in results] == [None, None, DECK]
-    assert len(warnings) == 2
-    assert warnings[0].startswith("no such page in this wiki")
-    assert warnings[1].startswith("never offered, by design")
+    assert [w.what for w in warnings] == [
+        "no such page in this wiki, so not scored",
+        "never offered, by design, so not scored",
+    ]
+    assert warnings[0].private == "wiki/space/moon.md"
     assert related._offerable(DECK)
+
+
+def test_a_message_the_app_would_not_look_up_is_not_sent(connected):
+    """Under four words `related.find` returns before any search or
+    embedding call, so the script must not embed or score one either."""
+    probes = [fit.Probe("deck stain", DECK), fit.Probe("ok then", "")]
+    results, warnings = asyncio.run(fit.measure(probes, "postgresql://x@db/kb"))
+    assert results == []
+    assert [w.private for w in warnings] == ["deck stain", "ok then"]
+    assert not any("kb_chunks c" in sql for sql in connected["conn"].statements[3:])
+    assert not related.worth_asking("deck stain")
+
+
+def test_a_page_below_the_dense_top_ten_does_not_set_the_ceiling():
+    """The rule offers on distance from the dense top ten only, so a right
+    page ranked twelfth at 0.50 is offered at no ceiling. The summary line
+    once said a ceiling above 0.50 found it, over a table that said 0 of 1."""
+    results = [
+        fit.Result(
+            fit.Probe("a paraphrase of the deck page", DECK),
+            [cand(DECK, dense_rank=12, distance=0.5)],
+        ),
+        fit.Result(
+            fit.Probe("ok thanks, go ahead", ""),
+            [cand("wiki/recipes/ragu.md", distance=0.72)],
+        ),
+    ]
+    text = "\n".join(fit.summarise(results, ceiling=0.6, max_pages=5))
+    assert "separates" not in text
+    assert "outside the dense top ten, so offered at no ceiling: 1" in text
+    assert fit.reachable([cand(DECK, dense_rank=10, distance=0.5)], DECK) == 0.5
+
+
+def test_redacted_output_names_no_database_page_or_message(
+    connected, monkeypatch, tmp_path, capsys
+):
+    """`describe` is tested above; this is everything `main` prints around
+    it, which is what gets pasted somewhere."""
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        config_module,
+        "config",
+        dataclasses.replace(
+            config_module.config,
+            kb_database_url="postgresql://someone:hunter2@db.internal.example/kbprod",
+        ),
+    )
+    messages = tmp_path / "messages.txt"
+    messages.write_text(
+        "the deck wants refinishing soon => wiki/projects/deck.md\n"
+        "is there a page about the moon => wiki/space/moon.md\n"
+        "deck stain => wiki/projects/deck.md\n"
+    )
+
+    assert fit.main([str(messages), "--redact", "--no-chat"]) == 0
+    out = capsys.readouterr().out
+    for private in (
+        "db.internal.example",
+        "kbprod",
+        "hunter2",
+        "wiki/",
+        "moon",
+        "deck",
+    ):
+        assert private not in out, private
+    assert "database: (withheld) (read-only)" in out
+    assert "warning: no such page in this wiki, so not scored: (withheld)" in out
+    assert "2 messages, each sent to Voyage" in out
+
+    assert fit.main([str(messages), "--no-chat"]) == 0
+    plain = capsys.readouterr().out
+    assert "database: db.internal.example/kbprod (read-only)" in plain
+    assert "so not sent: deck stain" in plain
+    assert "hunter2" not in plain
