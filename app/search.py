@@ -79,8 +79,10 @@ CREATE INDEX IF NOT EXISTS kb_chunks_hnsw_idx
 # product agree, and cosine is the one that stays correct if that ever stops
 # being true.
 
-# Rewritten by kb.export_backlog after EVERY turn - indexing it would mean
-# every turn re-embeds the whole ledger projection for zero retrieval value.
+# The ledger's old markdown projection, rewritten after every turn until the
+# Tasks tab retired it (docs/decisions/0024). Startup deletes it, but a revert
+# to a savepoint from before then brings a stale copy back until the revert
+# route deletes it again, and a stale ledger is not something to retrieve.
 UNINDEXED = frozenset({"backlog.md"})
 
 MAX_CHUNK_CHARS = 2000

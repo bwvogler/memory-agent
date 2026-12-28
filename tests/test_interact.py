@@ -177,8 +177,7 @@ def test_long_details_are_clipped():
 
 def test_a_write_into_the_kb_names_the_api_accepted_path():
     """Must be byte-identical to what /api/kb/file?path= accepts - which is
-    rooted at $KB_MOUNT/memory, not $KB_MOUNT (see export_backlog, which
-    writes backlog.md, not memory/backlog.md)."""
+    rooted at $KB_MOUNT/memory, not $KB_MOUNT (kb.workspace_root)."""
     target = interact.describe_tool_target(
         "Write", {"file_path": "/mnt/kb/memory/recipes/x.md"}
     )

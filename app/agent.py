@@ -829,7 +829,7 @@ def _system_prompt_append(*, shared: bool = False) -> str:
         "hidden from `ls`, so do not conclude they are absent just because a "
         "directory listing does not show them.",
         "The only file you may write at the workspace root is `AGENT_GUIDE.md`; "
-        "the application writes `backlog.md` and `evolution.md` there, and "
+        "the application writes `evolution.md` there, and "
         "everything else belongs under `wiki/` or `skills/`.",
         # Here and not only in the kb-curator skill, because a turn that never
         # opens that skill still has to know where a remembered fact goes:
@@ -1320,7 +1320,6 @@ async def run_reflection(
             logged = True
             turn.pausable = False
             await evolve.request_consolidation(user_slug, evolve.merge(turn.evolved))
-        await kb.export_backlog(user_slug)
         # Detached, not awaited - a network round trip to a third party has
         # no place between "the turn finished" and the client seeing `done`.
         # Idempotent by content hash, so a dropped pass costs nothing.
@@ -2477,10 +2476,6 @@ async def _run_turn(
                 if isinstance(message, ResultMessage):
                     turn.results_seen += 1
                     _after_result(turn)
-        # Outside the turn timeout: the reply is already complete, so a
-        # deadline expiring here would mark a finished answer as failed.
-        # _run's own bound keeps it from hanging.
-        await kb.export_backlog(user_slug)
         spawn(search.reindex(), name="reindex")
         turn.finish(TurnState.DONE)
     except asyncio.CancelledError:

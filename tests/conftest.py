@@ -133,7 +133,7 @@ _LEDGER_CALL = (
     "fn, args, kwargs = json.loads(sys.argv[1])\n"
     "async def main():\n"
     "    # A fresh process has no startup snapshot: settle the import the way\n"
-    "    # startup does (idempotent), so the backlog and reconcile will run.\n"
+    "    # startup does (idempotent), so the shipped reconcile will run.\n"
     "    await kb.ensure_ledger()\n"
     "    await kb.import_volume_ledgers()\n"
     "    try:\n"

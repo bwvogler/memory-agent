@@ -45,6 +45,7 @@ from . import (
     questions,
     search,
     signals,
+    taskview,
 )
 from .auth import Identity, current_identity, display_name_for
 from .config import config
@@ -167,6 +168,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         agent.seed_guide()
         agent.retire_memory_file()
         agent.seed_bootstrap()
+        # The ledger's old markdown projection; the Tasks tab replaced it
+        # (docs/decisions/0024). In a thread: a FUSE read and unlink block.
+        await asyncio.to_thread(kb.retire_backlog_page)
 
     # After seeding, so a first deploy of this feature indexes the seeded
     # corpus without waiting for someone to take a turn. Never raises - see
@@ -1440,6 +1444,9 @@ async def _revert_holding(
     ok = await kb.undo_to_savepoint(savepoint)
     if not ok:
         raise HTTPException(500, "undo failed; check the server log")
+    # A savepoint from before the Tasks tab still holds the retired backlog
+    # page, and a reset to it brings the page back, stale. Remove it again.
+    await asyncio.to_thread(kb.retire_backlog_page)
 
     # A revert is a write through the mount too: every reverted file's
     # modified_at moves, so its chunks go invisible immediately (the liveness
@@ -1896,6 +1903,80 @@ async def decision_summary() -> dict[str, Any]:
     }
 
 
+# A task id arrives in a URL. Real ones are short (`kb-3sv`); this only stops a
+# pasted essay from becoming a query parameter.
+MAX_TASK_ID_CHARS = 64
+
+
+@app.get("/api/tasks", dependencies=AUTHENTICATED)
+async def tasks_list(
+    status: str | None = None,
+    quiet: str | None = None,
+    label: str | None = None,
+    priority: str | None = None,
+    filed_by: str | None = None,
+    q: str | None = None,
+    sort: str | None = None,
+) -> dict[str, Any]:
+    """The household's task ledger for the Tasks tab, filtered and counted.
+
+    Read-only. Every task is read, closed and deferred included, and
+    `taskview.build` decides what is shown and reports what each filter hid,
+    so the counts are tested in Python rather than trusted to the client.
+
+    A ledger that cannot be reached is a 503, never an empty list: "nothing
+    to do" and "could not look" must not draw the same screen. `ledger` is
+    the import state, so the tab can say when the old volume ledgers have not
+    been copied in yet and the list is therefore incomplete.
+    """
+    filters = taskview.normalise(
+        status=status,
+        quiet=quiet,
+        label=label,
+        priority=priority,
+        filed_by=filed_by,
+        q=q,
+        sort=sort,
+    )
+    tasks = await kb.list_beads(include_closed=True)
+    if tasks is None:
+        raise HTTPException(503, "the task ledger could not be reached")
+    return {"ledger": kb.ledger_status(), **taskview.build(tasks, filters)}
+
+
+@app.get("/api/tasks/{task_id}", dependencies=AUTHENTICATED)
+async def task_detail(task_id: str) -> dict[str, Any]:
+    """One task in full: description, notes oldest first, and both directions
+    of blocking, each related task with its title and status where it exists.
+    """
+    if not task_id or len(task_id) > MAX_TASK_ID_CHARS:
+        raise HTTPException(404, "no such task")
+    try:
+        task = await kb.get_task(task_id)
+        related = (
+            [b["id"] for b in task["blocked_by"]] + list(task["blocks"]) if task else []
+        )
+        summaries = await kb.task_summaries(related)
+    except Exception as exc:
+        log.exception("could not read task %s", task_id)
+        raise HTTPException(503, "the task ledger could not be reached") from exc
+    if task is None:
+        raise HTTPException(404, "no such task")
+
+    def link(other: str) -> dict[str, Any]:
+        found = summaries.get(other)
+        return {
+            "id": other,
+            "title": found["title"] if found else None,
+            "status": found["status"] if found else None,
+        }
+
+    task["open_blockers"] = taskview.open_blockers(task)
+    task["blocked_by"] = [link(b["id"]) for b in task["blocked_by"]]
+    task["blocks"] = [link(other) for other in task["blocks"]]
+    return {"ledger": kb.ledger_status(), "task": task}
+
+
 @app.get("/api/kb/log", dependencies=AUTHENTICATED)
 async def kb_log() -> dict[str, Any]:
     """Recent knowledge-base operations, with per-user attribution."""
@@ -2234,6 +2315,8 @@ def _sse_escape(text: str) -> str:
 @app.get("/kb/{path:path}", dependencies=AUTHENTICATED)
 @app.get("/c/{conversation_id}", dependencies=AUTHENTICATED)
 @app.get("/1on1", dependencies=AUTHENTICATED)
+@app.get("/tasks", dependencies=AUTHENTICATED)
+@app.get("/tasks/{task_id}", dependencies=AUTHENTICATED)
 async def index() -> HTMLResponse:
     """The merged tree/renderer/chat page, at every URL that used to be two.
 
@@ -2250,7 +2333,8 @@ async def index() -> HTMLResponse:
     same trick for the conversation the chat pane opens - see
     docs/decisions/0017. `/1on1` is where the weekly calendar reminder
     points: the client opens the questions folder and offers a button that
-    starts the conversation. Opening it sends nothing.
+    starts the conversation. Opening it sends nothing. `/tasks` and
+    `/tasks/{task_id}` open the Tasks tab, read-only (docs/decisions/0024).
 
     `Cache-Control: no-cache` forces revalidation on every load rather than
     disabling caching outright - `ETag`/`Last-Modified` still short-circuit to

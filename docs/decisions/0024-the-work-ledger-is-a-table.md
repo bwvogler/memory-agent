@@ -399,3 +399,95 @@ volume ledgers. The tables survive a rollback and are reused as they are.
 - Running `python -m app.tasks` over `flyctl ssh` depends on the session
   inheriting the machine's environment. That has not been tried.
 
+
+## Amendment: the ledger is read in a Tasks view, and `backlog.md` is gone
+
+**The backlog page was the only way to read the ledger, and it was the wrong
+shape for it.** `memory/backlog.md` was rewritten after every turn and
+reflection. It could not sort or filter, so ~95 tasks, most of them
+`deferred` signal evidence, were one long page. It churned the wiki: every
+turn's savepoint carried a diff of it. And because it sat inside savepoints
+while the table does not, reverting a turn rolled the page back and left it
+disagreeing with the ledger it claimed to show. The Consequences above kept it
+because it "renders in `/kb` with no UI work"; that was the whole of its
+remaining case.
+
+**Built: a read-only Tasks view, and the page is retired in the same change.**
+
+- `GET /api/tasks` reads every task (`kb.list_beads(include_closed=True)`),
+  and `app/taskview.py` (pure, like `app/kbview.py`) filters, sorts and counts.
+  `GET /api/tasks/{id}` returns one task with its notes oldest first and both
+  directions of blocking, each related id with its title where the table has
+  one (`kb.task_summaries`). Both report `kb.ledger_status()`, so the view
+  says when the volume import has not settled and the list may be short. An
+  unreachable ledger is a 503 the view shows as an error, never an empty list:
+  "nothing to do" and "could not look" must not draw the same screen.
+- `static/tasks.js` paints, pure in the way `static/view.js` is and to the same
+  rules: DOM and `textContent`, every short value through `kbFmt`, no class or
+  id built from a value, facets as `[name, count]` pairs so a label named
+  `__proto__` is just a label, and no field ever becoming an href. A related
+  task opens through a button that navigates within the view. The description
+  and notes go through the sanitising markdown renderer every wiki page uses.
+- **The default view is open work** (every status but `closed`), by priority
+  then age, with `deferred` and `signal`-labelled tasks hidden behind one
+  toggle. Status (including `ready`: open with no open blocker), label,
+  priority, filer and a text search over id, title and description narrow it.
+  Filter state is kept in `localStorage`, so a reload keeps it.
+
+**A filter here hides tasks, which ADR 0018 forbids a view to do, and the rule
+is kept in the form that matters.** 0018's objection is to an index that
+*silently* omits what exists. A ledger this size is unusable without hiding
+the evidence, so the condition is that nothing is hidden without saying so:
+every active filter is listed with the number of tasks it hides, beside a
+button that removes it, under "Showing N of M". Each hidden task is counted
+once, against the first filter in a fixed order that excludes it (the toggle
+first, then status, then the narrowing filters), so the counts add up to
+exactly what is missing; counting "everything this filter excludes" would
+count a closed signal task twice. A filter that hides nothing is still listed,
+because it is still on. That arithmetic is server-side and tested, including
+by mutation, rather than trusted to JavaScript no tier runs. It does not
+reopen 0018 for directory views: a `VIEW.md` is written by an agent, while
+these filters are set by the person looking, one click from undone.
+
+**It is not a fourth pane.** The owner's call: the ledger is consulted now
+and then, not lived in, so it does not sit beside the tree, the article and
+the chat, and the phone's navigation bar does not gain an item. It is reached
+from one icon button in the app bar and addressable as `/tasks` and
+`/tasks/<id>`, both served the same page as `/`. It opens in the centre pane,
+the way a plan does, with its own Close back to the page it replaced. That
+pane over an overlay, because it already has the history, the phone
+carousel and the "leave the editor first" rule, and because on a desktop the
+chat stays beside it, which is where a person asks the agent to change a
+task. The view is read-only; changing a task from the UI is a later step.
+
+**`backlog.md` is no longer written, and the old copy is deleted.** Nothing
+calls an export after a turn or a reflection, and `export_backlog` and its
+renderer are gone. `kb.retire_backlog_page` deletes the page at startup, and
+again after every revert, since a savepoint from before this release still
+holds it and a reset would bring a stale copy back. It deletes only a file
+that starts with the header the app wrote, so a household page that happens
+to be called `backlog.md` is left alone. `kb-curator` now says there is no
+backlog page and to use `mcp__tasks__list`; the prompt no longer names the
+file as app-written, and it is hand-editable like any other page.
+
+### Note on verification
+
+The fast tier covers the filtering, the counts adding up for seven filter
+combinations, the routes (503 for an unreachable ledger, 404 for an unknown
+or absurd id, 503 for a fault on one task), the retirement, and a turn
+writing no backlog page. Mutation checks, each of which failed at least one
+test: a hidden task not counted, a zero-count filter dropped from the list,
+an unreachable ledger answered with `[]`, the toggle not hiding `signal`
+tasks, `ready` ignoring blockers, the retirement deleting a page without the
+app's header, and a turn writing `backlog.md` again.
+
+The container test (`GET /api/tasks` returning a task filed through the real
+ledger, its detail with a note, and no `backlog.md` on the mount) was written
+and not run here; CI runs it. The view was looked at in headless Chromium
+against the real `static/` files with every `/api/*` route stubbed, the task
+routes answered by the real `app/taskview.py` over a hostile ledger (markup
+in titles and notes, a `javascript:` link, a bidi override, a 5,000-character
+title, labels named `__proto__` and `constructor`): desktop light and dark,
+and a Pixel 6 Pro profile. Not checked: WebKit, the real app behind
+Cloudflare Access, a real ledger of production's size, and the startup
+deletion against a real mount.

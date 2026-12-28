@@ -66,11 +66,13 @@ function el(tag, cls, text) {
 // button around an icon carries the label. Static markup in index.html asks
 // for one with `data-icon`, hydrated once below, so a path lives in one place.
 const ICONS = {
+  arrow_back: 'M313-450l224 224q9 9 9 21t-9 21q-9 9-21 9t-21-9L217-462q-9-9-9-18t9-18l278-278q9-9 21-9t21 9q9 9 9 21t-9 21L313-510h447q13 0 21.5 8.5T790-480q0 13-8.5 21.5T760-450H313Z',
   arrow_upward: 'M450-686 223-459q-9 9-21 9t-21-9q-9-9-9-21t9-21l278-278q5-5 10-7t11-2q6 0 11 2t10 7l278 278q9 9 9 21t-9 21q-9 9-21 9t-21-9L510-686v496q0 13-8.5 21.5T480-160q-13 0-21.5-8.5T450-190v-496Z',
   article: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h600q24 0 42 18t18 42v600q0 24-18 42t-42 18H180Zm0-60h600v-600H180v600Zm0-600v600-600Zm127 501h215q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H307q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-171h346q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H307q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-171h346q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H307q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Z',
   attach_file: 'M728-326q0 103-72.18 174.5-72.17 71.5-175 71.5Q378-80 305.5-151.5T233-326v-380q0-72.5 51.5-123.25T408-880q72 0 123.5 50.75T583-706v360q0 42-30 72t-72.5 30q-42.5 0-72.5-29.67-30-29.68-30-72.33v-340q0-12.75 8.68-21.38 8.67-8.62 21.5-8.62 12.82 0 21.32 8.62 8.5 8.63 8.5 21.38v340q0 17 12.5 29.5t30.64 12.5q18.14 0 30-12.5T523-346v-360q0-48-33.5-81t-81.71-33q-48.21 0-81.5 33.06T293-706v380q0 78 54.97 132T481-140q77.92 0 132.46-54Q668-248 668-326v-360q0-12.75 8.68-21.38 8.67-8.62 21.5-8.62 12.82 0 21.32 8.62 8.5 8.63 8.5 21.38v360Z',
   auto_stories: 'M467-172.5q-6-1.5-11-5.5-44-29-93.57-45.5Q312.87-240 260-240q-42 0-82.5 11T100-198q-21 11-40.5-1T40-234v-482q0-11 5.5-21T62-752q46-24 96-36t102-12q58 0 113.5 15T480-740v506q51-33 107-49.5T700-300q36 0 78.5 7t81.5 29v-505q9.89 3.75 19.44 7.87Q889-757 898-752q10 6 16 15.68 6 9.67 6 20.32v482q0 23-19.5 35t-40.5 1q-37-20-77.5-31T700-240q-52.87 0-102.43 16.5Q548-207 504-178q-5 4-11 5.5t-13 1.5q-7 0-13-1.5ZM565-349q-8 6-16.5 2.5T540-360v-314q0-2.86 1-5.36 1-2.5 3-4.64l230-230q7-7 16.5-3.46T800-904v344q0 3-1.43 5.8T795-549L565-349Zm-145 85v-439q-34-19-79-28t-81-9q-47 0-87.5 10T100-704.47V-264q35-17 75.5-26.5t85-9.5q44.5 0 84.5 9.5t75 26.5Zm0 0v-439 439Z',
   bookmark: 'm480-240-196 84q-30 13-57-4.76-27-17.75-27-50.24v-574q0-24 18-42t42-18h440q24 0 42 18t18 42v574q0 32.49-27 50.24Q706-143 676-156l-196-84Zm0-64 220 93v-574H260v574l220-93Zm0-481H260h440-220Z',
+  checklist: 'M560-680h240q17 0 28.5 11.5T840-640q0 17-11.5 28.5T800-600H560q-17 0-28.5-11.5T520-640q0-17 11.5-28.5T560-680Zm0 320h240q17 0 28.5 11.5T840-320q0 17-11.5 28.5T800-280H560q-17 0-28.5-11.5T520-320q0-17 11.5-28.5T560-360ZM241-560l-86-85q-12-12-12-28t12-28q12-12 28-12t28 12l29 29 113-113q12-12 28-12t28 12q12 12 12 28t-12 28L297-560q-12 12-28 12t-28-12Zm0 320-86-85q-12-12-12-28t12-28q12-12 28-12t28 12l29 29 113-113q12-12 28-12t28 12q12 12 12 28t-12 28L297-240q-12 12-28 12t-28-12Z',
   chat: 'M240-240 131-131q-14 14-32.5 6.34Q80-132.31 80-152v-668q0-24 18-42t42-18h680q24 0 42 18t18 42v520q0 24-18 42t-42 18H240Zm-26-60h606v-520H140v600l74-80Zm-74 0v-520 520Zm130-99h253q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H270q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-130h420q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H270q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-130h420q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H270q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Z',
   close: 'M480-438 270-228q-9 9-21 9t-21-9q-9-9-9-21t9-21l210-210-210-210q-9-9-9-21t9-21q9-9 21-9t21 9l210 210 210-210q9-9 21-9t21 9q9 9 9 21t-9 21L522-480l210 210q9 9 9 21t-9 21q-9 9-21 9t-21-9L480-438Z',
   description: 'M349-250h262q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H349q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5Zm0-170h262q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H349q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5ZM220-80q-24 0-42-18t-18-42v-680q0-24 18-42t42-18h336q12.44 0 23.72 5T599-862l183 183q8 8 13 19.28 5 11.28 5 23.72v496q0 24-18 42t-42 18H220Zm331-584v-156H220v680h520v-494H581q-12.75 0-21.37-8.63Q551-651.25 551-664ZM220-820v186-186 680-680Z',
@@ -919,7 +921,7 @@ let editing = null;
 
 // Mirrors kb.edit_refusal. The server is the authority; this only keeps the
 // button from offering something that would be refused.
-const NOT_HAND_EDITABLE = new Set(['backlog.md', 'evolution.md']);
+const NOT_HAND_EDITABLE = new Set(['evolution.md']);
 function canEditPath(path) {
   return !!path && !NOT_HAND_EDITABLE.has(path) && path.split('/').pop() !== 'VIEW.md';
 }
@@ -1508,6 +1510,174 @@ function openInPane(target) {
   if (target.kind === 'upload') { openUpload(target); return; }
 }
 
+// --- the Tasks view (docs/decisions/0024) ---------------------------------
+//
+// The household's task ledger, read-only, opened in the centre pane the way a
+// plan is - not a fourth pane and not a pane tab: it is consulted now and
+// then, not lived in, so it is reached from one button in the app bar and
+// left by its own Close. In the centre pane rather than an overlay because
+// that pane already has the history, the phone carousel and the "leave the
+// editor first" rules, and because the chat stays beside it on a desktop,
+// which is where a person asks the agent to change a task. Addressable as
+// /tasks and /tasks/<id>. static/tasks.js paints; app/taskview.py decides
+// what is shown and counts what is hidden.
+
+const TASKS_FILTERS_KEY = 'memory-agent:tasks-filters';
+const TASKS_DEFAULTS = { status: 'active', quiet: true, label: null, priority: null, filed_by: null, q: '', sort: 'priority' };
+const openTasksBtn = document.getElementById('open-tasks');
+
+function loadTaskFilters() {
+  // Whatever was saved is only ever sent back as query parameters, which the
+  // server normalises; this just keeps the shape.
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(TASKS_FILTERS_KEY) || '{}') || {}; } catch { saved = {}; }
+  const f = { ...TASKS_DEFAULTS };
+  for (const key of Object.keys(TASKS_DEFAULTS)) {
+    if (Object.prototype.hasOwnProperty.call(saved, key)) f[key] = saved[key];
+  }
+  return f;
+}
+let taskFilters = loadTaskFilters();
+// Where Close goes: the wiki path the centre pane showed before Tasks opened.
+let tasksReturnTo = null;
+let taskSearchDebounce = null;
+
+function tasksRouteFromUrl() {
+  const m = location.pathname.match(/^\/tasks(?:\/([^/]+))?\/?$/);
+  if (!m) return null;
+  return { id: m[1] ? decodeURIComponent(m[1]) : null };
+}
+
+function tasksUrl(taskId) {
+  return '/tasks' + (taskId ? '/' + encodeURIComponent(taskId) : '');
+}
+
+function taskQuery(f) {
+  const params = new URLSearchParams();
+  params.set('status', f.status || 'active');
+  params.set('quiet', f.quiet ? '1' : '0');
+  params.set('sort', f.sort || 'priority');
+  if (f.label) params.set('label', f.label);
+  if (Number.isInteger(f.priority)) params.set('priority', String(f.priority));
+  if (f.filed_by) params.set('filed_by', f.filed_by);
+  if (f.q) params.set('q', f.q);
+  return params.toString();
+}
+
+function closeTasks() {
+  const back = tasksReturnTo;
+  tasksReturnTo = null;
+  openKbPath(back || '');
+}
+
+const taskHandlers = {
+  icon,
+  onOpen: (id) => openTasks(id),
+  onBack: () => openTasks(null),
+  onClose: closeTasks,
+  onRetry: () => openTasks(currentPane && currentPane.kind === 'tasks' ? currentPane.taskId : null, { push: false }),
+  renderMarkdown: renderMarkdownInto,
+  onChange: (patch, opts) => {
+    taskFilters = { ...taskFilters, ...patch };
+    localStorage.setItem(TASKS_FILTERS_KEY, JSON.stringify(taskFilters));
+    clearTimeout(taskSearchDebounce);
+    if (opts && opts.typing) {
+      taskSearchDebounce = setTimeout(() => refreshTaskList(true), 250);
+    } else {
+      refreshTaskList(false);
+    }
+  },
+};
+
+async function openTasks(taskId, opts) {
+  if (!leaveEditor()) return;
+  if (currentPane && (currentPane.kind === 'kb' || currentPane.kind === 'kbdir')) {
+    tasksReturnTo = currentPane.path;
+  }
+  ++paneSeq; // an article still loading must not land on top of the tasks
+  currentPane = { kind: 'tasks', taskId: taskId || null, filePath: null };
+  updateOneOnOneBar();
+  renderViewerContextChip();
+  clearPendingSelection();
+  setActiveTreeLink(null);
+  updateEditButton();
+  if (!(opts && opts.push === false)) history.pushState({}, '', tasksUrl(taskId));
+  mainPane.scrollTop = 0;
+  if (taskId) await loadTaskDetail(taskId);
+  else await refreshTaskList(false);
+}
+
+function showTasksLoading() {
+  if (content.querySelector('.tasks')) return; // keep the list while it refreshes
+  content.innerHTML = '<div class="prose"><div class="empty">Loading…</div></div>';
+}
+
+async function tasksFetch(url) {
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) {
+    const err = new Error(await responseDetail(res, 'HTTP ' + res.status));
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+async function refreshTaskList(keepSearchFocus) {
+  if (!currentPane || currentPane.kind !== 'tasks' || currentPane.taskId) return;
+  const seq = paneSeq;
+  showTasksLoading();
+  let data;
+  try {
+    data = await tasksFetch('/api/tasks?' + taskQuery(taskFilters));
+  } catch (e) {
+    if (seq !== paneSeq) return;
+    renderTasksError(content, e && e.message, taskHandlers);
+    return;
+  }
+  if (seq !== paneSeq || !currentPane || currentPane.kind !== 'tasks' || currentPane.taskId) return;
+  // What the server understood, which is what gets saved: a stale saved
+  // value it fell back from stops being resent.
+  if (data.filters) {
+    taskFilters = { ...TASKS_DEFAULTS, ...data.filters };
+    localStorage.setItem(TASKS_FILTERS_KEY, JSON.stringify(taskFilters));
+  }
+  const typing = keepSearchFocus && document.activeElement && document.activeElement.closest
+    && document.activeElement.closest('.tasks-search');
+  const caret = typing ? document.activeElement.selectionStart : null;
+  const { search } = renderTasksView(data, content, taskHandlers);
+  if (typing) {
+    search.focus();
+    search.setSelectionRange(caret, caret);
+  }
+}
+
+async function loadTaskDetail(taskId) {
+  const seq = paneSeq;
+  content.innerHTML = '<div class="prose"><div class="empty">Loading…</div></div>';
+  let data;
+  try {
+    data = await tasksFetch('/api/tasks/' + encodeURIComponent(taskId));
+  } catch (e) {
+    if (seq !== paneSeq) return;
+    const message = e && e.status === 404 ? 'There is no task ' + taskId + '.' : (e && e.message);
+    const missing = e && e.status === 404;
+    renderTasksError(content, message, {
+      ...taskHandlers,
+      heading: missing ? 'Not found.' : null,
+      onRetry: missing ? null : taskHandlers.onRetry,
+    });
+    return;
+  }
+  if (seq !== paneSeq) return;
+  renderTaskDetail(data, content, taskHandlers);
+}
+
+openTasksBtn.addEventListener('click', (e) => {
+  e.preventDefault();
+  openTasks(null);
+  goToArticleOnMobile();
+});
+
 window.addEventListener('popstate', () => {
   // push:false, or Back would push the entry it just popped and the button
   // would stop making progress.
@@ -1519,6 +1689,8 @@ window.addEventListener('popstate', () => {
       return;
     }
   }
+  const tasksAt = tasksRouteFromUrl();
+  if (tasksAt) { openTasks(tasksAt.id, { push: false }); return; }
   openKbPath(initialKbPathFromUrl() || '', { push: false });
 });
 
@@ -3695,7 +3867,9 @@ async function boot() {
   // know what to show, so the reader gets their page without waiting on the
   // tree. An empty path is the workspace root, which is a directory view.
   loadFiles();
-  openKbPath(initialKbPath || '', { push: false });
+  const tasksAt = tasksRouteFromUrl();
+  if (tasksAt) openTasks(tasksAt.id, { push: false });
+  else openKbPath(initialKbPath || '', { push: false });
 
   const conversationList = await loadConversations();
   let target = initialConversationIdFromUrl() || (conversationList[0] && conversationList[0].id);
@@ -3709,7 +3883,7 @@ async function boot() {
   // is what an unscrolled carousel would otherwise show. No smooth-scroll -
   // this is the initial position, not a navigation.
   // The 1:1 link is the exception: what it came to show is the questions.
-  if (MOBILE_QUERY.matches) layout.scrollLeft = oneOnOneLanding ? mainPane.offsetLeft : layout.scrollWidth;
+  if (MOBILE_QUERY.matches) layout.scrollLeft = (oneOnOneLanding || tasksAt) ? mainPane.offsetLeft : layout.scrollWidth;
   updateActiveTab();
 }
 

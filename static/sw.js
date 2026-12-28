@@ -16,6 +16,7 @@ const SHELL_ASSETS = [
   '/static/app.css',
   '/static/app.js',
   '/static/view.js',
+  '/static/tasks.js',
   '/static/vendor/marked.min.js',
   '/static/vendor/roboto-flex-latin.woff2',
   '/static/manifest.json',

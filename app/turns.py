@@ -165,7 +165,7 @@ class Turn:
     inbox: asyncio.Queue | None = field(default=None, repr=False)
     # Set once _run_turn has queued the None that closes the input stream.
     # The turn is still RUNNING for a few seconds after (the CLI exits, the
-    # backlog exports), and a message injected in that window would be shown
+    # reindex is spawned), and a message injected in that window would be shown
     # in the conversation and never answered - app/main.py refuses it instead.
     inbox_closed: bool = False
     # Counted so agent._after_result can tell "the last result answered every

@@ -249,9 +249,9 @@ def describe_tool_target(
     to `$KB_MOUNT/memory/x.md` shows as `memory/x.md` there. This one is an
     identifier, and it has to be byte-identical to what `/api/kb/file?path=`
     accepts - which is rooted at `$KB_MOUNT/memory`, not `$KB_MOUNT` (see
-    `kb.workspace_root` and `export_backlog`, which writes `backlog.md`, not
-    `memory/backlog.md`). Stripping only the mount, the way `describe_tool_input`
-    does, would 404 every path this function is meant to produce.
+    `kb.workspace_root`, against which the guide is `AGENT_GUIDE.md`, not
+    `memory/AGENT_GUIDE.md`). Stripping only the mount, the way
+    `describe_tool_input` does, would 404 every path this function is meant to produce.
 
     Empty dict for anything outside the KB workspace, or for a tool that does
     not write files at all - most calls have nothing openable, and the caller
