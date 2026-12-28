@@ -160,6 +160,13 @@ flight waited out the acquire budget (15s measured on the KB pool), which is
 the wrong thing to do to a turn someone just stopped.
 `tests/test_session_pool.py` shares the proxy with the KB test.
 
+Shutdown has the same hazard: asyncpg's graceful `Pool.close()` waits on a
+dead socket until it raises `TimeoutError`, which once failed every shutdown
+after a long idle and skipped closing the KB pool. Both pools now close
+through `app/pool_close.py` - graceful for `POOL_CLOSE_TIMEOUT_SECONDS`, then
+`terminate()`, never raising - and `main._shutdown` closes each pool even if
+the step before it failed (`tests/test_pool_shutdown.py`).
+
 `GET /api/kb/dir` costs no extra queries: `GUIDE.md` and `VIEW.md` are children
 like any other file. `GET /api/kb/spec` is the one-row subset so a *file* open
 does not pay for its directory's children. `/api/kb/file` gained `fields` — a
