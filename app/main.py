@@ -795,6 +795,9 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
                 images=bool(item.images),
                 turn_id=turn.id,
                 actor=item.actor_email,
+                # The elapsed clock counts from here, so it is the turn's age
+                # on any page that opens the chat, not the page's.
+                started_at=turn.started_at,
                 **_plan_marks(item),
             ),
             turn_id=turn.id,

@@ -263,6 +263,11 @@ def test_stopping_a_turn_in_setup_tells_the_conversation(monkeypatch, quiet_tail
     assert reg.running() is None
     kinds = _kinds("conv-stop", turn.id)
     assert "turn_done" in kinds or "turn_failed" in kinds
+    conv = conversations.get("conv-stop")
+    assert conv is not None
+    done = json.loads(next(e.data for e in conv.events if e.kind == "turn_done"))
+    assert done["stopped"] is True
+    assert done["seconds"] == 0
 
 
 # --- the injection window ----------------------------------------------------

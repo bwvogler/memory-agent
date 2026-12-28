@@ -49,6 +49,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -2291,7 +2292,15 @@ async def _run_turn(
             # before the flush below so it is covered by the same guarantee.
             kind = "turn_done" if turn.state is TurnState.DONE else "turn_failed"
             turn.append(
-                kind, interact.json_event(turn_id=turn.id, error=turn.error or "")
+                kind,
+                interact.json_event(
+                    turn_id=turn.id,
+                    error=turn.error or "",
+                    # For the "Stopped after 42s" line: a stopped turn that had
+                    # only been thinking otherwise reads as one with no answer.
+                    stopped=turn.terminal_reason == signals.OUTCOME_STOPPED,
+                    seconds=round(time.time() - turn.started_at),
+                ),
             )
             await conversations.record_turn_end(turn.id, turn.state.value)
             # Awaited, not left to the background flusher: a client told this
