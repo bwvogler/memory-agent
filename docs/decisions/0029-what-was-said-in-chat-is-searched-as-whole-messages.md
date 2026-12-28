@@ -258,5 +258,15 @@ Passages are written once and never revised, so a chat indexed between the
 two deploys keeps arrival order for the injected messages in that window.
 Nothing reindexes them.
 
-Measured: the fast tier, with a mutation for each of the five branches, and
-the container tier. Not measured: a real turn with an injected message.
+The first version of this did nothing in production, and a review found it.
+The store's index read returns a payload only for the kinds a pass needs, to
+keep megabytes of tool results out of it, and `user_message_read` was not
+one: the marker arrived empty, named no message, and every mid-turn message
+waited for its turn's end, after the words that answered it. The fast tier
+passed because its store double handed every payload through. The kinds are
+now `session_store.INDEX_DATA_KINDS`, the double drops what the query drops,
+and the container tier indexes a log holding a read marker.
+
+Measured: the fast tier, with a mutation for each of the five branches and
+for the dropped payload, and the container tier against a real Postgres. Not
+measured: a real turn with an injected message.

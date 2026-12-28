@@ -17,6 +17,7 @@ import pytest
 
 from app import agent, chat_search
 from app.chat_search import Hit, build_passages, split_passage
+from app.session_store import INDEX_DATA_KINDS
 from app.turns import Turn
 
 T0 = datetime(2026, 11, 3, 9, 0, tzinfo=UTC)
@@ -473,7 +474,11 @@ class Store:
         if conversation_id in self.unreadable:
             msg = "connection lost"
             raise ConnectionError(msg)
-        return self.logs[conversation_id].after(after_seq)
+        # As the real query does: a payload only for the kinds it names.
+        return [
+            e if e["kind"] in INDEX_DATA_KINDS else {**e, "data": ""}
+            for e in self.logs[conversation_id].after(after_seq)
+        ]
 
     async def write_passages(self, conversation_id, passages, indexed_seq) -> None:
         self.writes += 1
@@ -517,6 +522,32 @@ def test_a_pass_indexes_every_chat_and_a_second_pass_writes_nothing(store):
         assert await chat_search.index() == 0
         assert store.writes == writes
         assert chat_search.status()["passages"] == 4
+
+    asyncio.run(scenario())
+
+
+def test_a_pass_through_the_store_still_knows_which_message_was_read(store):
+    """The store drops most payloads, and once dropped this one: the message
+    then waited for the turn's end and landed after the words answering it."""
+    log = Log()
+    log.says("plan the weekend", "t1")
+    log.streams("Saturday ", turn="t1")
+    log.injects("not Sunday", "t1", "u1")
+    log.streams("looks free.", turn="t1")
+    log.reads("t1", "u1")
+    log.streams("Then Saturday it is.", turn="t1")
+    log.done("t1")
+    store.logs["c"] = log
+
+    async def scenario() -> None:
+        assert await chat_search.index("c") == 4
+        held = sorted(store.passages["c"], key=lambda p: (p["seq"], p["part"]))
+        assert [p["content"] for p in held] == [
+            "plan the weekend",
+            "Saturday looks free.",
+            "not Sunday",
+            "Then Saturday it is.",
+        ]
 
     asyncio.run(scenario())
 
