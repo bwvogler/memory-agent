@@ -180,6 +180,20 @@ CARD_RETRY_SECONDS = 30.0
 EDIT_UNDONE_KIND = "kb_edit_undone"
 
 
+def _card_ref(events: Iterable[dict]) -> str:
+    """The question card a turn's `user_message` events name, or ""."""
+    for event in events:
+        if event.get("kind") != "user_message":
+            continue
+        try:
+            card_id = json.loads(event.get("data") or "{}").get("card_ref")
+        except ValueError:
+            continue
+        if card_id:
+            return str(card_id)
+    return ""
+
+
 def pending_edits(events: Iterable[tuple[str, str]]) -> list[dict]:
     """Hand edits and undos the agent has not been told about, in order.
 
@@ -507,26 +521,20 @@ class ConversationRegistry:
         lead to different things, and the caller decides which.
         """
         conv = await self.get_or_load(conversation_id)
-        # The tail first: it is all there is without a store, and it holds
-        # any turn this process started.
-        events = [
+        # The tail first: it is all there is without a store.
+        found = _card_ref(
             {"kind": e.kind, "data": e.data}
             for e in conv.events
-            if e.kind == "user_message" and e.turn_id == turn_id
-        ]
-        if not events and self._store is not None:
-            await conv.flush(self._store, touch=False)
-            events = await self._store.read_turn_events(conversation_id, turn_id)
-        for event in events:
-            if event.get("kind") != "user_message":
-                continue
-            try:
-                card_id = json.loads(event.get("data") or "{}").get("card_ref")
-            except ValueError:
-                continue
-            if card_id:
-                return str(card_id)
-        return ""
+            if e.turn_id == turn_id
+        )
+        # "Not in the tail" is an answer only when the tail is the whole
+        # conversation. It keeps the last EVENT_BUFFER_MAX events, so it can
+        # hold a message injected into this turn and not the first one,
+        # which is the one that names the card.
+        if found or self._store is None or conv.earliest_buffered_seq == 0:
+            return found
+        await conv.flush(self._store, touch=False)
+        return _card_ref(await self._store.read_turn_events(conversation_id, turn_id))
 
     async def close_orphaned_queued(self) -> list[str]:
         """Append `queue_dropped` to every message still queued at a restart.

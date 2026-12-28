@@ -3425,15 +3425,21 @@ function endOneOnOneLanding() {
   }
 }
 
+// Kept across a failed start, so pressing the button again sends the opener
+// to the conversation already made for it and does not leave an empty one.
+let oneOnOneConversation = null;
+
 startOneOnOneBtn.addEventListener('click', async () => {
   startOneOnOneBtn.disabled = true;
   try {
-    const res = await fetch('/api/conversations', { method: 'POST' });
-    if (!res.ok) throw new Error('could not start a conversation: ' + res.status);
-    const { conversation_id } = await res.json();
-    await loadConversations();
-    openConversation(conversation_id);
-    endOneOnOneLanding();
+    if (!oneOnOneConversation) {
+      const res = await fetch('/api/conversations', { method: 'POST' });
+      if (!res.ok) throw new Error('could not start a conversation: ' + res.status);
+      oneOnOneConversation = (await res.json()).conversation_id;
+      await loadConversations();
+    }
+    const conversation_id = oneOnOneConversation;
+    if (activeConversationId !== conversation_id) openConversation(conversation_id);
     // Posted directly, not through the composer: that would send whatever
     // draft, attachment or Plan setting it happened to hold along with it.
     const context = buildViewerContext();
@@ -3453,13 +3459,13 @@ startOneOnOneBtn.addEventListener('click', async () => {
       throw new Error(detail || 'could not start the 1:1: ' + sent.status);
     }
     try { const d = await sent.json(); if (d.turn_id) sentTurns.add(d.turn_id); } catch {}
+    // Only now: until the opener is accepted the bar is where a failure is
+    // said, and the button is how to try again.
+    endOneOnOneLanding();
     if (MOBILE_QUERY.matches) goToPane('chat');
   } catch (err) {
-    // The bar may already be hidden (the conversation exists but its opener
-    // was refused), so say it where the person now is as well.
     oneOnOneNote.textContent = String(err.message || err);
     startOneOnOneBtn.disabled = false;
-    if (oneOnOneBar.hidden) input.value = input.value || ONE_ON_ONE_OPENER;
   }
 });
 

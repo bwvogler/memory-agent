@@ -102,7 +102,11 @@ answers where the rest of the knowledge lives.**
   sent, a failed run is remembered across an injected message's clean one,
   an orphaned turn is always closed and only its card is retried, and
   queued answers that are cancelled go back to the card, never into the
-  composer.
+  composer. An eighth: the landing ends only once the opener is accepted,
+  so a refused start is said on the bar that is still showing and the
+  button tries again in the same conversation; and the lookup of which
+  card a turn answered reads the store when the in-memory tail does not
+  reach back to the turn's first message.
 
 The procedure is the seeded `one-on-one` skill, and the rules on what may be
 asked are the folder's `GUIDE.md`. Ordinary turns reach the skill through a

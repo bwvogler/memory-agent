@@ -576,3 +576,39 @@ def test_a_failure_before_spawn_ends_the_turn_and_says_so(monkeypatch):
     conv = conversations.get("conv-nospawn")
     assert conv is not None
     assert [e.kind for e in conv.events][-1] == "turn_failed"
+
+
+def test_a_tail_holding_only_a_later_message_does_not_answer_for_the_first():
+    """The tail keeps the newest events, so it can hold a message injected
+    into a turn and not the one that started it - the one naming the card."""
+    store = _OrphanStore([])
+    first = {"text": "My answers", "turn_id": "t-long", "card_ref": "abc123"}
+    store.turn_events = [
+        {"kind": "user_message", "data": json.dumps(first)},
+        {"kind": "user_message", "data": json.dumps({"text": "and one more"})},
+    ]
+    registry = ConversationRegistry()
+    registry.attach_store(cast("PostgresSessionStore", store))
+
+    async def go():
+        conv = await registry.get_or_load("conv-r")  # seq 7 is durable already
+        conv.append(
+            "user_message", json.dumps({"text": "and one more"}), turn_id="t-long"
+        )
+        return await registry.card_answered_by("conv-r", "t-long")
+
+    assert asyncio.run(go()) == "abc123"
+
+
+def test_a_tail_that_is_the_whole_conversation_is_not_second_guessed():
+    store = _OrphanStore([])
+    store.unreadable = True  # reading it would raise
+    registry = ConversationRegistry()
+
+    async def go():
+        conv = await registry.get_or_load("conv-new")
+        registry.attach_store(cast("PostgresSessionStore", store))
+        conv.append("user_message", json.dumps({"text": "hello"}), turn_id="t-1")
+        return await registry.card_answered_by("conv-new", "t-1")
+
+    assert asyncio.run(go()) == ""
