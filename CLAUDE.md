@@ -31,8 +31,8 @@ the TigerFS workspace.
 - `app/outbox.py` — messages accepted while the instance was busy, started by
   `main._drain_outbox` the moment it frees (amendment to `docs/decisions/0017`)
 - `app/chat_search.py` — search over what was said in chat: whole messages
-  rebuilt from the event log, ranked by wording, for a turn that is itself in
-  a chat (`docs/decisions/0029`)
+  rebuilt from the event log, ranked by wording, for a turn a chat started
+  (`docs/decisions/0029`)
 - `app/conversations.py` — the durable, household-shared event log a
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
@@ -281,8 +281,17 @@ keeps one long chat has all its history there. And it is wording only, in the
 session database: no embedding, because sending chat to Voyage would be a new
 place household conversation goes.
 
-Reflection and `/mcp` turns get neither tool (`chat_search.available_to`), nor
-do the named subagents, since `kb-query` also answers `/mcp`. Every result
+A turn gets the tools if a chat started it (`chat_search.available_to`): a
+turn in a conversation, and a reflection or review a conversation turn's
+signal, flag or review started - the line the wide remit is drawn on.
+Reflection has them because a signal bead quotes 600 characters of a request
+and what the person said next is the rest of the evidence; its prompt
+(`chat_search.reflection_note`) names the tools and the chats it came from,
+since it gets no `_RECALLING`. It is the only MCP server a reflection has,
+and `_reflection_options` sets `strict_mcp_config` to keep it so. `/mcp`
+turns, the reflections they start, `POST /api/reflect` and the named
+subagents get neither: `kb-query` also answers `/mcp`, and a reflection's
+summary goes back to whoever called it. Every result
 says it is a record of what was said then and not a request now, and notes a
 turn that was later reverted or flagged; that framing is a prompt, not a
 guard. The tables are created by `chat_search.start`, outside

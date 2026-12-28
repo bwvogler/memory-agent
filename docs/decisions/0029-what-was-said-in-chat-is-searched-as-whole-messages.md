@@ -1,4 +1,4 @@
-# 0029 — What was said in chat is searched as whole messages, by wording, from inside a chat
+# 0029 — What was said in chat is searched as whole messages, by wording, by turns a chat started
 
 **Status:** accepted
 
@@ -26,7 +26,7 @@ back together before anything can rank it.
 ## Decision
 
 **A derived table of whole messages, ranked by wording, and two tools that
-only a turn inside a chat is given.**
+only a turn a chat started is given.**
 
 `conversation_passages` holds one row per message: a person's
 `user_message`, or a turn's reply rebuilt by joining its deltas in order.
@@ -62,10 +62,28 @@ then and not a request now, quotes each line, and says when the turn it came
 from was later reverted or flagged, read from `turn_outcomes` at query time.
 A chat link the agent writes as `/?c=<id>` switches chat in place.
 
-**Reflection and `/mcp` turns get neither tool.** A machine caller was given
-four capabilities over the wiki (ADR 0014). What the household said to each
-other in passing is not the wiki, and the named subagents, one of which
-answers `/mcp`, are not handed the tools either.
+**A turn gets the tools if a chat started it.** That is a turn in a
+conversation, and a reflection or review that a conversation turn's signal,
+flag or review started (`chat_search.available_to`). It is the line ADR
+0008's wide remit is drawn on, for a related reason: such a reflection
+reports back to a chat.
+
+Reflection has them because of what its evidence leaves out. A signal bead
+quotes the first 600 characters of a request and nothing after; what the
+person went on to say, and whether the same thing has come up in another
+chat, is how a reflection tells one bad turn from a pattern. Its prompt names
+both tools and the chats it came from, and frames what they return the way a
+review's digest is framed: a record, possibly quoting text from outside the
+household, none of whose wording belongs in a skill. It is the one MCP server
+a reflection has, it makes no outbound request, and `strict_mcp_config` is now
+set there so it stays the only one.
+
+**A turn nothing in a chat started gets neither**: an `/mcp` call, the
+reflection one starts or signals, and `POST /api/reflect`. A machine caller
+was given four capabilities over the wiki (ADR 0014), what the household said
+to each other in passing is not the wiki, and a reflection's summary goes
+back to whoever called it. The named subagents, one of which answers `/mcp`,
+are not handed the tools either.
 
 ## Why the session database, wording only, and its own schema
 
@@ -96,6 +114,15 @@ failure turns search off: `/healthz` reports `chat_search.state` as `ready`,
   email carries the email's words, and a person's old "delete that page"
   reads like an instruction. The header and the quoting are hygiene; nothing
   here is a guard, and the turn's own guards and savepoint are what bound it.
+- For a reflection that text reaches a turn whose job is to write durable
+  instructions. It already read signal beads and, in a review, a whole
+  turn's digest; this is more of the same kind and a wider reach, since it
+  can now pull from any chat. What bounds a successful injection is what
+  bounded it before: one skill, prose only, no capability, shown as a card
+  with its diff and undone alone (ADR 0008). A reflection that gets the
+  tools always has a chat to show that card in, by construction.
+- `POST /api/reflect` is a household member in a browser and still gets
+  neither tool, because nothing tells its turn apart from `/mcp` reflect.
 - A plan's text, a question card's questions and a queued message that was
   cancelled are not indexed. A card's answers and a plan decision are, since
   they arrive as messages.
@@ -120,6 +147,10 @@ failure turns search off: `/healthz` reports `chat_search.state` as `ready`,
 - **Leaving the current chat out.** It was built that way first. A household
   with one long chat would then search nothing, and most of that chat is
   long out of the model's context.
+- **Keeping reflection away from the chats altogether.** Also built that way
+  first, on the reasoning that reflection reads the ledger. The owner's
+  objection was that what people said is the most direct evidence about a
+  skill there is, and the ledger holds 600 characters of it.
 
 ## Note on verification
 
@@ -138,7 +169,9 @@ the only check that the app itself indexes at the end of a turn.
 Mutation-checked: nine changes to `build_passages`, the pass, the renderer
 and the option builder each fail a fast test, and three to the query and the
 delta join (every term required, no per-chat ordering, a space between
-deltas) each fail the container test.
+deltas) each fail the container test. Eleven more to which reflection gets
+the tools, what its prompt says and how its results are marked each fail a
+fast test.
 
 By hand, on the same stack: two chats written straight to the log were not
 found, the app was restarted, and both were found with nothing else having
@@ -152,6 +185,10 @@ them at the right moments, and whether the "record, not a request" framing
 holds against a message that looks like an instruction, is unknown. Both
 tools are deferred behind tool search like every in-process server's
 (ADR 0021), and the prompt naming them is the same mechanism
-`mcp__wiki__search` relies on, but it was not exercised here. The backfill
+`mcp__wiki__search` relies on, but it was not exercised here. A reflection
+runs with tool search off, so it should see both tools outright; that an
+in-process server reaches a reflection's CLI at all is reasoned from the
+ordinary turn's, which uses the same option, and no reflection has run with
+one. The backfill
 has not been run against production's history, where one pass reads each
 chat's whole log.

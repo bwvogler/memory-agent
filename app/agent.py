@@ -542,7 +542,8 @@ Search, then Read the paths it names. Never answer from a snippet.
 # Named for the reason `_SEARCHING` is: a tool the prompt does not mention
 # is a tool the agent does not reach for, and these two are deferred behind
 # ToolSearch like every in-process server's. Only a turn that is itself in a
-# conversation is given them - see `chat_search.available_to`.
+# conversation is given this text; a reflection a chat started has the tools
+# too and is told in its own prompt - see `chat_search.available_to`.
 _RECALLING = """\
 --- Finding what was said before ---
 
@@ -1029,12 +1030,17 @@ def _reflection_options(
       not by a person - `maybe_reflect` gives it the synthetic owner
       `reflection@{slug}` - so there is nobody to answer, and a prompt could only
       spend its timeout. It keeps the observer hooks, which ask nothing.
-    * No `mcp_servers` at all, so no connected service from app/mcp_catalog.py.
-      Reflection judges evidence already in the ledger and rewrites one skill
-      within the evolve.py remit; reaching a calendar is not part of that, and a
-      turn with nobody watching is the worst one to give an outbound capability
-      to - `can_use_tool` is absent here, so anything not pre-approved is
-      refused with nobody asked.
+    * No connected service from app/mcp_catalog.py. Reflection judges
+      evidence and rewrites one skill within the evolve.py remit; reaching a
+      calendar is not part of that, and a turn with nobody watching is the
+      worst one to give an outbound capability to - `can_use_tool` is absent
+      here, so anything not pre-approved is refused with nobody asked.
+    * One in-process server at most: `chats`, the two read-only tools over
+      what was said in chat (app/chat_search.py), and only for a reflection
+      a chat started. A signal bead quotes the first 600 characters of a
+      request; what the person said next is the rest of the evidence. It
+      makes no outbound request, and `strict_mcp_config` keeps it the only
+      server - cwd is writable scratch, where a `.mcp.json` could be written.
     """
     scratch = kb.scratch_dir_for(user_slug)
     config_dir = Path(config.work_dir) / f".claude-{user_slug}"
@@ -1070,7 +1076,13 @@ def _reflection_options(
             ),
         },
         permission_mode="acceptEdits",
-        allowed_tools=["Bash(bd:*)"],
+        allowed_tools=["Bash(bd:*)", *chat_search.tool_names(turn)],
+        mcp_servers=(
+            {"chats": chat_search.server_for(turn)}
+            if chat_search.available_to(turn)
+            else {}
+        ),
+        strict_mcp_config=True,
         hooks={
             "PreToolUse": [
                 HookMatcher(matcher="Bash", hooks=[guards.kb_write_guard_for(turn)]),
@@ -1099,7 +1111,9 @@ def _reflection_options(
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
             "CLAUDE_CONFIG_DIR": str(config_dir),
             # A small fixed tool set and no catalog: nothing worth deferring,
-            # and a search step would only be one more thing to go wrong.
+            # and a search step would only be one more thing to go wrong. It
+            # also means the two chat tools, when this reflection has them,
+            # are loaded outright rather than found through ToolSearch.
             "ENABLE_TOOL_SEARCH": "false",
         },
     )
@@ -1159,6 +1173,10 @@ async def run_reflection(
                 prompt = evolve.reflection_prompt(evidence, trigger_detail)
             if not turn.wide_remit:
                 prompt = f"{prompt}\n\nNote: {evolve.NOT_SHOWN}."
+            # Empty unless a chat started this reflection - see
+            # chat_search.available_to.
+            if recall := chat_search.reflection_note(turn):
+                prompt = f"{prompt}\n{recall}"
             if resume:
                 prompt = f"{resume_note(kept or [])}\n\n{prompt}"
             async for message in query(
