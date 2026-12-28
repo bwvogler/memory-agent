@@ -232,3 +232,31 @@ one. Since ADR 0024 every reflection has the task ledger as an in-process
 server, so `chats` is a second beside it rather than the first. The backfill
 has not been run against production's history, where one pass reads each
 chat's whole log.
+
+## Amendment: a message sent mid-turn is filed where the agent read it
+
+The pull request that placed an injected message "where the agent read it" in
+the chat pane merged the same day as this one, and the two disagreed.
+`build_passages` ended a reply's stretch at the seq where the message
+arrived. The CLI holds such a message until its current step ends, so words
+streamed in between were filed after a message they were written without, and
+`mcp__chats__read` showed an order the screen no longer did. When the reply
+had said nothing before the message arrived, the whole of that step read as
+an answer to it.
+
+The index now follows the same marker the pane does. A `user_message` that
+carries a `message_uuid` waits; the `user_message_read` naming it ends the
+stretch and the message takes **that event's seq** as its address. `said_at`
+and the speaker are still the message's own. One the turn ended without
+reading goes at the turn's terminal event, which is where the pane draws it,
+marked not answered. Two messages read in one step share a seq, so the part
+counter runs across them; `read` already prints a speaker per row. A message
+with no uuid, which is every one logged before the marker existed, stays
+where it arrived, as it does on screen.
+
+Passages are written once and never revised, so a chat indexed between the
+two deploys keeps arrival order for the injected messages in that window.
+Nothing reindexes them.
+
+Measured: the fast tier, with a mutation for each of the five branches, and
+the container tier. Not measured: a real turn with an injected message.
