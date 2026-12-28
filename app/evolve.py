@@ -432,7 +432,7 @@ NOT_SHOWN = (
     "this reflection has no conversation to show a change in, so it keeps to "
     "the narrow remit: reword a description, or append a lesson under "
     "`## Learned`. A bigger change is one a person should be able to "
-    "see and undo from the chat; file a bead describing it"
+    "see and undo from the chat; file a task describing it"
 )
 
 
@@ -471,7 +471,7 @@ def check_edit(
         if current is None:
             return (
                 "a skill with no overlay does not get one from a reflection; "
-                "file a bead if it needs one"
+                "file a task if it needs one"
             )
         return bounded_overlay_edit(current, proposed)
     if path.parent.name == REFERENCES_DIR:
@@ -657,7 +657,7 @@ def write_guard_for(
     A closure over the turn because the accepted changes have to survive into
     the evolution log and into the immune memory that a later Revert consults.
 
-    `user_slug` is what lets a refusal file a bead rather than only print one:
+    `user_slug` is what lets a refusal file a task rather than only print one:
     a write aimed outside the skill system is reflection telling us, in the
     only way it can, that the fix it found is not skill-shaped. Optional so a
     unit test can build the guard without a ledger; the one production call
@@ -706,7 +706,7 @@ def write_guard_for(
                     "has already been filed for you - do not file a second one "
                     "by hand. Say what you found and move on."
                     if filed
-                    else "If the fix is somewhere else entirely, file a bead "
+                    else "If the fix is somewhere else entirely, file a task "
                     "describing it instead of making the change."
                 )
                 return _deny_write(
@@ -736,7 +736,7 @@ def write_guard_for(
                     turn,
                     f"One skill per reflection, and this one has already "
                     f"changed `{already}`. A second skill is a second "
-                    "reflection: file a bead describing what you would change "
+                    "reflection: file a task describing what you would change "
                     f"about `{skill}` and why.",
                 )
 
@@ -828,7 +828,7 @@ def _retirement_floor(
     if shipped_skill(skill) or skill in NARROW_SKILLS:
         return (
             f"`{skill}` ships with the app and cannot be retired here. If it "
-            "should go, file a bead labelled `image` saying why"
+            "should go, file a task labelled `image` saying why"
         )
     if _before_of(turn):
         return (
@@ -904,7 +904,7 @@ def _allowed(path: Path, *, wide: bool = True) -> str:
         return (
             "For this skill you may rewrite the `description:` frontmatter "
             "field and append entries under a `## Learned` heading. Nothing "
-            "else. If it needs a deeper change, file a bead for a human - "
+            "else. If it needs a deeper change, file a task for a human - "
             "that is a successful outcome of reflecting, not a failure."
         )
     if path.parent.name == REFERENCES_DIR:
@@ -1547,11 +1547,12 @@ REFLECTION_PROMPT = """\
 You are reflecting on your own skills. This is not a normal turn: there is no
 human waiting, and the knowledge base is not what you are here to change.
 
-1. Read the evidence. `bd list --label signal --json` returns observation beads
-   - reverts, errors, exhausted turns - each carrying the prompt, the skills
-   that turn read, and what was rolled back. Read them together rather than one
-   at a time: a single revert is a noisy label, and the pattern across several
-   is worth more than any one of them.
+1. Read the evidence. `mcp__tasks__list` with `label: "signal"` and
+   `full: true` returns observation tasks - reverts, errors, exhausted turns -
+   each carrying the prompt, the skills that turn read, and what was rolled
+   back. Read them together rather than one at a time: a single revert is a
+   noisy label, and the pattern across several is worth more than any one of
+   them.
 
 2. Decide honestly whether a skill was actually at fault. Most failures are the
    situation, not the guidance: the human changed their mind, the model erred,
@@ -1571,15 +1572,9 @@ human waiting, and the knowledge base is not what you are here to change.
      `app/agent.py`, which is code and needs a human;
    - and some patterns are genuinely nobody's guidance to fix.
 
-   Unless it is the third, file a bead saying which, and the exact wording you
-   would add:
-
-       bd create --title="..." --description="..." --type=task \\
-         --priority=2 --labels guide-gap
-       bd update <id> --status deferred
-
-   Two commands, because `bd create` here has no `--status` flag and passing
-   one creates nothing at all. This is the same move as the `image` label an
+   Unless it is the third, file a task saying which, and the exact wording you
+   would add: `mcp__tasks__add` with labels `["guide-gap"]` and status
+   `deferred`. This is the same move as the `image` label an
    ordinary turn uses for something living in the app rather than the wiki, and
    filing one is a successful reflection, not a failed one - a pattern that
    recurs with no skill loaded is precisely the evidence a human cannot get any
@@ -1651,7 +1646,7 @@ which it reads when it loads. And the `reflect` skill's own instructions are
 not yours to rewrite.
 
 Each change you make is shown to the household with its diff and an Undo
-button. An undo comes back to the next reflection as a REJECTED bead.
+button. An undo comes back to the next reflection as a REJECTED task.
 """
 
 REVIEW_PROMPT = """\
@@ -1684,15 +1679,15 @@ particular to this request, or when an existing skill already covers it.
    adds a second skill beside one that already does the job.
 
 3. Check what has already been rejected:
-   `bd list --label evolution-rejected --json`. A bead there is a change a
-   person undid. Do not make it again in other words.
+   `mcp__tasks__list` with `label: "evolution-rejected"` and `full: true`. A
+   task there is a change a person undid. Do not make it again in other words.
 
 4. If, and only if, something is worth keeping, change ONE skill by the rules
    under "Changing a skill" below. Improve an existing skill before you create
    one.
 
 5. If what you found is real but is not a skill's to hold - it belongs in
-   `AGENT_GUIDE.md`, or in the app - file a bead saying so and stop.
+   `AGENT_GUIDE.md`, or in the app - file a task saying so and stop.
 
 --- Changing a skill ---
 
@@ -1824,7 +1819,7 @@ def _overlay_consolidation_body(skill: str, path: str) -> str:
         "3. Keep the live ones, merged and tightened. This file is ordinary "
         "knowledge base content to you - you may rewrite it freely.\n"
         "4. If an entry is durable and general enough that it belongs in the "
-        "skill itself, file a bead proposing that change to "
+        "skill itself, file a task proposing that change to "
         f"`skills/{skill}/SKILL.md` in the repository, quoting the entry and "
         "the evidence. A human ships it with the next image, and the entry can "
         "be dropped from here once they have.\n"
@@ -1868,7 +1863,7 @@ def _consolidation_body(skill: str, path: str) -> str:
 #
 # The remit above answers "may reflection make this change?" with yes or no,
 # and for a long time no was the whole of it: the denial text told the agent to
-# "file a bead describing it instead", and nothing checked that it ever did.
+# "file a task describing it instead", and nothing checked that it ever did.
 # That is the same species of gap ADR 0007 records - a rule stated in prose,
 # agreed to, and then not followed - except the failure is silent rather than
 # destructive, so nobody notices for months.
@@ -1946,7 +1941,7 @@ async def request_guide_gap(user_slug: str, target: str, proposal: str) -> None:
         title = guide_gap_title(target)
         existing = await kb.list_beads(user_slug, label=GUIDE_GAP_LABEL)
         if existing is None:
-            log.warning("bd unreachable; not filing a guide-gap bead for %s", target)
+            log.warning("ledger unreachable; no guide-gap task for %s", target)
             return
         open_by_title = {
             i.get("title"): i for i in existing if i.get("status") != "closed"
@@ -1966,7 +1961,7 @@ async def request_guide_gap(user_slug: str, target: str, proposal: str) -> None:
             return
 
         # Deferred for the same reason signal beads are: this is a finding for a
-        # human to judge, not a job for the next session to claim off `bd ready`.
+        # human to judge, not a job for the next session to claim off the ready list.
         bead_id = await kb.create_bead(
             user_slug,
             title,
@@ -1993,7 +1988,7 @@ async def request_consolidation(user_slug: str, changes: list[Change]) -> None:
     try:
         existing = await kb.list_beads(user_slug, label=CONSOLIDATE_LABEL)
         if existing is None:
-            log.warning("bd unreachable; not filing consolidation beads")
+            log.warning("ledger unreachable; not filing consolidation tasks")
             return
         open_by_title = {
             i.get("title"): i for i in existing if i.get("status") != "closed"

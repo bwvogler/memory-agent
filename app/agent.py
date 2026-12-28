@@ -28,13 +28,11 @@ Design notes that matter more than the code:
    accident. Reference material is data: it belongs where versioning and undo
    earn their keep.
 
-4. Task state lives in beads, and its instructions come from `bd prime`.
-   bd ships its own workflow context and keeps it current with the binary, so
-   we run `bd prime` and inject the output rather than hand-maintaining a copy
-   that rots at the next version bump. bd would normally install a SessionStart
-   hook to do this, but `setting_sources=[]` means project settings are never
-   read, so we do it explicitly - the same pattern as memory in (1).
-   See docs/decisions/0006-beads-is-the-work-ledger.md.
+4. Task state lives in tables in the KB database, reached through the
+   in-process `tasks` MCP server (app/tasks.py), and its instructions are a
+   short block this file owns (`_TASKS_GUIDE`). It used to be `bd`, injected
+   via `bd prime`; with no binary there is nothing for the text to track.
+   See docs/decisions/0024-the-work-ledger-is-a-table.md.
 
     !! Option names to confirm against your installed SDK version !!
     `add_dirs`, `permission_mode` and the `system_prompt` preset shape are the
@@ -81,6 +79,7 @@ from . import (
     questions,
     search,
     signals,
+    tasks,
 )
 from .auth import display_name_for
 from .config import config
@@ -462,27 +461,34 @@ def _seed_tree(src_dir: Path, dst_dir: Path) -> None:
         log.warning("could not write seed state %s: %s", state_path, exc)
 
 
-# bd claims two things this deployment has already decided differently, and
-# `bd prime` states both as rules. Left alone the agent gets contradictory
-# orders, so we override them explicitly. bd's own text defers to "explicit
-# user or orchestrator instructions", which is what this is.
-_BEADS_OVERRIDES = """\
---- Overrides to the beads instructions above ---
+# The ledger's instructions. This replaced `bd prime` plus two overrides of
+# it (`_BEADS_OVERRIDES`): bd's text told the agent to keep memory in bd and to
+# run git, and this deployment had decided both differently. Owning the text
+# means there is no third rule a release could add unannounced. Named tool by
+# tool because the tools are deferred behind tool search (ADR 0021), and a
+# capability the prompt does not name is one the agent does not reach for.
+_TASKS_GUIDE = """\
+--- The task ledger ---
 
-These win wherever they conflict with the beads block.
+Durable work - anything that outlives this turn - lives in the household's task
+ledger, which you reach with four tools:
 
-1. Memory stays in the knowledge base. Ignore the instruction to use
-   `bd remember` / `bd memories` for persistent knowledge. This deployment
-   keeps accumulated memory in the KB at memory/CLAUDE.md, where it is
-   Postgres-backed, versioned, and readable by the human in the /kb browser.
-   The bead graph lives on a volume with no replication, so memory placed
-   there would be both less durable and invisible. See
-   docs/decisions/0004-memory-lives-in-the-kb.md.
+- `mcp__tasks__list` - `ready: true` for what can be worked on now; `id` for
+  one task in full; or filter by `label` and `status`.
+- `mcp__tasks__add` - file a task: title, description, priority 0 (urgent) to
+  4, labels, and `blocked_by` for work that must wait for another task.
+- `mcp__tasks__update` - claim one (`in_progress`), finish one (`closed` with
+  a `reason`), re-prioritise, or change what blocks it.
+- `mcp__tasks__note` - add evidence or progress to an existing task.
 
-2. Never run git commands. Ignore the session-close steps about `git status`,
-   commits, pushes, or Dolt remote sync. Git here is savepoint infrastructure
-   owned by the application, which checkpoints every turn automatically. There
-   is no remote to sync to.
+Statuses: `open`, `in_progress`, `deferred` (kept out of the ready list:
+evidence, and ideas about this app rather than the wiki, which get the label
+`image`) and `closed`.
+
+There is no `bd` command any more. Skill files written before the change may
+still show one; use the matching tool instead, and if you are editing that file
+anyway, rewrite its `bd` lines in terms of these tools. Memory still belongs in
+the knowledge base at memory/CLAUDE.md, and you never run git.
 """
 
 # Stated separately, last, and as an obligation rather than a clarification.
@@ -494,20 +500,19 @@ _LEDGER_RULE = """\
 --- Finishing a turn ---
 
 If at any point in a turn you notice, mention, or are told about work you are
-not doing right now, you must file it as a bead BEFORE you finish replying:
-
-    bd create --title="..." --description="..." --type=task --priority=2
+not doing right now, you must file it with `mcp__tasks__add` BEFORE you finish
+replying.
 
 This is not optional and it is not satisfied by mentioning it in your reply.
 Chat scrolls away and the next session starts with no memory of this one, so
 work that is only described is work that is lost. Phrases like "a follow-up for
 a later session" or "worth revisiting" in your own reply are the signal that a
-bead was owed - if you write one, file the bead.
+task was owed - if you write one, file the task.
 
 Write the description for someone with no memory of this conversation: what is
 wrong, where, and how you would fix it.
 
-This applies to durable work only. Do not file beads for the steps of the task
+This applies to durable work only. Do not file tasks for the steps of the task
 you are actively completing.
 """
 
@@ -597,7 +602,7 @@ else.
 
 `Task` runs a subagent with its own context, which is how you read widely
 without spending yours. `kb-query` answers a question from the wiki read-only;
-`kb-lint` audits it and files beads. A general-purpose subagent is available for
+`kb-lint` audits it and files tasks. A general-purpose subagent is available for
 anything else. Dispatch a few at a time rather than one wide fan-out - a large
 parallel dispatch from one session hits API rate limits.
 
@@ -630,7 +635,7 @@ def _named_agents() -> dict[str, AgentDefinition]:
         "kb-query": AgentDefinition(
             description=(
                 "Answer a question from the knowledge base. Read-only: it never "
-                "writes a page and never files a bead. Use it for lookups, and "
+                "writes a page and never files a task. Use it for lookups, and "
                 "to read across many pages without spending your own context."
             ),
             prompt=(
@@ -654,20 +659,29 @@ def _named_agents() -> dict[str, AgentDefinition]:
         "kb-lint": AgentDefinition(
             description=(
                 "Audit the knowledge base for staleness, gaps and broken links, "
-                "and file what it finds as beads. Read-mostly."
+                "and file what it finds as tasks. Read-mostly."
             ),
             prompt=(
                 f"Read {workspace}/skills/lint/SKILL.md and follow it for the "
                 "scope you were given.\n\n"
                 "That skill is the specification; this prompt does not restate "
-                "it. Its own instruction stands: file findings as beads rather "
-                "than reporting them back as prose, and dedupe against the "
-                "ledger before filing. Use `mcp__wiki__search` to find near-"
+                "it. Its own instruction stands: file findings with "
+                "`mcp__tasks__add` rather than reporting them back as prose, and "
+                "dedupe against `mcp__tasks__list` before filing. Use "
+                "`mcp__wiki__search` to find near-"
                 "duplicate and contradictory passages across the whole wiki - "
                 "that is semantic work Grep structurally cannot do. Report a "
                 "short summary of what you filed."
             ),
-            tools=["Read", "Glob", "Grep", "Bash", "mcp__wiki__search", "ToolSearch"],
+            # The ledger tools, not Bash: Bash was here for `bd` alone.
+            tools=[
+                "Read",
+                "Glob",
+                "Grep",
+                *tasks.TOOLS,
+                "mcp__wiki__search",
+                "ToolSearch",
+            ],
             model="inherit",
         ),
     }
@@ -689,7 +703,7 @@ first message. Do not assume "you" always means the same person:
 """
 
 
-def _system_prompt_append(bd_context: str = "", *, shared: bool = False) -> str:
+def _system_prompt_append(*, shared: bool = False) -> str:
     guide = _read_guide()
     memory = _read_memory()
     skills = _read_skills()
@@ -712,7 +726,7 @@ def _system_prompt_append(bd_context: str = "", *, shared: bool = False) -> str:
         # PreToolUse hook in app/guards.py, whose denial message explains the
         # safe pattern at the moment it is needed. An earlier version spelled
         # all of that out here instead, and the extra paragraphs measurably
-        # crowded out the beads instructions below - the agent stopped filing
+        # crowded out the ledger instructions below - the agent stopped filing
         # discovered work and went back to mentioning it in chat.
         "Write knowledge-base files whole, and end them with a newline. The "
         "store adds a missing trailing newline, so the Write tool may report "
@@ -760,10 +774,8 @@ def _system_prompt_append(bd_context: str = "", *, shared: bool = False) -> str:
     services = mcp_catalog.summaries()
     if services:
         parts.append(services)
-    if bd_context:
-        parts.append(bd_context)
-        parts.append(_BEADS_OVERRIDES)
-        parts.append(_LEDGER_RULE)
+    parts.append(_TASKS_GUIDE)
+    parts.append(_LEDGER_RULE)
     if guide:
         parts.append("--- Workspace guide ---\n" + guide)
     if memory:
@@ -802,7 +814,7 @@ def _observer_hooks(turn: Turn | None) -> dict[HookEvent, list[HookMatcher]]:
 
 
 def _options(
-    user_slug: str, resume: str | None, bd_context: str = "", turn: Turn | None = None
+    user_slug: str, resume: str | None, turn: Turn | None = None
 ) -> ClaudeAgentOptions:
     scratch = kb.scratch_dir_for(user_slug)
     config_dir = Path(config.work_dir) / f".claude-{user_slug}"
@@ -823,7 +835,7 @@ def _options(
             "type": "preset",
             "preset": "claude_code",
             "append": _system_prompt_append(
-                bd_context, shared=turn is not None and turn.conversation_id is not None
+                shared=turn is not None and turn.conversation_id is not None
             ),
         },
         # Still acceptEdits, so writing the wiki never prompts - that is the
@@ -836,23 +848,26 @@ def _options(
         # all. Where that line falls is the CLI's business, so do not build
         # anything on a specific Bash command prompting.
         permission_mode="acceptEdits",
-        # acceptEdits covers file writes but NOT Bash, so without this the
-        # agent can write to the wiki and never once run `bd` - it asks for
-        # approval nobody is there to give, and silently files nothing.
-        # Scoped to bd alone rather than opening up Bash generally.
+        # No Bash entry at all. There used to be one, `Bash(bd:*)`, the agent's
+        # only pre-approved shell, which existed to admit the ledger binary;
+        # the ledger is the `tasks` tools now (docs/decisions/0024), so every
+        # shell command falls through to the callback - a prompt when a
+        # person is watching, a refusal otherwise.
         #
         # An entry that allows a WHOLE tool auto-approves it before the
-        # permission callback is consulted, which is exactly what the three
-        # additions want: asking a question, tracking progress and spawning a
-        # subagent must never themselves raise a prompt. `Bash(bd:*)` carries a
-        # specifier, so non-bd shell commands still fall through to the callback.
+        # permission callback is consulted, which is exactly what these
+        # want: filing work, asking a question, tracking progress and
+        # spawning a subagent must never themselves raise a prompt.
         #
         # The catalog contributes the read-shaped tools of any connected
         # service. What it deliberately leaves out still works: an unlisted
         # tool falls through to `can_use_tool`, so a person clicks Allow. See
         # `Server.auto_approve` in app/mcp_catalog.py.
         allowed_tools=[
-            "Bash(bd:*)",
+            # The ledger. Filing must never raise a prompt: on an /mcp or
+            # reflection turn nobody could answer it, and the work would be
+            # lost exactly as the deferred-work guard exists to prevent.
+            *tasks.TOOLS,
             "mcp__ask__ask_user",
             # Consent for this one is the Share button and the browser's own
             # geolocation prompt - see app/interact.py. A permission prompt
@@ -905,6 +920,7 @@ def _options(
             # needs no secret to start: an unset VOYAGE_API_KEY just means
             # the tool reports lexical-only or unavailable at call time.
             "wiki": search.search_server(),
+            tasks.SERVER: tasks.tasks_server_for(user_slug, turn),
             **({"ask": interact.ask_server_for(turn)} if turn else {}),
             **mcp_catalog.resolved(),
         },
@@ -928,6 +944,11 @@ def _options(
         hooks={
             "PreToolUse": [
                 HookMatcher(matcher="Bash", hooks=[guards.kb_write_guard_for(turn)]),
+                # `bd` still runs, for one release, and writes a ledger nothing
+                # reads any more. A person clicking Allow on it would lose work.
+                HookMatcher(
+                    matcher="Bash", hooks=[guards.ledger_moved_guard_for(turn)]
+                ),
                 # The mount is the whole database; only `memory/` is the wiki.
                 # No matcher, like evolve's guard below: the hook filters by
                 # tool name itself, so a renamed edit tool cannot slip a regex.
@@ -960,7 +981,6 @@ def _options(
 def _reflection_options(
     user_slug: str,
     turn: Turn,
-    bd_context: str,
     no_skill_failures: int = 0,
     resume: str | None = None,
 ) -> ClaudeAgentOptions:
@@ -988,7 +1008,8 @@ def _reflection_options(
       not by a person - `maybe_reflect` gives it the synthetic owner
       `reflection@{slug}` - so there is nobody to answer, and a prompt could only
       spend its timeout. It keeps the observer hooks, which ask nothing.
-    * No `mcp_servers` at all, so no connected service from app/mcp_catalog.py.
+    * One MCP server, the task ledger, and no connected service from
+      app/mcp_catalog.py.
       Reflection judges evidence already in the ledger and rewrites one skill
       within the evolve.py remit; reaching a calendar is not part of that, and a
       turn with nobody watching is the worst one to give an outbound capability
@@ -1022,17 +1043,26 @@ def _reflection_options(
                     "adds a missing trailing newline, so a `Write verification "
                     "failed ... expected N-1` message is a FALSE ALARM and your "
                     "write succeeded.",
-                    bd_context,
-                    _BEADS_OVERRIDES if bd_context else "",
+                    _TASKS_GUIDE,
                 )
                 if p
             ),
         },
         permission_mode="acceptEdits",
-        allowed_tools=["Bash(bd:*)"],
+        # The ledger and nothing else: reading the signal evidence and filing
+        # what it cannot fix is most of what a reflection does.
+        allowed_tools=list(tasks.TOOLS),
+        # One server, the ledger: no `ask` (nobody is there), no `wiki`
+        # search, no catalog. Strict for the reason `_options` is: cwd is
+        # writable, and a `.mcp.json` there must grant nothing.
+        mcp_servers={tasks.SERVER: tasks.tasks_server_for(user_slug, turn)},
+        strict_mcp_config=True,
         hooks={
             "PreToolUse": [
                 HookMatcher(matcher="Bash", hooks=[guards.kb_write_guard_for(turn)]),
+                HookMatcher(
+                    matcher="Bash", hooks=[guards.ledger_moved_guard_for(turn)]
+                ),
                 HookMatcher(hooks=[guards.workspace_guard_for(turn)]),
                 HookMatcher(
                     hooks=[
@@ -1098,10 +1128,6 @@ async def run_reflection(
                 turn.savepoint = savepoint
             turn.append("status", "started")
 
-            bd_context = ""
-            if await kb.ensure_beads(user_slug):
-                bd_context = await kb.bd_prime(user_slug)
-
             # Counted before the turn starts, from the same ledger the prompt
             # is built from, so the guard and the evidence the agent was shown
             # cannot disagree.
@@ -1123,7 +1149,7 @@ async def run_reflection(
             async for message in query(
                 prompt=prompt,
                 options=_reflection_options(
-                    user_slug, turn, bd_context, no_skill_failures, resume=resume
+                    user_slug, turn, no_skill_failures, resume=resume
                 ),
             ):
                 for kind, data in _render(message):
@@ -2207,7 +2233,7 @@ async def _run_turn(
         # evicted and blocks the whole household behind it - see img-r7o.
         #
         # It covers the setup too, not just the agent loop. The savepoint and
-        # the bd calls used to sit above it, so one hung `git add` or `bd`
+        # the ledger calls used to sit above it, so one hung `git add` or `bd`
         # held a turn RUNNING forever: every later message in its conversation
         # was injected into an inbox nobody read, every other conversation got
         # a 409, and Stop ended it without the `turn_failed` the client needs.
@@ -2262,13 +2288,9 @@ async def _run_turn(
             prompt, turn.prompt = with_edit_note(prompt, edit_note)
             turn.append("status", "started")
 
-            bd_context = ""
-            if await kb.ensure_beads(user_slug):
-                bd_context = await kb.bd_prime(user_slug)
-
             async for message in query(
                 prompt=_input_stream(turn, prompt, images),
-                options=_options(user_slug, resume, bd_context, turn),
+                options=_options(user_slug, resume, turn),
             ):
                 for kind, data in _render(message):
                     turn.append(kind, data)

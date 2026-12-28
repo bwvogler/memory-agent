@@ -415,8 +415,6 @@ def test_a_slow_backlog_export_does_not_fail_a_finished_reply(
         await asyncio.sleep(0.5)  # past the 0.3s turn timeout
 
     monkeypatch.setattr(agent.kb, "create_savepoint", ok)
-    monkeypatch.setattr(agent.kb, "ensure_beads", ok)
-    monkeypatch.setattr(agent.kb, "bd_prime", empty)
     monkeypatch.setattr(agent.kb, "export_backlog", slow_export)
     monkeypatch.setattr(agent, "_options", lambda *_a, **_k: None)
     monkeypatch.setattr(agent, "query", no_messages)

@@ -304,19 +304,18 @@ def ensure_savepoint(state: dict[str, Any], session_id: str) -> str | None:
 # --- rule three: no deferring work without filing it ------------------------
 
 FILE_IT = (
-    'You wrote "{phrase}" but ran no `bd` command, and this session is working '
+    'You wrote "{phrase}" but filed nothing, and this session is working '
     "directly on the knowledge base - so nothing else is recording it. The "
     "deployed agent's Stop guard covers its own turns, not this one, and there "
     "is no signal capture and no conversation event log on this path either. "
     "Said in chat, this work is gone when the session ends.\n\n"
     "File it against whichever ledger owns it.\n\n"
     "About the WIKI's content - a page to write, a missing GUIDE.md, a "
-    "restructure - goes to prod's volume ledger, where the household agent "
+    "restructure - goes to prod's task ledger, where the household agent "
     "that could act on it will actually see it:\n\n"
-    '    scripts/fly.sh --write bd create "Short, specific title" \\\n'
-    '      --description="What needs doing, where, and why - written for '
-    'someone with no memory of this session." \\\n'
-    "      --type=task --priority=2\n\n"
+    '    scripts/fly.sh --write tasks add --title "Short, specific title" \\\n'
+    '      --description "What needs doing, where, and why - written for '
+    'someone with no memory of this session."\n\n'
     "About the APP or this image - a defect, a missing capability, anything "
     "needing a deploy - goes to this repo's ledger, which is committed:\n\n"
     '    bd create "Short, specific title" \\\n'
