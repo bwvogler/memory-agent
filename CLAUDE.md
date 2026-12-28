@@ -1352,7 +1352,8 @@ activity goes in its skill or folder guide, and a fact about a person on their
 wiki page. The wiki's `CLAUDE.md` is gone. The rule is in the system prompt as
 well as in `kb-curator`, because a turn may never open that skill.
 `agent.retire_memory_file` moves an existing file's notes into the guide at
-startup and deletes it only after reading them back. See the amendment in
+startup, and before each conversation turn since a revert can bring the file
+back, and deletes it only after reading them back. See the amendment in
 `docs/decisions/0004`.
 
 **Proposed, not built: the Fair Play deck as the wiki's spine.** ADR 0011

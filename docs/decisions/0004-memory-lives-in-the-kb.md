@@ -86,10 +86,13 @@ paragraph in the prompt. Those trials ran the real prompt and options against a
 plain folder with invented pages, before this change; the new wording has not
 been put to a model.
 
-**Existing notes are moved, not dropped.** `agent.retire_memory_file` runs at
-startup, appends the old file's notes to the guide, reads the guide back, and
-deletes the old file only if every line is there. A failure leaves the file and
-logs a warning. An untouched seed stub is deleted without being copied.
+**Existing notes are moved, not dropped.** `agent.retire_memory_file` appends
+the old file's notes to the guide, reads the guide back, and deletes the old
+file only if every line is there. A failure leaves the file, puts the guide back
+as it was, and logs a warning. It runs at startup and again before each
+conversation turn's savepoint, because the file can return: reverting to a
+savepoint from before the move restores it, and a skill a household has edited
+may still name it. An untouched seed stub is deleted without being copied.
 
 The cost: reflection may not write `AGENT_GUIDE.md`, and could not write
 `CLAUDE.md` either, so nothing is lost there. But conventions and notes now

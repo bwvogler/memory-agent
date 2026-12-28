@@ -310,13 +310,53 @@ def _holds(text: str, notes: list[str]) -> bool:
     )
 
 
+# Notes this process already failed to move, so a store that will not keep them
+# costs one attempt per start and not a rewrite of the guide on every turn.
+_unmoved_notes: set[str] = set()
+
+
+def _append_notes(guide: Path, body: str, notes: list[str]) -> bool:
+    """Add `body` to the guide and read it back; put the guide back if it failed.
+
+    The guide is rewritten whole, so a write that is cut short takes the
+    household's conventions with it unless the original text is restored.
+    """
+    text = guide.read_text(encoding="utf-8")
+    if _holds(text, notes):
+        return True
+    try:
+        guide.write_text(
+            f"{text.rstrip()}\n\n## Notes carried over from CLAUDE.md\n\n{body}\n",
+            encoding="utf-8",
+        )
+        if _holds(guide.read_text(encoding="utf-8"), notes):
+            return True
+        log.warning("%s did not read back with the notes added", guide)
+    except (OSError, UnicodeDecodeError) as exc:
+        log.warning("could not add notes to %s: %s", guide, exc)
+    try:
+        guide.write_text(text, encoding="utf-8")
+        restored = _lines(guide.read_text(encoding="utf-8")) == _lines(text)
+    except (OSError, UnicodeDecodeError):
+        restored = False
+    if not restored:
+        log.error(
+            "%s could not be put back after a failed write and may be damaged; "
+            "its last good text is in the newest savepoint",
+            guide,
+        )
+    return False
+
+
 def retire_memory_file() -> None:
     """Move an existing CLAUDE.md into AGENT_GUIDE.md, then delete it.
 
-    There used to be two files loaded on every turn. Runs at each startup and
-    does nothing once the file is gone. The delete happens only after the
-    guide has been read back with every line of the notes in it, so any
-    failure leaves the original in place for the next start to retry.
+    There used to be two files loaded on every turn. Runs at startup and before
+    each conversation turn, because the file can come back: a revert to before
+    the move restores it, and a skill edited by hand may still name it. Does
+    nothing when there is no file. The delete happens only after the guide has
+    been read back with every line of the notes in it; on any failure the
+    original stays and the guide is put back as it was.
     """
     if not kb.is_mounted():
         return
@@ -326,22 +366,14 @@ def retire_memory_file() -> None:
         if not old.exists():
             return
         body = old.read_text(encoding="utf-8").strip().removeprefix("# Memory\n")
+        body = body.strip()
+        if body in _unmoved_notes:
+            return
         notes = _lines(body)
-        if notes and notes != [_MEMORY_STUB]:
-            text = guide.read_text(encoding="utf-8")
-            if not _holds(text, notes):
-                guide.write_text(
-                    f"{text.rstrip()}\n\n## Notes carried over from CLAUDE.md\n\n"
-                    f"{body.strip()}\n",
-                    encoding="utf-8",
-                )
-                if not _holds(guide.read_text(encoding="utf-8"), notes):
-                    log.warning(
-                        "%s did not read back with the notes from %s; keeping both",
-                        guide,
-                        old,
-                    )
-                    return
+        if notes and notes != [_MEMORY_STUB] and not _append_notes(guide, body, notes):
+            _unmoved_notes.add(body)
+            log.warning("keeping %s: its notes are NOT loaded", old)
+            return
         old.unlink()
         log.info("moved the notes in %s into %s", old, guide)
     except (OSError, UnicodeDecodeError) as exc:
@@ -2301,6 +2333,8 @@ async def _run_turn(
                     turn.id, turn.conversation_id, turn.actor_email
                 )
 
+            # Before the savepoint, so reverting this turn does not undo it.
+            retire_memory_file()
             savepoint = f"turn-{turn.id}"
             if await kb.create_savepoint(savepoint):
                 turn.savepoint = savepoint
