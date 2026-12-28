@@ -36,7 +36,10 @@ OWNER = os.environ["KB_DATABASE_URL"]
 REAL = pathlib.Path(os.environ.get("KB_MOUNT", "/mnt/kb"))
 PROBE = pathlib.Path("/tmp/kb-mount-role-probe")
 GRANTS = pathlib.Path("/srv/scripts/kb-mount-role.sql").read_text()
-LEDGER = ("tasks", "task_blocks", "task_notes", "task_imports", "task_shipped")
+LEDGER = (
+    "tasks", "task_blocks", "task_notes", "task_imports", "task_shipped",
+    "skill_log", "skill_log_imports",
+)
 
 
 def names(root):
@@ -207,6 +210,9 @@ def test_control_the_owning_role_mount_exposes_app_tables(mount_role):
     # The ledger's tables exist and the owning role's mount shows them, so the
     # assertion below that the restricted one does not is about the role.
     assert "tasks" in mount_role["control_real_mount_exposes"]
+    # And the skill log's, which live beside them for the same reason.
+    assert "skill_log" in mount_role["control_real_mount_exposes"]
+    assert "skill_log_imports" in mount_role["control_real_mount_exposes"]
 
 
 def test_the_restricted_role_mounts(mount_role):
@@ -227,6 +233,17 @@ def test_the_restricted_mount_cannot_see_the_task_ledger(mount_role):
     """
     assert mount_role["reach_ledger"] == []
     for table in ("tasks", "task_blocks", "task_notes"):
+        assert table not in mount_role["probe_root"]
+        assert table not in mount_role["probe_public_schema"]
+
+
+def test_the_restricted_mount_cannot_see_the_skill_log(mount_role):
+    """The history of what the agent did to its own skills (the Skills-view
+    amendment in docs/decisions/0008). On the mount it would be rows a turn
+    could rewrite with `Write` and a table it could drop - the record of
+    self-edits, editable by the thing it records."""
+    assert mount_role["reach_ledger"] == []
+    for table in ("skill_log", "skill_log_imports"):
         assert table not in mount_role["probe_root"]
         assert table not in mount_role["probe_public_schema"]
 

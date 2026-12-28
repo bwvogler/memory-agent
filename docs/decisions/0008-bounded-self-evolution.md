@@ -488,3 +488,139 @@ Looked at in a browser, on the container stack: the change card and the
 retirement card, each drawn from a real record made through the guard on the
 real mount, with Undo clicked and the page reloaded. The events that announce
 them were written to the log by hand, since no reflection can run there.
+
+## Amendment — the log is a table read in a Skills view, not a page in the wiki
+
+The Decision says every accepted change "lands in `memory/evolution.md`",
+written by the application because a log the agent writes is a log the agent
+can forget to write. The second half stands. The first was the wrong place
+to put it, for the reasons `memory/backlog.md` was (the last amendment in ADR
+0024), plus one that file did not have.
+
+**A page inside the wiki is inside every savepoint, and this page was the
+record of things a savepoint undoes.** Reverting any turn that started before
+a reflection reset the file with everything else, so the line saying the
+agent had changed a skill left along with the change - tidy, and it also
+took out every later line, including the `undone:` entry for an Undo that
+the reset did not reverse. The page could not be sorted or narrowed to one
+skill, nobody could edit it (`kb._APP_WRITTEN`), and its only action was a
+URL printed in prose. And unlike the backlog it had no source to be rebuilt
+from: change records in `$WORK_DIR/.skill-changes/` keep the newest 200 and
+hold file text, so the page was the only long-lived history there was.
+
+**The log is `public.skill_log` in the KB database, and people read it in a
+Skills view.** `evolve.log_changes` and `log_undo` insert rows - one `change`
+row per skill a reflection changed, carrying the reflection's savepoint and
+the id of its change record, and one `undo` row per change a person undid.
+The table is created by `kb.ensure_ledger` beside the task ledger, for that
+ledger's two reasons: the session database is optional and this record must
+not be, and a table in `public` granted to nobody is one the restricted
+mount role cannot see (`tests/test_mount_role.py` now asserts that for both
+new tables). On the mount it would have been the record of self-edits,
+writable with `Write` by the thing it records.
+
+`GET /api/skills` returns the rows as `log`, with `?skill=` to narrow them,
+and `static/skills.js` draws every skill (the retired ones included, read
+from `retired-skills/`), its use, and the history. It is a second section of
+the area the Tasks view opened in - one app-bar button, a switcher between
+Tasks and Skills, `/skills` and `/skills/<name>` beside `/tasks` - and not a
+pane, for the reason that view is not one.
+
+Four rules, each one a place this could have gone quietly wrong.
+
+1. **What the table says and what the volume allows are different facts.**
+   A row is history; `undoable` is whether the change record is still on the
+   volume and not undone (`evolve.annotate_log`). A change older than the 200
+   records is listed without a button. The other direction is covered too: a
+   record with no row is a change whose log write failed, and it is listed,
+   marked as recovered, because the failure this log exists to prevent is an
+   edit nobody noticed. Records saved before this release are not that case
+   and are not drawn as it: the import gives each its row (rule 3).
+2. **A Revert marks rows instead of removing them.** The table is outside
+   every savepoint, so after the reset `main._revert_holding` sets
+   `rolled_back_at` on each row whose savepoint is the reverted one or in the
+   confirmed `later` list. Such a row offers no Undo: its files already hold
+   what they held before, and the route could only answer 409. This is
+   better than what the page did by accident, since the fact that a change
+   was made and then rolled back stays readable.
+3. **The old page is imported before it is deleted, entry by entry.**
+   `evolve.import_evolution_log` copies each `## ` entry into a `legacy` row
+   (heading as the summary, text kept verbatim, and the heading recorded as a
+   savepoint where it is one, so reverting an old reflection marks its
+   entry), records the import in `skill_log_imports` in the same transaction,
+   and only then unlinks the file. A failed insert leaves the file for the
+   next boot. It runs at startup and after every revert, because every
+   savepoint from before this release holds the page and a reset to one
+   brings it back. What keeps that copy from being inserted again is a hash
+   of each entry's own text (`entry_sha`, unique), not the fact that a file
+   of that name was read once: a per-file gate would also have deleted,
+   unread, the page an older image writes if this release is rolled back and
+   then deployed again. Three things the import does so that old history
+   reads as history:
+   - An entry that names exactly one skill is stored with it (`- <skill>:`
+     change lines, `undone: <skill> (<date>)` headings), since a skill's own
+     page is a filter on that column. One that names two, or none, has no
+     skill; `GET /api/skills?skill=` returns how many such entries there are
+     as `log_unattributed`, and the page says older entries are in the full
+     history instead of "The agent has not changed this skill."
+   - Every change record still on the volume gets the `change` row it never
+     had (`evolve.record_rows`: savepoint `reflect-<reflection_id>`, dated
+     when it was saved), and an `undo` row if it was undone. Those records
+     were logged to the page, not the table, so the view would otherwise
+     take each for a failed log write - and a Revert could not mark a row
+     that does not exist.
+   - An old entry that only repeats such rows (every change line carries
+     ``change `<id>` `` and each id has a row; or it is the `undone:` entry
+     of one) is not also kept as `legacy`, so one change is one row. That is
+     decided from the table, so it holds for a restored page after the
+     record has aged off the volume. An entry with one line no record covers
+     is kept whole.
+
+   Only a file starting with the header the app wrote is touched. That
+   header had one wording in all the history this was checked against, which
+   was a shallow clone reaching back to August 2026 and not the file's first
+   commit.
+4. **A log that cannot be read is an error, never an empty history.**
+   `log` is `null` with `log_error`, and the view says so above a list of
+   skills it can still read from disk. "The agent has changed nothing" and
+   "could not look" must not draw the same screen.
+
+`evolution.md` is no longer refused by the hand editor: nothing writes it,
+so a household's own page of that name is an ordinary page.
+
+What it costs. A log write is now a database round trip at the end of a
+reflection, where a pause can land; the pause handler logs again, so the
+table has a unique index on `(change_id, kind)` and the insert ignores a
+conflict; a timeout can land there too, and `_salvage_reflection_edits`
+logs under the records already saved rather than saving them again. An
+imported entry has no date of its own, so `legacy` rows sort after
+everything else in the file's order and the view shows them undated, and
+none offers an Undo: a change whose record is still on the volume is a
+`change` row with its own Undo instead, and one whose record is gone has
+nothing to restore from. A record whose reflection was reverted before this
+release left no entry in the page to say so, and its row reads "in effect"
+with an Undo that answers 409. An Undo that a later Revert reverses is still
+shown as undone, which is the cost the amendment above already records for
+the card. And a household that edited its `reflect` skill keeps a sentence
+about `memory/evolution.md`, since the seeder will not replace an edited
+file; the sentence says the application writes it, so the agent has no
+reason to.
+
+Measured: the fast tier covers each rule, and each was mutation-checked
+(delete before insert, delete on a failed insert, a second import, a
+rolled-back or undone row offering Undo, `undoable` ignoring the record, an
+unread log returned as empty, the revert not marking or not removing). The
+SQL was run against a local Postgres 16, schema twice over included. The
+view was looked at in headless Chromium against the real `static/` with a
+stubbed API, desktop light and dark and a phone profile, with hostile names
+and summaries, an Undo that succeeds and one answered 409. The import's
+later rules (a skill per entry, rows for records, per-entry hashes, and the
+salvage path keeping the records it has) were mutation-checked the same way
+and their SQL run against a local Postgres 16; the empty-state wording was
+run under node with a stub DOM, not in a browser.
+
+Not measured here: the container tests for the import through the real
+mount, for `GET /api/skills` against the real table, and for the restricted
+mount were written and left to CI. Nothing has run against production, whose
+`evolution.md` is the only real one there is. No reflection run by a model
+has written a row.

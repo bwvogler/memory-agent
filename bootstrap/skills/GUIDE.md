@@ -43,7 +43,7 @@ searching instead.
 A reflection turn - the agent reviewing its own recent turns - may rewrite or
 create a skill here, one per reflection, inside the same conventions. Each such
 change appears in the conversation with its diff and an Undo button, and in
-`evolution.md`.
+the app's Skills view, which keeps the history of every change.
 
 `kb-curator`, the skill loaded on every turn, ships with the app and cannot be
 edited here. It carries a `LEARNED.md` overlay recording lessons picked up over

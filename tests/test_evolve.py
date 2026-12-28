@@ -607,24 +607,51 @@ def test_a_broken_guard_does_not_break_the_turn():
 # --- the visible record ----------------------------------------------------
 
 
-def test_the_evolution_log_is_newest_first(monkeypatch, tmp_path):
+def test_the_skill_log_is_rows_newest_first(monkeypatch, tmp_path, skill_log):
+    """The log is a table now; nothing is written into the wiki for it."""
     monkeypatch.setattr(evolve.kb, "workspace_root", lambda: tmp_path)
     change = evolve.Change("lint", "/kb/skills/lint/SKILL.md", True, 0)
 
     asyncio.run(evolve.log_changes([change], "reflect-aaa", "signal kb-1"))
     asyncio.run(evolve.log_changes([change], "reflect-bbb", "manual"))
 
-    text = (tmp_path / evolve.EVOLUTION_LOG).read_text()
-    assert text.index("reflect-bbb") < text.index("reflect-aaa")
-    assert text.startswith("# Evolution log")
-    assert text.endswith("\n")  # ADR 0007: a missing newline cries wolf
-    assert "rewrote description" in text
-
-
-def test_nothing_is_logged_when_nothing_changed(monkeypatch, tmp_path):
-    monkeypatch.setattr(evolve.kb, "workspace_root", lambda: tmp_path)
-    asyncio.run(evolve.log_changes([], "reflect-aaa", "manual"))
+    listed = asyncio.run(evolve.kb.list_skill_log())
+    assert listed is not None
+    assert [r["savepoint"] for r in listed["rows"]] == ["reflect-bbb", "reflect-aaa"]
+    first = listed["rows"][0]
+    assert (first["kind"], first["skill"], first["trigger"]) == (
+        "change",
+        "lint",
+        "manual",
+    )
+    assert first["summary"] == "lint: rewrote description"
     assert not (tmp_path / evolve.EVOLUTION_LOG).exists()
+
+
+def test_nothing_is_logged_when_nothing_changed(skill_log):
+    asyncio.run(evolve.log_changes([], "reflect-aaa", "manual"))
+    assert skill_log.rows == []
+
+
+def test_one_row_per_skill_however_many_files_changed(skill_log):
+    """A reflection that rewrote a skill and added a reference changed one
+    skill: one row, saying both."""
+    changes = [
+        evolve.Change("lint", "/kb/skills/lint/SKILL.md", True, 0),
+        evolve.Change(
+            "lint", "/kb/skills/lint/references/x.md", False, 0, created=True
+        ),
+    ]
+    asyncio.run(evolve.log_changes(changes, "reflect-aaa", "manual"))
+    (row,) = skill_log.rows
+    assert row["summary"] == "lint: rewrote description and added references/x.md"
+
+
+def test_a_log_that_cannot_be_written_does_not_raise(skill_log):
+    skill_log.fail = True
+    change = evolve.Change("lint", "/kb/skills/lint/SKILL.md", True, 0)
+    asyncio.run(evolve.log_changes([change], "reflect-aaa", "manual"))
+    asyncio.run(evolve.log_undo({"id": "c1", "skill": "lint"}, "Brian"))
 
 
 def test_repeated_edits_to_one_skill_collapse_to_their_net_effect():

@@ -14,7 +14,8 @@ the TigerFS workspace.
 - `app/tasks.py` — the task ledger as `mcp__tasks__*` tools for the agent, and
   `python -m app.tasks` for a laptop (`docs/decisions/0024`)
 - `app/taskview.py` — the Tasks view's filtering, sorting and hidden-counts,
-  pure (`docs/decisions/0024`); `static/tasks.js` paints it
+  pure (`docs/decisions/0024`); `static/tasks.js` paints it. `static/skills.js`
+  paints the Skills view beside it, from `GET /api/skills`
 - `app/kbview.py` — a directory's `VIEW.md` spec: normalising it, and building
   the sorted, grouped entries its index renders (`docs/decisions/0018`)
 - `app/signals.py` — records which skills each turn used and files a task when
@@ -23,8 +24,9 @@ the TigerFS workspace.
   shell command may corrupt a KB file, and no turn may defer work without
   filing it
 - `app/evolve.py` — bounded self-evolution: what a reflection turn may change
-  about its own skills, enforced as a hook, plus the evolution log and the
-  per-change records that let one change be undone alone
+  about its own skills, enforced as a hook, plus the skill log (rows in
+  `public.skill_log`, and the import of the old `evolution.md`) and
+  the per-change records that let one change be undone alone
 - `app/interact.py` — the round-trips to the human (a question tool, a
   permission callback) and the hooks that report tool results and subagents
 - `app/plans.py` — plan mode: the `propose_plan` tool, and turning a person's
@@ -559,7 +561,11 @@ It is **not a fourth pane**, on purpose: the ledger is consulted, not lived
 in, so it is one icon button in the app bar (`#open-tasks`), addressable as
 `/tasks` and `/tasks/<id>`, opening in the centre pane the way a plan does
 and leaving by its own Close. The phone's navigation bar keeps its three
-items.
+items. That button now opens **one area with sections**: a switcher (Tasks |
+Skills) sits above whichever is showing, `openBackstage(section, id)` in
+`static/app.js` is the door to both, the button opens the section used last,
+and `/skills` and `/skills/<name>` are addressable too. Later views of the
+same kind (costs, signals, health) are further sections, not further icons.
 
 It filters, which ADR 0018 forbids an index to do, under the condition that
 makes it acceptable: **every active filter says how many tasks it hides**,
@@ -1228,7 +1234,7 @@ queued and pauses the reflection (`agent.preempt_reflection`). The reflection
 re-checks each skill file it touched against its own savepoint, using the
 write guard's bound and not a content hash, since the store re-serialises
 markdown. If every file is intact, its edits are kept and logged to
-`evolution.md` as paused, and it later resumes its own session. If any file
+the skill log as paused, and it later resumes its own session. If any file
 is torn, it is rolled back and restarts from scratch. A signal reflection that
 finds a message queued is deferred the same way. A pause records
 `signals.OUTCOME_PREEMPTED`, which files no bead, since a bead would start
@@ -1434,9 +1440,45 @@ into a shipped skill, and it runs through a human.
 Reflection is an ordinary Turn, so it savepoints
 and reverts like any other; a Revert also files a `REJECTED self-edit` bead,
 without which the loop oscillates forever on the same evidence. Every accepted
-change lands in `memory/evolution.md`, written by the application rather than
+change lands in the skill log, written by the application rather than
 the agent, because the failure mode to design against is not a bad edit but an
 unnoticed one.
+
+**That log is a table read in a Skills view, and `memory/evolution.md` is
+gone.** The page was inside every savepoint, so a Revert took lines out of
+the record of the very things it undoes; it could not be sorted or acted on;
+and it was the only long-lived history, since change records keep the newest
+200. Now `evolve.log_changes`/`log_undo` insert into `public.skill_log` in
+the KB database (created by `kb.ensure_ledger`, in `public` and granted to
+nobody, for the task ledger's reasons), `GET /api/skills` returns the rows as
+`log` (`?skill=` narrows them), and `static/skills.js` paints every skill,
+its use and the history, to the rules `tasks.js` follows.
+
+Four things to keep. `undoable` is the volume's fact, not the table's
+(`evolve.annotate_log`): the record must still be in `.skill-changes/` and
+not undone, and a record with no row - a log write that failed - is still
+listed. A Revert marks rows rather than removing them
+(`kb.mark_skill_log_rolled_back`, for the reverted savepoint and the
+confirmed `later` list), and a marked row offers no Undo. The old page is
+imported before it is deleted (`evolve.import_evolution_log`: `legacy` rows
+and the `skill_log_imports` row in one transaction, then the unlink), at
+startup and after every revert, because old savepoints hold the page, and a
+file without the app's header is left alone. The import decides **per entry,
+never per file**: a unique hash of each entry's text (`entry_sha`) is why a
+restored copy adds nothing, and why a page an older image writes after a
+rollback is not deleted unread. It also gives every change record still on
+the volume the `change` (and `undo`) row it never had - those were logged to
+the page, so the view would otherwise call each a failed log write and a
+Revert could not mark it - and drops an old entry that only repeats such
+rows. An entry naming exactly one skill is stored with it; for the rest,
+`?skill=` returns `log_unattributed` and a skill's page says older entries
+are in the full history rather than "has not changed". And a log that cannot be read
+is `log: null` with `log_error`, never an empty list. A pause can land while
+the log write waits on the database, and the pause handler logs again, so
+the table has a unique index on `(change_id, kind)`; a timeout landing there
+reaches `_salvage_reflection_edits`, which logs under the records already
+saved instead of saving a second set. See the last amendment
+in `docs/decisions/0008`.
 
 It fires on a Stage-2 signal or a turn worth reviewing, and can be triggered directly with
 `POST /api/reflect`. The manual path is not a convenience: bead `kb-3sv` gated

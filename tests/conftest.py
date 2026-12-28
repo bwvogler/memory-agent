@@ -288,6 +288,141 @@ def _wait_for_health(timeout_s: int = 180) -> None:
     )
 
 
+class FakeSkillLog:
+    """`public.skill_log` as a list, with the table's two rules.
+
+    The real SQL is checked in the container tier. What the fast tier needs is
+    its behaviour: one row per `(change_id, kind)`, newest first with the old
+    file's entries last, and an import that takes each old entry once (by its
+    `sha`) and leaves out one whose changes are rows already. Set `fail` to
+    make every call behave as an unreachable table does.
+    """
+
+    NAMES = (
+        "log_skill_entry",
+        "list_skill_log",
+        "mark_skill_log_rolled_back",
+        "import_skill_log",
+        "count_unattributed_skill_log",
+    )
+
+    def __init__(self):
+        self.rows: list[dict] = []
+        self.imports: dict[str, int] = {}
+        self.fail = False
+        self.real: dict = {}
+        self._clock = 0
+
+    def _at(self) -> str:
+        self._clock += 1
+        return f"2026-12-28T10:{self._clock // 60:02d}:{self._clock % 60:02d}+00:00"
+
+    def _add(self, **row) -> None:
+        self.rows.append(
+            {
+                "id": len(self.rows) + 1,
+                "at": self._at(),
+                "skill": None,
+                "summary": "",
+                "trigger": None,
+                "savepoint": None,
+                "change_id": None,
+                "by": None,
+                "body": None,
+                "rolled_back_at": None,
+            }
+            | row
+        )
+
+    async def log_skill_entry(self, kind, **fields) -> bool:
+        if self.fail:
+            return False
+        change_id = fields.get("change_id")
+        if change_id and any(
+            r["change_id"] == change_id and r["kind"] == kind for r in self.rows
+        ):
+            return True
+        self._add(kind=kind, **fields)
+        return True
+
+    async def list_skill_log(self, limit=500, skill=None):
+        if self.fail:
+            return None
+        rows = [r for r in self.rows if skill is None or r["skill"] == skill]
+        rows.sort(key=lambda r: (r["kind"] != "legacy", r["at"], r["id"]), reverse=True)
+        legacy = [r for r in rows if r["kind"] == "legacy"]
+        rows = [r for r in rows if r["kind"] != "legacy"] + legacy
+        return {"rows": [dict(r) for r in rows[:limit]], "total": len(rows)}
+
+    async def mark_skill_log_rolled_back(self, savepoints):
+        if self.fail:
+            return None
+        marked = 0
+        for row in self.rows:
+            if (
+                row["savepoint"] in savepoints
+                and not row["rolled_back_at"]
+                and row["kind"] != "undo"
+            ):
+                row["rolled_back_at"] = self._at()
+                marked += 1
+        return marked
+
+    async def count_unattributed_skill_log(self):
+        if self.fail:
+            return None
+        return sum(1 for r in self.rows if r["kind"] == "legacy" and not r["skill"])
+
+    def _has(self, change_id, kind) -> bool:
+        return any(r["change_id"] == change_id and r["kind"] == kind for r in self.rows)
+
+    async def import_skill_log(self, source, entries, records=None):
+        if self.fail:
+            return None
+        added = 0
+        for record in records or []:
+            if self._has(record["change_id"], record["kind"]):
+                continue
+            self._add(**{**record, "at": record["at"].isoformat()})
+            added += 1
+        # Newest first in the file, so the first entry gets the latest time.
+        stamps = sorted((self._at() for _ in entries), reverse=True)
+        for stamp, entry in zip(stamps, entries, strict=True):
+            kind, ids = entry.get("covered_by") or ("", [])
+            if ids and all(self._has(i, kind) for i in ids):
+                continue
+            if any(r.get("entry_sha") == entry["sha"] for r in self.rows):
+                continue
+            fields = ("summary", "body", "trigger", "savepoint", "skill")
+            self._add(
+                kind="legacy",
+                entry_sha=entry["sha"],
+                **{k: entry.get(k) for k in fields},
+            )
+            self.rows[-1]["at"] = stamp
+            added += 1
+        seen = source in self.imports
+        self.imports[source] = self.imports.get(source, 0) + added
+        return "already" if seen and not added else "imported"
+
+
+@pytest.fixture(autouse=True)
+def skill_log(monkeypatch):
+    """Every fast test gets an in-memory skill log instead of a database.
+
+    `evolve.log_changes` runs at the end of every reflection, and unpatched it
+    would try to open a real connection pool from whatever test got there.
+    `skill_log.real` holds the functions it replaced, for the tests of them.
+    """
+    from app import kb  # noqa: PLC0415 - keep conftest import-light
+
+    fake = FakeSkillLog()
+    for name in FakeSkillLog.NAMES:
+        fake.real[name] = getattr(kb, name)
+        monkeypatch.setattr(kb, name, getattr(fake, name))
+    return fake
+
+
 @pytest.fixture(autouse=True)
 def _isolated_outbox_and_pending_reflection(tmp_path, monkeypatch):
     """Keep the message queue and the pending-reflection slot per test.
