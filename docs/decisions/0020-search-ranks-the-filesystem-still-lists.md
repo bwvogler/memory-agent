@@ -401,3 +401,72 @@ distances look like. No real agent turn has been sent one of these notes, so
 whether an agent reads the pages it is pointed at is unknown. The numbers in
 the rule - four words, top ten, half the words, two to a folder - are
 starting points and none is fitted.
+
+### What real embeddings changed
+
+Everything above was written before the dense half had met a real embedding.
+It then did: 28 invented household pages and the seeded skill files, cut by
+`search.chunk_document` and embedded with `voyage-4-lite` into a throwaway
+Postgres 16 with pgvector 0.6, and 26 invented messages run through
+`search.candidates` and `related.select`. Eight messages share words with one
+page, eight paraphrase one page and share almost none, eight are chit-chat.
+Three things changed, and the first corrects the review's fourth item.
+
+1. **Half the message's words was too high a bar when both halves agree.**
+   "Can we make the ragu with pork mince instead of beef this weekend" put
+   the ragu page first in both halves and shared three of its seven words;
+   half is four, and the page was passed over. With a second opinion from
+   the dense half, the bar is two shared words (`AGREE_WORDS`). With no
+   embedding key there is nothing to agree with and the bar stays at half.
+   On the sixteen messages that were about a page: no floor at all offered
+   the right page for thirteen and 26 other pages beside them, half the
+   message offered seven and none, two words offers nine and one.
+2. **One shared word is never enough, in either mode.** `needed` was capped
+   at the message's own term count, so a message with one word left after
+   stop words - "what do you think about it" keeps `think` - was held to a
+   bar of one, which every page that says the word meets. The cap is gone.
+   The cost is real: "what about the patio then" keeps only `patio`, and
+   with no key it now finds nothing. With a key the ceiling below finds it.
+3. **A distance ceiling is set, in `fly.toml`, at 0.6.** The right page for a
+   paraphrase sat between 0.40 and 0.58 cosine distance, for a worded
+   message between 0.29 and 0.49, and the nearest page to chit-chat was
+   never under 0.68. Making the pages three times longer with other subjects
+   mixed in moved the paraphrase range to 0.45-0.57 and the chit-chat floor
+   to 0.71. At 0.6 all sixteen right pages are offered, chit-chat is offered
+   nothing, and four other pages come along, each a neighbour of the subject
+   (the patio page for a message about the deck, the packing list for one
+   about a trip). At 0.55 one paraphrase in eight is missed in two of the
+   three runs. The number is in `fly.toml` and not a default in the code
+   because it describes one embedding model; a deployment that changes
+   `VOYAGE_MODEL` must refit it or remove it.
+
+A second review, of the commit that fixed the first one's findings, found
+that the fifth fix was half a fix. The pattern was applied "before either
+half is ranked" as a `WHERE` beside the dense half's `ORDER BY ... LIMIT`,
+and a filter on an HNSW scan is applied to the rows the index has already
+returned - at most `hnsw.ef_search` of them, 40 by default. Reproduced on
+6,000 chunks, a third of them never offered: 21 dense rows came back where
+30 could be offered, and none with `ef_search` at 10. The dense half of
+`candidates` is now exact: a materialised scan computes the distance for
+every chunk that can be offered and sorts that. It cannot use the index and
+costs 32 ms on those 6,000 chunks against 9 ms. `search.search` keeps the
+index; it has no filter to get wrong. The container tier pins it by running
+the statement twice on one connection, once as the planner likes and once
+with the index forced and `ef_search` at 1, and requiring the same dense
+rows; the earlier statement was run that way by hand, not in that tier.
+
+Measured, in addition to the above: `candidates` took a median 0.45 s and at
+most 0.72 s per message with the real embedding call inside it, 58 calls,
+none past the one-second bound - from a cloud sandbox, not from Fly. With no
+pattern, the ten nearest chunks to "how should a new source be ingested into
+the wiki as a page" were nine skill chunks and `AGENT_GUIDE.md`, which is
+the fifth item's premise seen with real vectors.
+
+Not measured, and it bounds all of this. The pages and the messages were
+invented by the same author, for this test, so 0.6 is a starting value that
+happens to separate them; it is not fitted on a household's wiki, whose
+pages are longer, older and messier. The real database could not be reached
+from where this was run. No real agent turn has been sent a note. And a
+question about how a folder is laid out, which matches that folder's
+`GUIDE.md` and no page in it, is offered nothing: a guide only travels with
+a page.

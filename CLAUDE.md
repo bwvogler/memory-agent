@@ -288,23 +288,33 @@ with the reranker, so `search.observe_message` never labels it. Files that
 are never offered (skills, root files, `VIEW.md`) are left out *before*
 either half is ranked: `related.NEVER_OFFERED` is one regular expression,
 matched by Postgres there and by Python in `select`, so keep it to syntax
-both read alike. And the embedding call has its own one-second bound inside
+both read alike. For the dense half "before" means an exact scan
+(`dense_all`, MATERIALIZED): a `WHERE` beside an HNSW scan filters the 40
+rows the index already returned, so never-offered chunks still used the
+slots up. That statement gives up the vector index on purpose. And the embedding call has its own one-second bound inside
 `candidates`, because Voyage's retry waits five and a rate-limited key would
 otherwise mean no candidates where no key would have found the lexical ones.
 
 The rule (`related.select`, pure) is agreement, and the reason is that the
 fused score cannot gate anything: it is built from ranks, so the best hit for
 "thanks, go ahead" scores what the best hit for a real question does. A chunk
-is offered when both halves put it in their own top ten and it holds half the
-message's words, between two and four. With no embedding key there is one
-half and the same bar on words. The bar on words is part of the rule with a
-key too: the lexical half is an OR, so two top tens overlapping is only
-another rank test. **A page near in meaning that shares no word is not
-offered by default.** That needs `RELATED_MAX_DISTANCE`, which ships unset
-because no cosine distance has been fitted for this model on this wiki, and
-Voyage publishes none. Every message with candidates appends a `related`
-event, including one that offered nothing, and the candidates passed over are
-in it with their ranks and distances: that is the data a ceiling gets fitted
+is offered when both halves put it in their own top ten and it shares two
+words with the message (`AGREE_WORDS`). The words are part of the rule: the
+lexical half is an OR, so two top tens overlapping is only another rank test.
+With no embedding key there is one half and nothing to agree with, so the bar
+is half the message's words, between two and four. One shared word is never
+enough in either mode, so a message with one word left after stop words gets
+nothing on wording. Half the message was the bar with a key too until it was
+run on real embeddings, where it passed over a page both halves ranked first.
+
+**A page near in meaning that shares no word is offered under
+`RELATED_MAX_DISTANCE`, which is unset in the code and set to 0.6 in
+`fly.toml`.** There and not a default, because it is a number about one
+embedding model: with voyage-4-lite on invented pages, the right page for a
+paraphrase sat at 0.40-0.58 and the nearest page to chit-chat never under
+0.68. It is not fitted on a real wiki. Every message with candidates appends
+a `related` event, including one that offered nothing, and the candidates
+passed over are in it with their ranks and distances: that is the data to fit it
 from. The event is appended when the message is handed to the model
 (`related.record`, called from `agent._input_stream`), not when the pages
 were found (`related.find`), because the event is what uses a page up: a
@@ -1659,8 +1669,9 @@ waits for a person, and they resolve in opposite directions).
 `LOCATE_TIMEOUT_SECONDS` (60) is how long `locate_user` waits for a device.
 `MAX_EDIT_BYTES` (1 MB) caps the body a hand edit may save.
 `RELATED_MAX_PAGES` (5) is how many wiki pages may be offered in front of a
-message (`app/related.py`); 0 turns that off. `RELATED_MAX_DISTANCE` (unset)
-is the cosine distance within which a page is offered on meaning alone.
+message (`app/related.py`); 0 turns that off. `RELATED_MAX_DISTANCE` (unset
+in the code, 0.6 in `fly.toml`) is the cosine distance within which a page is
+offered on meaning alone.
 `REVIEW_MAX_PER_DAY` (3) is how many turns that went well may be reviewed for
 a skill worth keeping per 24 hours; each is a whole agent turn, and 0 turns
 reviews off without touching reflection on failures.

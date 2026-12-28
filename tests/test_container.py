@@ -1579,6 +1579,28 @@ async def main():
         for c in await search.candidates(sentence, never=related.NEVER_OFFERED)
     )
 
+    # The dense half must be exact over what can be offered. A filter beside
+    # an index scan is applied to the rows the index already chose, so with
+    # the index forced and one row asked of it, that version ranked at most
+    # one chunk. The same statement, the same arguments, two planner settings.
+    args = (
+        embed_module.to_pgvector(_fake_vector(wiki_talk)), wiki_talk,
+        search.CANDIDATES_PER_SIDE, search.RRF_K, 200, related.NEVER_OFFERED,
+    )
+    async with pool.acquire() as conn:
+        plain = await conn.fetch(search._CANDIDATES_HYBRID_SQL, *args)
+        await conn.execute('SET enable_seqscan = off; SET hnsw.ef_search = 1')
+        try:
+            forced = await conn.fetch(search._CANDIDATES_HYBRID_SQL, *args)
+        finally:
+            await conn.execute('RESET enable_seqscan; RESET hnsw.ef_search')
+    def _dense(rows):
+        return sorted(r['path'] for r in rows if r['dense_rank'] is not None)
+    RESULT['dense_rows_ranked'] = len(_dense(plain))
+    RESULT['dense_half_is_the_same_with_the_index_forced'] = (
+        _dense(plain) == _dense(forced)
+    )
+
     # The guide lookup reads the live table, so it needs no reindex pass.
     (root / 'GUIDE.md').write_text('# Probe guide\\n\\nHow one is laid out.\\n')
     page = related.Page(B_PATH, '', 'both', bravo[0])
@@ -1672,6 +1694,13 @@ def test_files_that_are_never_offered_are_left_out_before_anything_is_ranked(
     assert search_probe["skills_hold_ranks_when_nothing_is_left_out"] is True
     assert search_probe["never_offered_paths_hold_no_rank"] is True
     assert search_probe["an_ordinary_page_is_still_found"] is True
+
+
+def test_the_dense_half_ranks_every_chunk_that_can_be_offered(search_probe):
+    """An approximate index returns its nearest few and filters afterwards,
+    so files that are never offered used up the rows a real page needed."""
+    assert search_probe["dense_rows_ranked"] > 1
+    assert search_probe["dense_half_is_the_same_with_the_index_forced"] is True
 
 
 def test_a_page_brings_its_folders_guide(search_probe):

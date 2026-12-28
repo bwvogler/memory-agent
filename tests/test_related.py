@@ -89,10 +89,22 @@ def test_a_short_message_is_not_searched_for(text, asked):
 
 
 @pytest.mark.parametrize(
-    ("terms", "bar"), [(0, 0), (1, 1), (2, 2), (3, 2), (4, 2), (5, 3), (7, 4), (30, 4)]
+    ("terms", "bar"), [(0, 2), (1, 2), (2, 2), (3, 2), (4, 2), (5, 3), (7, 4), (30, 4)]
 )
 def test_wording_alone_needs_half_the_message_between_two_and_four(terms, bar):
     assert related.needed(terms) == bar
+
+
+@pytest.mark.parametrize("make", [cand, lexical])
+def test_one_shared_word_is_never_enough(make):
+    """`worth_asking` counts words and the search counts what is left after
+    stop words, so "what do you think about it" arrives with one term,
+    `think`. Every page says that; it held the whole bar when the bar was
+    capped at the message's own length."""
+    one_term = make("wiki/ideas/chores.md", matched=1, terms=1)
+    offer = related.select([one_term], max_pages=5)
+    assert offer.pages == ()
+    assert [why for _, why in offer.passed_over] == ["rule"]
 
 
 # --- select: the rule ---------------------------------------------------------
@@ -132,12 +144,35 @@ def test_two_top_tens_are_not_agreement_without_the_words_to_match():
     assert [(c.path, why) for c, why in offer.passed_over] == [
         ("wiki/recipes/ragu.md", "rule")
     ]
-    enough = cand("wiki/recipes/ragu.md", matched=3, terms=5, lexical_rank=6)
-    assert paths(related.select([enough], max_pages=5)) == ["wiki/recipes/ragu.md"]
+
+
+def test_agreement_needs_two_shared_words_and_not_half_the_message():
+    """Measured with real embeddings: "can we make the ragu with pork mince
+    instead of beef this weekend" shares three of its seven words with the
+    ragu page, which both halves ranked first. Half the message is four, and
+    passed it over. With two halves agreeing, two words are the bar."""
+    ragu = cand("wiki/recipes/ragu.md", matched=3, terms=7)
+    assert related.needed(ragu.terms) > ragu.matched  # the bar it used to face
+    offer = related.select([ragu], max_pages=5)
+    assert [(p.path, p.why) for p in offer.pages] == [("wiki/recipes/ragu.md", "both")]
+    two = cand("wiki/recipes/ragu.md", matched=2, terms=9, lexical_rank=6)
+    assert paths(related.select([two], max_pages=5)) == ["wiki/recipes/ragu.md"]
+
+
+def test_a_paraphrase_that_shares_a_word_is_offered_on_distance_not_agreement():
+    """With the ceiling set, a page near in meaning does not need the words.
+    One shared word is not agreement, so it is recorded as `near`."""
+    deck = cand("wiki/projects/deck.md", matched=1, terms=9, distance=0.46)
+    assert paths(related.select([deck], max_pages=5)) == []
+    offer = related.select([deck], max_pages=5, max_distance=0.6)
+    assert [(p.path, p.why) for p in offer.pages] == [("wiki/projects/deck.md", "near")]
+    far = cand("wiki/projects/deck.md", matched=1, terms=9, distance=0.7)
+    assert paths(related.select([far], max_pages=5, max_distance=0.6)) == []
 
 
 def test_a_page_near_in_meaning_alone_needs_the_ceiling_to_be_set():
-    """The shipped default offers nothing on distance: no number is fitted."""
+    """Unset offers nothing on distance: the number is about one embedding
+    model, so the code carries none and the deployment sets it."""
     near = cand("wiki/projects/patio.md", lexical_rank=None, matched=0, distance=0.3)
     assert paths(related.select([near], max_pages=5)) == []
 

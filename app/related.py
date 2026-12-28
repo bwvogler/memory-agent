@@ -34,14 +34,21 @@ What is offered is decided by `select`, which is pure. The fused score cannot
 gate anything - it is built from ranks, so the best hit for "thanks, go
 ahead" scores the same as the best hit for a real question. So the rule is
 agreement: a chunk both halves of the search put in their own top
-`AGREE_WITHIN`, which also holds enough of the message's words (`needed`).
-The second part is not optional: the lexical half is an OR, so its top ten
-exists for any message sharing one word with the wiki, and two top tens
-overlapping is a rank test too. With no embedding key there is one half and
-the same bar on words. A chunk only the dense half found is offered only
-under `RELATED_MAX_DISTANCE`, which ships unset: no cosine distance has been
-fitted for this model on this wiki, and each `related` event records the
-distances it saw so that one can be.
+`AGREE_WITHIN`, which also shares `AGREE_WORDS` words with the message. The
+second part is not optional: the lexical half is an OR, so its top ten exists
+for any message sharing one word with the wiki, and two top tens overlapping
+is a rank test too. With no embedding key there is one half and nothing to
+agree with, so the bar on words is higher: half the message's (`needed`).
+In neither mode is one shared word enough, so a message with one word left
+after stop words is offered nothing on wording.
+
+A chunk only the dense half found - a paraphrase - is offered under
+`RELATED_MAX_DISTANCE`. That is unset in the code and set in `fly.toml`,
+because it is a number about one embedding model: measured with
+voyage-4-lite on invented pages, the right page for a paraphrase sat at
+0.40-0.58 and the nearest page to chit-chat never under 0.68
+(docs/decisions/0020). Each `related` event records the distances it saw, so
+it can be fitted on a real wiki.
 
 "Top ten" means the top ten of what can be offered. `NEVER_OFFERED` is given
 to the search, which leaves those files out before it ranks anything.
@@ -84,6 +91,11 @@ MIN_WORDS = 4
 QUERY_CHARS = 2000
 # How near the top of EACH half's ranking a chunk must be to count as agreed.
 AGREE_WITHIN = 10
+# And how many of the message's words it must share for that agreement to
+# count. Half the message was tried first and measured against real
+# embeddings: it passed over a page both halves ranked first, for a question
+# about the ragu that shared three of its seven words. One is never enough.
+AGREE_WORDS = 2
 PER_DIRECTORY = 2
 MAX_GUIDES = 3
 # Candidates passed over that the event keeps, for fitting the rule.
@@ -146,9 +158,11 @@ def worth_asking(text: str) -> bool:
 
 
 def needed(terms: int) -> int:
-    """How many distinct words of the message a chunk must hold for its
-    wording to count: half of them, at least two, at most four."""
-    return min(terms, max(2, min(4, math.ceil(terms / 2))))
+    """How many distinct words of the message a chunk must hold when wording
+    is the only evidence: half of them, at least two, at most four. A message
+    with one word left after stop words therefore cannot be met, on purpose:
+    "what do you think about it" keeps `think`, and every page says that."""
+    return max(AGREE_WORDS, min(4, math.ceil(terms / 2)))
 
 
 def _offerable(path: str) -> bool:
@@ -157,15 +171,11 @@ def _offerable(path: str) -> bool:
 
 def _why(c: Candidate, *, dense: bool, max_distance: float | None) -> str | None:
     """Why this chunk is offered, or None. The whole rule; see the docstring."""
-    worded = (
-        c.lexical_rank is not None
-        and c.lexical_rank <= AGREE_WITHIN
-        and c.matched >= needed(c.terms)
-    )
+    worded = c.lexical_rank is not None and c.lexical_rank <= AGREE_WITHIN
     if not dense:
-        return "wording" if worded else None
+        return "wording" if worded and c.matched >= needed(c.terms) else None
     near = c.dense_rank is not None and c.dense_rank <= AGREE_WITHIN
-    if worded and near:
+    if worded and near and c.matched >= AGREE_WORDS:
         return "both"
     if (
         near

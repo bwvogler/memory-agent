@@ -113,9 +113,10 @@ class Config:
     # text and the agent's own queries went to Voyage.
     related_max_pages: int = int(os.environ.get("RELATED_MAX_PAGES", "5"))
     # Cosine distance within which a page only the dense half found is
-    # offered. Unset (the default) offers none on meaning alone: no distance
-    # has been fitted for this model on this wiki, and each `related` event
-    # records the distances it saw so that one can be.
+    # offered: a paraphrase. Unset here, which offers none on meaning alone,
+    # and set in fly.toml, because the number belongs to one embedding model
+    # (docs/decisions/0020 has the measurement). Each `related` event records
+    # the distances it saw, so it can be fitted on a real wiki.
     related_max_distance: float | None = _optional_float("RELATED_MAX_DISTANCE")
 
     # Display names for the household chat, since Cloudflare Access does not

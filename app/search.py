@@ -724,6 +724,17 @@ async def search(
 # rule downstream is "in each half's top ten", and filtering afterwards left
 # skill files and AGENT_GUIDE.md holding those ranks: a message in the wiki's
 # own vocabulary is nearest to the text that describes the wiki.
+#
+# For the dense half "before" needs saying twice. A WHERE on an HNSW scan is
+# applied to what the index has already returned, at most `hnsw.ef_search`
+# rows (40), so the first version of this - a filter beside the ORDER BY -
+# still let never-offered chunks use the slots up: measured on 6,000 chunks,
+# 21 dense rows came back where 30 could be offered, and none at all with a
+# smaller ef_search. `dense_all` is MATERIALIZED so the distance is computed
+# for every chunk that can be offered and the sort is exact; nothing there
+# can use the index. That costs a scan (32 ms on those 6,000 chunks, against
+# 9 ms), once per message, which is why `search` above keeps the index and
+# this statement does not.
 
 _TERMS_CTE = """
 q AS (
@@ -736,8 +747,7 @@ q AS (
            ) AS terms) t
 )"""
 
-# An array, not a join: one InitPlan, and the dense half below can still walk
-# its index with this as a filter.
+# An array, not a join: one InitPlan, read by both halves.
 _NEVER_CTE = """
 never AS (
     SELECT ARRAY(
@@ -769,12 +779,16 @@ _CANDIDATES_HYBRID_SQL = (
     + ","
     + _NEVER_CTE.format(pattern="$6")
     + """,
-dense_raw AS (
+dense_all AS MATERIALIZED (
     SELECT file_id, chunk_index, embedding <=> $1::vector AS distance
     FROM   kb_chunks
     WHERE  embedding IS NOT NULL
       AND  file_id <> ALL ((SELECT ids FROM never)::uuid[])
-    ORDER  BY embedding <=> $1::vector
+),
+dense_raw AS (
+    SELECT file_id, chunk_index, distance
+    FROM   dense_all
+    ORDER  BY distance
     LIMIT  $3
 ),"""
     + _LEX_RAW_CTE.format(over="$3")
