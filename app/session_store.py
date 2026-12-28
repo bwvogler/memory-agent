@@ -33,6 +33,8 @@ from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
+from .pool_close import close_pool
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
     from datetime import datetime
@@ -260,9 +262,11 @@ class PostgresSessionStore:
         log.info("session store ready")
 
     async def close(self) -> None:
+        """Close the pool, bounded and without raising (see app/pool_close.py)."""
         if self._pool:
-            await self._pool.close()
+            pool = self._pool
             self._pool = None
+            await close_pool(pool, "session store")
 
     def _ready(self) -> asyncpg.Pool:
         """The pool, or a message saying what actually went wrong.

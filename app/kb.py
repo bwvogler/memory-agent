@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
+from . import pool_close
 from .config import config
 
 if TYPE_CHECKING:
@@ -2114,10 +2115,12 @@ PATHS_CTE = _PATHS_CTE
 
 
 async def close_pool() -> None:
+    """Close the KB pool, bounded and without raising (see app/pool_close.py)."""
     global _kb_pool  # noqa: PLW0603 - one connection pool per process
     if _kb_pool:
-        await _kb_pool.close()
+        pool = _kb_pool
         _kb_pool = None
+        await pool_close.close_pool(pool, "KB")
 
 
 async def sql_list_files() -> list[str]:

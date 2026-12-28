@@ -218,11 +218,26 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
 
     dispatcher.cancel()
-    # Drains anything still queued before the store closes underneath it.
-    await conversations.stop_flusher()
-    if store:
-        await store.close()
-    await kb.close_pool()
+    await _shutdown()
+
+
+async def _shutdown() -> None:
+    """Drain, then close both pools - each step even if the one before failed.
+
+    Both pool closes are bounded and never raise (app/pool_close.py); the
+    `finally` chain keeps that true here as well. A dead connection used to
+    time out the store's close, which skipped the KB pool's entirely and made
+    uvicorn report a failed shutdown.
+    """
+    try:
+        # Drains anything still queued before the store closes underneath it.
+        await conversations.stop_flusher()
+    finally:
+        try:
+            if store:
+                await store.close()
+        finally:
+            await kb.close_pool()
 
 
 # A bare POST /mcp (no trailing slash - the URL published everywhere,
