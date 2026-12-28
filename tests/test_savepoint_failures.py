@@ -113,6 +113,16 @@ def test_the_production_failure_is_reproduced_and_counted(repo):
     assert kb.failed_savepoints_since(0) == ["turn-d", "turn-c"]
 
 
+def test_a_long_outage_keeps_the_first_reflection_failure(monkeypatch):
+    # Chat turns fail far more often than reflections; the one record a
+    # reflection's failure has must not be pushed out by them.
+    monkeypatch.setattr(kb, "_failed", [])
+    kb._savepoint_failed("reflect-first", 1, "error: object file x is empty")
+    for i in range(1000):
+        kb._savepoint_failed(f"turn-{i}", 1, "error: object file x is empty")
+    assert "reflect-first" in kb.failed_savepoints_since(0)
+
+
 def test_a_repaired_repository_reports_ok_again(repo):
     """The hand repair production got: master back to the parent, the empty
     file deleted. The next savepoint succeeds and the count resets."""

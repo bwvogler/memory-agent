@@ -243,7 +243,6 @@ async def _reap(proc: asyncio.subprocess.Process, argv: tuple[str, ...]) -> None
 # answering "this turn has no savepoint" (the amendment in
 # docs/decisions/0003).
 SAVEPOINT_ERROR_CHARS = 200
-SAVEPOINT_FAILURES_KEPT = 200
 
 _savepoints: dict[str, Any] = {
     "state": "unknown",
@@ -253,9 +252,12 @@ _savepoints: dict[str, Any] = {
     "last_error": None,
     "reason": None,
 }
-# (name, unix time) of recent failures, newest last. The durable record of an
-# unsavepointed turn is conversation_turns.savepoint IS NULL; this is the only
-# record a reflection or /mcp turn's failure has, so a revert can name it.
+# (name, unix time) of every failure this process saw, newest last. The durable
+# record of an unsavepointed turn is conversation_turns.savepoint IS NULL; this
+# is the only record a reflection or /mcp turn's failure has, so a revert can
+# name it. Deliberately uncapped: a cap shared with chat turns dropped exactly
+# the entries nothing else records, during a long outage - the case it is for.
+# One short tuple per failed turn, and a restart empties it.
 _failed: list[tuple[str, float]] = []
 
 
@@ -307,7 +309,6 @@ def _savepoint_failed(name: str, rc: int, err: str) -> None:
         reason=_plain_reason(rc, err),
     )
     _failed.append((name, now))
-    del _failed[:-SAVEPOINT_FAILURES_KEPT]
 
 
 def failed_savepoints_since(since: float) -> list[str]:
