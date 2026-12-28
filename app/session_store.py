@@ -35,6 +35,7 @@ import asyncpg
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
+    from datetime import datetime
 
 log = logging.getLogger(__name__)
 
@@ -1223,6 +1224,37 @@ class PostgresSessionStore:
                 WHERE  t.turn_id = ANY($1::text[])
                 """,
                 turn_ids,
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
+    async def conversation_turns_without_savepoint(
+        self, since: datetime, exclude: str
+    ) -> list[dict]:
+        """Conversation turns started at or after `since` that took no savepoint.
+
+        A revert to a savepoint older than these undoes them too, and nothing
+        in kb.git names them. Same columns as `conversation_turns_by_id`,
+        newest first.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT t.turn_id, t.actor_email, t.started_at, c.title,
+                       (SELECT e.data FROM conversation_events e
+                        WHERE  e.conversation_id = t.conversation_id
+                          AND  e.turn_id = t.turn_id
+                          AND  e.kind = 'user_message'
+                        ORDER  BY e.seq LIMIT 1) AS first_message
+                FROM   conversation_turns t
+                JOIN   conversations c ON c.id = t.conversation_id
+                WHERE  t.started_at >= $1
+                  AND  t.savepoint IS NULL
+                  AND  t.turn_id <> $2
+                ORDER  BY t.started_at DESC
+                """,
+                since,
+                exclude,
             )
         return [dict(r) for r in rows]
 

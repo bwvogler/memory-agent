@@ -1884,6 +1884,14 @@ async def main_():
     assert rows[old]['title'] == 'Recipes' and rows[old]['started_at'], rows
     assert await s.conversation_turns_by_id([]) == []
 
+    # What a revert to `old` undoes that kb.git cannot name: turns since it
+    # with no savepoint (the amendment in docs/decisions/0003).
+    gap = await s.conversation_turns_without_savepoint(rows[old]['started_at'], old)
+    gap_rows = {r['turn_id']: r for r in gap}
+    assert old not in gap_rows and {later, bare} <= set(gap_rows), gap
+    assert json.loads(gap_rows[later]['first_message'])['text'] == 'and the bread?'
+    assert gap_rows[later]['title'] == 'Recipes', gap
+
     events = await s.read_turn_events(conv, old)
     assert [e['seq'] for e in events] == [1, 2, 3, 4, 5], events
 
