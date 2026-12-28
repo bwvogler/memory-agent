@@ -117,7 +117,10 @@ def test_the_summary_counts_what_each_ceiling_would_offer():
         ),
     ]
     text = "\n".join(fit.summarise(results, ceiling=0.6, max_pages=5))
-    assert "a ceiling between 0.570 and 0.720 separates the two groups" in text
+    assert (
+        "the most right pages (2 of 2), with no more offered to a message "
+        "that should find nothing, at: 0.60, 0.65, 0.70" in text
+    )
     rows = {line.split()[0]: line for line in text.splitlines() if " of " in line}
     assert rows["unset"].split()[1:6] == ["0", "of", "2", "0", "of"]
     assert rows["0.50"].split()[1:4] == ["1", "of", "2"]
@@ -133,13 +136,56 @@ def test_a_guide_that_is_offered_counts_as_found():
     assert fit.offered([cand(guide)], 0.6, 5) == {guide: "guide"}
 
 
-def test_groups_that_overlap_are_said_to():
-    results = [
-        fit.Result(fit.Probe("about the deck", DECK), [cand(DECK, distance=0.7)]),
-        fit.Result(fit.Probe("thanks", ""), [cand("wiki/x.md", distance=0.6)]),
-    ]
-    text = "\n".join(fit.summarise(results, ceiling=None, max_pages=5))
-    assert "the groups overlap" in text
+def _verdict(results: list) -> str:
+    lines = fit.summarise(results, ceiling=0.6, max_pages=5)
+    (said,) = [x for x in lines if x.startswith(("the most", "no ceiling"))]
+    return said
+
+
+CHAT = ("ok thanks, go ahead", "wiki/recipes/ragu.md")
+
+
+def test_the_verdict_is_read_off_the_table_and_cannot_disagree_with_it():
+    """Each case is one where a sentence worked out from distances said the
+    opposite of the rows under it."""
+    chat = fit.Result(fit.Probe(CHAT[0], ""), [cand(CHAT[1], distance=0.72)])
+
+    # A page both halves agree on is offered at any distance, so its 0.74
+    # is no evidence the groups overlap.
+    agreed = fit.Result(
+        fit.Probe("the deck wants a new stain", DECK),
+        [cand(DECK, lexical_rank=1, matched=3, distance=0.74)],
+    )
+    paraphrase = fit.Result(
+        fit.Probe("another one about the boiler", "wiki/house/boiler.md"),
+        [cand("wiki/house/boiler.md", distance=0.5)],
+    )
+    said = _verdict([agreed, paraphrase, chat])
+    assert said.startswith("the most right pages (2 of 2)")
+    assert said.endswith("at: 0.50, 0.55, 0.60, 0.65, 0.70")
+
+    # Third in its folder: capped at every ceiling that reaches it.
+    capped = fit.Result(
+        fit.Probe("a paraphrase of the third recipe", "wiki/recipes/c.md"),
+        [
+            cand("wiki/recipes/a.md", dense_rank=1, distance=0.3),
+            cand("wiki/recipes/b.md", dense_rank=2, distance=0.4),
+            cand("wiki/recipes/c.md", dense_rank=3, distance=0.5),
+        ],
+    )
+    assert _verdict([capped, chat]) == (
+        "no ceiling tried offers a right page the rule does not already "
+        "offer with none (0 of 1)"
+    )
+
+
+def test_a_ceiling_that_also_answers_chit_chat_is_not_recommended():
+    far = fit.Result(fit.Probe("about the deck", DECK), [cand(DECK, distance=0.69)])
+    chat = fit.Result(fit.Probe(CHAT[0], ""), [cand(CHAT[1], distance=0.6)])
+    assert _verdict([far, chat]) == (
+        "no ceiling tried offers the most right pages (1 of 1) without also "
+        "offering more to a message that should find nothing"
+    )
 
 
 def test_the_ceiling_marked_is_the_one_fly_toml_ships():
@@ -275,7 +321,7 @@ def test_a_page_below_the_dense_top_ten_does_not_set_the_ceiling():
         ),
     ]
     text = "\n".join(fit.summarise(results, ceiling=0.6, max_pages=5))
-    assert "separates" not in text
+    assert "no ceiling tried offers a right page" in text
     assert "outside the dense top ten, so offered at no ceiling: 1" in text
     assert fit.reachable([cand(DECK, dense_rank=10, distance=0.5)], DECK) == 0.5
 

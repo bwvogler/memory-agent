@@ -215,6 +215,60 @@ def _span(values: list[float]) -> str:
     )
 
 
+@dataclass(frozen=True)
+class Row:
+    """One line of the table: what the rule offers at one ceiling."""
+
+    ceiling: float | None
+    found: int
+    noisy: int
+    others: int
+
+
+def tally(results: list[Result], ceiling: float | None, max_pages: int) -> Row:
+    found = noisy = others = 0
+    for r in results:
+        got = offered(r.candidates, ceiling, max_pages)
+        expect = r.probe.expect
+        if expect:
+            found += expect in got
+            others += len([p for p in got if p != expect])
+        elif expect == "":
+            noisy += bool(got)
+    return Row(ceiling, found, noisy, others)
+
+
+def verdict(rows: list[Row], wanted: int) -> str:
+    """One sentence on which ceilings to consider, read off the table.
+
+    From the rows and nothing else, because the rows go through
+    `related.select`. A sentence worked out from distances alone disagreed
+    with them twice: a page both halves agree on is offered at any distance,
+    and a third page from one folder is offered at none.
+    """
+    unset, tried = rows[0], rows[1:]
+    best = max(row.found for row in rows)
+    if best == unset.found:
+        return (
+            f"no ceiling tried offers a right page the rule does not already "
+            f"offer with none ({unset.found} of {wanted})"
+        )
+    quiet = [
+        f"{row.ceiling:.2f}"
+        for row in tried
+        if row.found == best and row.noisy <= unset.noisy
+    ]
+    if not quiet:
+        return (
+            f"no ceiling tried offers the most right pages ({best} of {wanted}) "
+            "without also offering more to a message that should find nothing"
+        )
+    return (
+        f"the most right pages ({best} of {wanted}), with no more offered to a "
+        f"message that should find nothing, at: {', '.join(quiet)}"
+    )
+
+
 def summarise(
     results: list[Result], *, ceiling: float | None, max_pages: int
 ) -> list[str]:
@@ -238,38 +292,21 @@ def summarise(
         lines.append(f"  outside the dense top ten, so offered at no ceiling: {unseen}")
     lines.append(f"messages that should find nothing: {len(nothing)}")
     lines.append(f"  distance to the nearest page: {_span(floor)}")
-    if right and floor:
-        if max(right) < min(floor):
-            lines.append(
-                f"  a ceiling between {max(right):.3f} and {min(floor):.3f} "
-                "separates the two groups"
-                + (f", apart from the {unseen} no ceiling reaches" if unseen else "")
-            )
-        else:
-            lines.append(
-                "  the groups overlap: no ceiling offers every right page and "
-                "stays quiet for every message that should find nothing"
-            )
 
+    rows = [tally(results, value, max_pages) for value in (None, *CEILINGS)]
     lines.append("")
     lines.append("ceiling   right page offered   offered something   other pages")
     lines.append("          (of those to find)   (should be none)")
-    for value in (None, *CEILINGS):
-        found = noisy = others = 0
-        for r in results:
-            got = offered(r.candidates, value, max_pages)
-            expect = r.probe.expect
-            if expect:
-                found += expect in got
-                others += len([p for p in got if p != expect])
-            elif expect == "":
-                noisy += bool(got)
-        label = "unset" if value is None else f"{value:.2f}"
-        mark = "  <- configured" if value == ceiling else ""
+    for row in rows:
+        label = "unset" if row.ceiling is None else f"{row.ceiling:.2f}"
+        mark = "  <- configured" if row.ceiling == ceiling else ""
         lines.append(
-            f"{label:>7}   {found:>3} of {len(wanted):<12}   "
-            f"{noisy:>3} of {len(nothing):<11}   {others:>5}{mark}"
+            f"{label:>7}   {row.found:>3} of {len(wanted):<12}   "
+            f"{row.noisy:>3} of {len(nothing):<11}   {row.others:>5}{mark}"
         )
+    if wanted and nothing:
+        lines.append("")
+        lines.append(verdict(rows, len(wanted)))
 
     took = [r.seconds for r in results]
     if took:
