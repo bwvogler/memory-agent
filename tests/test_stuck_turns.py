@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from app import agent, auth, kb, main
-from app.conversations import ConversationRegistry, conversations
+from app.conversations import Conversation, ConversationRegistry, conversations
 from app.turns import Registry, TurnState
 
 if TYPE_CHECKING:
@@ -263,6 +263,11 @@ def test_stopping_a_turn_in_setup_tells_the_conversation(monkeypatch, quiet_tail
     assert reg.running() is None
     kinds = _kinds("conv-stop", turn.id)
     assert "turn_done" in kinds or "turn_failed" in kinds
+    conv = conversations.get("conv-stop")
+    assert conv is not None
+    done = json.loads(next(e.data for e in conv.events if e.kind == "turn_done"))
+    assert done["stopped"] is True
+    assert done["seconds"] == 0
 
 
 # --- the injection window ----------------------------------------------------
@@ -530,6 +535,12 @@ def test_a_store_blip_before_spawn_still_starts_the_turn(monkeypatch):
             msg = "connection lost"
             raise ConnectionError(msg)
 
+    # A chat already in use. The first message of a new one needs the store.
+    monkeypatch.setitem(
+        conversations._conversations,
+        "conv-blip",
+        Conversation(id="conv-blip", next_seq=1),
+    )
     monkeypatch.setattr(main, "store", _Down())
     started: list[str] = []
 

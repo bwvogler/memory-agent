@@ -198,6 +198,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         log.warning("closed %d turn(s) orphaned by a restart: %s", len(closed), closed)
     if dropped := await conversations.close_orphaned_queued():
         log.warning("dropped %d message(s) queued before a restart", len(dropped))
+    if cleared := await conversations.delete_empty():
+        log.info("deleted %d conversation(s) nothing was ever said in", cleared)
     conversations.start_flusher()
     dispatcher = spawn(_drain_outbox(), name="outbox")
 
@@ -455,13 +457,27 @@ async def list_conversations(identity: CurrentUser) -> dict[str, Any]:  # noqa: 
 
 
 @app.post("/api/conversations")
-async def create_conversation(identity: CurrentUser) -> JSONResponse:
-    """Start a new, empty conversation. The explicit "New chat" kb-nb4 asked for."""
+async def create_conversation(identity: CurrentUser) -> JSONResponse:  # noqa: ARG001
+    """Start a new, empty conversation. The explicit "New chat" kb-nb4 asked for.
+
+    Only an id: the row is written by the first thing that happens in it
+    (`_ensure_saved`), so a chat opened and never used leaves nothing behind.
+    """
     conversation_id = uuid.uuid4().hex
-    if store:
-        await store.create_conversation(conversation_id, identity.email)
     await conversations.get_or_load(conversation_id)
     return JSONResponse({"conversation_id": conversation_id}, status_code=201)
+
+
+async def _ensure_saved(conv: Any, created_by: str) -> None:
+    """Write the conversation's row if nothing has been logged in it yet.
+
+    Before the first event or turn, because both have a foreign key to it: an
+    event flushed without one fails, and is retried forever. Raises if the
+    store does, so the browser puts the message back in the composer. Also
+    what keeps a tab left open on a chat `delete_empty` removed working.
+    """
+    if store is not None and conv.next_seq == 0:
+        await store.create_conversation(conv.id, created_by)
 
 
 @app.patch("/api/conversations/{conversation_id}")
@@ -568,6 +584,7 @@ async def post_message(
     viewer_context = _resolve_viewer_context(body.get("context"))
 
     conv = await conversations.get_or_load(conversation_id)
+    await _ensure_saved(conv, identity.email)
     item = Pending(
         conversation_id=conversation_id,
         actor_email=identity.email,
@@ -789,6 +806,9 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
                 images=bool(item.images),
                 turn_id=turn.id,
                 actor=item.actor_email,
+                # The elapsed clock counts from here, so it is the turn's age
+                # on any page that opens the chat, not the page's.
+                started_at=turn.started_at,
                 **_plan_marks(item),
             ),
             turn_id=turn.id,
@@ -1819,16 +1839,15 @@ async def _log_edit(conversation_id: str, kind: str, **payload: object) -> None:
     """Append a hand-edit event to the conversation it was made beside.
 
     Standalone, with no turn id: the edit did not happen in a turn, and the
-    client must not mistake it for part of one. An unknown conversation id is
-    skipped rather than created - the save has already succeeded, and a card
-    in a conversation nobody can open is not worth failing it for.
+    client must not mistake it for part of one. An edit made beside a chat
+    nothing has been said in yet is what saves that chat: its row is only
+    written once something happens in it.
     """
     if not conversation_id or not _TURN_ID.match(conversation_id):
         return
-    if store is not None and await store.get_conversation(conversation_id) is None:
-        return
     conv = await conversations.get_or_load(conversation_id)
     actor = str(payload.get("actor") or "") or None
+    await _ensure_saved(conv, actor or "")
     conv.append(kind, interact.json_event(**payload), actor=actor)
 
 

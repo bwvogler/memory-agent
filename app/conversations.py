@@ -568,6 +568,21 @@ class ConversationRegistry:
             dropped.append(queue_id)
         return dropped
 
+    async def delete_empty(self) -> int:
+        """Delete conversations that were opened and never used.
+
+        Rows from when "New chat" saved one on the click. Startup only: a row
+        is written just before its first event, so mid-run a conversation in
+        use can look empty for a moment.
+        """
+        if self._store is None:
+            return 0
+        try:
+            return await self._store.delete_empty_conversations()
+        except Exception:
+            log.exception("could not delete empty conversations")
+            return 0
+
     async def needs_title(self, conversation_id: str) -> bool:
         """Whether this conversation has no title yet - the gate agent.py
         checks before spending a model call on generating one. False (not

@@ -1182,6 +1182,10 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 /* What happened after the turn: beads filed, a flag, a reflection. Muted,
    because it is bookkeeping about the reply rather than part of it. */
 .turn-status { margin: 4px 4px 0; display: flex; flex-direction: column; gap: 2px; }
+.stopped-note {
+  margin: 4px 4px 0;
+  font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
+}
 .turn-status .status-line {
   font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
   overflow-wrap: anywhere;
