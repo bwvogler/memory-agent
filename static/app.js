@@ -740,9 +740,25 @@ function normaliseKbPath(p) {
   return p;
 }
 
+// A link to another chat, as the agent is told to write one after searching
+// earlier conversations: `/?c=<id>`. The id is what the server mints
+// (uuid4().hex), so anything else is left to be treated as a wiki path.
+const CHAT_LINK = /^\/?\?c=([0-9a-f]{32})$/;
+
 function wireRelativeKbLinks(container, baseDir) {
   container.querySelectorAll('a').forEach(a => {
     const href = a.getAttribute('href');
+    const chat = !baseDir && href && href.match(CHAT_LINK);
+    if (chat) {
+      a.href = '/?c=' + chat[1];
+      // Switched in place rather than followed: a navigation would reload the
+      // page and drop whatever is typed in the composer.
+      a.onclick = (e) => {
+        e.preventDefault();
+        if (chat[1] !== activeConversationId) openConversation(chat[1]);
+      };
+      return;
+    }
     if (href && !HAS_SCHEME.test(href)) {
       const resolved = resolveKbHref(href, baseDir || '');
       a.href = '#';

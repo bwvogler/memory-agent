@@ -562,6 +562,36 @@ def test_a_confirmed_revert_goes_ahead(route, git):
     assert git["undone"] == ["turn-old"]
 
 
+def test_a_confirmed_revert_tells_chat_search_what_went_with_it(
+    monkeypatch, route, git
+):
+    """The clicked turn is `reverted` in the ledger. The later ones are not,
+    and a reply of theirs saying "I've added it" is no longer true either."""
+    noted: list[list] = []
+
+    async def note_undone(turns):
+        noted.append(list(turns))
+
+    known = main.conversations.turn_facts
+
+    async def turn_facts(turn_id):
+        if turn_id == "new":
+            return {"conversation_id": "c2", "turn_id": "new"}
+        return await known(turn_id)
+
+    async def nothing(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(main.chat_search, "note_undone", note_undone)
+    monkeypatch.setattr(main.conversations, "turn_facts", turn_facts)
+    monkeypatch.setattr(main.questions, "reopen_after_revert", nothing)
+    git["later"] = ["turn-new", "reflect-r1"]
+
+    _revert("old", {"confirm": ["reflect-r1", "turn-new"]})
+
+    assert noted == [[("c2", "new")]]
+
+
 def test_a_turn_that_started_after_the_question_is_asked_about(route, git):
     """Confirming yesterday's list must not sweep in a turn nobody was shown."""
     git["later"] = ["turn-newer", "turn-new"]

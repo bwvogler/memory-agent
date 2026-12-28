@@ -17,6 +17,7 @@ import json
 import os
 import re
 import time
+import uuid
 
 import httpx
 import pytest
@@ -2068,6 +2069,338 @@ def test_a_chat_is_listed_once_something_is_said_in_it(stack):
     assert response.status_code == 202, response.text
     assert conversation_id in listed()
     wait_until_idle(stack)
+
+
+# --- search over what was said in chat (docs/decisions/0029) -----------------
+#
+# The fast tier covers how a chat becomes passages. These are the parts only
+# Postgres can answer: that the generated column and the OR query are accepted
+# at all, that a word streamed in two pieces is found, and what ranks first.
+
+CHAT_SEARCH_SCRIPT = """
+import asyncio
+import json
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from app import chat_search
+from app.config import config
+from app.session_store import PostgresSessionStore
+
+# Letters only: a hex id tokenises as a number, which the stemmer treats
+# differently from the words a person types.
+TOK = 'zq' + ''.join(chr(ord('a') + int(c, 16)) for c in uuid.uuid4().hex[:10])
+ids = {k: uuid.uuid4().hex
+       for k in ('long', 'other', 'gone', 't1', 't2', 't3', 't4', 't5')}
+
+
+def msg(text):
+    return json.dumps({'text': text})
+
+
+def turn(seq, turn_id, question, *pieces, done=True):
+    events = [{'seq': seq, 'turn_id': turn_id, 'kind': 'user_message',
+               'data': msg(question), 'actor': 'dev@localhost'}]
+    for piece in pieces:
+        events.append({'seq': seq + len(events), 'turn_id': turn_id,
+                       'kind': 'text_delta', 'data': piece})
+    if done:
+        events.append({'seq': seq + len(events), 'turn_id': turn_id,
+                       'kind': 'turn_done', 'data': '{}'})
+    return events
+
+
+async def main_():
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+    await chat_search.start(s)
+    await chat_search.start(s)  # the schema is safe to create twice
+    assert chat_search.status()['state'] == 'ready', chat_search.status()
+
+    long, other, gone = ids['long'], ids['other'], ids['gone']
+    await s.create_conversation(long, 'dev@localhost', 'Boiler service')
+    await s.create_conversation(other, 'dev@localhost', 'Dinner')
+    await s.create_conversation(gone, 'dev@localhost', 'Deleted')
+
+    # The token is streamed in two pieces, so no event row holds it whole.
+    first = turn(1, ids['t1'], 'when is the boiler due',
+                 'The ' + TOK[:5], TOK[5:] + ' boiler is due in March.')
+    filler = turn(len(first) + 1, ids['t2'], TOK + ' again',
+                  TOK + ' once. ', TOK + ' twice.')
+    filler += turn(len(first) + len(filler) + 1, ids['t5'], TOK + ' a third time',
+                   TOK + ' and a fourth.')
+    await s.append_conversation_events(long, first + filler)
+    await s.append_conversation_events(
+        other, turn(1, ids['t3'], 'what is for dinner',
+                    TOK + ' stew, with dumplings and carrots and leeks, and '
+                    'bread from the bakery on the corner if it is still open.'))
+    await s.append_conversation_events(
+        gone, turn(1, ids['t4'], TOK + ' in a chat that goes away', 'Noted.'))
+    await s.record_turn_outcome(ids['t1'], 'dev@localhost', 'ok', None, [],
+                                kind='chat', usage={})
+    await s.mark_turn_outcome(ids['t1'], 'flagged')
+
+    written = sum([await chat_search.index(c) for c in (long, other, gone)])
+    assert written == 10, written
+    assert await chat_search.index(long) == 0
+
+    # 1. A word that arrived as two deltas is found, in the agent's reply.
+    hits = await chat_search.search(TOK, limit=20)
+    mine = [h for h in hits if h.conversation_id in (long, other, gone)]
+    assert len(mine) == 7, [(h.title, h.seq, h.snippet) for h in mine]
+    reply = next(h for h in mine if h.conversation_id == long and h.seq == 2)
+    assert reply.role == 'agent', reply
+    assert '**' + TOK + '**' in reply.snippet, reply.snippet
+    assert reply.outcome == 'flagged', reply
+    assert reply.title == 'Boiler service', reply
+
+    # 2. Every term is optional, and a passage holding all of them is first.
+    hits = await chat_search.search(TOK + ' boiler march', limit=20)
+    assert hits[0].conversation_id == long and hits[0].seq == 2, hits[0]
+    assert hits[0].has_all, hits[0]
+    assert any(not h.has_all for h in hits), hits
+    hits = await chat_search.search(TOK + ' dishwasher', limit=20)
+    assert len([h for h in hits if TOK in h.snippet.replace('**', '')]) == 7, hits
+
+    # 3. One chat's fourth match waits behind another chat's first - here
+    #    the other chat's only match is its weakest, a long passage that
+    #    names the word once, so on score alone it would come last.
+    hits = await chat_search.search(TOK, limit=20)
+    order = [h.conversation_id for h in hits if h.conversation_id in (long, other)]
+    assert order.count(long) == 5 and order.count(other) == 1, order
+    assert other in order[:4] and order[4:] == [long, long], order
+
+    # 4. Dates bound it, and a query of nothing but stopwords finds nothing.
+    tomorrow = datetime.now(tz=UTC) + timedelta(days=1)
+    assert await chat_search.search(TOK, after=tomorrow) == []
+    assert len(await chat_search.search(TOK, before=tomorrow, limit=20)) == 7
+    assert await chat_search.search('what did we') == []
+    assert await chat_search.search('') == []
+
+    # 5. A turn still running is not indexed; once it ends, it is, whole.
+    open_turn = uuid.uuid4().hex
+    tail = len(first) + len(filler) + 1
+    await s.append_conversation_events(
+        long, turn(tail, open_turn, 'and the radiators', TOK + 'x half', done=False))
+    assert await chat_search.index(long) == 0
+    assert (await s.conversations_to_index(long))[0][1] == tail - 1
+    await s.append_conversation_events(long, [
+        {'seq': tail + 2, 'turn_id': open_turn, 'kind': 'text_delta',
+         'data': ' an answer.'},
+        {'seq': tail + 3, 'turn_id': open_turn, 'kind': 'turn_done', 'data': '{}'},
+    ])
+    assert await chat_search.index(long) == 2
+    chat, around = await s.read_passages_around(long, tail + 1, 2)
+    assert chat['title'] == 'Boiler service', chat
+    assert [r['seq'] for r in around] == sorted(r['seq'] for r in around), around
+    assert around[-1]['content'] == TOK + 'x half an answer.', around
+    assert around[-2]['content'] == 'and the radiators', around
+    assert len(around) == 3, around
+    text = await chat_search.read(long, tail + 1, 2)
+    assert 'the passage you asked for' in text, text
+
+    # 6. The mark only moves forward, and a deleted chat takes its passages.
+    mark = (await s.conversations_to_index(long))[0][1]
+    await s.write_passages(long, [], 1)
+    assert (await s.conversations_to_index(long))[0][1] == mark
+    async with s._conn() as conn:
+        await conn.execute('DELETE FROM conversations WHERE id = $1', gone)
+    hits = await chat_search.search(TOK, limit=20)
+    assert gone not in {h.conversation_id for h in hits}, hits
+    assert (await s.read_passages_around(gone, 1, 2)) == (None, [])
+    await s.close()
+
+asyncio.run(main_())
+"""
+
+
+def test_what_was_said_in_chat_is_found_on_the_real_store(stack):
+    app_exec("python", "-c", CHAT_SEARCH_SCRIPT)
+
+
+CHAT_SEARCH_EDGES_SCRIPT = """
+import asyncio
+import json
+import re
+import uuid
+
+import asyncpg
+
+from app import chat_search
+from app.config import config
+from app.session_store import PostgresSessionStore
+
+TOK = 'zq' + ''.join(chr(ord('a') + int(c, 16)) for c in uuid.uuid4().hex[:10])
+ids = {k: uuid.uuid4().hex for k in ('chat', 'odd', 'long', 'swept', 'stood')}
+
+
+def event(seq, turn_id, kind, data, actor=None):
+    return {'seq': seq, 'turn_id': turn_id, 'kind': kind, 'data': data,
+            'actor': actor}
+
+
+async def main_():
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+    await chat_search.start(s)
+    assert chat_search.status()['state'] == 'ready', chat_search.status()
+    chat, odd = ids['chat'], ids['odd']
+    await s.create_conversation(chat, 'dev@localhost', 'Long answers')
+    await s.create_conversation(odd, 'dev@localhost', 'Odd characters')
+
+    # 1. A reply cut into ten pieces, the word in the eighth. Search gives
+    #    the piece's address, and read returns the pieces around THAT one.
+    paragraphs = [('paragraph %d ' % n) + 'filler words ' * 105 for n in range(10)]
+    paragraphs[7] += TOK
+    await s.append_conversation_events(chat, [
+        event(1, ids['long'], 'user_message',
+              json.dumps({'text': 'tell me everything'}), 'dev@localhost'),
+        event(2, ids['long'], 'text_delta', '\\n\\n'.join(paragraphs)),
+        event(3, ids['long'], 'turn_done', '{}'),
+    ])
+    assert await chat_search.index(chat) == 11
+    (hit,) = [h for h in await chat_search.search(TOK) if h.conversation_id == chat]
+    assert (hit.seq, hit.part) == (2, 7), hit
+    _, rows = await s.read_passages_around(chat, 2, 3, 7)
+    assert [(r['seq'], r['part']) for r in rows] == [(2, n) for n in range(4, 10)], rows
+    assert {r['last_part'] for r in rows} == {9}, rows
+    text = await chat_search.read(chat, hit.seq, 3, hit.part)
+    assert text.count('the passage you asked for') == 1, text
+    marked = next(l for l in text.splitlines() if 'you asked for' in l)
+    assert marked.startswith('[at=2 part=7]'), marked
+    assert 'Earlier: at=2 part=3.' in text, text
+
+    #    And every piece is reachable by following "Later" from the start.
+    seen, addr = set(), (1, 0)
+    for _ in range(12):
+        text = await chat_search.read(chat, addr[0], 3, addr[1])
+        seen |= {int(m) for m in re.findall(r'\\[at=2 part=(\\d+)\\]', text)}
+        seen |= {0} if '[at=2]' in text else set()
+        later = re.search(r'Later: at=(\\d+)(?: part=(\\d+))?\\.', text)
+        addr = (int(later.group(1)), int(later.group(2) or 0))
+        if addr[0] > 2:
+            break
+    assert seen == set(range(10)), seen
+
+    # 2. What Postgres will not hold. It does refuse it - which is why a
+    #    passage is cleaned before it is written...
+    row = {'seq': 50, 'part': 0, 'turn_id': None, 'role': 'person',
+           'actor': 'dev@localhost', 'said_at': rows[0]['said_at'],
+           'content': 'a nul \\x00 here'}
+    try:
+        await s.write_passages(chat, [row], 50)
+    except asyncpg.DataError:
+        pass
+    else:
+        raise AssertionError('Postgres took a NUL in a text value')
+    assert (await s.conversations_to_index(chat))[0][1] == 3
+
+    #    ...so a message holding one, as the log stores it, is indexed.
+    await s.append_conversation_events(odd, [
+        event(1, ids['stood'], 'user_message',
+              json.dumps({'text': TOK + 'odd \\x00 and \\ud83d pasted'}),
+              'dev@localhost'),
+        event(2, ids['stood'], 'text_delta', 'Noted.'),
+        event(3, ids['stood'], 'turn_done', '{}'),
+    ])
+    assert await chat_search.index(odd) == 2
+    assert (await s.conversations_to_index(odd))[0][1] == 3
+    (found,) = await chat_search.search(TOK + 'odd')
+    assert found.conversation_id == odd, found
+
+    #    ...and if something still gets through, it costs one row and the
+    #    mark moves on, where it used to hold the chat's mark for good.
+    good = dict(row, seq=51, content=TOK + 'kept')
+    surrogate = dict(row, seq=52, content='half a pair \\ud83d')
+    assert await chat_search._store_passages(s, chat, [row, good, surrogate], 52) == 1
+    assert (await s.conversations_to_index(chat))[0][1] == 52
+    assert [h.seq for h in await chat_search.search(TOK + 'kept')] == [51]
+
+    # 3. A turn that a revert of an earlier one took with it says so, in
+    #    search and in read; one that stood does not. Recorded twice is once.
+    await s.append_conversation_events(chat, [
+        event(60, ids['swept'], 'user_message',
+              json.dumps({'text': 'add it'}), 'dev@localhost'),
+        event(61, ids['swept'], 'text_delta', 'Added ' + TOK + 'swept to the page.'),
+        event(62, ids['swept'], 'turn_done', '{}'),
+    ])
+    assert await chat_search.index(chat) == 2
+    for _ in range(2):
+        await chat_search.note_undone([(chat, ids['swept']), (None, 'no-chat')])
+    (swept,) = await chat_search.search(TOK + 'swept')
+    assert swept.undone and swept.outcome is None, swept
+    assert not found.undone and not hit.undone
+    text = await chat_search.read(chat, 61, 1)
+    assert text.count('rolled back with it') == 2, text  # the ask and the reply
+    assert 'rolled back with it' in chat_search.render_results([swept], TOK)
+
+    async with s._conn() as conn:
+        await conn.execute(
+            'DELETE FROM conversations WHERE id = ANY($1::text[])', [chat, odd])
+        left = await conn.fetchval(
+            'SELECT count(*) FROM conversation_turns_undone WHERE turn_id = $1',
+            ids['swept'])
+    assert left == 0, left
+    await s.close()
+
+asyncio.run(main_())
+"""
+
+
+def test_long_messages_bad_bytes_and_swept_turns_on_the_real_store(stack):
+    """Three things a review found that only a real Postgres can settle:
+    tuple bounds over a split message, what it refuses to store, and the
+    join that says a turn was rolled back."""
+    app_exec("python", "-c", CHAT_SEARCH_EDGES_SCRIPT)
+
+
+CHAT_SEARCH_LOOKUP_SCRIPT = """
+import asyncio
+import sys
+
+from app import chat_search
+from app.config import config
+from app.session_store import PostgresSessionStore
+
+
+async def main_():
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+    await chat_search.start(s)
+    hits = await chat_search.search(sys.argv[1], limit=20)
+    print('FOUND=' + ','.join(h.conversation_id for h in hits))
+    await s.close()
+
+asyncio.run(main_())
+"""
+
+
+def test_the_running_app_indexes_a_chat_when_its_turn_ends(stack):
+    """The wiring, not the query: nothing here calls `index` itself."""
+    health = httpx.get(f"{stack}/healthz", timeout=10).json()
+    assert health["chat_search"]["state"] == "ready", health["chat_search"]
+    wait_until_idle(stack)
+    word = "zq" + "".join(chr(ord("a") + int(c, 16)) for c in uuid.uuid4().hex[:10])
+    conversation_id = httpx.post(f"{stack}/api/conversations", timeout=10).json()[
+        "conversation_id"
+    ]
+    response = httpx.post(
+        f"{stack}/api/conversations/{conversation_id}/messages",
+        json={"message": f"remember the word {word}"},
+        timeout=30,
+    )
+    assert response.status_code == 202, response.text
+    wait_until_idle(stack)
+
+    found = ""
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        out = app_exec("python", "-c", CHAT_SEARCH_LOOKUP_SCRIPT, word).stdout
+        found = out.split("FOUND=", 1)[1].strip()
+        if found:
+            break
+        time.sleep(1)
+    assert found == conversation_id, found
 
 
 RETIRE_PROBE = """
