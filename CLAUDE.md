@@ -1625,6 +1625,9 @@ chunk, possibly before the tree has loaded; article links are left alone.
 `linkifyKbPaths` also links a `<code>` span whose whole text is a known file
 (the agent's favourite way to name one, which the text walker rightly skips),
 and re-runs once the tree loads, so a replayed conversation is linked too.
+A tool line's argument is linked the same way (`linkifyToolArgs`), as soon as
+it arrives and only when the whole of it is a known file: a read never moves the
+pane by itself, but clicking one opens the page.
 
 **The three panes now collapse, swipe, and land in true chronological
 order — see the amendments in `docs/decisions/0016`.** The flex-row layout had

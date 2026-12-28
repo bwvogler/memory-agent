@@ -1712,8 +1712,19 @@ function kbLinkTo(path, text) {
   return a;
 }
 
+// A tool line's argument, when the whole of it names a page the tree knows:
+// `read memory/wiki/x.md` opens x.md. Whole text only, so a search pattern or
+// a shell command that merely mentions a path stays text.
+function linkifyToolArgs(args) {
+  if (args.querySelector('a')) return;
+  const path = normaliseKbPath(args.textContent.trim());
+  if (!knownKbFiles.has(path)) return;
+  args.replaceChildren(kbLinkTo(path, args.textContent));
+}
+
 function linkifyKbPaths(container) {
   if (!knownKbFiles.size) return;
+  container.querySelectorAll('.tool .args').forEach(linkifyToolArgs);
   // A path in backticks is how the agent most often names a file, and the
   // walker below rightly refuses code - so a code span whose WHOLE text is
   // a known file (after the same normalisation links get) becomes a link
@@ -2517,7 +2528,11 @@ function reflectionTrace(turnId, trace) {
   for (const step of steps) {
     const label = LABELS[step.name] || String(step.name || '').toLowerCase();
     const line = el('div', 'tool', '→ ' + label + ' ');
-    if (step.detail) line.appendChild(el('span', 'detail args', step.detail));
+    if (step.detail) {
+      const args = el('span', 'detail args', step.detail);
+      linkifyToolArgs(args);
+      line.appendChild(args);
+    }
     if (step.ok === false) {
       line.classList.add('failed');
       line.appendChild(el('span', 'detail', ' — failed' + (step.error ? ': ' + step.error : '')));
@@ -3142,6 +3157,7 @@ function wireStreamHandlers(stream) {
       let args = t.querySelector('.args');
       if (!args) { args = el('span', 'detail args', ''); t.appendChild(args); }
       args.textContent = d.detail;
+      linkifyToolArgs(args); // now, not at turn_done: a read is worth opening mid-turn
       scroll();
     }
     // Stashed, not acted on: the tool has not run yet, and a Write that then
