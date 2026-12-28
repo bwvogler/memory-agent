@@ -1,6 +1,6 @@
 # 0024 — The work ledger is a table, and the agent gives up its shell
 
-**Status:** proposed
+**Status:** accepted
 
 ## Context
 
@@ -287,3 +287,115 @@ reporting `kb_mounted: true` with `mount_exposes: []` is how it passes.
 
 The owner's decision on this ADR's main proposal: build the tasks table, but
 only after that role is live in production.
+
+## Amendment: the first slice moves every caller, and keeps `bd` for one read
+
+The owner's precondition is met: production mounts as the restricted role and
+`/healthz` reports `mount_exposes: []`. So the first slice is everything except
+deleting the binary. It ships in one PR because the alternative, moving some
+callers and not others, leaves two ledgers taking writes. A task filed into
+one would be invisible to a `ready` read from the other. That is ADR 0012's
+defect again, between two stores this time instead of two users.
+
+**Built.**
+
+- **Five tables in `public`, none in `tigerfs`, granted to no one.** They are
+  `tasks`, `task_blocks`, `task_notes`, `task_imports` (one row per imported
+  volume ledger) and `task_shipped` (which manifest ids have been applied).
+  `kb.ensure_ledger` creates them at startup with `CREATE ... IF NOT EXISTS`.
+  The restricted role's grants cover the `tigerfs` schema and `public.memory`
+  only, so it never sees them. `tests/test_mount_role.py` now asserts that on
+  the restricted mount. Its control asserts the owning role's mount *does*
+  show `tasks`.
+- **Status adds `in_progress` to the three in the Decision.** Claiming is how
+  a turn tells the next one that work is under way, and the import has to keep
+  what bd recorded. bd's `blocked` becomes `open`, since an edge already says
+  that, and the old value is kept as a note.
+- **`app/tasks.py` holds the `tasks` server**: `add`, `list`, `update` and
+  `note`, allowlisted by name, and named in the prompt by `agent._TASKS_GUIDE`.
+  That block replaces `bd prime` and `_BEADS_OVERRIDES`, and keeps both of
+  their rules. A filing that fails returns `is_error` to the turn and says
+  nothing was filed, instead of being logged and dropped. Reflection gets the
+  same server under `strict_mcp_config`.
+- **Every caller moved.** Signals, consolidation, `guide-gap`, the backlog
+  projection, the shipped reconcile, and `bd prime` injection all call the
+  same `kb` functions as before: `create_bead`, `list_beads`, `note_bead`,
+  `set_priority`.
+  - A signal is now born `deferred` in one `INSERT`. With bd it was
+    create-then-update, and between the two the evidence sat in `ready`.
+  - Closing no longer checks blockers. So a refused close, the failure that
+    lost `kb-b82`, cannot happen on this side.
+  - The applied record moved from a per-user `.shipped-beads.json` into
+    `task_shipped`. It is seeded from the intersection of the old files, so
+    no shipped id gets a second note.
+- **The Stop guard counts a filing tool call**, not just a `bd create` in
+  shell text. `mcp__tasks__list` does not count. `guide_gap_filed` reads the
+  tool's labels.
+- **`Bash(bd:*)` is gone, and `bd` is refused by a hook.** A `PreToolUse`
+  hook (`guards.ledger_moved_guard_for`) refuses `bd` with the tool that
+  replaced each verb, before a person could click Allow on it. It exists for
+  edited KB skills, which the seeder will not rewrite and which may still say
+  `bd`. The refusal turns their stale prose into the right call instead of a
+  permission card. Like every guard here, it fails open. Its denial counts as
+  a guard denial, not a deployment defect.
+- **The import (`kb.import_volume_ledgers`) runs once, at startup, before
+  the shipped reconcile.** For each `$WORK_DIR/*/.beads` not yet in
+  `task_imports`, it runs `bd export` (read-only) and copies everything in one
+  transaction: ids, statuses, priorities, labels, notes (bd's single notes
+  string becomes one note), `blocks` edges, timestamps, and the user slug as
+  `filed_by`. Three outcomes are reported under `/healthz` `ledger`:
+  - An id held by two ledgers, or already in the table, is **`blocked`**. The
+    import writes nothing and names the ids.
+  - A ledger bd cannot read is **`failed`**, and is retried on the next boot.
+  - A line that does not parse also fails the import, never a skip. A source
+    is never read twice, so a skipped row would be lost for good.
+
+  New tasks still file while the import is unsettled, so signals are never
+  dropped. Two things wait: the backlog, so it is not overwritten with a
+  partial view, and the reconcile, so it does not record an id as absent that
+  is only not imported yet.
+- **The seeded skills say the tools now.** A fast test fails if any shipped
+  skill shows a `bd` command line.
+- **Laptop routes.** `python -m app.tasks` (`export`, `add`, `update`,
+  `note`) runs on the machine through `scripts/fly.sh tasks`, with the same
+  `--write` guard. `export` prints bd-compatible JSONL, so `beads-pull.sh`
+  still imports through `bd` here and keeps the stale-skip. The laptop Stop
+  hook now names `fly.sh --write tasks add` for wiki work.
+
+**Not done, deliberately.**
+
+- **`bd` stays in the image**, pinned. It is used only by the import, and the
+  next release removes it along with `test_bd_is_installed_and_pinned`.
+- **The volume ledgers are never written or deleted.** They are the rollback
+  (below) and a record. Deleting them is a later, manual step.
+- **Edited KB skills keep their `bd` prose.** The guard above handles them at
+  run time. Rewriting each wiki's edited copies is left to a person, or to an
+  ordinary turn asked to do it, since reflection cannot.
+- **`scripts/fly.sh bd` still exists**, to read the old ledgers. Its writes
+  now reach nothing that is read.
+
+**Rollback.** An older image still works: it reads its volume ledgers, which
+this one never touched. What it cannot see is anything filed into the table in
+the meantime. A rollback after real use strands those tasks until a
+roll-forward, and the import will not copy them back, since it reads only
+volume ledgers. The tables survive a rollback and are reused as they are.
+
+**Verified, and how.**
+
+- The fast tier covers the logic. Mutation checks were run against it: an
+  import that altered ids, an import that picked a winner, a signal filed
+  `open`, the Stop guard counting `list` as filing, the Stop guard never
+  blocking, the `bd` guard off, a reconcile that ignored an unsettled import,
+  and `Bash(bd:*)` allowlisted again. Each one failed at least one test.
+- The SQL, the import against real bd 1.2.2 ledgers, and the CLI were run
+  against a local Postgres 16, outside the tiers. That run covered ids, notes,
+  edges and the `deferred` status surviving; a second import doing nothing; a
+  duplicate id blocking it; and `ready` excluding a task blocked by an open
+  one.
+- The container tests were written but not run here. CI runs them. They cover
+  the restricted-mount assertion, the import, `ready`, a signal, the shipped
+  reconcile and the CLI.
+- No live turn has used the tools.
+- Running `python -m app.tasks` over `flyctl ssh` depends on the session
+  inheriting the machine's environment. That has not been tried.
+

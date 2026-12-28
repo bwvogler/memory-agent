@@ -143,9 +143,9 @@ def test_an_empty_catalog_leaves_the_turn_exactly_as_it_was(isolated, monkeypatc
     """Nothing about a deploy changes until someone adds an entry."""
     _catalog(monkeypatch)
     turn = Turn(id="t1", user_email="alice@example.com")
-    opts = agent._options("alice", None, "", turn)
+    opts = agent._options("alice", None, turn)
 
-    assert _server_names(opts) == {"ask", "wiki"}
+    assert _server_names(opts) == {"ask", "wiki", "tasks"}
     assert opts.disallowed_tools == ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]
 
 
@@ -303,10 +303,10 @@ def test_pre_approved_tools_reach_allowed_tools_fully_qualified(isolated, monkey
     monkeypatch.setenv("MCP_GOOGLE_REFRESH_TOKEN", "s3cret-value")
     _catalog(monkeypatch, CALENDAR)
 
-    opts = agent._options("alice", None, "", Turn(id="t1", user_email="a@e.com"))
+    opts = agent._options("alice", None, Turn(id="t1", user_email="a@e.com"))
 
     assert "mcp__calendar__list_events" in opts.allowed_tools
-    assert _server_names(opts) == {"ask", "wiki", "calendar"}
+    assert _server_names(opts) == {"ask", "wiki", "tasks", "calendar"}
 
 
 def test_a_tool_that_is_not_pre_approved_must_fall_through_to_the_human(
@@ -322,7 +322,7 @@ def test_a_tool_that_is_not_pre_approved_must_fall_through_to_the_human(
     monkeypatch.setenv("MCP_GOOGLE_REFRESH_TOKEN", "s3cret-value")
     _catalog(monkeypatch, CALENDAR)
 
-    opts = agent._options("alice", None, "", Turn(id="t1", user_email="a@e.com"))
+    opts = agent._options("alice", None, Turn(id="t1", user_email="a@e.com"))
 
     assert "mcp__calendar__create_event" not in opts.allowed_tools
     assert any("calendar" in rule for rule in opts.allowed_tools), (
@@ -341,7 +341,7 @@ def test_a_disabled_server_contributes_no_allowlist_entries(isolated, monkeypatc
     monkeypatch.delenv("MCP_GOOGLE_REFRESH_TOKEN", raising=False)
     _catalog(monkeypatch, CALENDAR)
 
-    opts = agent._options("alice", None, "", Turn(id="t1", user_email="a@e.com"))
+    opts = agent._options("alice", None, Turn(id="t1", user_email="a@e.com"))
 
     assert not any("calendar" in rule for rule in opts.allowed_tools)
 
@@ -363,7 +363,7 @@ def test_denied_tools_reach_disallowed_tools_fully_qualified(isolated, monkeypat
     monkeypatch.setenv("MCP_POST_TOKEN", "s3cret-value")
     _catalog(monkeypatch, DENIER)
 
-    opts = agent._options("alice", None, "", Turn(id="t1", user_email="a@e.com"))
+    opts = agent._options("alice", None, Turn(id="t1", user_email="a@e.com"))
 
     assert "mcp__post__send" in opts.disallowed_tools
     assert "AskUserQuestion" in opts.disallowed_tools, "the existing entry survives"
@@ -382,10 +382,10 @@ def test_a_tool_is_denied_even_when_its_server_is_dark(isolated, monkeypatch):
     monkeypatch.delenv("MCP_POST_TOKEN", raising=False)
     _catalog(monkeypatch, DENIER)
 
-    opts = agent._options("alice", None, "", Turn(id="t1", user_email="a@e.com"))
+    opts = agent._options("alice", None, Turn(id="t1", user_email="a@e.com"))
 
     assert "mcp__post__send" in opts.disallowed_tools
-    assert _server_names(opts) == {"ask", "wiki"}
+    assert _server_names(opts) == {"ask", "wiki", "tasks"}
 
 
 def test_a_tool_cannot_be_both_pre_approved_and_denied():
@@ -989,10 +989,10 @@ def test_reflection_never_gets_a_connected_service(isolated, monkeypatch):
     _catalog(monkeypatch, CALENDAR)
 
     opts = agent._reflection_options(
-        "alice", Turn(id="t1", user_email="r@e.com", interactive=False), ""
+        "alice", Turn(id="t1", user_email="r@e.com", interactive=False)
     )
 
-    assert not opts.mcp_servers
+    assert _server_names(opts) == {"tasks"}
     assert not any("calendar" in rule for rule in opts.allowed_tools)
 
 

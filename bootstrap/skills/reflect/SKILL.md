@@ -32,9 +32,7 @@ reading afterwards.
 
 ## Read the evidence first
 
-```bash
-bd list --label signal --json
-```
+`mcp__tasks__list` with `label: "signal"` and `full: true`.
 
 Each signal bead carries the prompt, the skills that turn read, and what was
 rolled back. Read them together, not one at a time — a single revert is a noisy
@@ -82,15 +80,9 @@ else in this system can make. It moves the fix somewhere out of your reach:
 
 Unless it is the last row, file it — with the exact wording you would add:
 
-```bash
-bd create --title="Short, specific title" \
-  --description="The pattern, and the exact text you would add, and where." \
-  --type=task --priority=2 --labels guide-gap
-bd update <id> --status deferred
-```
-
-Two commands, because `bd create --status` is not a flag here and passing one
-creates nothing at all. This is the same move as the `image` label an ordinary
+`mcp__tasks__add` with `labels: ["guide-gap"]` and `status: "deferred"`, and a
+description giving the pattern, the exact text you would add, and where. This
+is the same move as the `image` label an ordinary
 turn uses for something living in the app rather than the wiki.
 
 ## Check what has already been rejected
@@ -179,9 +171,8 @@ revise an entry, append one that says which it supersedes; a later entry wins.
 Close or note the beads you acted on, so the next reflection does not reach the
 same conclusion from the same evidence:
 
-```bash
-bd close <id> --reason="rewrote the description of <skill>; see evolution.md"
-```
+`mcp__tasks__update` with `status: "closed"` and a `reason` such as "rewrote
+the description of <skill>; see evolution.md".
 
 File a bead for anything you noticed but could not fix inside the remit - a
 second skill that also needs work, a fix that belongs in `AGENT_GUIDE.md` or in

@@ -34,9 +34,9 @@ at the step that reads it, and keep every reference one hop from `SKILL.md` —
 a file reached through a second hop tends to be read only in part. Give a
 reference of any length a `## Contents` list.
 
-**A skill here cannot ship a script.** Only `bd` and `mcp__wiki__search` are
-pre-approved, so anything else a skill runs stops to ask a human for
-permission — every time, and a turn with nobody watching is refused rather
+**A skill here cannot ship a script.** No shell command is pre-approved - the
+ledger is the `mcp__tasks__*` tools and search is `mcp__wiki__search` - so
+anything else a skill runs stops to ask a human for permission — every time, and a turn with nobody watching is refused rather
 than asked. Write checks the skill can perform by reading, grepping and
 searching instead.
 
