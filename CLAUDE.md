@@ -900,6 +900,20 @@ subagents — `ingest` is written to check in with a person mid-task, and
 `reflect`'s remit lives in `evolve.write_guard_for` plus four things an
 `AgentDefinition` cannot express. Both are reachable headlessly instead.
 
+A third, `consultant`, runs the other way: a *stronger* model
+(`CONSULTANT_MODEL`, default `claude-opus-5-5`) the main one may ask about a
+hard call. It is the inverse of routing a turn to a cheaper model up front -
+nothing predicts difficulty, and a turn that never asks is the turn it was
+before. Read-only, capped at `CONSULTANT_MAX_TURNS` rounds, and it starts cold:
+it sees the brief the main model writes and nothing of the conversation, which
+is why `_CONSULTING` in the prompt spends its words on what a brief must hold.
+Only its final message comes back. It is the one subagent lent the chat
+search tools, and only on a turn that has them itself (the amendment in
+`docs/decisions/0029`). Set the variable empty and it is neither
+declared nor named. Its spend is its own line under `models` in `/api/costs`.
+A subagent's own tool calls no longer count towards `Turn.tool_calls`, or one
+consultation would make a short turn look worth reviewing.
+
 Switching `Task` on alone would have corrupted the transcript: `_render`
 forwarded every `text_delta` regardless of `parent_tool_use_id`, so a subagent's
 tokens would have spliced into the middle of a sentence the user was reading.
@@ -1901,6 +1915,7 @@ rather than the index and says so when they differ.
 See `app/config.py` for the full list. Required: `ANTHROPIC_API_KEY`,
 `KB_DATABASE_URL`. Notable optional: `KB_MOUNT` (default `/mnt/kb`),
 `WORK_DIR` (default `/work`), `AGENT_MODEL` (default `claude-sonnet-4-6`),
+`CONSULTANT_MODEL` (default `claude-opus-5-5`; empty declares no consultant),
 `MAX_UPLOAD_BYTES` / `MAX_UPLOAD_TOTAL_BYTES` (10 MB per attachment, 25 MB per
 request — the UI mirrors the first of these, and the server is the authority),
 `ASK_TIMEOUT_SECONDS` / `PERMISSION_TIMEOUT_SECONDS` (600 / 300 — how long a turn
