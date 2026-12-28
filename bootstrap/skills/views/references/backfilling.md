@@ -63,10 +63,11 @@ The rule matters. A list of filenames is stale the moment anyone adds a page,
 and it quietly excludes the new one; a rule re-derives against whatever is
 there now.
 
-```bash
-bd create --title="Backfill cuisine and time across wiki/recipes" \
-  --description="wiki/recipes/VIEW.md groups by cuisine and shows time; both were agreed with Brian on 2026-08-26. Backfill every page under wiki/recipes/ that is missing either key, reading each page and writing it back whole. Leave a key off where the page does not say - do not infer it. 12 of 40 done." \
-  --type=task --priority=2
+```
+mcp__tasks__add
+  title: "Backfill cuisine and time across wiki/recipes"
+  description: "wiki/recipes/VIEW.md groups by cuisine and shows time; both were agreed with Brian on 2026-08-26. Backfill every page under wiki/recipes/ that is missing either key, reading each page and writing it back whole. Leave a key off where the page does not say - do not infer it. 12 of 40 done."
+  priority: 2
 ```
 
 Include the count as context, never as the definition of what is left.

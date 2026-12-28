@@ -10,9 +10,10 @@ Work tree:  $KB_MOUNT/memory   (TigerFS workspace)
 All git commands use --git-dir and --work-tree so no .git file or
 directory appears inside the knowledge-base workspace.
 
-Also home to the beads task ledger, which is deliberately NOT in the KB:
-Bead graph: $WORK_DIR/{user_slug}/.beads   (embedded Dolt, per user)
-See docs/decisions/0006.
+Also home to the work ledger: tables in the KB database (`public.tasks` and
+friends), invisible to the role TigerFS mounts with, so never on the mount and
+never inside a savepoint. It replaced one `bd` graph per user on the volume,
+which is now only ever read, once, by the import. See docs/decisions/0024.
 """
 
 from __future__ import annotations
@@ -25,15 +26,19 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
 from .config import config
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 log = logging.getLogger(__name__)
 
@@ -992,71 +997,484 @@ def edits_since(started_at: float) -> list[dict[str, str]]:
 
 
 # ---------------------------------------------------------------------------
-# beads — the task ledger. See docs/decisions/0006.
+# The work ledger: tables in the KB database. See docs/decisions/0024.
 # ---------------------------------------------------------------------------
-
-# Bead IDs read as kb-a3f2dd rather than inheriting the per-user directory
-# name, which bd would otherwise use and which is an email slug here. One
-# prefix per deployment (config.beads_prefix, docs/decisions/0023).
+#
+# It used to be `bd`, one embedded Dolt database per user on the volume,
+# reached through a subprocess. It is now tables beside `kb_chunks`, one graph
+# per household, reached through `_pool()` and, for the agent, through the
+# in-process `tasks` MCP server in app/tasks.py.
+#
+# The function names below are the ones the bd versions had, on purpose:
+# signals, evolve and the reconcile call them, and what they mean - file a
+# thing, list them, note one, re-prioritise one - did not change. `user_slug`
+# is now who filed it, not which graph to look in.
+#
+# **The tables must stay invisible to the mount.** TigerFS shows every table
+# its role can see as a writable, droppable directory, and production mounts as
+# a role granted the `tigerfs` schema and `public.memory` only
+# (scripts/kb-mount-role.sql). So these live in `public`, are named with the
+# schema so a search_path can never put them in `tigerfs`, and are granted to
+# nobody. tests/test_mount_role.py asserts the restricted mount cannot see them.
 
 BACKLOG_FILE = "backlog.md"
 
-_STATUS_ORDER = ["in_progress", "blocked", "open", "deferred", "closed"]
+TASK_STATUSES = ("open", "in_progress", "deferred", "closed")
+_STATUS_ORDER = ["in_progress", "open", "deferred", "closed"]
+MOST_URGENT_PRIORITY = 0
+LEAST_URGENT_PRIORITY = 4
 
+LEDGER_TABLES = ("tasks", "task_blocks", "task_notes", "task_imports", "task_shipped")
 
-def _bd_env() -> dict[str, str]:
-    # bd prompts on a TTY and would hang a headless turn forever.
-    return {**os.environ, "BD_NON_INTERACTIVE": "1", "CI": "true"}
+_STATUS_LIST = ", ".join(f"'{s}'" for s in TASK_STATUSES)
 
+_LEDGER_SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS public.tasks (
+    id           text PRIMARY KEY,
+    title        text NOT NULL,
+    body         text NOT NULL DEFAULT '',
+    status       text NOT NULL DEFAULT 'open' CHECK (status IN ({_STATUS_LIST})),
+    priority     smallint NOT NULL DEFAULT 2 CHECK (priority BETWEEN 0 AND 4),
+    issue_type   text NOT NULL DEFAULT 'task',
+    labels       text[] NOT NULL DEFAULT '{{}}',
+    filed_by     text,
+    close_reason text,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    updated_at   timestamptz NOT NULL DEFAULT now(),
+    closed_at    timestamptz
+);
+CREATE INDEX IF NOT EXISTS tasks_status_idx ON public.tasks (status);
+CREATE INDEX IF NOT EXISTS tasks_labels_idx ON public.tasks USING gin (labels);
+-- `blocker` has no foreign key on purpose: a bd ledger could carry an edge to
+-- an id it never held (another prefix, an external reference), and such an
+-- edge blocks nothing, exactly as it did in bd.
+CREATE TABLE IF NOT EXISTS public.task_blocks (
+    blocker    text NOT NULL,
+    blocked    text NOT NULL REFERENCES public.tasks (id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (blocker, blocked),
+    CHECK (blocker <> blocked)
+);
+CREATE INDEX IF NOT EXISTS task_blocks_blocked_idx ON public.task_blocks (blocked);
+CREATE TABLE IF NOT EXISTS public.task_notes (
+    id         bigserial PRIMARY KEY,
+    task_id    text NOT NULL REFERENCES public.tasks (id) ON DELETE CASCADE,
+    body       text NOT NULL,
+    author     text,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS task_notes_task_idx ON public.task_notes (task_id);
+-- One row per volume ledger already copied in, which is what makes the import
+-- one-shot: a source listed here is never read again.
+CREATE TABLE IF NOT EXISTS public.task_imports (
+    source      text PRIMARY KEY,
+    tasks       integer NOT NULL,
+    imported_at timestamptz NOT NULL DEFAULT now()
+);
+-- docs/shipped-beads.jsonl entries already applied. Was a file per ledger
+-- (.shipped-beads.json); one graph needs one record.
+CREATE TABLE IF NOT EXISTS public.task_shipped (
+    id         text PRIMARY KEY,
+    applied_at timestamptz NOT NULL DEFAULT now()
+);
+"""
 
-# The prefixes of the ledgers already on this volume, read once at startup by
+# A filing is a write, and writes are never retried (a write that timed out may
+# have run, and a duplicate signal is not harmless). Wider than a read's budget:
+# a hosted database may be waking from its own suspend.
+LEDGER_WRITE_TIMEOUT_SECONDS = 10.0
+
+# What /healthz reports. `state` is the tables: `ready`, `unavailable` (the
+# schema could not be created) or `unknown` (not tried yet). `import` is the
+# one-shot copy of the volume ledgers: `done`, `none` (there were none),
+# `blocked` (two ledgers share an id - nothing was copied, a person decides),
+# `failed` (bd or the database errored - retried at the next boot) or `unknown`.
+_ledger_state: dict[str, Any] = {"state": "unknown", "import": "unknown"}
+
+# The prefixes the ledger's ids actually use, read at startup by
 # refresh_ledger_prefixes(). None until then (or if it could not run). The
-# volume, not the environment, is what decides a new ledger's prefix: an
-# environment that changed - a registry edit, or a hand `fly deploy` that left
-# BEADS_PREFIX out and fell back to `kb` - would otherwise start new users'
-# ledgers on a different prefix from everyone else's, and ids would drift
-# (docs/decisions/0023).
+# ledger, not the environment, decides a new task's prefix: an environment that
+# changed - a registry edit, or a hand `fly deploy` that left BEADS_PREFIX out
+# and fell back to `kb` - would otherwise start new tasks on a different prefix
+# from everything already filed (docs/decisions/0023).
 _ledger_prefixes: list[str] | None = None
 
 
-async def _ledger_prefix(user_slug: str) -> str | None:
-    """The prefix one existing ledger was created with, or None if unreadable."""
-    rc, out, err = await _run(
-        "bd",
-        "config",
-        "get",
-        "issue_prefix",
-        cwd=scratch_dir_for(user_slug),
-        env=_bd_env(),
-    )
-    value = out.strip()
-    if rc != 0 or not value or " " in value:
-        log.warning("could not read the bead prefix for %s: %s", user_slug, err.strip())
+def ledger_status() -> dict[str, Any]:
+    """The ledger's health, for /healthz. Never touches the database."""
+    return dict(_ledger_state)
+
+
+def import_settled() -> bool:
+    """Whether every volume ledger has been copied in (or there were none).
+
+    Two things wait on this. The backlog projection, because rendering a
+    ledger missing every imported task would overwrite a real backlog with a
+    fraction of it. And the shipped reconcile, because "not in the table" only
+    means "never existed" once nothing is still waiting to arrive.
+    """
+    return _ledger_state.get("import") in {"done", "none"}
+
+
+async def ensure_ledger() -> bool:
+    """Create the ledger tables if absent. Idempotent; never raises."""
+    try:
+        pool = await _pool()
+        async with pool.acquire(timeout=KB_CONNECT_TIMEOUT_SECONDS) as conn:
+            await conn.execute(_LEDGER_SCHEMA, timeout=KB_COMMAND_TIMEOUT_SECONDS)
+    except Exception:  # a ledger that cannot start must not stop the boot
+        log.exception("could not create the task ledger tables")
+        _ledger_state["state"] = "unavailable"
+        return False
+    _ledger_state["state"] = "ready"
+    return True
+
+
+@contextlib.asynccontextmanager
+async def _ledger_conn() -> AsyncIterator[asyncpg.Connection]:
+    """One connection for one ledger write, in a transaction.
+
+    The same posture as `_read`, minus the retry: a connection that faults or
+    is cancelled is terminated rather than released, since releasing waits on
+    the dead socket, and the rest of the pool is marked stale.
+    """
+    pool = await _pool()
+    conn = await pool.acquire(timeout=KB_CONNECT_TIMEOUT_SECONDS)
+    try:
+        async with conn.transaction():
+            yield conn
+    except (*_CONNECTION_FAULTS, asyncio.CancelledError):
+        conn.terminate()
+        await pool.expire_connections()
+        raise
+    finally:
+        await pool.release(conn)
+
+
+_ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+# Three characters reads like the ids already cited everywhere (`kb-3sv`); a
+# clash tries again, a little longer each time.
+_ID_LENGTHS = (3, 3, 3, 4, 4, 5, 6, 8)
+
+
+def _random_suffix(length: int) -> str:
+    return "".join(secrets.choice(_ID_ALPHABET) for _ in range(length))
+
+
+def _clamp_priority(value: Any) -> int:
+    try:
+        priority = int(value)
+    except (TypeError, ValueError):
+        priority = 2
+    return min(max(priority, MOST_URGENT_PRIORITY), LEAST_URGENT_PRIORITY)
+
+
+def _task_row(record: Any) -> dict[str, Any]:
+    """A table row as the dict shape bd's JSON had, so callers did not move."""
+    row = dict(record)
+    row["description"] = row.pop("body", "") or ""
+    row["labels"] = list(row.get("labels") or [])
+    for key in ("created_at", "updated_at", "closed_at"):
+        value = row.get(key)
+        if isinstance(value, datetime):
+            row[key] = value.isoformat()
+    return row
+
+
+_ADD_EDGE_SQL = (
+    "INSERT INTO public.task_blocks (blocker, blocked) VALUES ($1, $2) "
+    "ON CONFLICT DO NOTHING"
+)
+
+
+async def create_bead(
+    user_slug: str,
+    title: str,
+    description: str = "",
+    priority: int = 2,
+    labels: tuple[str, ...] = (),
+    status: str | None = None,
+    issue_type: str = "task",
+    blocked_by: tuple[str, ...] = (),
+) -> str | None:
+    """File one task and return its id, or None if the ledger was unreachable.
+
+    One INSERT, status included. With bd this was two calls - `bd create
+    --status` did not exist on the pinned line - which left a signal bead
+    `open`, and so in `ready`, for the moment between them. A row is born with
+    its status now.
+    """
+    status = status or "open"
+    if status not in TASK_STATUSES:
+        log.warning("not filing %r with unknown status %r", title, status)
         return None
-    return value
+    prefix = effective_beads_prefix()
+    task_id = None
+    try:
+        async with _ledger_conn() as conn:
+            for length in _ID_LENGTHS:
+                task_id = await conn.fetchval(
+                    "INSERT INTO public.tasks (id, title, body, status, priority, "
+                    " issue_type, labels, filed_by, closed_at) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, "
+                    " CASE WHEN $4 = 'closed' THEN now() END) "
+                    "ON CONFLICT (id) DO NOTHING RETURNING id",
+                    f"{prefix}-{_random_suffix(length)}",
+                    title,
+                    description,
+                    status,
+                    _clamp_priority(priority),
+                    issue_type,
+                    list(labels),
+                    user_slug,
+                    timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+                )
+                if task_id:
+                    break
+            else:
+                log.warning("no free task id after %d tries", len(_ID_LENGTHS))
+                return None
+            for blocker in blocked_by:
+                if blocker and blocker != task_id:
+                    await conn.execute(
+                        _ADD_EDGE_SQL,
+                        blocker,
+                        task_id,
+                        timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+                    )
+    except Exception:  # every caller is written to survive an unreachable ledger
+        log.exception("could not file %r for %s", title, user_slug)
+        return None
+    return str(task_id)
+
+
+_TASK_COLUMNS = """
+SELECT t.id, t.title, t.body, t.status, t.priority, t.issue_type, t.labels,
+       t.filed_by, t.close_reason, t.created_at, t.updated_at, t.closed_at,
+       (SELECT count(*) FROM public.task_blocks b
+          JOIN public.tasks o ON o.id = b.blocker AND o.status <> 'closed'
+         WHERE b.blocked = t.id)::int AS dependency_count
+  FROM public.tasks t
+"""
+
+_LIST_TASKS_SQL = (
+    _TASK_COLUMNS
+    + """
+ WHERE ($1::text IS NULL OR $1 = ANY (t.labels))
+   AND ($2::text IS NULL OR t.status = $2)
+   AND ($3::bool OR t.status <> 'closed')
+ ORDER BY t.priority, t.created_at
+"""
+)
+
+_ONE_TASK_SQL = _TASK_COLUMNS + " WHERE t.id = $1"
+
+
+async def list_beads(
+    user_slug: str | None = None,
+    label: str | None = None,
+    *,
+    status: str | None = None,
+    include_closed: bool = False,
+    ready: bool = False,
+) -> list[dict] | None:
+    """Tasks as dicts, closed ones left out unless asked for (as `bd list` did).
+
+    Returns None - not [] - when the ledger could not be reached. The
+    distinction matters: export_backlog overwrites a file with this, and an
+    empty list from a transient failure would silently replace a real backlog
+    with "Nothing open."
+
+    `ready` is the one query ADR 0024 promised: open, with no open blocker.
+    `deferred` is not ready, which is what keeps signal evidence out of it.
+    `user_slug` is accepted and ignored: there is one graph per household.
+    """
+    del user_slug
+    try:
+        rows = await _read(
+            "fetch",
+            _LIST_TASKS_SQL,
+            label,
+            status,
+            include_closed or status == "closed",
+        )
+    except Exception:
+        log.exception("could not list tasks")
+        return None
+    tasks = [_task_row(r) for r in rows]
+    if ready:
+        tasks = [
+            t for t in tasks if t["status"] == "open" and not t["dependency_count"]
+        ]
+    return tasks
+
+
+async def get_task(task_id: str) -> dict[str, Any] | None:
+    """One task with its notes and both directions of blocking, or None.
+
+    Raises on a database fault, unlike the filing functions: a caller asking
+    about one id needs to tell "no such task" from "could not look".
+    """
+    row = await _read("fetchrow", _ONE_TASK_SQL, task_id)
+    if row is None:
+        return None
+    task = _task_row(row)
+    notes = await _read(
+        "fetch",
+        "SELECT body, author, created_at FROM public.task_notes "
+        "WHERE task_id = $1 ORDER BY id",
+        task_id,
+    )
+    task["notes"] = [
+        {"body": n["body"], "author": n["author"], "at": n["created_at"].isoformat()}
+        for n in notes
+    ]
+    edges = await _read(
+        "fetch",
+        "SELECT b.blocker, b.blocked, o.status AS blocker_status "
+        "FROM public.task_blocks b LEFT JOIN public.tasks o ON o.id = b.blocker "
+        "WHERE b.blocked = $1 OR b.blocker = $1 ORDER BY b.created_at",
+        task_id,
+    )
+    task["blocked_by"] = [
+        {"id": e["blocker"], "status": e["blocker_status"]}
+        for e in edges
+        if e["blocked"] == task_id
+    ]
+    task["blocks"] = [e["blocked"] for e in edges if e["blocker"] == task_id]
+    return task
+
+
+async def update_task(
+    task_id: str,
+    *,
+    status: str | None = None,
+    priority: int | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    reason: str | None = None,
+    blocked_by: tuple[str, ...] = (),
+    unblocked_by: tuple[str, ...] = (),
+    add_labels: tuple[str, ...] = (),
+) -> bool | None:
+    """Change one task. True if it exists, False if not, None if unreachable.
+
+    `add_labels` only ever adds: it is how a laptop rescues an idea filed
+    without the `image` label (`python -m app.tasks update --add-label`).
+
+    Closing does not check blockers. bd refused to close a blocked bead, which
+    is what made the shipped reconcile need several passes; whether something
+    is done is a judgement about that thing, and the edge stays as a record.
+    """
+    if status is not None and status not in TASK_STATUSES:
+        msg = f"unknown status {status!r}"
+        raise ValueError(msg)
+    try:
+        async with _ledger_conn() as conn:
+            found = await conn.fetchval(
+                "UPDATE public.tasks SET "
+                " status = coalesce($2, status),"
+                " priority = coalesce($3, priority),"
+                " title = coalesce($4, title),"
+                " body = coalesce($5, body),"
+                " labels = CASE WHEN cardinality($7::text[]) = 0 THEN labels"
+                "   ELSE labels || ARRAY(SELECT l FROM unnest($7::text[]) AS l"
+                "     WHERE NOT l = ANY (labels)) END,"
+                " close_reason = CASE WHEN $2 = 'closed'"
+                "   THEN coalesce($6, close_reason)"
+                "   WHEN $2 IS NULL THEN close_reason END,"
+                " closed_at = CASE WHEN $2 = 'closed'"
+                "   THEN coalesce(closed_at, now())"
+                "   WHEN $2 IS NULL THEN closed_at END,"
+                " updated_at = now() "
+                "WHERE id = $1 RETURNING id",
+                task_id,
+                status,
+                None if priority is None else _clamp_priority(priority),
+                title,
+                description,
+                reason,
+                [label for label in dict.fromkeys(add_labels) if label],
+                timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+            )
+            if not found:
+                return False
+            for blocker in blocked_by:
+                if blocker and blocker != task_id:
+                    await conn.execute(
+                        _ADD_EDGE_SQL,
+                        blocker,
+                        task_id,
+                        timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+                    )
+            for blocker in unblocked_by:
+                await conn.execute(
+                    "DELETE FROM public.task_blocks "
+                    "WHERE blocker = $1 AND blocked = $2",
+                    blocker,
+                    task_id,
+                    timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+                )
+    except Exception:
+        log.exception("could not update task %s", task_id)
+        return None
+    return True
+
+
+async def note_bead(user_slug: str, bead_id: str, text: str) -> bool:
+    """Append a note to an existing task. Never raises."""
+    try:
+        async with _ledger_conn() as conn:
+            found = await conn.fetchval(
+                "UPDATE public.tasks SET updated_at = now() WHERE id = $1 RETURNING id",
+                bead_id,
+                timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+            )
+            if not found:
+                log.warning("no task %s to note for %s", bead_id, user_slug)
+                return False
+            await conn.execute(
+                "INSERT INTO public.task_notes (task_id, body, author) "
+                "VALUES ($1, $2, $3)",
+                bead_id,
+                text,
+                user_slug,
+                timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+            )
+    except Exception:
+        log.exception("could not note task %s for %s", bead_id, user_slug)
+        return False
+    return True
+
+
+async def set_priority(user_slug: str, bead_id: str, priority: int) -> bool:
+    """Raise or lower a task's priority. Never raises."""
+    del user_slug
+    return bool(await update_task(bead_id, priority=priority))
 
 
 async def refresh_ledger_prefixes() -> list[str] | None:
-    """Read every ledger's prefix off the volume, and remember the set.
+    """Read the prefixes the ledger's ids use, and remember the set.
 
-    Startup only: it runs bd once per ledger, which /healthz - unauthenticated
-    and polled - must never pay for. A ledger whose prefix cannot be read makes
-    the whole answer None rather than a partial list, because a partial list
-    could report agreement that is not there.
+    Startup only, after the import, so the answer covers the ids that came
+    across from the volume. `[]` is an empty ledger; None an unreadable one.
     """
     global _ledger_prefixes  # noqa: PLW0603 - a startup snapshot, read by healthz
-    found: set[str] = set()
-    for slug in _ledger_slugs():
-        prefix = await _ledger_prefix(slug)
-        if prefix is None:
-            _ledger_prefixes = None
-            return None
-        found.add(prefix)
-    _ledger_prefixes = sorted(found)
+    try:
+        rows = await _read(
+            "fetch",
+            "SELECT DISTINCT split_part(id, '-', 1) AS prefix "
+            "FROM public.tasks ORDER BY 1",
+        )
+    except Exception:
+        log.exception("could not read the ledger's prefixes")
+        _ledger_prefixes = None
+        return None
+    _ledger_prefixes = [r["prefix"] for r in rows]
     if _ledger_prefixes and _ledger_prefixes != [config.beads_prefix]:
         log.warning(
-            "BEADS_PREFIX is %r but the ledgers on this volume use %s; "
-            "new ledgers will follow the volume",
+            "BEADS_PREFIX is %r but the ledger's ids use %s; new tasks will "
+            "follow the ledger",
             config.beads_prefix,
             _ledger_prefixes,
         )
@@ -1069,7 +1487,7 @@ def ledger_prefixes() -> list[str] | None:
 
 
 def effective_beads_prefix() -> str:
-    """The prefix a NEW ledger gets: the volume's, when it has exactly one.
+    """The prefix a NEW task gets: the ledger's, when it has exactly one.
 
     Two or more means ids have already drifted; nothing here can repair that,
     so the configured value is used and /healthz shows the disagreement.
@@ -1079,150 +1497,18 @@ def effective_beads_prefix() -> str:
     return config.beads_prefix
 
 
-async def ensure_beads(user_slug: str) -> bool:
-    """Initialise this user's bead graph if absent. Idempotent.
+async def export_backlog(user_slug: str | None = None) -> bool:
+    """Render the ledger to memory/backlog.md in the KB.
 
-    The graph lives on the Fly volume beside kb.git rather than in the KB
-    mount: it is an embedded Dolt database, and running a binary DB over
-    FUSE→SQL invites corruption. bd discovers it from the agent's cwd, which
-    is already per-user, so isolation needs no extra work.
+    The table is the source of truth; this is a projection that renders in the
+    /kb browser for free. It no longer exists to get a copy off an unreplicated
+    volume, and it no longer flips between users, since there is one graph.
     """
-    scratch = scratch_dir_for(user_slug)
-    rc, _, err = await _run(
-        "bd",
-        "init",
-        "--init-if-missing",
-        "--non-interactive",
-        "--prefix",
-        effective_beads_prefix(),
-        cwd=scratch,
-        env=_bd_env(),
-    )
-    if rc != 0:
-        log.warning("bd init failed for %s: %s", user_slug, err.strip())
+    del user_slug
+    if not import_settled():
+        log.info("not exporting %s while the volume import is unsettled", BACKLOG_FILE)
         return False
-    return True
-
-
-async def bd_prime(user_slug: str) -> str:
-    """Return bd's own workflow context for injection into the system prompt.
-
-    bd ships this text and keeps it current with the binary, so we inject it
-    rather than hand-maintaining a copy that silently rots at the next
-    version bump. bd installs a SessionStart hook to do this itself, but that
-    hook cannot fire here: agent.py sets setting_sources=[] on purpose, so
-    project settings are never read. Same benefit, no isolation cost.
-    """
-    rc, out, err = await _run(
-        "bd", "prime", cwd=scratch_dir_for(user_slug), env=_bd_env()
-    )
-    if rc != 0:
-        log.warning("bd prime failed for %s: %s", user_slug, err.strip())
-        return ""
-    return out.strip()
-
-
-async def list_beads(user_slug: str, label: str | None = None) -> list[dict] | None:
-    """Return the bead graph as dicts, optionally filtered to one label.
-
-    Returns None - not [] - when bd could not be reached. The distinction
-    matters: export_backlog overwrites a file with this, and an empty list
-    from a transient failure would silently replace a real backlog with
-    "Nothing open."
-    """
-    argv = ["bd", "list", "--json"]
-    if label:
-        argv += ["--label", label]
-    rc, out, err = await _run(*argv, cwd=scratch_dir_for(user_slug), env=_bd_env())
-    if rc != 0:
-        log.warning("bd list failed for %s: %s", user_slug, err.strip())
-        return None
-    try:
-        return json.loads(out) or []
-    except json.JSONDecodeError:
-        log.warning("bd list returned unparseable JSON for %s", user_slug)
-        return None
-
-
-async def create_bead(
-    user_slug: str,
-    title: str,
-    description: str = "",
-    priority: int = 2,
-    labels: tuple[str, ...] = (),
-    status: str | None = None,
-    issue_type: str = "task",
-) -> str | None:
-    """Create one bead and return its id, or None if bd could not be reached.
-
-    Arguments go through argv, never a shell, so newlines and quotes in the
-    description are safe. Note `bd edit` is never used anywhere in this
-    codebase: it opens $EDITOR and a headless turn would hang forever.
-    """
-    argv = [
-        "bd",
-        "create",
-        title,
-        "--type",
-        issue_type,
-        "--priority",
-        str(priority),
-    ]
-    if description:
-        argv += ["--description", description]
-    if labels:
-        argv += ["--labels", ",".join(labels)]
-    argv += ["--json"]
-
-    rc, out, err = await _run(*argv, cwd=scratch_dir_for(user_slug), env=_bd_env())
-    if rc != 0:
-        log.warning("bd create failed for %s: %s", user_slug, err.strip())
-        return None
-    try:
-        bead_id = json.loads(out).get("id")
-    except (json.JSONDecodeError, AttributeError):
-        log.warning("bd create returned unparseable JSON for %s", user_slug)
-        return None
-
-    # Status is set in a second call because `bd create --status` is a 1.2.x-only
-    # flag, and the pinned 1.2.2 is the tested 1.1 line: it answers `unknown
-    # flag: --status` and creates nothing. `bd update --status` works on both.
-    #
-    # The cost is a window - between the two calls the bead is `open` - and for a
-    # signal bead, whose whole point is to stay out of `bd ready`, that window is
-    # exactly the wrong state. It is sub-second and unavoidable without the flag,
-    # so the failure is made loud instead: a bead that could not be moved is
-    # still returned, because it exists and losing its id is the worse outcome.
-    if status and bead_id:
-        rc, _, err = await _run(
-            "bd",
-            "update",
-            bead_id,
-            "--status",
-            status,
-            cwd=scratch_dir_for(user_slug),
-            env=_bd_env(),
-        )
-        if rc != 0:
-            log.warning(
-                "bd could not set %s to %s for %s, so it stays open: %s",
-                bead_id,
-                status,
-                user_slug,
-                err.strip(),
-            )
-    return bead_id
-
-
-async def export_backlog(user_slug: str) -> bool:
-    """Render the bead graph to memory/backlog.md in the KB.
-
-    The Dolt database stays the source of truth; this is a projection. It
-    earns its keep twice: it puts a human-readable backlog in the
-    Postgres-backed store (the volume holding Dolt is the weaker tier, with
-    no replication), and it renders in the existing /kb browser for free.
-    """
-    issues = await list_beads(user_slug)
+    issues = await list_beads()
     if issues is None:
         return False
 
@@ -1238,14 +1524,11 @@ def _render_backlog(issues: list[dict]) -> str:
     lines = [
         "# Backlog",
         "",
-        "Generated from the bead graph after each turn. Do not edit by hand -",
-        "it is overwritten. Use `bd` to change anything here.",
+        "Generated from the task ledger after each turn. Do not edit by hand -",
+        "it is overwritten. Use the `mcp__tasks__*` tools to change anything here.",
         "",
-        "Descriptions are reproduced in full. This file is the only copy of the",
-        "ledger that reaches Postgres - the graph itself sits on an unreplicated",
-        "volume - so a summary here would be useless for reconstructing anything.",
-        "Note it still omits `bd` notes, design and acceptance fields, which",
-        "`bd list --json` does not return.",
+        "Descriptions are reproduced in full; notes are not, and closed tasks",
+        "are left out.",
         "",
     ]
     if not issues:
@@ -1279,6 +1562,271 @@ def _render_backlog(issues: list[dict]) -> str:
                     lines.append(f"  {line}" if line.strip() else "")
         lines.append("")
     return "\n".join(lines)
+
+
+# --- the one-shot import of the volume ledgers -------------------------------
+#
+# The image that first boots with the table copies every $WORK_DIR/*/.beads
+# into it before any turn can file into an empty ledger: startup runs before
+# the first request is served. `bd` stays in the image for exactly this, and is
+# only ever run as `bd export`, which reads. The volume ledgers are never
+# written, which makes them the rollback: an older image finds them exactly as
+# it left them, minus whatever was filed into the table meanwhile.
+#
+# Per-user graphs merge into one. An id present in two of them stops the whole
+# import rather than picking a winner, and nothing is copied until a person has
+# decided - which is also why it is one transaction.
+
+# bd statuses with no column value of their own. `blocked` is what an edge
+# already says; a tombstone is a deleted bead.
+_BD_STATUS = {"blocked": "open", "tombstone": "closed"}
+
+
+def _bd_env() -> dict[str, str]:
+    # bd prompts on a TTY and would hang a headless run forever.
+    return {**os.environ, "BD_NON_INTERACTIVE": "1", "CI": "true"}
+
+
+def _when(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+@dataclass
+class ImportedTask:
+    """One bd issue, translated. Pure data, so the mapping is fast-tier tested."""
+
+    id: str
+    title: str
+    body: str
+    status: str
+    priority: int
+    issue_type: str
+    labels: list[str]
+    filed_by: str
+    close_reason: str | None
+    created_at: datetime | None
+    updated_at: datetime | None
+    closed_at: datetime | None
+    notes: list[str]
+    blocked_by: list[str]
+
+
+def _translate(issue: dict[str, Any], source: str) -> ImportedTask:
+    notes: list[str] = []
+    if text_notes := issue.get("notes"):
+        notes.append(str(text_notes))
+    raw_status = str(issue.get("status") or "open")
+    status = _BD_STATUS.get(raw_status, raw_status)
+    if status not in TASK_STATUSES:
+        status = "open"
+    if status != raw_status:
+        notes.append(f"Imported from bd with status `{raw_status}`.")
+
+    body = str(issue.get("description") or "")
+    for key, heading in (("design", "Design"), ("acceptance_criteria", "Acceptance")):
+        if extra := issue.get(key):
+            body = f"{body}\n\n## {heading}\n\n{extra}".lstrip()
+
+    blocked_by: list[str] = []
+    for dep in issue.get("dependencies") or []:
+        if not isinstance(dep, dict) or not dep.get("depends_on_id"):
+            continue
+        if dep.get("type", "blocks") == "blocks":
+            blocked_by.append(str(dep["depends_on_id"]))
+        else:
+            notes.append(
+                f"bd dependency `{dep.get('type')}` on `{dep['depends_on_id']}`."
+            )
+
+    return ImportedTask(
+        id=str(issue["id"]),
+        title=str(issue.get("title") or "(untitled)"),
+        body=body,
+        status=status,
+        priority=_clamp_priority(issue.get("priority", 2)),
+        issue_type=str(issue.get("issue_type") or "task"),
+        labels=[str(x) for x in issue.get("labels") or []],
+        filed_by=source,
+        close_reason=issue.get("close_reason") or None,
+        created_at=_when(issue.get("created_at")),
+        updated_at=_when(issue.get("updated_at")),
+        closed_at=_when(issue.get("closed_at")) if status == "closed" else None,
+        notes=notes,
+        blocked_by=blocked_by,
+    )
+
+
+def parse_bd_export(text: str, source: str) -> list[ImportedTask]:
+    """Translate `bd export` JSONL into rows. Raises ValueError on a bad line.
+
+    Strict on purpose: a line that will not parse is part of somebody's
+    ledger, and an import that skipped it would lose it for good, since a
+    source is never read again once imported.
+    """
+    tasks: list[ImportedTask] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            issue = json.loads(line)
+        except json.JSONDecodeError as exc:
+            msg = f"{source}: line {lineno} of bd export is not JSON"
+            raise ValueError(msg) from exc
+        if not isinstance(issue, dict) or issue.get("_type", "issue") != "issue":
+            continue
+        if not issue.get("id"):
+            msg = f"{source}: line {lineno} of bd export has no id"
+            raise ValueError(msg)
+        tasks.append(_translate(issue, source))
+    return tasks
+
+
+def import_conflicts(
+    ledgers: dict[str, list[ImportedTask]], existing: set[str]
+) -> dict[str, list[str]]:
+    """Ids that would land twice, each with the places it was found.
+
+    Two ledgers holding one id, or a ledger holding an id the table already
+    has. Either way the import stops: no rule picks the right copy, and the
+    wrong one is silent data loss.
+    """
+    seen: dict[str, list[str]] = {}
+    for source, tasks in ledgers.items():
+        for task in tasks:
+            seen.setdefault(task.id, []).append(source)
+    for task_id in existing & set(seen):
+        seen[task_id].insert(0, "the table")
+    return {tid: where for tid, where in sorted(seen.items()) if len(where) > 1}
+
+
+def shipped_applied(states: list[set[str] | None]) -> set[str]:
+    """Which manifest ids every ledger had already applied.
+
+    Each user's `.shipped-beads.json` recorded every manifest id as applied
+    unless the close was *refused* there - and a refusal only happens in the
+    one ledger that holds the bead. So the intersection is exactly "applied
+    wherever it lived". A ledger with no state file says nothing and is left
+    out, rather than emptying the intersection and re-closing everything -
+    including beads a person deliberately reopened (docs/decisions/0010).
+    """
+    known = [s for s in states if s is not None]
+    if not known:
+        return set()
+    return set.intersection(*known)
+
+
+async def import_volume_ledgers() -> dict[str, Any]:
+    """Copy every not-yet-imported volume ledger into the table. Never raises.
+
+    Returns what happened, which is also what /healthz reports under
+    `ledger`. Idempotent: a ledger recorded in `task_imports` is never read
+    again, so a second boot does nothing.
+    """
+    try:
+        result = await _import_volume_ledgers()
+    except Exception as exc:  # a failed import must not stop the boot
+        log.exception("the volume ledger import failed")
+        result = {"import": "failed", "detail": f"{type(exc).__name__}: {exc}"[:300]}
+    _ledger_state.pop("imported", None)  # a count belongs to one run only
+    _ledger_state.update(result)
+    if result["import"] in {"blocked", "failed"}:
+        log.error(
+            "volume ledgers NOT imported (%s): %s. New tasks still file into the "
+            "table; the backlog page and the shipped reconcile wait until it is.",
+            result["import"],
+            result.get("detail"),
+        )
+    return result
+
+
+async def _import_volume_ledgers() -> dict[str, Any]:
+    if _ledger_state.get("state") != "ready":
+        return {"import": "failed", "detail": "the ledger tables are unavailable"}
+    slugs = _ledger_slugs()
+    rows = await _read("fetch", "SELECT source FROM public.task_imports")
+    done = {r["source"] for r in rows}
+    pending = [s for s in slugs if s not in done]
+    if not pending:
+        return {"import": "done" if done else "none", "detail": None}
+
+    ledgers: dict[str, list[ImportedTask]] = {}
+    states: list[set[str] | None] = []
+    for slug in pending:
+        scratch = scratch_dir_for(slug, create=False)
+        rc, out, err = await _run("bd", "export", cwd=scratch, env=_bd_env())
+        if rc != 0:
+            return {
+                "import": "failed",
+                "detail": f"bd export failed for {slug}: {err.strip()[:200]}",
+            }
+        ledgers[slug] = parse_bd_export(out, slug)
+        state_path = scratch / SHIPPED_STATE_FILE
+        states.append(_read_shipped_state(state_path) if state_path.exists() else None)
+
+    all_ids = [t.id for tasks in ledgers.values() for t in tasks]
+    rows = await _read(
+        "fetch", "SELECT id FROM public.tasks WHERE id = ANY ($1::text[])", all_ids
+    )
+    conflicts = import_conflicts(ledgers, {r["id"] for r in rows})
+    if conflicts:
+        detail = "; ".join(f"{tid} in {', '.join(w)}" for tid, w in conflicts.items())
+        return {"import": "blocked", "detail": f"ids held twice: {detail}"[:500]}
+
+    async with _ledger_conn() as conn:
+        for slug, tasks in ledgers.items():
+            await _insert_imported(conn, tasks)
+            await conn.execute(
+                "INSERT INTO public.task_imports (source, tasks) VALUES ($1, $2)",
+                slug,
+                len(tasks),
+            )
+        await conn.executemany(
+            "INSERT INTO public.task_shipped (id) VALUES ($1) ON CONFLICT DO NOTHING",
+            [(i,) for i in sorted(shipped_applied(states))],
+        )
+    counts = {slug: len(tasks) for slug, tasks in ledgers.items()}
+    log.info("imported volume ledgers into the task table: %s", counts)
+    return {"import": "done", "detail": None, "imported": counts}
+
+
+async def _insert_imported(conn: asyncpg.Connection, tasks: list[ImportedTask]) -> None:
+    await conn.executemany(
+        "INSERT INTO public.tasks (id, title, body, status, priority, issue_type, "
+        " labels, filed_by, close_reason, created_at, updated_at, closed_at) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, coalesce($10, now()), "
+        " coalesce($11, $10, now()), $12)",
+        [
+            (
+                t.id,
+                t.title,
+                t.body,
+                t.status,
+                t.priority,
+                t.issue_type,
+                t.labels,
+                t.filed_by,
+                t.close_reason,
+                t.created_at,
+                t.updated_at,
+                t.closed_at,
+            )
+            for t in tasks
+        ],
+    )
+    await conn.executemany(
+        "INSERT INTO public.task_notes (task_id, body, author, created_at) "
+        "VALUES ($1, $2, 'bd import', coalesce($3, now()))",
+        [(t.id, n, t.updated_at) for t in tasks for n in t.notes],
+    )
+    await conn.executemany(
+        _ADD_EDGE_SQL, [(b, t.id) for t in tasks for b in t.blocked_by if b != t.id]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1690,169 +2238,99 @@ def _read_shipped_state(path: Path) -> set[str]:
     return {str(i) for i in applied} if isinstance(applied, list) else set()
 
 
-def _bead_absent(message: str) -> bool:
-    """True when bd's refusal means this ledger simply has no such bead.
-
-    The distinction is load-bearing, not cosmetic: absence is permanent and
-    every other refusal is not. `bd close` reports a missing id as
-    `no issue found matching "kb-x"`, and reports a bead whose blocker is still
-    open as `cannot close blocked issue` - which stops being true the moment the
-    blocker closes, possibly on this same run.
-    """
-    return "no issue found" in message.lower()
-
-
-async def reconcile_shipped(user_slug: str) -> list[str]:
-    """Close the beads this image resolves, in one user's ledger.
+async def reconcile_shipped() -> list[str]:
+    """Close the tasks this image resolves. Returns the ids closed on this run.
 
     An idea about the image originates on prod, where the agent can file it and
     nothing more: it has no repo, no git, and the image it is running is
     immutable. The work happens in the repo, and this is the return path - the
     image itself carries the news of what it fixed, so closing the loop needs no
-    ssh, no credentials and no human step at deploy time.
-
-    Startup is the hook because a deploy is the event: it is the only moment at
-    which "what this image resolves" changes.
+    ssh, no credentials and no human step at deploy time. Startup is the hook
+    because a deploy is the event.
 
     **Applied entries are recorded, and status is deliberately not consulted.**
-    Reopening a bead is how a human says "this did not actually ship" - and a
+    Reopening a task is how a human says "this did not actually ship" - and a
     reconciler that checked status instead would close it again on the next
     boot, overruling exactly the person it exists to inform.
 
-    Returns the ids closed on this run. Never raises: a ledger that cannot be
-    reached must not take down the boot it was only reporting to.
+    It waits for the volume import: until every volume ledger is in the table,
+    "no such task" might mean "not copied yet", and recording that as applied
+    would never close it. Never raises: a ledger that cannot be reached must not
+    take down the boot it was only reporting to.
     """
+    if not import_settled():
+        log.warning("not reconciling shipped work while the volume import is unsettled")
+        return []
     entries = _read_manifest()
     if not entries:
         return []
-
-    scratch = scratch_dir_for(user_slug)
-    state_path = scratch / SHIPPED_STATE_FILE
-    applied = _read_shipped_state(state_path)
-
-    pending = [e for e in entries if str(e["id"]) not in applied]
-    if not pending:
+    try:
+        applied = await _shipped_applied_ids()
+    except Exception:
+        log.exception("could not read which shipped entries were applied")
         return []
-
     image = os.environ.get("FLY_IMAGE_REF", "local")
     closed: list[str] = []
 
-    # Manifest order is append order, which is not dependency order - and bd
-    # refuses to close a bead whose blocker is still open, even when the blocker
-    # is a line further down the same manifest. So make passes until one closes
-    # nothing new. This is what a single pass got wrong: kb-068 depends on
-    # kb-b82 and was listed first, so its close was refused, recorded as applied
-    # and never retried, leaving shipped work open on prod with one log line as
-    # the only trace.
-    while pending:
-        refused: list[tuple[dict, str]] = []
-        progressed = False
-
-        for entry in pending:
-            bead_id = str(entry["id"])
+    for entry in entries:
+        task_id = str(entry["id"])
+        if task_id in applied:
+            continue
+        try:
+            status = await _task_status(task_id)
+        except Exception:
+            log.exception("could not look up shipped task %s", task_id)
+            continue
+        if status is not None and status != "closed":
+            if not await update_task(
+                task_id, status="closed", reason=f"shipped in {image}"
+            ):
+                # Not recorded as applied, so the next boot retries.
+                log.warning("shipped task %s is still open", task_id)
+                continue
+            # The note, not the reason, carries the audit trail: a manifest
+            # entry is hand-written and can claim something that never
+            # shipped, so the commit is the thing that lets a reader check.
             summary = str(entry.get("summary") or "shipped")
             commit = str(entry.get("commit") or "unknown")
-
-            rc, _, err = await _run(
-                "bd",
-                "close",
-                bead_id,
-                "--reason",
-                f"shipped in {image}",
-                cwd=scratch,
-                env=_bd_env(),
-            )
-            if rc != 0:
-                message = err.strip() or f"rc={rc}"
-                if _bead_absent(message):
-                    # A bead this ledger never had is the common case, not a
-                    # fault: every user's ledger sees the same manifest. Record
-                    # it as applied - there is nothing a later boot could fix.
-                    log.info(
-                        "shipped bead %s is not in %s's ledger (%s)",
-                        bead_id,
-                        user_slug,
-                        message,
-                    )
-                    applied.add(bead_id)
-                else:
-                    refused.append((entry, message))
-                continue
-
-            # The note, not the reason, carries the audit trail: a manifest
-            # entry is hand-written and can claim something that never shipped,
-            # so the commit is the thing that lets a reader check.
             await note_bead(
-                user_slug, bead_id, f"{summary} (commit {commit}, image {image})"
+                "shipped", task_id, f"{summary} (commit {commit}, image {image})"
             )
-            applied.add(bead_id)
-            closed.append(bead_id)
-            progressed = True
-            log.info("closed shipped bead %s for %s", bead_id, user_slug)
-
-        pending = [entry for entry, _ in refused]
-        if not progressed:
-            # Nothing left to unblock on this run. Deliberately *not* recorded
-            # as applied: the next boot retries, and a warning every boot is the
-            # right cost for shipped work that is still open. Warning, not info,
-            # because unlike absence this is a state someone has to resolve.
-            for entry, message in refused:
-                log.warning(
-                    "shipped bead %s still open in %s: %s",
-                    entry["id"],
-                    user_slug,
-                    message,
-                )
-            break
-
-    try:
-        state_path.write_text(
-            json.dumps({"applied": sorted(applied)}, indent=2), encoding="utf-8"
-        )
-    except OSError as exc:
-        # Worth a warning: without the state file the next boot re-closes
-        # everything, which is how a deliberately reopened bead gets overruled.
-        log.warning("could not write %s: %s", state_path, exc)
-
+            closed.append(task_id)
+            log.info("closed shipped task %s", task_id)
+        # Absent, or already closed: nothing a later boot could add, so it is
+        # recorded either way. An id this household never held is the common
+        # case - every household deploys the same manifest.
+        await _record_shipped(task_id)
+        applied.add(task_id)
     return closed
 
 
-async def reconcile_shipped_all() -> dict[str, list[str]]:
-    """Run reconcile_shipped for every user ledger on this machine."""
-    results: dict[str, list[str]] = {}
-    for slug in _ledger_slugs():
-        closed = await reconcile_shipped(slug)
-        if closed:
-            results[slug] = closed
-    return results
+async def _shipped_applied_ids() -> set[str]:
+    rows = await _read("fetch", "SELECT id FROM public.task_shipped")
+    return {r["id"] for r in rows}
 
 
-async def note_bead(user_slug: str, bead_id: str, text: str) -> bool:
-    """Append a note to an existing bead. Never raises."""
-    rc, _, err = await _run(
-        "bd",
-        "note",
-        bead_id,
-        text,
-        cwd=scratch_dir_for(user_slug),
-        env=_bd_env(),
+async def _task_status(task_id: str) -> str | None:
+    row = await _read(
+        "fetchrow", "SELECT status FROM public.tasks WHERE id = $1", task_id
     )
-    if rc != 0:
-        log.warning("bd note failed for %s/%s: %s", user_slug, bead_id, err.strip())
-    return rc == 0
+    return None if row is None else str(row["status"])
 
 
-async def set_priority(user_slug: str, bead_id: str, priority: int) -> bool:
-    """Raise or lower a bead's priority. Never raises."""
-    rc, _, err = await _run(
-        "bd",
-        "update",
-        bead_id,
-        "--priority",
-        str(priority),
-        cwd=scratch_dir_for(user_slug),
-        env=_bd_env(),
-    )
-    if rc != 0:
-        log.warning("bd update failed for %s/%s: %s", user_slug, bead_id, err.strip())
-    return rc == 0
+async def _record_shipped(task_id: str) -> None:
+    """Never raises. Unrecorded means the next boot looks again, which is safe."""
+    try:
+        async with _ledger_conn() as conn:
+            await conn.execute(
+                "INSERT INTO public.task_shipped (id) VALUES ($1) "
+                "ON CONFLICT DO NOTHING",
+                task_id,
+            )
+    except Exception:
+        log.exception("could not record shipped entry %s as applied", task_id)
+
+
+async def reconcile_shipped_all() -> list[str]:
+    """The bd-era name, kept for main.py: there is one ledger now."""
+    return await reconcile_shipped()

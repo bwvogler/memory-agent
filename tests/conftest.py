@@ -127,9 +127,37 @@ def app_exec(*argv: str, workdir: str | None = None, check=True):
     return compose(*args, check=check)
 
 
-def bd(*argv: str, check=True):
-    """Run bd in the dev user's scratch dir, where their bead graph lives."""
-    return app_exec("bd", *argv, workdir=f"/work/{USER_SLUG}", check=check)
+_LEDGER_CALL = (
+    "import asyncio,json,sys\n"
+    "from app import kb\n"
+    "fn, args, kwargs = json.loads(sys.argv[1])\n"
+    "async def main():\n"
+    "    # A fresh process has no startup snapshot: settle the import the way\n"
+    "    # startup does (idempotent), so the backlog and reconcile will run.\n"
+    "    await kb.ensure_ledger()\n"
+    "    await kb.import_volume_ledgers()\n"
+    "    try:\n"
+    "        return await getattr(kb, fn)(*args, **kwargs)\n"
+    "    finally:\n"
+    "        await kb.close_pool()\n"
+    "print('LEDGER ' + json.dumps(asyncio.run(main()), default=str))\n"
+)
+
+
+def ledger(fn: str, *args, **kwargs):
+    """Call one `app.kb` ledger function inside the app container; its result.
+
+    The task ledger is tables in the KB database (docs/decisions/0024), so the
+    container tier reaches it the way the app does rather than through a
+    binary. Arguments and the result travel as JSON.
+    """
+    payload = json.dumps([fn, list(args), kwargs])
+    out = app_exec("python", "-c", _LEDGER_CALL, payload).stdout
+    for line in out.splitlines():
+        if line.startswith("LEDGER "):
+            return json.loads(line.removeprefix("LEDGER "))
+    msg = f"ledger call {fn} printed no result: {out}"
+    raise AssertionError(msg)
 
 
 def post_when_free(url: str, **kwargs) -> httpx.Response:
@@ -156,9 +184,9 @@ def post_when_free(url: str, **kwargs) -> httpx.Response:
         time.sleep(2)
 
 
-def bd_json(*argv: str):
-    out = bd(*argv, "--json").stdout
-    return json.loads(out) if out.strip() else []
+def ledger_ids(**kwargs) -> set[str]:
+    """The ids `kb.list_beads(**kwargs)` returns, e.g. `label="signal"`."""
+    return {t["id"] for t in ledger("list_beads", **kwargs)}
 
 
 @pytest.fixture(scope="session")
@@ -217,20 +245,15 @@ def stack(request):
 
 
 @pytest.fixture(scope="session")
-def beads(stack):
-    """Initialise the bead graph for the dev user.
+def tasks_ready(stack):
+    """The task ledger's tables exist: startup creates them before serving.
 
-    ensure_beads() only ever runs from run_turn(), so a stack that has never
-    taken a turn has no graph and every bd call fails on a missing directory.
-    Calling it here is both the setup bead tests need and the test of
-    ensure_beads itself.
+    Asserted rather than assumed, through /healthz, because a ledger that could
+    not start leaves every other ledger test failing for a reason it does not
+    name.
     """
-    app_exec(
-        "python",
-        "-c",
-        "import asyncio;from app import kb;"
-        f"assert asyncio.run(kb.ensure_beads('{USER_SLUG}'))",
-    )
+    health = httpx.get(f"{stack}/healthz", timeout=10).json()
+    assert health["ledger"]["state"] == "ready", health["ledger"]
     return stack
 
 

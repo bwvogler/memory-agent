@@ -480,7 +480,7 @@ def test_the_hook_refuses_a_write_outside_the_remit(monkeypatch, tmp_path):
         {"file_path": str(tmp_path / "AGENT_GUIDE.md"), "content": "anything"},
     )
     reason = out["hookSpecificOutput"]["permissionDecisionReason"]
-    assert "file a bead" in reason.lower()
+    assert "file a task" in reason.lower()
 
 
 def _write(guard, path, content) -> dict:

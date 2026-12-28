@@ -9,10 +9,13 @@ the TigerFS workspace.
 - `app/main.py` — FastAPI app, routes, startup lifespan
 - `app/agent.py` — agent construction: system prompt, skill loading, session options
 - `app/kb.py` — TigerFS helpers: mount health, SQL queries, scratch dirs, savepoints,
-  hand edits to a page's body, and the beads task ledger
+  hand edits to a page's body, and the task ledger's tables and their one-shot
+  import from the old volume ledgers
+- `app/tasks.py` — the task ledger as `mcp__tasks__*` tools for the agent, and
+  `python -m app.tasks` for a laptop (`docs/decisions/0024`)
 - `app/kbview.py` — a directory's `VIEW.md` spec: normalising it, and building
   the sorted, grouped entries its index renders (`docs/decisions/0018`)
-- `app/signals.py` — records which skills each turn used and files a bead when
+- `app/signals.py` — records which skills each turn used and files a task when
   a turn is reverted, errors, or is denied a tool
 - `app/guards.py` — SDK hooks enforcing two rules the prompt could not: no
   shell command may corrupt a KB file, and no turn may defer work without
@@ -308,9 +311,9 @@ check is satisfied because both sides of its comparison come from the store. Thi
 a detail that reads as arbitrary until you know. The fast tier cannot see any
 of it: its double simulates the folded-block collapse and not the sort.
 
-And **a skill here cannot ship a script**: `allowed_tools` is
-`Bash(bd:*)` and `acceptEdits` does not cover Bash, so anything else falls
-through to `can_use_tool` — a prompt on an interactive turn, a denial on a
+And **a skill here cannot ship a script**: `allowed_tools` holds no Bash
+entry at all (ADR 0024 removed `Bash(bd:*)`, the last one) and `acceptEdits`
+does not cover Bash, so any shell command falls through to `can_use_tool` — a prompt on an interactive turn, a denial on a
 reflection or `/mcp` one. That inverts the usual "prefer a script for
 deterministic checks" advice; a skill's feedback loop has to be expressible in
 `Read`/`Glob`/`Grep`.
@@ -405,7 +408,7 @@ and opens in the centre pane through `openPlan`.
 
 **The agent can delete exactly one kind of file.** An answered question's
 page has to go, and nothing here could remove a file: the only pre-approved
-shell is `bd`, so `rm` is a permission card at best and a denial when nobody
+shell was `bd` (and now there is none), so `rm` is a permission card at best and a denial when nobody
 is watching, after which the page stays `open` and is asked again next week.
 `mcp__ask__close_question` (`questions.close`) unlinks one `.md` page directly
 inside `wiki/questions/`, never `GUIDE.md` or `VIEW.md`, resolving the path
@@ -442,17 +445,37 @@ stubbed API, on desktop and with a phone profile. No real turn has run the
 skill, called the tool or created the calendar event. See
 `docs/decisions/0028`.
 
-**Task state lives in beads.** `bd` (pinned in the Dockerfile) keeps a
-dependency-aware issue graph per user at `$WORK_DIR/{user_slug}/.beads`, on the
-volume rather than in the KB — it is an embedded Dolt database and does not
-belong on FUSE. Skills file discovered work as beads instead of reporting it
-into chat, and `memory/backlog.md` is regenerated from the graph after every
-turn as a human-readable projection.
+**Task state lives in a table, one graph per household.** The deployed ledger
+is `public.tasks`, `task_blocks` and `task_notes` in the KB database, reached
+by the agent through the in-process `mcp__tasks__*` server (`app/tasks.py`)
+and by the app through the same `kb` functions it always called
+(`create_bead`, `list_beads`, `note_bead`). Skills file discovered work as
+tasks instead of reporting it into chat, and `memory/backlog.md` is
+regenerated from the table after every turn as a human-readable projection.
+"Ready" is one query: open, with no open blocker. Who filed a task is a
+column, which is the whole of ADR 0012's fix.
 
-**One machine, and the reason is the volume.** The ledger, `kb.git` and
-per-user scratch all live on `/work`, which attaches to exactly one machine,
-while the KB is shared through Postgres. A second machine would diverge on all
-three — most dangerously on savepoints, where a revert routed to the wrong
+The tables are in `public` and granted to nobody else **on purpose**: the
+restricted mount role is granted the `tigerfs` schema and `public.memory`, so
+a table in either would be a writable, droppable directory on the mount and
+outside every savepoint. `tests/test_mount_role.py` asserts the restricted
+mount cannot see them.
+
+They replaced a `bd` (embedded Dolt) graph per user on the volume, and the
+move keeps the ids. At startup, `kb.import_volume_ledgers` copies every
+`$WORK_DIR/*/.beads` once (via `bd export`, which is all `bd` is still in the
+image for), recorded in `task_imports` so a second boot reads nothing. An id
+held twice **blocks** the import rather than picking a winner. While it is
+blocked or failed, new tasks still file, so evidence is never dropped, but
+the backlog and the shipped reconcile wait. `/healthz` reports it under
+`ledger`. The volume ledgers are never written, which is what makes rolling
+back to an older image work, minus whatever was filed into the table since.
+See the amendment in `docs/decisions/0024`.
+
+**One machine, and the reason is the volume.** `kb.git` and per-user scratch
+live on `/work`, which attaches to exactly one machine, while the KB, and now
+the task ledger, are shared through Postgres. A second machine would diverge on
+both — most dangerously on savepoints, where a revert routed to the wrong
 machine finds nothing to roll back for writes that are plainly there. The
 ceiling that matters is not hardware anyway: savepoints are a global
 `git add -A` over one workspace, so concurrent turns interfere. See
@@ -534,37 +557,48 @@ quiet `INPUT_IDLE_GRACE_SECONDS`. See `tests/test_stuck_turns.py`.
 
 That split decides how you reach each tier from a laptop. The KB mounts locally
 (`scripts/mount-kb.sh`, which now names the database and makes production
-opt-in). The volume needs `scripts/fly.sh` — read-only by default, and the only
-place that knows how to wake a suspended machine and get a quoted command past
-`flyctl ssh -C`, which runs no shell and strips quotes. `scripts/beads-pull.sh`
-goes through it rather than repeating either trick.
+opt-in). The volume, and the deployed task ledger, need `scripts/fly.sh` —
+read-only by default, and the only place that knows how to wake a suspended
+machine and get a quoted command past `flyctl ssh -C`, which runs no shell and
+strips quotes. `fly.sh tasks export|add|update|note` runs `python -m app.tasks`
+on the machine, where the connection string is; `scripts/beads-pull.sh` goes
+through it rather than repeating either trick.
 
 **Ideas about the image live in a second ledger, in git.** The agent is the
 only user who sees this product from the inside, and most of what it files is
 about the app rather than the wiki — which it cannot touch: no repo, no git, a
-read-only image. Those beads are labelled `image` and created `deferred`, out of
-`bd ready` by the same mechanism signal beads use, then pulled here with
+read-only image. Those tasks are labelled `image` and created `deferred`, out of
+the ready list by the same mechanism signal tasks use, then pulled here with
 `scripts/beads-pull.sh` into this repo's ledger (`.beads/`, prefix `img`,
-`issues.jsonl` committed).
+`issues.jsonl` committed). This repo's ledger stays on `bd`; the pull reads
+prod's table as bd-compatible JSONL and imports through `bd`, which keeps the
+stale-skip.
 
 Ids are the join key and are preserved across the pull, so a `kb-` bead in this
-repo **also exists on the volume** — the prefix is not saying "about the
+repo **also exists in prod's task ledger** — the prefix is not saying "about the
 knowledge base". That is a rule about finishing, not about provenance: closing a
 `kb-` bead here closes one of its two copies, and the other needs a manifest
 line. An `img-` bead has no second copy and needs none. Wiki beads never travel;
 nothing about the KB's content is committed to this repo.
 
 The loop closes by deploying: append a line to `docs/shipped-beads.jsonl`, and
-`kb.reconcile_shipped_all()` closes that bead in every ledger on the volume at
-startup, noting the commit and image ref. No ssh, no human step.
+`kb.reconcile_shipped_all()` closes that task in prod's ledger at startup,
+noting the commit and image ref, and records it in `task_shipped` so a
+redeploy, or a task someone reopened, is left alone. No ssh, no human step.
 See `docs/decisions/0010`, and **The work ledger** below for the commands.
 
-Agent instructions for `bd` come from `bd prime`, injected into the appended
-system prompt at turn start. bd would normally install a `SessionStart` hook to
-do this, but `setting_sources=[]` means it can never fire, so `run_turn` does it
-explicitly. `_BEADS_OVERRIDES` in `agent.py` overrides the two rules where bd
-disagrees with this deployment: memory stays in `memory/CLAUDE.md`, and the
-agent never runs git. See `docs/decisions/0006`.
+The agent's instructions for the ledger are `agent._TASKS_GUIDE`, a short block
+this repo owns, appended to every turn's and every reflection's system prompt.
+It replaced `bd prime` and `_BEADS_OVERRIDES` and keeps both of the latter's
+rules: memory stays in `memory/CLAUDE.md`, and the agent never runs git.
+
+**Edited skills in a wiki may still say `bd`**, because the seeder never
+overwrites a file it did not ship unchanged and reflection's only edit counts
+as a change. So a `PreToolUse` hook (`guards.ledger_moved_guard_for`) refuses
+any `bd` command with the tool that replaced its verb, before a person is
+shown a permission card for a binary that no longer reaches the ledger. It
+fails open, and a refusal counts as a guard denial, not a deployment defect.
+See `docs/decisions/0006` and `0024`.
 
 **Two rules are enforced by hooks, not by instructions.** `app/guards.py`
 passes `PreToolUse` and `Stop` callbacks to the SDK. Because they are Python
@@ -577,7 +611,8 @@ else anyway. `PreToolUse` refuses shell appends into the KB — the mount has no
 read-modify-write, so an append zeroes what came before and truncates what came
 after, which is how a user's `memory/CLAUDE.md` was once destroyed. `Stop`
 refuses to end a turn whose reply defers work ("a follow-up for a later
-session") without a `bd` command to match; without it the ledger silently
+session") without a filing to match (an `mcp__tasks__add` call; reading
+the ledger does not count); without it the ledger silently
 loses exactly the work it exists to hold (`kb-3cl`).
 
 Every refusal states the safe alternative. A bare denial is what drove the
@@ -621,8 +656,8 @@ comes back rather than being nagged about.
 
 The deferred-work guard is scoped to sessions with a live mount, since this is
 also where the app is developed, and it offers two ledgers: wiki content to
-prod's volume ledger where the household agent can act on it, app work to this
-repo's committed `.beads/`.
+prod's task ledger (`scripts/fly.sh --write tasks add`) where the household
+agent can act on it, app work to this repo's committed `.beads/`.
 
 What stays lost is stated rather than patched: no signal bead, no conversation
 event, no `AGENT_GUIDE.md` in the prompt, no Revert button. The `kb-direct`
@@ -794,8 +829,9 @@ kept for itself; what stays here is the *answer* — a `Busy` payload rather tha
 an exception, because a machine caller wants the diagnosis.
 
 Every MCP turn acts as one identity, so `MCP_IDENTITY_EMAIL` must be a real
-household member's address — a synthetic one puts every bead `lint` files into a
-graph nobody's `bd ready` shows, which is ADR 0012's defect through a third door.
+household member's address. With one graph per household (ADR 0024), a
+synthetic one no longer hides `lint`'s findings from anyone, but it does
+attribute them to nobody (`tasks.filed_by`).
 See `docs/decisions/0014`.
 
 **A second, real-per-person path reaches the same surface, and does not
@@ -1031,7 +1067,7 @@ looking at real signals first, and blocks every Stage 3 bead. `GET /api/signals`
 reports per-skill outcome rates so the gate can be answered with data.
 
 Two rules the code depends on: signal beads are `deferred` so evidence never
-reaches `bd ready`, and *every* turn is recorded, not just failing ones —
+reaches the ready list, and *every* turn is recorded, not just failing ones —
 `kb-curator` loads on every turn, so without the denominator it appears in
 every revert by construction. See the amendment in `docs/decisions/0006`.
 
@@ -1373,16 +1409,11 @@ the tokens, and checks this one out. It also records two things no
 arrangement changes: every household runs what main holds, and the operator
 can reach every household's data until that household hosts itself.
 
-**Proposed, not built: the work ledger becomes a table.** ADR 0024 would move
-the deployed ledger from `bd` on the volume to `tasks` tables in the KB
-database, reached through an in-process `mcp__tasks__*` server, and drop
-`Bash(bd:*)` - the agent's only pre-approved shell. One graph per household
-replaces ADR 0012's fix, and existing `kb-` ids are preserved. The KB database
-rather than the session one, because the session store is optional and signal
-evidence must not depend on it. This repo's own `img` ledger stays on `bd`.
-The consequence most likely to be missed: seeded skills in each wiki carry
-`bd` commands in prose, and the seeder will not replace one that reflection
-has already edited.
+**The work ledger is a table** (ADR 0024, accepted); see **Task state lives
+in a table** above. The KB database rather than the session one, because the
+session store is optional and signal evidence must not depend on it. What
+remains: `bd` leaves the image in the release after the import has run, and
+the old volume ledgers are deleted by hand after that.
 
 **The mount is the whole database, and only `memory/` is the wiki.** TigerFS
 shows every table its role can see as a directory at the mount root, each row
@@ -1640,8 +1671,9 @@ apart.
 The live tier is the only thing that catches permission regressions —
 `permission_mode="acceptEdits"` does not cover Bash, so without the
 `allowed_tools` allowlist the agent writes to the wiki normally and is silently
-blocked from ever running `bd`. It asserts on mechanism (a bd command ran, the
-ledger changed), never on what the model chose to say.
+blocked from ever reaching its ledger (`bd` once, the `tasks` tools now). It
+asserts on mechanism (the ledger changed), never on what the model chose to
+say.
 
 It is also the only tier that can prove `can_use_tool` is wired at all, for the
 same reason: the callback is only honoured in streaming mode, so a regression
@@ -1808,7 +1840,9 @@ overwritten.
 
 ## The work ledger
 
-`bd ready` is the source of truth for what is open. This file deliberately keeps
+This section is about **this repository's** ledger, which stays on `bd`; the
+deployed one is a table (ADR 0024, above). `bd ready` is the source of truth for
+what is open here. This file deliberately keeps
 no snapshot of the backlog — a list here would be wrong within a week. The
 `prod-ops` skill has the commands for reaching the deployed ledger, and `ship`
 has the ritual for closing a bead after its code lands.
@@ -1866,8 +1900,10 @@ is 1.2.x-only; on 1.2.2 it is `unknown flag: --status` and **nothing is created*
 Every signal bead is created `deferred` precisely so evidence stays out of
 `bd ready`, so the whole signal-capture path went quiet - and quietly, because
 `create_bead` logs-and-returns-`None` and its callers are all written to survive
-an unreachable ledger. `kb.create_bead` now sets status in a second
-`bd update` call, which works on both lines. Anything else reaching for a bd flag
+an unreachable ledger. `kb.create_bead` then set status in a second
+`bd update` call, which worked on both lines; since ADR 0024 the deployed
+ledger is a table and the status rides on the one `INSERT`, so the gap between
+the two calls, when a signal sat in `ready`, is gone too. Anything else reaching for a bd flag
 should assume the 1.1 surface until the container tier says otherwise.
 
 The application code was only half of it, and the other half sat broken for
@@ -1891,9 +1927,9 @@ stopped it. **Never roll back a volume ledger while an image pinning the older
 binary can still take a turn** — the next turn undoes it and says nothing. Deploy
 first, always.
 
-**Getting what prod has filed.** Only `image`-labelled beads travel: beads
-about the KB's *content* stay on the volume, where the agent that filed them
-can also work them, and signal beads stay there as evidence. The `prod-ops`
+**Getting what prod has filed.** Only `image`-labelled tasks travel: tasks
+about the KB's *content* stay in prod's table, where the agent that filed them
+can also work them, and signal tasks stay there as evidence. The `prod-ops`
 skill has the pull command and its upsert/stale-skip mechanics.
 
 **The two ledgers are expected to disagree, and the disagreement is safe.** A
@@ -1920,10 +1956,9 @@ closes the prod copy by id and a closed bead's description no longer matters.
 
 **Looking without pulling** is read-only and touches no local state — it is
 also how you spot a bead that *should* have travelled and did not, since the
-`image` label is the only filter `beads-pull.sh` applies. **Mutating the
-volume needs `--write`, and past the flag there is no confirmation and no
-undo** — that graph is on an unreplicated volume with no savepoint covering
-it. The guard is a list of verbs, which makes it exactly as good as that list
+`image` label is the only filter `beads-pull.sh` applies. **Mutating prod's
+ledger needs `--write`, and past the flag there is no confirmation and no
+undo** — no savepoint covers it. The guard is a list of verbs, which makes it exactly as good as that list
 is complete: a verb nobody added is not a weaker guard, it is *no* guard, and
 silently (`bd sql` proved this once, with no flag needed at all). The
 `prod-ops` skill has the full verb list, the read-vs-write recipes, and the
@@ -1931,13 +1966,13 @@ recovery commands for an accidental mutation.
 
 **Closing a bead after shipping is not the same as shipping the code.**
 Because ids survive the pull, a `kb-` bead exists in two ledgers and `bd
-close` here closes only one — the volume keeps showing it open until a line
+close` here closes only one — prod keeps showing it open until a line
 in `docs/shipped-beads.jsonl` reaches `reconcile_shipped` at the next
 startup. An `img-` bead has no second copy and needs no manifest line. The
-`ship` skill has the full ritual, including the one failure mode that has
-already bitten this project once: a close refused for an open blocker gets
-recorded as applied and never retried, silently, unless the blocker ships
-first — never work around this with `--force` or by reordering the manifest.
+`ship` skill has the full ritual. The failure mode that bit this project once,
+a close refused on prod for an open blocker and recorded as applied, cannot
+recur there: the task ledger closes whatever is in front of it. Locally `bd`
+still refuses, so ship blockers first and never reach for `--force`.
 
 **Before committing ledger changes**, run `bd export -o .beads/issues.jsonl`. The
 Dolt database beside it is gitignored and the JSONL is what git tracks.
