@@ -183,6 +183,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # across, and only then the shipped reconcile, which needs to know that
     # "not in the table" means "never existed". None of these raises.
     await kb.ensure_ledger()
+    # The skill log was `memory/evolution.md`. Its entries go into the table
+    # the line above created, and only then is the file removed (the
+    # amendment in docs/decisions/0008). Never raises; a failure keeps the
+    # file for the next boot.
+    if kb.is_mounted():
+        await evolve.import_evolution_log()
     await kb.import_volume_ledgers()
     await kb.refresh_ledger_prefixes()
     # The return path for ideas the agent filed about the image it runs on -
@@ -1447,6 +1453,14 @@ async def _revert_holding(
     # A savepoint from before the Tasks tab still holds the retired backlog
     # page, and a reset to it brings the page back, stale. Remove it again.
     await asyncio.to_thread(kb.retire_backlog_page)
+    # The same for `evolution.md`, which every savepoint from before the
+    # Skills view holds: a restored copy is removed, and its entries are
+    # inserted only if no import ever ran. Then the rows this reset took the
+    # edits of are marked, since the table is outside every savepoint and
+    # would otherwise go on offering to undo a change that is already gone.
+    # Neither raises; a revert that happened must not report failure here.
+    await evolve.import_evolution_log()
+    await kb.mark_skill_log_rolled_back([savepoint, *undoes])
 
     # A revert is a write through the mount too: every reverted file's
     # modified_at moves, so its chunks go invisible immediately (the liveness
@@ -1738,28 +1752,60 @@ async def reflect(identity: CurrentUser) -> JSONResponse:
     return JSONResponse({"turn_id": turn.id}, status_code=202)
 
 
+# A skill name arrives in a URL. Real ones are short; this only bounds it.
+MAX_SKILL_NAME_CHARS = 64
+
+
 @app.get("/api/skills", dependencies=AUTHENTICATED)
-async def skills_overview() -> dict[str, Any]:
-    """What the agent's skills are, how each is doing, and what changed lately.
+async def skills_overview(skill: str | None = None) -> dict[str, Any]:
+    """What the agent's skills are, how each is doing, and what changed.
 
     The page a person would want before trusting an agent that rewrites its
-    own instructions without asking: every skill a turn is offered and where
-    it came from, the turns that read it by outcome with when it was last
-    read, and the recent changes with whether each can still be undone.
-    `usage` is null for a skill no recorded turn has read - not zeros, which
-    would say the ledger looked and found nothing when there may be no ledger.
+    own instructions without asking, and what the Skills view draws: every
+    skill a turn is offered and where it came from (plus the ones a
+    reflection retired), the turns that read it by outcome with when it was
+    last read, and the history of changes with whether each can still be
+    undone. `usage` is null for a skill no recorded turn has read - not
+    zeros, which would say the ledger looked and found nothing when there may
+    be no ledger.
+
+    `log` is the skill log (`public.skill_log`), newest first; `?skill=`
+    narrows it to one skill's rows. `log_total` is how many rows there are,
+    so a view showing only the newest can say so. **A log that cannot be read
+    is `log: null` with `log_error`, never an empty list** - "the agent has
+    changed nothing" and "could not look" must not draw the same screen -
+    and `changes` is null with it. `changes` is the newest of the same rows
+    in the shape this route has always returned.
     """
+    wanted = (skill or "").strip()[:MAX_SKILL_NAME_CHARS] or None
     listed = await asyncio.to_thread(agent.skill_inventory)
+    retired = await asyncio.to_thread(evolve.retired_skills)
     usage: dict[str, dict] = {}
     if store:
         try:
             usage = {str(r["skill"]): r for r in await store.skill_signal_summary()}
         except Exception:
             log.exception("could not read skill usage")
-    return {
-        "skills": [{**skill, "usage": usage.get(skill["name"])} for skill in listed],
-        "changes": await asyncio.to_thread(evolve.recent_changes),
+    history = await evolve.skill_history(skill=wanted)
+    out: dict[str, Any] = {
+        "skills": [
+            {**entry, "usage": usage.get(entry["name"])}
+            for entry in [*listed, *retired]
+        ],
         "ledger": "ready" if store else "unconfigured",
+        "skill": wanted,
+    }
+    if history is None:
+        return out | {
+            "log": None,
+            "log_total": None,
+            "log_error": "the skill log could not be reached",
+            "changes": None,
+        }
+    return out | {
+        "log": history["rows"],
+        "log_total": history["total"],
+        "changes": evolve.changes_in(history),
     }
 
 
@@ -1794,7 +1840,7 @@ async def skill_change_undo(change_id: str, identity: CurrentUser) -> dict[str, 
         raise HTTPException(500, "undo failed; check the server log")
 
     bead_id = await signals.note_rejected_change(identity.slug, record)
-    await asyncio.to_thread(evolve.log_undo, record, who)
+    await evolve.log_undo(record, who)
     for origin in record.get("origins") or []:
         await agent.announce(
             str(origin[0]),
@@ -2317,6 +2363,8 @@ def _sse_escape(text: str) -> str:
 @app.get("/1on1", dependencies=AUTHENTICATED)
 @app.get("/tasks", dependencies=AUTHENTICATED)
 @app.get("/tasks/{task_id}", dependencies=AUTHENTICATED)
+@app.get("/skills", dependencies=AUTHENTICATED)
+@app.get("/skills/{skill_name}", dependencies=AUTHENTICATED)
 async def index() -> HTMLResponse:
     """The merged tree/renderer/chat page, at every URL that used to be two.
 
@@ -2334,7 +2382,9 @@ async def index() -> HTMLResponse:
     docs/decisions/0017. `/1on1` is where the weekly calendar reminder
     points: the client opens the questions folder and offers a button that
     starts the conversation. Opening it sends nothing. `/tasks` and
-    `/tasks/{task_id}` open the Tasks tab, read-only (docs/decisions/0024).
+    `/tasks/{task_id}` open the Tasks view, read-only (docs/decisions/0024),
+    and `/skills` and `/skills/{skill_name}` the Skills view beside it (the
+    amendment in docs/decisions/0008).
 
     `Cache-Control: no-cache` forces revalidation on every load rather than
     disabling caching outright - `ETag`/`Last-Modified` still short-circuit to

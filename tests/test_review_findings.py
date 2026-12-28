@@ -130,16 +130,21 @@ def test_a_real_turn_is_narrow_until_a_conversation_is_known():
     assert evolve.wide_remit(turn) is False
 
 
-def test_the_log_does_not_promise_a_button_that_was_never_drawn(workspace):
+def test_a_change_no_chat_showed_is_still_undoable_from_the_log(workspace, skill_log):
+    """A reflection nothing started from a conversation draws no card, so the
+    log row is the only place its change, and the id its undo takes, appear."""
     turn = _Turn()
     path = workspace / "skills" / "lint" / "SKILL.md"
     assert _write(turn, path, REWRITTEN) == ""
     path.write_text(REWRITTEN, encoding="utf-8")
     records = evolve.finalise_changes(turn, "mcp", "a", [])
     asyncio.run(evolve.log_changes(turn.evolved, "reflect-r1", "mcp", records))
-    log = (workspace / "evolution.md").read_text(encoding="utf-8")
-    assert "Undo button" not in log
-    assert "/api/skills/changes/" in log
+    history = asyncio.run(evolve.skill_history())
+    assert history is not None
+    (row,) = history["rows"]
+    assert row["change_id"] == records[0]["id"]
+    assert row["undoable"] is True
+    assert not (workspace / "evolution.md").exists()
 
 
 # --- a skill named like a directory the bound special-cases -----------------------

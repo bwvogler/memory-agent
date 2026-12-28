@@ -122,13 +122,25 @@ def test_an_unsafe_or_missing_path_is_not_found(workspace, path):
     assert kb.read_kb_source(path) is None
 
 
-@pytest.mark.parametrize("path", ["evolution.md", "recipes/VIEW.md"])
-def test_app_written_files_and_view_specs_are_refused(workspace, path):
+def test_a_view_spec_is_refused(workspace):
+    path = "recipes/VIEW.md"
     write(workspace, path, "x\n")
     result = kb.write_kb_body(path, "y\n", sha_of(workspace, path))
     assert result.status == kb.EDIT_REFUSED
     assert result.reason
     assert (workspace / path).read_text(encoding="utf-8") == "x\n"
+
+
+def test_a_page_named_evolution_md_is_an_ordinary_page_now(workspace):
+    """The app wrote `evolution.md` until the Skills view and refused a hand
+    edit to it. Nothing writes it any more, so a household's own page of that
+    name is edited like any other."""
+    path = "evolution.md"
+    write(workspace, path, "x\n")
+    assert kb.edit_refusal(path) is None
+    result = kb.write_kb_body(path, "y\n", sha_of(workspace, path))
+    assert result.status == kb.EDIT_SAVED
+    assert (workspace / path).read_text(encoding="utf-8") == "y\n"
 
 
 def test_a_body_cannot_smuggle_in_a_frontmatter_block(workspace):

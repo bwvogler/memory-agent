@@ -592,6 +592,62 @@ def test_a_confirmed_revert_tells_chat_search_what_went_with_it(
     assert noted == [[("c2", "new")]]
 
 
+def test_a_revert_marks_the_skill_changes_it_rolled_back(route, git, skill_log):
+    """The skill log is a table, outside every savepoint. A reset takes the
+    edits back and leaves the rows, so the rows are marked: the Skills view
+    must not go on offering to undo a change that is no longer there."""
+
+    async def fill():
+        for savepoint in ("turn-old", "reflect-r1", "reflect-kept"):
+            await main.kb.log_skill_entry(
+                "change", skill="lint", savepoint=savepoint, change_id=savepoint
+            )
+        await main.kb.log_skill_entry("undo", skill="lint", change_id="reflect-r1")
+
+    asyncio.run(fill())
+    git["later"] = ["turn-new", "reflect-r1"]
+
+    _revert("old", {"confirm": ["reflect-r1", "turn-new"]})
+
+    marked = {r["savepoint"] for r in skill_log.rows if r["rolled_back_at"]}
+    assert marked == {"turn-old", "reflect-r1"}
+
+
+def test_a_revert_that_only_asked_marks_nothing(route, git, skill_log):
+    asyncio.run(main.kb.log_skill_entry("change", skill="lint", savepoint="reflect-r1"))
+    git["later"] = ["reflect-r1"]
+    answer = _revert("old", {})
+    assert isinstance(answer, main.JSONResponse)
+    assert answer.status_code == 409
+    assert [r["rolled_back_at"] for r in skill_log.rows] == [None]
+
+
+def test_a_revert_removes_the_old_log_it_brought_back(
+    monkeypatch, tmp_path, route, git, skill_log
+):
+    """A savepoint from before the Skills view holds `evolution.md`, so the
+    reset restores it. It is removed again, and since its entries were
+    imported at startup they are not inserted a second time."""
+    header = "# Evolution log\n\nEvery change the agent has made to its own skills.\n"
+    page = tmp_path / "evolution.md"
+    monkeypatch.setattr(main.kb, "workspace_root", lambda: tmp_path)
+    page.write_text(header + "\n## reflect-aaa\n\nTriggered by: manual\n")
+    assert asyncio.run(main.evolve.import_evolution_log()) == "imported"
+    assert not page.exists()
+
+    async def undo(name):
+        git["undone"].append(name)
+        page.write_text(header + "\n## reflect-aaa\n\nTriggered by: manual\n")
+        return True
+
+    monkeypatch.setattr(main.kb, "undo_to_savepoint", undo)
+    _revert("old", {})
+
+    assert git["undone"] == ["turn-old"]
+    assert not page.exists()
+    assert [r["summary"] for r in skill_log.rows] == ["reflect-aaa"]
+
+
 def test_a_turn_that_started_after_the_question_is_asked_about(route, git):
     """Confirming yesterday's list must not sweep in a turn nobody was shown."""
     git["later"] = ["turn-newer", "turn-new"]

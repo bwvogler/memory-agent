@@ -537,6 +537,140 @@ assert kb.retire_backlog_page() is True, p.read_text()
 """
 
 
+def test_the_old_evolution_log_is_imported_then_removed(tasks_ready):
+    """`memory/evolution.md` became `public.skill_log` (the Skills-view
+    amendment in docs/decisions/0008). Nothing in a fresh stack writes the old
+    page, so this puts one on the real mount first: the import has to read a
+    body TigerFS stored and served back, insert through the real pool, and
+    unlink through FUSE - and a second copy, as a Revert to an old savepoint
+    would restore, has to go without its entries being inserted again."""
+    out = app_exec("python", "-c", IMPORT_EVOLUTION_SCRIPT, check=False)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "IMPORT OK" in out.stdout
+    assert "evolution.md" not in app_exec("ls", "/mnt/kb/memory/").stdout
+
+
+def test_the_skills_view_reads_a_change_logged_through_the_real_table(tasks_ready):
+    """`GET /api/skills` is what the Skills view draws. A change logged the
+    way a reflection logs one is in it, narrows by skill, and reads as rolled
+    back once a Revert has marked its savepoint."""
+    marker = f"smoke-{uuid.uuid4().hex[:12]}"
+    savepoint = f"reflect-{marker}"
+    try:
+        assert ledger(
+            "log_skill_entry",
+            "change",
+            skill="lint",
+            summary=f"lint: {marker}",
+            trigger="container tier",
+            savepoint=savepoint,
+            change_id=marker,
+        )
+        body = httpx.get(f"{tasks_ready}/api/skills", timeout=10).json()
+        assert body["log"] is not None, body
+        (row,) = [r for r in body["log"] if r["change_id"] == marker]
+        assert (row["kind"], row["skill"], row["state"]) == ("change", "lint", "live")
+        # No record on the volume for a row written by hand, so no button.
+        assert row["undoable"] is False
+        assert body["log_total"] >= 1
+        assert any(s["name"] == "lint" for s in body["skills"])
+
+        assert ledger("mark_skill_log_rolled_back", [savepoint]) == 1
+        one = httpx.get(
+            f"{tasks_ready}/api/skills", params={"skill": "lint"}, timeout=10
+        ).json()
+        assert {r["skill"] for r in one["log"]} == {"lint"}
+        (row,) = [r for r in one["log"] if r["change_id"] == marker]
+        assert row["state"] == "rolled_back"
+    finally:
+        app_exec("python", "-c", DELETE_SKILL_LOG_SCRIPT, marker, check=False)
+
+    page = httpx.get(f"{tasks_ready}/skills/lint", timeout=10)
+    assert page.status_code == 200
+    assert "/static/skills.js" in page.text
+
+
+IMPORT_EVOLUTION_SCRIPT = """
+import asyncio
+from pathlib import Path
+from app import evolve, kb
+
+PAGE = Path('/mnt/kb/memory/evolution.md')
+HEADER = ('# Evolution log\\n\\nEvery change the agent has made to its own '
+          'skills, newest first. Written by the application, not by the agent. '
+          'See docs/decisions/0008.\\n')
+NEWER = ('\\n## reflect-smokenew\\n\\nTriggered by: manual\\n\\n'
+         '- lint: smoke newer\\n')
+OLDER = ('\\n## reflect-smokeold\\n\\nTriggered by: signal kb-1\\n\\n'
+         '- lint: smoke older\\n')
+
+
+async def legacy():
+    found = await kb.list_skill_log()
+    return [r for r in found['rows'] if r['kind'] == 'legacy']
+
+
+async def main():
+    await kb.ensure_ledger()
+    pool = await kb.pool()
+    # This test owns the import: start from "never imported".
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM public.skill_log_imports")
+        await conn.execute("DELETE FROM public.skill_log WHERE kind = 'legacy'")
+    try:
+        # A household's own page of that name is not the app's.
+        PAGE.write_text('# Evolution\\n\\nHow the garden changed.\\n')
+        assert await evolve.import_evolution_log() == 'foreign'
+        assert PAGE.exists()
+        PAGE.unlink()
+
+        PAGE.write_text(HEADER + NEWER + OLDER)
+        assert PAGE.exists()
+        status = await evolve.import_evolution_log()
+        assert status == 'imported', (status, PAGE.read_text())
+        assert not PAGE.exists()
+        rows = await legacy()
+        summaries = [r['summary'] for r in rows]
+        assert summaries == ['reflect-smokenew', 'reflect-smokeold'], rows
+        assert rows[0]['trigger'] == 'manual'
+        assert rows[1]['savepoint'] == 'reflect-smokeold'
+        assert 'smoke older' in rows[1]['body']
+
+        # What a Revert to an old savepoint brings back: deleted, not re-read.
+        PAGE.write_text(HEADER + OLDER)
+        assert await evolve.import_evolution_log() == 'already'
+        assert not PAGE.exists()
+        assert len(await legacy()) == 2
+    finally:
+        PAGE.unlink(missing_ok=True)
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM public.skill_log WHERE kind = 'legacy'")
+        await kb.close_pool()
+    print('IMPORT OK')
+
+
+asyncio.run(main())
+"""
+
+
+DELETE_SKILL_LOG_SCRIPT = """
+import asyncio, sys
+from app import kb
+
+
+async def main():
+    pool = await kb.pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            'DELETE FROM public.skill_log WHERE change_id = $1', sys.argv[1]
+        )
+    await kb.close_pool()
+
+
+asyncio.run(main())
+"""
+
+
 PROBE_WRITE_SCRIPT = """
 from pathlib import Path
 p = Path('/mnt/kb/memory/container-probe')

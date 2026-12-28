@@ -829,8 +829,9 @@ def _system_prompt_append(*, shared: bool = False) -> str:
         "hidden from `ls`, so do not conclude they are absent just because a "
         "directory listing does not show them.",
         "The only file you may write at the workspace root is `AGENT_GUIDE.md`; "
-        "the application writes `evolution.md` there, and "
-        "everything else belongs under `wiki/` or `skills/`.",
+        "everything else belongs under `wiki/` or `skills/`. What reflection "
+        "has changed about your skills is not a page: people read it in the "
+        "Skills view, which the application keeps.",
         # Here and not only in the kb-curator skill, because a turn that never
         # opens that skill still has to know where a remembered fact goes:
         # none of 24 trial turns opened it.
@@ -1309,8 +1310,10 @@ async def run_reflection(
                 session_id = _extract_session_id(message)
                 if session_id and not turn.session_id:
                     turn.session_id = session_id
-            # No await that can suspend between here and `logged`: a pause
-            # landing mid-way would save and log the same changes twice.
+            # Nothing suspends between here and the log call, so a pause
+            # cannot save the records twice. The log call itself does wait,
+            # on the database; a pause landing there logs again from the
+            # pause handler, and the table keeps one row per record.
             turn.skill_changes = evolve.finalise_changes(
                 turn, trigger, user_slug, _origins(turn)
             )
@@ -1407,7 +1410,7 @@ async def _salvage_reflection_edits(
     """Account for the skill files a reflection wrote before it failed.
 
     A reflection that timed out or raised after a write used to leave that
-    write in place and unrecorded: no line in evolution.md, nothing in the
+    write in place and unrecorded: no row in the skill log, nothing in the
     conversation. That was tolerable when the most it could have done was
     reword a description. Now it may have rewritten a skill's instructions,
     so every exit either records what landed - a card, a log entry, an Undo -
@@ -1455,7 +1458,7 @@ def _origins(turn: Turn) -> list[tuple[str, str]]:
 # Reflection is never urgent, and it holds the instance: a message sent while
 # one runs used to wait behind it for a minute or more. Now the message is
 # queued (app/outbox.py) and the reflection is paused for it. What it has
-# already done is kept when every edit is intact, logged to evolution.md so
+# already done is kept when every edit is intact, logged to the skill log so
 # no accepted edit goes unrecorded, and the reflection resumes its own
 # session once the queue has drained. If any edit is not intact - a write cut
 # off halfway, so the file fails the guard's own bound - the reflection is

@@ -172,12 +172,13 @@ Close or note the beads you acted on, so the next reflection does not reach the
 same conclusion from the same evidence:
 
 `mcp__tasks__update` with `status: "closed"` and a `reason` such as "rewrote
-the description of <skill>; see evolution.md".
+the description of <skill>; see the Skills view".
 
 File a bead for anything you noticed but could not fix inside the remit - a
 second skill that also needs work, a fix that belongs in `AGENT_GUIDE.md` or in
 the app. Surfacing one is a successful reflection, not a failed one.
 
-You do not need to write `memory/evolution.md`. The application writes it from
-what the guard actually allowed, so the log records what happened rather than
-what you intended.
+You do not need to keep a log of what you changed, and there is no
+`memory/evolution.md` to write any more. The application records each change
+from what the guard actually allowed, so the history people read in the Skills
+view says what happened rather than what you intended.

@@ -214,18 +214,21 @@ def test_records_live_on_the_volume_and_are_pruned(workspace, monkeypatch):
 # --- the log ---------------------------------------------------------------
 
 
-def test_the_log_names_the_change_its_undo_takes(workspace):
+def test_the_log_names_the_change_its_undo_takes(workspace, skill_log):
     turn, _path, records = _changed(workspace)
     asyncio.run(evolve.log_changes(turn.evolved, "reflect-r1", "manual", records))
-    text = (workspace / evolve.EVOLUTION_LOG).read_text(encoding="utf-8")
-    assert f"change `{records[0]['id']}`" in text
-    assert "/api/skills/changes/" in text
+    (row,) = skill_log.rows
+    assert row["change_id"] == records[0]["id"]
+    assert (row["kind"], row["savepoint"]) == ("change", "reflect-r1")
 
-    evolve.log_undo(records[0], "Brian")
-    text = (workspace / evolve.EVOLUTION_LOG).read_text(encoding="utf-8")
-    assert text.index("## undone: lint") < text.index("## reflect-r1")
-    assert "Brian undid change" in text
-    assert text.endswith("\n")
+    asyncio.run(evolve.log_undo(records[0], "Brian"))
+    listed = asyncio.run(evolve.kb.list_skill_log())
+    assert listed is not None
+    undo, change = listed["rows"]
+    assert (undo["kind"], undo["by"], undo["skill"]) == ("undo", "Brian", "lint")
+    assert undo["change_id"] == change["change_id"] == records[0]["id"]
+    # Nothing is written into the wiki for either.
+    assert not (workspace / evolve.EVOLUTION_LOG).exists()
 
 
 # --- the route -------------------------------------------------------------
@@ -252,7 +255,7 @@ def _undo(change_id):
     return asyncio.run(main.skill_change_undo(change_id, BRIAN))
 
 
-def test_the_route_undoes_rejects_logs_and_tells_the_conversation(route):
+def test_the_route_undoes_rejects_logs_and_tells_the_conversation(route, skill_log):
     _turn, path, (record,) = _changed(route.root, origins=[("c1", "t1")])
 
     assert _undo(record["id"]) == {"undone": record["id"], "signal_bead": "kb-rej"}
@@ -272,8 +275,9 @@ def test_the_route_undoes_rejects_logs_and_tells_the_conversation(route):
     assert payload["turn_id"] == "t1"
     assert payload["change_id"] == record["id"]
 
-    log = (route.root / evolve.EVOLUTION_LOG).read_text(encoding="utf-8")
-    assert "## undone: lint" in log
+    (undo,) = [r for r in skill_log.rows if r["kind"] == "undo"]
+    assert (undo["skill"], undo["change_id"]) == ("lint", record["id"])
+    assert undo["by"]
 
 
 def test_a_second_click_files_no_second_rejection(route):
@@ -302,7 +306,9 @@ def test_a_skill_changed_since_is_a_409_and_files_nothing(route):
 # --- through a reflection ----------------------------------------------------
 
 
-def test_a_reflection_announces_one_card_per_changed_skill(workspace, monkeypatch):
+def test_a_reflection_announces_one_card_per_changed_skill(
+    workspace, monkeypatch, skill_log
+):
     """Through run_reflection: the status line first, then the card, and the
     log written from what landed."""
     announced: list[tuple[str, str, dict]] = []
@@ -366,8 +372,9 @@ def test_a_reflection_announces_one_card_per_changed_skill(workspace, monkeypatc
     assert card["skill"] == "lint"
     assert card["files"][0]["path"] == "skills/lint/SKILL.md"
     assert evolve.load_change(card["change_id"]) is not None
-    log = (workspace / evolve.EVOLUTION_LOG).read_text(encoding="utf-8")
-    assert card["change_id"] in log
+    (row,) = skill_log.rows
+    assert row["change_id"] == card["change_id"]
+    assert row["savepoint"] == f"reflect-{turn.id}"
 
 
 # --- a reflection that did not finish ---------------------------------------
@@ -438,7 +445,9 @@ async def _guarded_write(turn, path, content, landed=None):
     path.write_text(content if landed is None else landed, encoding="utf-8")
 
 
-def test_a_reflection_that_fails_after_a_write_still_records_it(workspace, monkeypatch):
+def test_a_reflection_that_fails_after_a_write_still_records_it(
+    workspace, monkeypatch, skill_log
+):
     path = workspace / "skills" / "lint" / "SKILL.md"
 
     async def write_then_die(turn):
@@ -457,8 +466,8 @@ def test_a_reflection_that_fails_after_a_write_still_records_it(workspace, monke
     assert card["summary"] == "lint: rewrote its instructions"
     assert evolve.undo_change(card["change_id"])[0] == evolve.UNDO_DONE
     assert path.read_text(encoding="utf-8") == SKILL
-    log = (workspace / evolve.EVOLUTION_LOG).read_text(encoding="utf-8")
-    assert "failed afterwards" in log
+    (row,) = skill_log.rows
+    assert "failed afterwards" in row["trigger"]
 
 
 def test_a_reflection_that_dies_mid_write_puts_the_skill_back(workspace, monkeypatch):
@@ -675,7 +684,7 @@ def test_an_edited_archive_copy_survives_the_undo(workspace):
 def test_recent_changes_lists_what_happened_without_the_file_text(workspace):
     _turn, _path, (record,) = _changed(workspace)
     evolve.undo_change(record["id"], "Brian")
-    (listed,) = evolve.recent_changes()
+    (listed,) = _recent()
     assert listed["id"] == record["id"]
     assert listed["summary"] == "lint: rewrote description"
     assert listed["undoable"] is False
@@ -695,6 +704,162 @@ def test_the_skills_overview_says_unknown_rather_than_zero(route, monkeypatch):
     assert by_name["lint"]["usage"] is None
     assert by_name["kb-curator"]["tier"] == "image"
     assert out["changes"] == []
+    assert (out["log"], out["log_total"]) == ([], 0)
+    assert "log_error" not in out
+
+
+# --- the Skills view's history: what the table says, what the volume allows ------
+
+
+def _logged(workspace, savepoint="reflect-r1"):
+    turn, path, records = _changed(workspace)
+    asyncio.run(evolve.log_changes(turn.evolved, savepoint, "signal kb-1", records))
+    return path, records[0]
+
+
+def _history(**kwargs):
+    found = asyncio.run(evolve.skill_history(**kwargs))
+    assert found is not None
+    return found
+
+
+def _recent():
+    found = asyncio.run(evolve.recent_changes())
+    assert found is not None
+    return found
+
+
+def test_a_logged_change_with_its_record_can_be_undone(workspace):
+    _path, record = _logged(workspace)
+    history = _history()
+    (row,) = history["rows"]
+    assert history["total"] == 1
+    assert (row["kind"], row["state"], row["undoable"]) == ("change", "live", True)
+    assert row["change_id"] == record["id"]
+    assert "unlogged" not in row
+    assert "files" not in row
+
+
+def test_undoable_follows_the_volume_record_not_the_row(workspace):
+    """Records keep the newest 200. A change older than that is still history;
+    it has lost its button, because there is nothing left to restore from."""
+    _path, record = _logged(workspace)
+    (evolve._changes_dir() / f"{record['id']}.json").unlink()
+    (row,) = _history()["rows"]
+    assert row["state"] == "live"
+    assert row["undoable"] is False
+
+
+def test_an_undone_change_says_who_and_offers_no_second_undo(workspace):
+    _path, record = _logged(workspace)
+    _status, undone = evolve.undo_change(record["id"], "Brian")
+    assert undone is not None
+    asyncio.run(evolve.log_undo(undone, "Brian"))
+    undo, change = _history()["rows"]
+    assert (undo["kind"], undo["state"], undo["undoable"]) == ("undo", "undo", False)
+    assert (change["state"], change["undone_by"]) == ("undone", "Brian")
+    assert change["undoable"] is False
+
+
+def test_an_undo_is_still_known_once_its_record_has_aged_out(workspace):
+    _path, record = _logged(workspace)
+    _status, undone = evolve.undo_change(record["id"], "Brian")
+    assert undone is not None
+    asyncio.run(evolve.log_undo(undone, "Brian"))
+    (evolve._changes_dir() / f"{record['id']}.json").unlink()
+    _undo, change = _history()["rows"]
+    assert (change["state"], change["undone_by"]) == ("undone", "Brian")
+    assert change["undoable"] is False
+
+
+def test_a_change_a_revert_rolled_back_offers_no_undo(workspace, skill_log):
+    """Its files already hold what they held before, so the undo could only
+    answer 409 - and a button that cannot work is a lie about the skill."""
+    _path, record = _logged(workspace, savepoint="reflect-r1")
+    assert asyncio.run(kb.mark_skill_log_rolled_back(["reflect-r1"])) == 1
+    (row,) = _history()["rows"]
+    assert evolve.load_change(record["id"]) is not None  # the record is there
+    assert row["state"] == "rolled_back"
+    assert row["undoable"] is False
+    (listed,) = _recent()
+    assert listed["undoable"] is False
+
+
+def test_a_change_whose_log_write_failed_is_still_listed(workspace, skill_log):
+    """The failure this log exists to prevent is an edit nobody noticed, so a
+    record on the volume with no row is shown, marked as recovered."""
+    skill_log.fail = True
+    _path, record = _logged(workspace)
+    skill_log.fail = False
+    history = _history()
+    (row,) = history["rows"]
+    assert history["total"] == 1
+    assert row["unlogged"] is True
+    assert (row["change_id"], row["undoable"]) == (record["id"], True)
+    assert _history(skill="ingest")["rows"] == []
+    assert len(_history(skill="lint")["rows"]) == 1
+
+
+def test_records_are_not_mistaken_for_unlogged_when_the_page_is_cut(workspace):
+    """With more rows than the page holds, a record older than the page has a
+    row that was simply not fetched."""
+    _path, _record = _logged(workspace)
+    change = evolve.Change("ingest", "/kb/skills/ingest/SKILL.md", True, 0)
+    asyncio.run(evolve.log_changes([change], "reflect-r2", "manual"))
+    history = _history(limit=1)
+    assert history["total"] == 2
+    assert [r["skill"] for r in history["rows"]] == ["ingest"]
+
+
+def test_the_skills_overview_carries_the_log_and_one_skills_rows(route, monkeypatch):
+    monkeypatch.setattr(main, "store", None)
+    monkeypatch.setattr(main.agent.kb, "is_mounted", lambda: True)
+    _path, record = _logged(route.root)
+    change = evolve.Change("ingest", "/kb/skills/ingest/SKILL.md", True, 0)
+    asyncio.run(evolve.log_changes([change], "reflect-r2", "manual"))
+
+    out = asyncio.run(main.skills_overview())
+    assert [r["skill"] for r in out["log"]] == ["ingest", "lint"]
+    assert out["log_total"] == 2
+    assert [c["id"] for c in out["changes"]] == [None, record["id"]]
+    assert [c["undoable"] for c in out["changes"]] == [False, True]
+
+    one = asyncio.run(main.skills_overview(skill="lint"))
+    assert [r["skill"] for r in one["log"]] == ["lint"]
+    assert one["skill"] == "lint"
+    # The skill list is the same either way: the view needs the one skill's row.
+    assert {s["name"] for s in one["skills"]} == {s["name"] for s in out["skills"]}
+
+
+def test_an_unreachable_log_is_an_error_never_an_empty_history(
+    route, monkeypatch, skill_log
+):
+    """ "The agent has changed nothing" and "could not look" must not draw the
+    same screen."""
+    monkeypatch.setattr(main, "store", None)
+    monkeypatch.setattr(main.agent.kb, "is_mounted", lambda: True)
+    _logged(route.root)
+    skill_log.fail = True
+    out = asyncio.run(main.skills_overview())
+    assert out["log"] is None
+    assert out["changes"] is None
+    assert out["log_error"]
+    assert out["skills"]  # the skills themselves are read from disk, and shown
+
+
+def test_a_retired_skill_is_listed_as_retired(route, monkeypatch):
+    monkeypatch.setattr(main, "store", None)
+    monkeypatch.setattr(main.agent.kb, "is_mounted", lambda: True)
+    gone = route.root / "retired-skills" / "old-habit"
+    gone.mkdir(parents=True)
+    (gone / "SKILL.md").write_text(
+        SKILL.replace("name: lint", "name: old-habit"), encoding="utf-8"
+    )
+    out = asyncio.run(main.skills_overview())
+    by_name = {s["name"]: s for s in out["skills"]}
+    assert by_name["old-habit"]["tier"] == "retired"
+    assert by_name["old-habit"]["description"] == "Check the wiki for defects."
+    assert by_name["old-habit"]["usage"] is None
 
 
 def test_the_evidence_names_the_skills_nothing_reads(monkeypatch):

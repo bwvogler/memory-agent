@@ -350,7 +350,7 @@ def _outcome(turn: Turn) -> str:
 # A turn this long worked something out. Deliberately high: most turns are a
 # read and an answer, and a review costs a whole agent turn. A starting
 # point, not a fitted value - `/api/costs` reports what reviews spend and
-# evolution.md what they bought.
+# the Skills view what they bought.
 REVIEW_MIN_TOOL_CALLS = 8
 REVIEW_WINDOW_SECONDS = 24 * 3600.0
 

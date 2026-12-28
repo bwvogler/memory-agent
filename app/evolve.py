@@ -50,12 +50,14 @@ rather than a fragment it would have to apply itself to judge.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -77,6 +79,9 @@ LEARNED_HEADING = re.compile(r"^#{2,3}\s+Learned\s*$", re.IGNORECASE)
 _FRONTMATTER_KEY = re.compile(r"^([A-Za-z_][\w-]*)\s*:")
 MUTABLE_FIELD = "description"
 
+# The page the log used to be. Nothing writes it now: the log is the
+# `public.skill_log` table (kb.py), and `import_evolution_log` copies an old
+# file's entries in and removes it.
 EVOLUTION_LOG = "evolution.md"
 
 REFERENCES_DIR = "references"
@@ -976,90 +981,333 @@ async def log_changes(
     trigger: str,
     records: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Append to memory/evolution.md, newest first.
+    """Add one row per changed skill to the skill log (`public.skill_log`).
 
     Written by the application rather than by the reflecting agent, because the
     failure mode to design against is not a bad edit - it is a bad edit nobody
     noticed. A log the agent writes is a log the agent can forget to write.
 
-    `records` are the change records `finalise_changes` saved, so each line
-    can name the id its own undo takes.
+    `records` are the change records `finalise_changes` saved, so each row
+    carries the id its own undo takes; a row without one is history with no
+    button. `savepoint` is the reflection's, which is how a later Revert finds
+    the rows it rolled back. Never raises, and may be called twice for the
+    same records (a pause can land while this is waiting on the database):
+    the table keeps one `change` row per record.
     """
     if not changes:
         return
-    changes = merge(changes)
-    ids = {r.get("skill"): r.get("id") for r in records or []}
-    entry = [
-        f"## {savepoint}",
-        "",
-        f"Triggered by: {trigger}",
-        "",
-    ]
-    for change in changes:
-        line = f"- {change.summary()} (`{change.path}`)"
-        if change_id := ids.get(change.skill):
-            line += f" - change `{change_id}`"
-        entry.append(line)
-    shown = any(r.get("origins") for r in records or [])
-    how = (
-        "its Undo button in the chat, or `POST /api/skills/changes/<id>/undo`"
-        if shown
-        # No conversation started this reflection, so no card was drawn.
-        else "`POST /api/skills/changes/<id>/undo` (no chat shows this one)"
-    )
-    undo = (
-        f"To undo one change: {how}. That restores only that skill "
-        "and marks the proposal rejected so it is not proposed again."
-        if ids
-        else "These changes have no undo of their own."
-    )
-    entry += [
-        "",
-        f"{undo} Rolling back to savepoint `{savepoint}` undoes them too, "
-        "along with every turn since.",
-        "",
-    ]
-    _prepend_entry(entry)
-
-
-def log_undo(record: dict[str, Any], by: str) -> None:
-    """Say in memory/evolution.md that one change was undone, and by whom."""
-    when = time.strftime("%Y-%m-%d", time.gmtime())
-    _prepend_entry(
-        [
-            f"## undone: {record.get('skill')} ({when})",
-            "",
-            f"{by or 'Someone'} undid change `{record.get('id')}` - "
-            f"{record.get('summary')}. The skill is back as it was before that "
-            "change, and the proposal is marked rejected.",
-            "",
-        ]
-    )
-
-
-def _prepend_entry(entry: list[str]) -> None:
-    """Put one `## ` entry at the top of the evolution log, under its header."""
-    path = kb.workspace_root() / EVOLUTION_LOG
-    try:
-        existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    except OSError:
-        existing = ""
-    if not existing.strip():
-        existing = (
-            "# Evolution log\n\n"
-            "Every change the agent has made to its own skills, newest first. "
-            "Written by the application, not by the agent. See "
-            "docs/decisions/0008.\n"
+    by_skill: dict[str, list[Change]] = {}
+    for change in merge(changes):
+        by_skill.setdefault(change.skill, []).append(change)
+    saved = {str(r.get("skill")): r for r in records or []}
+    for skill, group in by_skill.items():
+        record = saved.get(skill) or {}
+        await kb.log_skill_entry(
+            LOG_CHANGE,
+            skill=skill,
+            summary=str(record.get("summary") or _one_summary(skill, group)),
+            trigger=trigger,
+            savepoint=savepoint,
+            change_id=record.get("id"),
         )
 
-    header, _, rest = existing.partition("\n## ")
-    body = "\n".join(entry)
-    updated = header.rstrip("\n") + "\n\n" + body + ("\n## " + rest if rest else "")
+
+async def log_undo(record: dict[str, Any], by: str) -> None:
+    """Say in the skill log that one change was undone, and by whom."""
+    await kb.log_skill_entry(
+        LOG_UNDO,
+        skill=record.get("skill"),
+        summary=str(record.get("summary") or ""),
+        change_id=record.get("id"),
+        by=by or None,
+    )
+
+
+LOG_CHANGE = "change"
+LOG_UNDO = "undo"
+LOG_LEGACY = "legacy"
+# What a change row in the view is: still in the skill, undone on its own by
+# a person, or taken back by a Revert of the reflection (or of an earlier turn).
+STATE_LIVE = "live"
+STATE_UNDONE = "undone"
+STATE_ROLLED_BACK = "rolled_back"
+
+
+def _volume_records() -> list[dict[str, Any]]:
+    """Every change record still on the volume, in no particular order."""
     try:
-        # Whole file, trailing newline. Both are load-bearing: see ADR 0007.
-        path.write_text(updated.rstrip("\n") + "\n", encoding="utf-8")
+        paths = list(_changes_dir().glob("*.json"))
+    except OSError:
+        return []
+    return [r for r in (load_change(p.stem) for p in paths) if r is not None]
+
+
+def annotate_log(
+    rows: list[dict[str, Any]], *, skill: str | None = None, complete: bool = True
+) -> list[dict[str, Any]]:
+    """Table rows as the Skills view draws them: each with a state and `undoable`.
+
+    The table says what happened; the volume says what can still be undone.
+    `undoable` is true only for a change whose record is still in
+    `$WORK_DIR/.skill-changes/` and not undone, and never for one a Revert
+    rolled back: its files already hold what they held before, so the undo
+    could only answer 409. A change whose record has aged out stays in the
+    history without a button.
+
+    A record on the volume with no row is a change whose log write failed. It
+    is added here (`unlogged`), because the one thing this log must not do is
+    leave an edit out - but only when `complete` says the rows are the whole
+    log, or every record older than the page would be mistaken for one.
+    """
+    undone_by: dict[str, dict[str, Any]] = {
+        str(row["change_id"]): row
+        for row in rows
+        if row.get("kind") == LOG_UNDO and row.get("change_id")
+    }
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        entry = {**row, "state": row.get("kind"), "undoable": False}
+        if row.get("kind") == LOG_CHANGE:
+            change_id = str(row.get("change_id") or "")
+            record = load_change(change_id) if change_id else None
+            seen.add(change_id)
+            undo = undone_by.get(change_id)
+            undone = bool(undo or (record or {}).get("undone_at"))
+            if row.get("rolled_back_at"):
+                entry["state"] = STATE_ROLLED_BACK
+            elif undone:
+                entry["state"] = STATE_UNDONE
+                entry["undone_by"] = (record or {}).get("undone_by") or (
+                    undo or {}
+                ).get("by")
+            else:
+                entry["state"] = STATE_LIVE
+                entry["undoable"] = record is not None
+            entry["retired"] = bool((record or {}).get("retired"))
+        out.append(entry)
+    if not complete:
+        return out
+    missing = [
+        _unlogged_row(record)
+        for record in _volume_records()
+        if str(record.get("id")) not in seen
+        and (skill is None or record.get("skill") == skill)
+    ]
+    if missing:
+        legacy = [row for row in out if row.get("kind") == LOG_LEGACY]
+        rest = [row for row in out if row.get("kind") != LOG_LEGACY] + missing
+        rest.sort(key=lambda row: str(row.get("at") or ""), reverse=True)
+        out = rest + legacy
+    return out
+
+
+def _unlogged_row(record: dict[str, Any]) -> dict[str, Any]:
+    """A change record the table has no row for, in a row's shape."""
+    saved_at = record.get("saved_at")
+    at = (
+        datetime.fromtimestamp(saved_at, UTC).isoformat()
+        if isinstance(saved_at, (int, float))
+        else None
+    )
+    undone = bool(record.get("undone_at"))
+    return {
+        "id": None,
+        "at": at,
+        "kind": LOG_CHANGE,
+        "skill": record.get("skill"),
+        "summary": record.get("summary") or "",
+        "trigger": record.get("trigger"),
+        "savepoint": None,
+        "change_id": record.get("id"),
+        "by": None,
+        "body": None,
+        "rolled_back_at": None,
+        "state": STATE_UNDONE if undone else STATE_LIVE,
+        "undone_by": record.get("undone_by") if undone else None,
+        "undoable": not undone,
+        "retired": bool(record.get("retired")),
+        "unlogged": True,
+    }
+
+
+async def skill_history(
+    limit: int = kb.SKILL_LOG_LIMIT, skill: str | None = None
+) -> dict[str, Any] | None:
+    """The skill log for the Skills view, or None if the table cannot be read.
+
+    `{"rows": [...], "total": n}`, newest first, the old file's entries last.
+    None is not an empty history: the caller shows it as an error.
+    """
+    found = await kb.list_skill_log(limit, skill)
+    if found is None:
+        return None
+    complete = found["total"] <= len(found["rows"])
+    rows = await asyncio.to_thread(
+        annotate_log, found["rows"], skill=skill, complete=complete
+    )
+    unlogged = sum(1 for row in rows if row.get("unlogged"))
+    return {"rows": rows, "total": found["total"] + unlogged}
+
+
+def changes_in(history: dict[str, Any], limit: int = 20) -> list[dict[str, Any]]:
+    """The newest changes in a history, in the shape `recent_changes` always had."""
+    out = []
+    for row in history.get("rows") or []:
+        if row.get("kind") != LOG_CHANGE:
+            continue
+        out.append(
+            {
+                "id": row.get("change_id"),
+                "skill": row.get("skill"),
+                "summary": row.get("summary"),
+                "trigger": row.get("trigger"),
+                "at": row.get("at"),
+                "retired": bool(row.get("retired")),
+                "state": row.get("state"),
+                "undone_by": row.get("undone_by"),
+                "undoable": bool(row.get("undoable")),
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def recent_changes(limit: int = 20) -> list[dict[str, Any]] | None:
+    """The newest changes to skills, with whether each can still be undone.
+
+    Read from the table, so a change is listed long after its undo record has
+    aged off the volume. None if the table could not be read.
+    """
+    history = await skill_history()
+    return None if history is None else changes_in(history, limit)
+
+
+# --- the old page, imported and removed ---------------------------------------
+#
+# `memory/evolution.md` was this log until the Skills view. It was the only
+# long-lived record of what the agent did to its skills (change records keep
+# the newest MAX_CHANGE_RECORDS and hold file text, not history), so its
+# entries are copied into the table before the file is deleted - in that
+# order, and the delete only once the copy is known to be in.
+
+# Every header the app wrote the page with. One wording since the file first
+# existed in the history this was checked against (a shallow clone, back to
+# August 2026); a page a household wrote and happened to call `evolution.md`
+# does not start this way and is left alone.
+_EVOLUTION_HEADERS = ("# Evolution log\n\nEvery change the agent has made",)
+_LEGACY_SAVEPOINT = re.compile(r"\A(?:reflect|turn)-[A-Za-z0-9_-]+\Z")
+_LEGACY_TRIGGER = re.compile(r"^Triggered by: (.+)$", re.MULTILINE)
+
+IMPORT_ABSENT = "absent"
+IMPORT_FOREIGN = "foreign"
+IMPORT_FAILED = "failed"
+IMPORT_DONE = kb.SKILL_LOG_IMPORTED
+IMPORT_ALREADY = kb.SKILL_LOG_ALREADY
+
+
+def parse_evolution_log(text: str) -> list[dict[str, Any]] | None:
+    """The old page's entries, newest first as written, or None if not ours.
+
+    Each `## ` section is one entry: its heading is the summary (the
+    reflection's savepoint, or `undone: <skill> (<date>)`) and the rest is
+    kept verbatim as the body. A heading that is a savepoint is recorded as
+    one, so reverting that old reflection marks its entry too.
+    """
+    text = text.replace("\r\n", "\n").lstrip("\ufeff \t\n")
+    if not text.startswith(_EVOLUTION_HEADERS):
+        return None
+    _header, _, rest = text.partition("\n## ")
+    entries = []
+    for chunk in rest.split("\n## ") if rest else []:
+        heading, _, body = chunk.partition("\n")
+        heading, body = heading.strip(), body.strip()
+        if not heading and not body:
+            continue
+        trigger = _LEGACY_TRIGGER.search(body)
+        entries.append(
+            {
+                "summary": heading,
+                "body": body,
+                "trigger": trigger.group(1).strip() if trigger else None,
+                "savepoint": heading if _LEGACY_SAVEPOINT.match(heading) else None,
+            }
+        )
+    return entries
+
+
+def _read_evolution_log() -> str | None:
+    path = kb.workspace_root() / EVOLUTION_LOG
+    try:
+        return path.read_text(encoding="utf-8") if path.is_file() else None
+    except (OSError, UnicodeDecodeError) as exc:
+        log.warning("could not read %s: %s", path, exc)
+        return None
+
+
+def _remove_evolution_log() -> bool:
+    path = kb.workspace_root() / EVOLUTION_LOG
+    try:
+        path.unlink(missing_ok=True)
     except OSError as exc:
-        log.warning("could not write %s: %s", path, exc)
+        log.warning("could not remove %s: %s", path, exc)
+        return False
+    return True
+
+
+async def import_evolution_log() -> str:
+    """Copy `memory/evolution.md` into the skill log, then delete the file.
+
+    Called at startup and after every revert: a savepoint from before this
+    release still holds the page, and a reset to it brings a copy back. The
+    table's import row is what keeps that copy from being inserted a second
+    time - it is only deleted.
+
+    Insert first, delete second, and the delete only when the table has said
+    the entries are in (now or on an earlier run). A failed insert leaves the
+    file where it is for the next boot. Returns what happened; never raises.
+    """
+    try:
+        text = await asyncio.to_thread(_read_evolution_log)
+        if text is None:
+            return IMPORT_ABSENT
+        entries = parse_evolution_log(text)
+        if entries is None:
+            log.warning(
+                "leaving %s alone: it is not the app's evolution log", EVOLUTION_LOG
+            )
+            return IMPORT_FOREIGN
+        status = await kb.import_skill_log(EVOLUTION_LOG, entries)
+        if status is None:
+            log.warning("keeping %s: its entries could not be imported", EVOLUTION_LOG)
+            return IMPORT_FAILED
+        if not await asyncio.to_thread(_remove_evolution_log):
+            return IMPORT_FAILED
+    except Exception:
+        log.exception("could not import %s", EVOLUTION_LOG)
+        return IMPORT_FAILED
+    log.info("%s: %s (%d entries); file removed", EVOLUTION_LOG, status, len(entries))
+    return status
+
+
+def retired_skills() -> list[dict[str, str]]:
+    """Skills a reflection retired, still kept under `retired-skills/`."""
+    root = kb.workspace_root() / RETIRED_DIR
+    try:
+        names = sorted(p.name for p in root.iterdir() if p.is_dir())
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        try:
+            description = description_of(
+                (root / name / SKILL_FILE).read_text(encoding="utf-8")
+            )
+        except (OSError, UnicodeDecodeError):
+            description = None
+        out.append({"name": name, "tier": "retired", "description": description or ""})
+    return out
 
 
 # --- one change, undone on its own -------------------------------------------
@@ -1385,46 +1633,6 @@ def load_change(change_id: str) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return record if isinstance(record, dict) else None
-
-
-def recent_changes(limit: int = 20) -> list[dict[str, Any]]:
-    """The newest change records, without the file text each one holds.
-
-    For `GET /api/skills`: what the agent has done to its skills lately and
-    which of it can still be undone from a button. `undoable` is only "not
-    undone yet" - whether the skill has moved on since is answered when the
-    undo is tried, by the files themselves.
-    """
-    out: list[dict[str, Any]] = []
-    try:
-        paths = sorted(
-            _changes_dir().glob("*.json"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-    except OSError:
-        return out
-    for path in paths:
-        if len(out) >= limit:
-            break
-        record = load_change(path.stem)
-        if record is None:
-            continue
-        out.append(
-            {
-                "id": record.get("id"),
-                "skill": record.get("skill"),
-                "summary": record.get("summary"),
-                "trigger": record.get("trigger"),
-                "saved_at": record.get("saved_at"),
-                "retired": bool(record.get("retired")),
-                "undone_at": record.get("undone_at"),
-                "undone_by": record.get("undone_by"),
-                "undoable": not record.get("undone_at"),
-            }
-        )
-    out.sort(key=lambda r: r.get("saved_at") or 0, reverse=True)
-    return out
 
 
 def undone_since(started_at: float) -> list[dict[str, str]]:
