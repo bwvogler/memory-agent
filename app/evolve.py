@@ -51,6 +51,7 @@ rather than a fragment it would have to apply itself to judge.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -1137,7 +1138,9 @@ async def skill_history(
     """The skill log for the Skills view, or None if the table cannot be read.
 
     `{"rows": [...], "total": n}`, newest first, the old file's entries last.
-    None is not an empty history: the caller shows it as an error.
+    None is not an empty history: the caller shows it as an error. Asked for
+    one skill, it also says how many old entries name no single skill
+    (`unattributed`): those are in the whole history and on no skill's page.
     """
     found = await kb.list_skill_log(limit, skill)
     if found is None:
@@ -1147,7 +1150,12 @@ async def skill_history(
         annotate_log, found["rows"], skill=skill, complete=complete
     )
     unlogged = sum(1 for row in rows if row.get("unlogged"))
-    return {"rows": rows, "total": found["total"] + unlogged}
+    out: dict[str, Any] = {"rows": rows, "total": found["total"] + unlogged}
+    if skill is not None:
+        # Old entries no skill's page can show. None if they could not be
+        # counted, which the page must not read as "there are none".
+        out["unattributed"] = await kb.count_unattributed_skill_log()
+    return out
 
 
 def changes_in(history: dict[str, Any], limit: int = 20) -> list[dict[str, Any]]:
@@ -1199,6 +1207,14 @@ async def recent_changes(limit: int = 20) -> list[dict[str, Any]] | None:
 _EVOLUTION_HEADERS = ("# Evolution log\n\nEvery change the agent has made",)
 _LEGACY_SAVEPOINT = re.compile(r"\A(?:reflect|turn)-[A-Za-z0-9_-]+\Z")
 _LEGACY_TRIGGER = re.compile(r"^Triggered by: (.+)$", re.MULTILINE)
+# How the old page named a skill and a change record: a change entry's lines
+# are `- <skill>: <what> (`<path>`) - change `<id>``, and an undo's heading
+# is `undone: <skill> (<date>)` over a sentence naming the change it undid.
+_LEGACY_UNDONE = re.compile(r"\Aundone: (\S+) \(\d{4}-\d{2}-\d{2}\)\Z")
+_LEGACY_CHANGE_LINE = re.compile(
+    r"^[-*] ([A-Za-z0-9][A-Za-z0-9_.-]*): (.*)$", re.MULTILINE
+)
+_LEGACY_CHANGE_ID = re.compile(r"change `([0-9a-f]{32})`")
 
 IMPORT_ABSENT = "absent"
 IMPORT_FOREIGN = "foreign"
@@ -1214,27 +1230,129 @@ def parse_evolution_log(text: str) -> list[dict[str, Any]] | None:
     reflection's savepoint, or `undone: <skill> (<date>)`) and the rest is
     kept verbatim as the body. A heading that is a savepoint is recorded as
     one, so reverting that old reflection marks its entry too.
+
+    `skill` is filled when the entry names exactly one - an undo's heading,
+    or change lines that all start with the same name - because a skill's own
+    page is a filter on that column, and an entry without it is invisible
+    there. `covered_by` is `(kind, ids)` when everything the entry says is
+    about change records it names (every change line carries an id, or it is
+    an undo of one), which lets the import drop it in favour of real rows.
+    `sha` is what makes the import per entry: a hash of the entry's own text,
+    with a count for a second identical entry so that one is kept too.
     """
     text = text.replace("\r\n", "\n").lstrip("\ufeff \t\n")
     if not text.startswith(_EVOLUTION_HEADERS):
         return None
     _header, _, rest = text.partition("\n## ")
     entries = []
+    repeats: dict[str, int] = {}
     for chunk in rest.split("\n## ") if rest else []:
         heading, _, body = chunk.partition("\n")
         heading, body = heading.strip(), body.strip()
         if not heading and not body:
             continue
         trigger = _LEGACY_TRIGGER.search(body)
+        skill, covered_by = _legacy_subject(heading, body)
+        text = _legacy_text(heading, body)
+        nth = repeats.get(text, 0)
+        repeats[text] = nth + 1
         entries.append(
             {
                 "summary": heading,
                 "body": body,
                 "trigger": trigger.group(1).strip() if trigger else None,
                 "savepoint": heading if _LEGACY_SAVEPOINT.match(heading) else None,
+                "skill": skill,
+                "covered_by": covered_by,
+                "sha": hashlib.sha256(f"{nth}\n{text}".encode()).hexdigest(),
             }
         )
     return entries
+
+
+def _legacy_text(heading: str, body: str) -> str:
+    """An old entry's text as its hash sees it: no trailing or blank-line noise.
+
+    The same entry is read back from the mount more than once (a Revert
+    restores the page), and the store is free to reflow whitespace.
+    """
+    lines = [line.rstrip() for line in body.split("\n")]
+    return "\n".join([heading, *(line for line in lines if line)])
+
+
+def _legacy_subject(
+    heading: str, body: str
+) -> tuple[str | None, tuple[str, list[str]] | None]:
+    """The one skill an old entry is about, and the change records it names.
+
+    `(skill, covered_by)`, either of them None. Two skills in one entry is no
+    single skill, and an entry with a change line that carries no id is not
+    covered by records however many of its other lines are.
+    """
+    undone = _LEGACY_UNDONE.match(heading)
+    if undone:
+        ids = list(dict.fromkeys(_LEGACY_CHANGE_ID.findall(body)))
+        return undone.group(1), (LOG_UNDO, ids) if len(ids) == 1 else None
+    lines = _LEGACY_CHANGE_LINE.findall(body)
+    skills = {name for name, _rest in lines}
+    ids = [_LEGACY_CHANGE_ID.findall(rest) for _name, rest in lines]
+    covered = (
+        (LOG_CHANGE, [found[-1] for found in ids])
+        if ids and all(len(found) >= 1 for found in ids)
+        else None
+    )
+    return (skills.pop() if len(skills) == 1 else None), covered
+
+
+def record_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Change records as the rows they should have had: a change, and its undo.
+
+    Every record saved before the Skills view was logged to the old page, not
+    to the table, so without these the view would take each for a change
+    whose log write failed. The savepoint is the one `log_changes` uses, so a
+    Revert of that reflection marks the row; `at` is when the record was
+    saved, or undone.
+    """
+    rows = []
+    for record in records:
+        change_id = str(record.get("id") or "")
+        if not _CHANGE_ID.match(change_id):
+            continue
+        reflection = str(record.get("reflection_id") or "")
+        rows.append(
+            {
+                "at": _when(record.get("saved_at")),
+                "kind": LOG_CHANGE,
+                "skill": record.get("skill"),
+                "summary": str(record.get("summary") or ""),
+                "trigger": record.get("trigger"),
+                "savepoint": f"reflect-{reflection}" if reflection else None,
+                "change_id": change_id,
+                "by": None,
+            }
+        )
+        if record.get("undone_at"):
+            rows.append(
+                {
+                    "at": _when(record.get("undone_at")),
+                    "kind": LOG_UNDO,
+                    "skill": record.get("skill"),
+                    "summary": str(record.get("summary") or ""),
+                    "trigger": None,
+                    "savepoint": None,
+                    "change_id": change_id,
+                    "by": record.get("undone_by") or None,
+                }
+            )
+    return rows
+
+
+def _when(stamp: Any) -> datetime:
+    """A record's epoch seconds as a time; now, if it holds none."""
+    try:
+        return datetime.fromtimestamp(float(stamp), UTC)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return datetime.now(UTC)
 
 
 def _read_evolution_log() -> str | None:
@@ -1260,9 +1378,14 @@ async def import_evolution_log() -> str:
     """Copy `memory/evolution.md` into the skill log, then delete the file.
 
     Called at startup and after every revert: a savepoint from before this
-    release still holds the page, and a reset to it brings a copy back. The
-    table's import row is what keeps that copy from being inserted a second
-    time - it is only deleted.
+    release still holds the page, and a reset to it brings a copy back. Each
+    entry is its own decision (`kb.import_skill_log`): one already in the
+    table is skipped, so that copy adds nothing and is only deleted, while a
+    page an older image wrote after a rollback gives the entries it added.
+
+    The change records still on the volume go in with it, as the `change` and
+    `undo` rows they never had (`record_rows`), and an entry that only
+    repeats one of those is not kept beside it.
 
     Insert first, delete second, and the delete only when the table has said
     the entries are in (now or on an earlier run). A failed insert leaves the
@@ -1278,7 +1401,8 @@ async def import_evolution_log() -> str:
                 "leaving %s alone: it is not the app's evolution log", EVOLUTION_LOG
             )
             return IMPORT_FOREIGN
-        status = await kb.import_skill_log(EVOLUTION_LOG, entries)
+        records = record_rows(await asyncio.to_thread(_volume_records))
+        status = await kb.import_skill_log(EVOLUTION_LOG, entries, records)
         if status is None:
             log.warning("keeping %s: its entries could not be imported", EVOLUTION_LOG)
             return IMPORT_FAILED

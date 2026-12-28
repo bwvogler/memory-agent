@@ -25,7 +25,7 @@ the TigerFS workspace.
   filing it
 - `app/evolve.py` — bounded self-evolution: what a reflection turn may change
   about its own skills, enforced as a hook, plus the skill log (rows in
-  `public.skill_log`, and the one-shot import of the old `evolution.md`) and
+  `public.skill_log`, and the import of the old `evolution.md`) and
   the per-change records that let one change be undone alone
 - `app/interact.py` — the round-trips to the human (a question tool, a
   permission callback) and the hooks that report tool results and subagents
@@ -1445,12 +1445,22 @@ listed. A Revert marks rows rather than removing them
 confirmed `later` list), and a marked row offers no Undo. The old page is
 imported before it is deleted (`evolve.import_evolution_log`: `legacy` rows
 and the `skill_log_imports` row in one transaction, then the unlink), at
-startup and after every revert, because old savepoints hold the page; the
-import row is why a restored copy is deleted without being read twice, and a
-file without the app's header is left alone. And a log that cannot be read
+startup and after every revert, because old savepoints hold the page, and a
+file without the app's header is left alone. The import decides **per entry,
+never per file**: a unique hash of each entry's text (`entry_sha`) is why a
+restored copy adds nothing, and why a page an older image writes after a
+rollback is not deleted unread. It also gives every change record still on
+the volume the `change` (and `undo`) row it never had - those were logged to
+the page, so the view would otherwise call each a failed log write and a
+Revert could not mark it - and drops an old entry that only repeats such
+rows. An entry naming exactly one skill is stored with it; for the rest,
+`?skill=` returns `log_unattributed` and a skill's page says older entries
+are in the full history rather than "has not changed". And a log that cannot be read
 is `log: null` with `log_error`, never an empty list. A pause can land while
 the log write waits on the database, and the pause handler logs again, so
-the table has a unique index on `(change_id, kind)`. See the last amendment
+the table has a unique index on `(change_id, kind)`; a timeout landing there
+reaches `_salvage_reflection_edits`, which logs under the records already
+saved instead of saving a second set. See the last amendment
 in `docs/decisions/0008`.
 
 It fires on a Stage-2 signal or a turn worth reviewing, and can be triggered directly with

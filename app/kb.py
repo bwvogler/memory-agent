@@ -1097,16 +1097,25 @@ CREATE TABLE IF NOT EXISTS public.skill_log (
     change_id      text,
     "by"           text,
     body           text,
-    rolled_back_at timestamptz
+    rolled_back_at timestamptz,
+    entry_sha      text
 );
+-- A table an earlier build of this release created has no such column.
+ALTER TABLE public.skill_log ADD COLUMN IF NOT EXISTS entry_sha text;
 -- One `change` row and one `undo` row per change record at most, so a write
 -- repeated after a pause or a second click adds nothing. NULLs stay distinct.
 CREATE UNIQUE INDEX IF NOT EXISTS skill_log_change_kind_idx
     ON public.skill_log (change_id, kind);
+-- One `legacy` row per entry of the old file, by a hash of its text: the
+-- import decides entry by entry, so a copy of the file that comes back (a
+-- Revert, or an older image that wrote more of it) adds only what is new.
+CREATE UNIQUE INDEX IF NOT EXISTS skill_log_entry_sha_idx
+    ON public.skill_log (entry_sha);
 CREATE INDEX IF NOT EXISTS skill_log_skill_idx ON public.skill_log (skill);
 CREATE INDEX IF NOT EXISTS skill_log_savepoint_idx ON public.skill_log (savepoint);
--- One row once the old file's entries are in, which is what makes that import
--- one-shot: a copy a Revert restores later is deleted, not read again.
+-- That the old file has been read, and how many rows it gave in all. A
+-- record of the import, not its gate: `entry_sha` is what keeps an entry from
+-- being inserted twice.
 CREATE TABLE IF NOT EXISTS public.skill_log_imports (
     source      text PRIMARY KEY,
     entries     integer NOT NULL,
@@ -1700,52 +1709,165 @@ async def mark_skill_log_rolled_back(savepoints: list[str]) -> int | None:
     return len(done)
 
 
-async def import_skill_log(source: str, entries: list[dict[str, Any]]) -> str | None:
-    """Copy the old log's entries in, once. `imported`, `already`, or None.
+async def count_unattributed_skill_log() -> int | None:
+    """How many old-file entries name no single skill, or None if unknown.
 
-    One transaction: the entries and the `skill_log_imports` row land together
-    or not at all, so a half-copied file is never recorded as done and a
-    second run can never insert an entry twice. `entries` are newest first,
-    as the file had them; each gets a timestamp a second older than the one
-    before so that order survives. None means nothing was written - the
-    caller keeps the file and tries again later. Never raises.
+    A skill's own page is `WHERE skill = $1`, and an old entry that covered
+    two skills, or named none, has no skill to match. The page says so with
+    this, so that "nothing under this name" is never read as "never changed".
     """
     try:
+        count = await _read(
+            "fetchval",
+            "SELECT count(*) FROM public.skill_log "
+            "WHERE kind = 'legacy' AND skill IS NULL",
+        )
+    except Exception:
+        log.exception("could not count the skill log's unattributed entries")
+        return None
+    return int(count or 0)
+
+
+_SKILL_LOG_RECORD_INSERT = (
+    "INSERT INTO public.skill_log "
+    ' (at, kind, skill, summary, "trigger", savepoint, change_id, "by") '
+    "SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], "
+    " $5::text[], $6::text[], $7::text[], $8::text[]) "
+    "ON CONFLICT DO NOTHING RETURNING id"
+)
+_SKILL_LOG_ENTRY_INSERT = (
+    "INSERT INTO public.skill_log "
+    ' (at, kind, skill, summary, "trigger", savepoint, body, entry_sha) '
+    "SELECT u.at, 'legacy', u.skill, u.summary, u.trig, u.savepoint, u.body, u.sha "
+    "FROM unnest($1::timestamptz[], $2::text[], $3::text[], $4::text[], "
+    " $5::text[], $6::text[], $7::text[]) "
+    " AS u(at, skill, summary, trig, savepoint, body, sha) "
+    "ON CONFLICT DO NOTHING RETURNING id"
+)
+
+
+def _entry_is_a_row_already(entry: dict[str, Any], have: set[tuple[str, str]]) -> bool:
+    """Whether everything an old entry says is already a `change`/`undo` row."""
+    covered = entry.get("covered_by")
+    if not covered:
+        return False
+    kind, ids = covered
+    return bool(ids) and all((str(i), str(kind)) in have for i in ids)
+
+
+async def import_skill_log(
+    source: str,
+    entries: list[dict[str, Any]],
+    records: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Copy the old log in, entry by entry. `imported`, `already`, or None.
+
+    Decided per entry, never per file: each entry carries `sha`, a hash of its
+    own text, and one already in the table is skipped by the unique index on
+    `entry_sha`. So a copy a Revert restores inserts nothing, and a file an
+    older image wrote after a rollback gives only the entries it added.
+
+    `records` are rows for the change records still on the volume (a `change`
+    each, and an `undo` for one that was undone), written first: the unique
+    index on `(change_id, kind)` drops any the table already has. An entry
+    whose `covered_by` names only changes that now have such a row is not
+    also kept as a `legacy` row, so one change is one row. That is read from
+    the table, not from the volume, so it still holds for a restored copy
+    once the record itself has aged out.
+
+    One transaction: the rows and the `skill_log_imports` row land together
+    or not at all. `entries` are newest first, as the file had them; each
+    gets a timestamp a second older than the one before so that order
+    survives. `already` means the source had been read before and nothing in
+    it was new. None means nothing was written - the caller keeps the file
+    and tries again later. Never raises.
+    """
+    records = records or []
+    try:
         async with _ledger_conn() as conn:
-            if await conn.fetchval(
+            seen = await conn.fetchval(
                 "SELECT 1 FROM public.skill_log_imports WHERE source = $1",
                 source,
                 timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
-            ):
-                return SKILL_LOG_ALREADY
-            now = datetime.now(UTC)
-            await conn.executemany(
-                "INSERT INTO public.skill_log "
-                ' (at, kind, summary, "trigger", savepoint, body) '
-                "VALUES ($1, 'legacy', $2, $3, $4, $5)",
-                [
-                    (
-                        now - timedelta(seconds=position),
-                        str(entry.get("summary") or "")[:MAX_SKILL_LOG_SUMMARY_CHARS],
-                        entry.get("trigger"),
-                        entry.get("savepoint"),
-                        str(entry.get("body") or "")[:MAX_SKILL_LOG_BODY_CHARS],
-                    )
-                    for position, entry in enumerate(entries)
-                ],
-                timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
             )
+            added = 0
+            if records:
+                columns = (
+                    "at",
+                    "kind",
+                    "skill",
+                    "summary",
+                    "trigger",
+                    "savepoint",
+                    "change_id",
+                    "by",
+                )
+                done = await conn.fetch(
+                    _SKILL_LOG_RECORD_INSERT,
+                    *[
+                        [
+                            str(row.get(column) or "")[:MAX_SKILL_LOG_SUMMARY_CHARS]
+                            if column == "summary"
+                            else row.get(column)
+                            for row in records
+                        ]
+                        for column in columns
+                    ],
+                    timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+                )
+                added += len(done)
+            named = sorted(
+                {
+                    str(change_id)
+                    for entry in entries
+                    for change_id in (entry.get("covered_by") or ("", ()))[1]
+                }
+            )
+            have: set[tuple[str, str]] = set()
+            if named:
+                have = {
+                    (str(row["change_id"]), str(row["kind"]))
+                    for row in await conn.fetch(
+                        "SELECT change_id, kind FROM public.skill_log "
+                        "WHERE change_id = ANY($1::text[]) AND kind <> 'legacy'",
+                        named,
+                        timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+                    )
+                }
+            now = datetime.now(UTC)
+            fresh = [
+                (
+                    now - timedelta(seconds=position),
+                    entry.get("skill"),
+                    str(entry.get("summary") or "")[:MAX_SKILL_LOG_SUMMARY_CHARS],
+                    entry.get("trigger"),
+                    entry.get("savepoint"),
+                    str(entry.get("body") or "")[:MAX_SKILL_LOG_BODY_CHARS],
+                    entry.get("sha"),
+                )
+                for position, entry in enumerate(entries)
+                if not _entry_is_a_row_already(entry, have)
+            ]
+            if fresh:
+                done = await conn.fetch(
+                    _SKILL_LOG_ENTRY_INSERT,
+                    *[list(column) for column in zip(*fresh, strict=True)],
+                    timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+                )
+                added += len(done)
             await conn.execute(
                 "INSERT INTO public.skill_log_imports (source, entries) "
-                "VALUES ($1, $2)",
+                "VALUES ($1, $2) ON CONFLICT (source) DO UPDATE SET "
+                "entries = public.skill_log_imports.entries + EXCLUDED.entries, "
+                "imported_at = now()",
                 source,
-                len(entries),
+                added,
                 timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
             )
     except Exception:
         log.exception("could not import the old skill log from %s", source)
         return None
-    return SKILL_LOG_IMPORTED
+    return SKILL_LOG_ALREADY if seen and not added else SKILL_LOG_IMPORTED
 
 
 # The first lines `_render_backlog` used to write. Only a file that starts

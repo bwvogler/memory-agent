@@ -150,9 +150,9 @@ def test_the_file_is_still_there_while_the_insert_runs(root, skill_log, monkeypa
     seen = {}
     real = kb.import_skill_log
 
-    async def watching(source, entries):
+    async def watching(source, entries, records=None):
         seen["exists"] = (root / "evolution.md").exists()
-        return await real(source, entries)
+        return await real(source, entries, records)
 
     monkeypatch.setattr(kb, "import_skill_log", watching)
     asyncio.run(evolve.import_evolution_log())
@@ -166,8 +166,9 @@ def test_a_copy_a_revert_restores_is_deleted_not_imported_again(root, skill_log)
     asyncio.run(evolve.import_evolution_log())
     before = [dict(r) for r in skill_log.rows]
 
-    # An older copy, as a savepoint from last week would hold it.
-    older = HEADER + "\n## reflect-aaa\n\nTriggered by: signal kb-1\n\n- x\n"
+    # An older copy, as a savepoint from last week would hold it: the page
+    # as it was before the two newer entries were put above this one.
+    older = HEADER + "\n## reflect-aaa" + OLD_LOG.split("\n## reflect-aaa")[1]
     (root / "evolution.md").write_text(older, encoding="utf-8")
     assert asyncio.run(evolve.import_evolution_log()) == evolve.IMPORT_ALREADY
 
@@ -207,10 +208,21 @@ def test_a_file_that_cannot_be_removed_is_reported_not_raised(
 
 
 class FakeConn:
-    def __init__(self, *, imported: bool = False, fail_on: str = ""):
+    def __init__(
+        self,
+        *,
+        imported: bool = False,
+        fail_on: str = "",
+        conflicts: bool = False,
+        have: tuple[tuple[str, str], ...] = (),
+    ):
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.imported = imported
         self.fail_on = fail_on
+        # `conflicts`: every insert meets a row that is already there.
+        self.conflicts = conflicts
+        # `(change_id, kind)` rows the table holds.
+        self.have = have
 
     def _note(self, sql: str, args: tuple[Any, ...]) -> None:
         if self.fail_on and self.fail_on in sql:
@@ -223,6 +235,10 @@ class FakeConn:
 
     async def fetch(self, sql: str, *args: Any, timeout: float | None = None):  # noqa: ASYNC109
         self._note(sql, args)
+        if sql.lstrip().startswith("SELECT change_id"):
+            return [{"change_id": c, "kind": k} for c, k in self.have]
+        if sql.lstrip().startswith("INSERT"):
+            return [] if self.conflicts else [{"id": n} for n in range(len(args[0]))]
         return [{"id": 1}, {"id": 2}]
 
     async def execute(self, sql: str, *args: Any, timeout: float | None = None):  # noqa: ASYNC109
@@ -331,20 +347,95 @@ def test_the_import_is_checked_written_and_recorded_on_one_connection(
     assert insert[0].startswith("INSERT INTO public.skill_log ")
     assert record[0].startswith("INSERT INTO public.skill_log_imports")
     assert record[1] == ("evolution.md", 3)
-    stamps = [row[0] for row in insert[1]]
+    stamps, skills, summaries, _triggers, _savepoints, _bodies, shas = insert[1]
     # Newest first in the file, so each entry is older than the one before.
     assert stamps == sorted(stamps, reverse=True)
     assert len(set(stamps)) == 3
-    assert [row[1] for row in insert[1]] == [e["summary"] for e in entries]
+    assert summaries == [e["summary"] for e in entries]
+    assert skills == ["lint", "lint", "ingest"]
+    assert shas == [e["sha"] for e in entries]
 
 
-def test_a_source_already_imported_inserts_nothing(monkeypatch, skill_log):
+def test_an_entry_already_in_the_table_is_left_to_the_index(monkeypatch, skill_log):
+    """The import is decided per entry, not per file: every entry is offered
+    with its hash and the unique index drops the ones the table has. A source
+    read before, with nothing new in it, is `already`."""
+    assert "ON public.skill_log (entry_sha)" in " ".join(kb._LEDGER_SCHEMA.split())
+    conn = conn_for(monkeypatch, imported=True, conflicts=True)
+    entries = parsed(OLD_LOG)
+    status = asyncio.run(skill_log.real["import_skill_log"]("evolution.md", entries))
+    assert status == kb.SKILL_LOG_ALREADY
+    _check, insert, record = conn.calls
+    assert "entry_sha" in insert[0]
+    assert insert[0].endswith("ON CONFLICT DO NOTHING RETURNING id")
+    assert insert[1][-1] == [e["sha"] for e in entries]
+    # The import row counts what went in, and nothing did.
+    assert record[1] == ("evolution.md", 0)
+    assert "ON CONFLICT (source) DO UPDATE" in record[0]
+
+
+def test_a_source_read_before_still_gives_the_entries_it_added(monkeypatch, skill_log):
+    """An older image, run after a rollback, writes a fresh page. Its entries
+    are not in the table, and "this file name was imported once" must not be
+    what decides."""
     conn = conn_for(monkeypatch, imported=True)
     status = asyncio.run(
-        skill_log.real["import_skill_log"]("evolution.md", [{"summary": "reflect-a"}])
+        skill_log.real["import_skill_log"]("evolution.md", parsed(OLD_LOG))
     )
-    assert status == kb.SKILL_LOG_ALREADY
-    assert len(conn.calls) == 1  # the check, and no write
+    assert status == kb.SKILL_LOG_IMPORTED
+    assert [sql.split()[0] for sql, _args in conn.calls] == [
+        "SELECT",
+        "INSERT",
+        "INSERT",
+    ]
+
+
+def test_records_go_in_first_and_an_entry_they_cover_is_not_kept(
+    monkeypatch, skill_log
+):
+    """One change is one row: a change record gets its `change` row, and the
+    old entry that only repeats it is not also inserted as `legacy`."""
+    change_id = "c" * 32
+    page = (
+        HEADER
+        + f"\n## undone: lint (2026-12-26)\n\nBrian undid change `{change_id}` - x.\n"
+        + "\n## reflect-bbb\n\nTriggered by: manual\n\n"
+        + f"- lint: rewrote description (`/x`) - change `{change_id}`\n"
+        + "\n## reflect-aaa\n\nTriggered by: signal kb-1\n\n- ingest: appended\n"
+    )
+    rows = evolve.record_rows(
+        [
+            {
+                "id": change_id,
+                "skill": "lint",
+                "summary": "lint: rewrote description",
+                "reflection_id": "bbb",
+                "trigger": "manual",
+                "saved_at": 1_800_000_000.0,
+            }
+        ]
+    )
+    # The table has the change row (just written) and no undo row.
+    conn = conn_for(monkeypatch, have=((change_id, "change"),))
+    status = asyncio.run(
+        skill_log.real["import_skill_log"]("evolution.md", parsed(page), rows)
+    )
+    assert status == kb.SKILL_LOG_IMPORTED
+    _check, records, lookup, insert, _record = conn.calls
+    assert records[0].startswith("INSERT INTO public.skill_log ")
+    assert records[0].endswith("ON CONFLICT DO NOTHING RETURNING id")
+    assert records[1][1:] == (
+        ["change"],
+        ["lint"],
+        ["lint: rewrote description"],
+        ["manual"],
+        ["reflect-bbb"],
+        [change_id],
+        [None],
+    )
+    assert lookup[1] == ([change_id],)
+    # The undo entry stays (no undo row covers it); the change entry does not.
+    assert insert[1][2] == ["undone: lint (2026-12-26)", "reflect-aaa"]
 
 
 def test_an_import_that_fails_partway_says_so(monkeypatch, skill_log):

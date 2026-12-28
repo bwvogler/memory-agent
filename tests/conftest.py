@@ -293,8 +293,9 @@ class FakeSkillLog:
 
     The real SQL is checked in the container tier. What the fast tier needs is
     its behaviour: one row per `(change_id, kind)`, newest first with the old
-    file's entries last, and an import that happens once per source. Set
-    `fail` to make every call behave as an unreachable table does.
+    file's entries last, and an import that takes each old entry once (by its
+    `sha`) and leaves out one whose changes are rows already. Set `fail` to
+    make every call behave as an unreachable table does.
     """
 
     NAMES = (
@@ -302,6 +303,7 @@ class FakeSkillLog:
         "list_skill_log",
         "mark_skill_log_rolled_back",
         "import_skill_log",
+        "count_unattributed_skill_log",
     )
 
     def __init__(self):
@@ -366,18 +368,42 @@ class FakeSkillLog:
                 marked += 1
         return marked
 
-    async def import_skill_log(self, source, entries):
+    async def count_unattributed_skill_log(self):
         if self.fail:
             return None
-        if source in self.imports:
-            return "already"
+        return sum(1 for r in self.rows if r["kind"] == "legacy" and not r["skill"])
+
+    def _has(self, change_id, kind) -> bool:
+        return any(r["change_id"] == change_id and r["kind"] == kind for r in self.rows)
+
+    async def import_skill_log(self, source, entries, records=None):
+        if self.fail:
+            return None
+        added = 0
+        for record in records or []:
+            if self._has(record["change_id"], record["kind"]):
+                continue
+            self._add(**{**record, "at": record["at"].isoformat()})
+            added += 1
         # Newest first in the file, so the first entry gets the latest time.
         stamps = sorted((self._at() for _ in entries), reverse=True)
         for stamp, entry in zip(stamps, entries, strict=True):
-            self._add(kind="legacy", **entry)
+            kind, ids = entry.get("covered_by") or ("", [])
+            if ids and all(self._has(i, kind) for i in ids):
+                continue
+            if any(r.get("entry_sha") == entry["sha"] for r in self.rows):
+                continue
+            fields = ("summary", "body", "trigger", "savepoint", "skill")
+            self._add(
+                kind="legacy",
+                entry_sha=entry["sha"],
+                **{k: entry.get(k) for k in fields},
+            )
             self.rows[-1]["at"] = stamp
-        self.imports[source] = len(entries)
-        return "imported"
+            added += 1
+        seen = source in self.imports
+        self.imports[source] = self.imports.get(source, 0) + added
+        return "already" if seen and not added else "imported"
 
 
 @pytest.fixture(autouse=True)

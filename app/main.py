@@ -1776,6 +1776,11 @@ async def skills_overview(skill: str | None = None) -> dict[str, Any]:
     changed nothing" and "could not look" must not draw the same screen -
     and `changes` is null with it. `changes` is the newest of the same rows
     in the shape this route has always returned.
+
+    With `?skill=`, `log_unattributed` is how many entries from the old
+    `evolution.md` name no single skill and so are on no skill's page (null
+    if they could not be counted). The page says so, because an empty `log`
+    for one skill is otherwise read as "never changed".
     """
     wanted = (skill or "").strip()[:MAX_SKILL_NAME_CHARS] or None
     listed = await asyncio.to_thread(agent.skill_inventory)
@@ -1802,11 +1807,15 @@ async def skills_overview(skill: str | None = None) -> dict[str, Any]:
             "log_error": "the skill log could not be reached",
             "changes": None,
         }
-    return out | {
-        "log": history["rows"],
-        "log_total": history["total"],
-        "changes": evolve.changes_in(history),
-    }
+    return (
+        out
+        | {
+            "log": history["rows"],
+            "log_total": history["total"],
+            "changes": evolve.changes_in(history),
+        }
+        | ({"log_unattributed": history.get("unattributed")} if wanted else {})
+    )
 
 
 @app.post("/api/skills/changes/{change_id}/undo")

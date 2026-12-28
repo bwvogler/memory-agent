@@ -543,7 +543,15 @@ def test_the_old_evolution_log_is_imported_then_removed(tasks_ready):
     page, so this puts one on the real mount first: the import has to read a
     body TigerFS stored and served back, insert through the real pool, and
     unlink through FUSE - and a second copy, as a Revert to an old savepoint
-    would restore, has to go without its entries being inserted again."""
+    would restore, has to go without its entries being inserted again.
+
+    The same script covers what only the real table can say about the
+    import's other rules: an entry is skipped by the unique index on its
+    hash, computed from text the store served back, so a page an older image
+    wrote after a rollback gives only what it added; an entry names its
+    skill; and a change record on the volume becomes a `change` row (and an
+    `undo` row) through the real `unnest` insert, in place of its old entry,
+    on every later import too."""
     out = app_exec("python", "-c", IMPORT_EVOLUTION_SCRIPT, check=False)
     assert out.returncode == 0, out.stdout + out.stderr
     assert "IMPORT OK" in out.stdout
@@ -570,6 +578,8 @@ def test_the_skills_view_reads_a_change_logged_through_the_real_table(tasks_read
         assert body["log"] is not None, body
         (row,) = [r for r in body["log"] if r["change_id"] == marker]
         assert (row["kind"], row["skill"], row["state"]) == ("change", "lint", "live")
+        # The whole history hides nothing, so it carries no such count.
+        assert "log_unattributed" not in body
         # No record on the volume for a row written by hand, so no button.
         assert row["undoable"] is False
         assert body["log_total"] >= 1
@@ -580,6 +590,8 @@ def test_the_skills_view_reads_a_change_logged_through_the_real_table(tasks_read
             f"{tasks_ready}/api/skills", params={"skill": "lint"}, timeout=10
         ).json()
         assert {r["skill"] for r in one["log"]} == {"lint"}
+        # Counted by the real query: old entries on no skill's page.
+        assert isinstance(one["log_unattributed"], int)
         (row,) = [r for r in one["log"] if r["change_id"] == marker]
         assert row["state"] == "rolled_back"
     finally:
@@ -591,7 +603,7 @@ def test_the_skills_view_reads_a_change_logged_through_the_real_table(tasks_read
 
 
 IMPORT_EVOLUTION_SCRIPT = """
-import asyncio
+import asyncio, uuid
 from pathlib import Path
 from app import evolve, kb
 
@@ -603,6 +615,32 @@ NEWER = ('\\n## reflect-smokenew\\n\\nTriggered by: manual\\n\\n'
          '- lint: smoke newer\\n')
 OLDER = ('\\n## reflect-smokeold\\n\\nTriggered by: signal kb-1\\n\\n'
          '- lint: smoke older\\n')
+ROLLBACK = ('\\n## reflect-smokerollback\\n\\nTriggered by: manual\\n\\n'
+            '- ingest: smoke rollback\\n')
+TWO = ('\\n## reflect-smoketwo\\n\\nTriggered by: manual\\n\\n'
+       '- ingest: smoke two\\n- lint: smoke two\\n')
+A, B = uuid.uuid4().hex, uuid.uuid4().hex
+
+
+def recorded(change_id, reflection):
+    return ('\\n## reflect-' + reflection + '\\n\\nTriggered by: manual\\n\\n'
+            '- lint: smoke record (`/mnt/kb/memory/skills/lint/SKILL.md`) - '
+            'change `' + change_id + '`\\n')
+
+
+UNDONE = ('\\n## undone: lint (2026-12-26)\\n\\nLaura undid change `' + B
+          + '` - lint: smoke record. The skill is back as it was.\\n')
+
+
+def record(change_id, reflection, **more):
+    return {'id': change_id, 'skill': 'lint', 'summary': 'lint: smoke record',
+            'reflection_id': reflection, 'trigger': 'manual',
+            'saved_at': 1797000000.0, 'files': []} | more
+
+
+async def ours():
+    found = await kb.list_skill_log()
+    return [r for r in found['rows'] if r['change_id'] in (A, B)]
 
 
 async def legacy():
@@ -641,10 +679,70 @@ async def main():
         assert await evolve.import_evolution_log() == 'already'
         assert not PAGE.exists()
         assert len(await legacy()) == 2
+        # Each entry names its one skill, so a skill's own page shows it.
+        assert {r['skill'] for r in await legacy()} == {'lint'}
+        assert await kb.count_unattributed_skill_log() == 0
+
+        # A page an older image wrote after a rollback: the file name has
+        # been imported before, and one of its two entries has not.
+        PAGE.write_text(HEADER + ROLLBACK + OLDER)
+        assert await evolve.import_evolution_log() == 'imported'
+        assert not PAGE.exists()
+        rows = await legacy()
+        assert [r['summary'] for r in rows] == [
+            'reflect-smokerollback', 'reflect-smokenew', 'reflect-smokeold'], rows
+        assert rows[0]['skill'] == 'ingest'
+
+        # Change records from before the Skills view: one live, one undone.
+        assert evolve.save_change(record(A, 'smokea'))
+        assert evolve.save_change(
+            record(B, 'smokeb', undone_at=1797100000.0, undone_by='Laura'))
+        page = (HEADER + UNDONE + recorded(B, 'smokeb') + recorded(A, 'smokea')
+                + TWO + OLDER)
+        PAGE.write_text(page)
+        assert await evolve.import_evolution_log() == 'imported'
+        assert not PAGE.exists()
+        got = sorted((r['kind'], r['savepoint'], r['by'], r['skill'])
+                     for r in await ours())
+        assert got == [('change', 'reflect-smokea', None, 'lint'),
+                       ('change', 'reflect-smokeb', None, 'lint'),
+                       ('undo', None, 'Laura', 'lint')], got
+        assert all(r['at'].startswith('2026-12-1') for r in await ours())
+        # One change is one row: the entries those records cover are not
+        # kept beside them, and the one about two skills names neither.
+        summaries = sorted(r['summary'] for r in await legacy())
+        assert summaries == ['reflect-smokenew', 'reflect-smokeold',
+                             'reflect-smokerollback', 'reflect-smoketwo'], summaries
+        assert await kb.count_unattributed_skill_log() == 1
+        history = await evolve.skill_history(skill='lint')
+        assert history['unattributed'] == 1
+        states = sorted((r['kind'], r['state'], r['undoable'], r.get('unlogged'))
+                        for r in history['rows'] if r['change_id'] in (A, B))
+        assert states == [('change', 'live', True, None),
+                          ('change', 'undone', False, None),
+                          ('undo', 'undo', False, None)], states
+        # A row, so a Revert of that reflection can mark it.
+        assert await kb.mark_skill_log_rolled_back(['reflect-smokea']) == 1
+
+        # The same page again once the records have aged off the volume:
+        # nothing new, and the covered entries still do not come back.
+        for change_id in (A, B):
+            (evolve._changes_dir() / (change_id + '.json')).unlink()
+        PAGE.write_text(page)
+        assert await evolve.import_evolution_log() == 'already'
+        assert not PAGE.exists()
+        assert len(await legacy()) == 4
+        assert len(await ours()) == 3
     finally:
         PAGE.unlink(missing_ok=True)
+        for change_id in (A, B):
+            (evolve._changes_dir() / (change_id + '.json')).unlink(missing_ok=True)
         async with pool.acquire() as conn:
             await conn.execute("DELETE FROM public.skill_log WHERE kind = 'legacy'")
+            await conn.execute(
+                'DELETE FROM public.skill_log WHERE change_id = ANY($1::text[])',
+                [A, B],
+            )
         await kb.close_pool()
     print('IMPORT OK')
 

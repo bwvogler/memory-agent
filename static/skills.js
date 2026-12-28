@@ -216,11 +216,18 @@ function skillHistory(data, h, opts) {
     return section;
   }
   const rows = data.log;
+  // Entries from the old evolution.md that name no single skill are on no
+  // skill's page. A count that is missing or unreadable is "there may be
+  // some", never "there are none".
+  const older = opts.oneSkill ? skillOlderNote(data.log_unattributed) : '';
   if (!rows.length) {
     section.appendChild(kbEl(
       'p', 'kbview-empty',
-      opts.oneSkill ? 'The agent has not changed this skill.' : 'The agent has not changed any skill yet.',
+      opts.oneSkill
+        ? (older ? 'No change is recorded under this skill\'s name.' : 'The agent has not changed this skill.')
+        : 'The agent has not changed any skill yet.',
     ));
+    if (older) section.appendChild(kbEl('p', 'tasks-sub', older));
     return section;
   }
   const total = Number.isInteger(data.log_total) ? data.log_total : rows.length;
@@ -235,7 +242,21 @@ function skillHistory(data, h, opts) {
     if (row && typeof row === 'object') list.appendChild(skillLogRow(row, h, opts));
   });
   section.appendChild(list);
+  if (older) section.appendChild(kbEl('p', 'tasks-sub', older));
   return section;
+}
+
+// What a skill's own page says about old entries it cannot show. '' when the
+// server counted and found none.
+function skillOlderNote(count) {
+  if (count === 0) return '';
+  const full = 'the full history on the Skills page';
+  if (Number.isInteger(count) && count > 0) {
+    return count === 1
+      ? '1 older entry from the old evolution.md names no single skill. It is in ' + full + ', and may be about this one.'
+      : count + ' older entries from the old evolution.md name no single skill. They are in ' + full + ', and some may be about this one.';
+  }
+  return 'Older entries that name no single skill are only in ' + full + '; whether there are any could not be checked.';
 }
 
 // Every skill, then the whole history. `data` is the GET /api/skills

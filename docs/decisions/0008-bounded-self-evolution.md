@@ -534,7 +534,8 @@ Four rules, each one a place this could have gone quietly wrong.
    records is listed without a button. The other direction is covered too: a
    record with no row is a change whose log write failed, and it is listed,
    marked as recovered, because the failure this log exists to prevent is an
-   edit nobody noticed.
+   edit nobody noticed. Records saved before this release are not that case
+   and are not drawn as it: the import gives each its row (rule 3).
 2. **A Revert marks rows instead of removing them.** The table is outside
    every savepoint, so after the reset `main._revert_holding` sets
    `rolled_back_at` on each row whose savepoint is the reverted one or in the
@@ -542,16 +543,40 @@ Four rules, each one a place this could have gone quietly wrong.
    what they held before, and the route could only answer 409. This is
    better than what the page did by accident, since the fact that a change
    was made and then rolled back stays readable.
-3. **The old page is imported before it is deleted, once.**
+3. **The old page is imported before it is deleted, entry by entry.**
    `evolve.import_evolution_log` copies each `## ` entry into a `legacy` row
    (heading as the summary, text kept verbatim, and the heading recorded as a
    savepoint where it is one, so reverting an old reflection marks its
-   entry), writes a row in `skill_log_imports` in the same transaction, and
-   only then unlinks the file. A failed insert leaves the file for the next
-   boot. It runs at startup and after every revert, because every savepoint
-   from before this release holds the page and a reset to one brings it
-   back; the import row is what makes that copy deleted rather than read
-   again. Only a file starting with the header the app wrote is touched. That
+   entry), records the import in `skill_log_imports` in the same transaction,
+   and only then unlinks the file. A failed insert leaves the file for the
+   next boot. It runs at startup and after every revert, because every
+   savepoint from before this release holds the page and a reset to one
+   brings it back. What keeps that copy from being inserted again is a hash
+   of each entry's own text (`entry_sha`, unique), not the fact that a file
+   of that name was read once: a per-file gate would also have deleted,
+   unread, the page an older image writes if this release is rolled back and
+   then deployed again. Three things the import does so that old history
+   reads as history:
+   - An entry that names exactly one skill is stored with it (`- <skill>:`
+     change lines, `undone: <skill> (<date>)` headings), since a skill's own
+     page is a filter on that column. One that names two, or none, has no
+     skill; `GET /api/skills?skill=` returns how many such entries there are
+     as `log_unattributed`, and the page says older entries are in the full
+     history instead of "The agent has not changed this skill."
+   - Every change record still on the volume gets the `change` row it never
+     had (`evolve.record_rows`: savepoint `reflect-<reflection_id>`, dated
+     when it was saved), and an `undo` row if it was undone. Those records
+     were logged to the page, not the table, so the view would otherwise
+     take each for a failed log write - and a Revert could not mark a row
+     that does not exist.
+   - An old entry that only repeats such rows (every change line carries
+     ``change `<id>` `` and each id has a row; or it is the `undone:` entry
+     of one) is not also kept as `legacy`, so one change is one row. That is
+     decided from the table, so it holds for a restored page after the
+     record has aged off the volume. An entry with one line no record covers
+     is kept whole.
+
+   Only a file starting with the header the app wrote is touched. That
    header had one wording in all the history this was checked against, which
    was a shallow clone reaching back to August 2026 and not the file's first
    commit.
@@ -566,10 +591,15 @@ so a household's own page of that name is an ordinary page.
 What it costs. A log write is now a database round trip at the end of a
 reflection, where a pause can land; the pause handler logs again, so the
 table has a unique index on `(change_id, kind)` and the insert ignores a
-conflict. An imported entry has no date of its own, so `legacy` rows sort
-after everything else in the file's order and the view shows them undated,
-and none offers an Undo even where its change record still exists - the
-chat card for it still does. An Undo that a later Revert reverses is still
+conflict; a timeout can land there too, and `_salvage_reflection_edits`
+logs under the records already saved rather than saving them again. An
+imported entry has no date of its own, so `legacy` rows sort after
+everything else in the file's order and the view shows them undated, and
+none offers an Undo: a change whose record is still on the volume is a
+`change` row with its own Undo instead, and one whose record is gone has
+nothing to restore from. A record whose reflection was reverted before this
+release left no entry in the page to say so, and its row reads "in effect"
+with an Undo that answers 409. An Undo that a later Revert reverses is still
 shown as undone, which is the cost the amendment above already records for
 the card. And a household that edited its `reflect` skill keeps a sentence
 about `memory/evolution.md`, since the seeder will not replace an edited
@@ -583,7 +613,11 @@ unread log returned as empty, the revert not marking or not removing). The
 SQL was run against a local Postgres 16, schema twice over included. The
 view was looked at in headless Chromium against the real `static/` with a
 stubbed API, desktop light and dark and a phone profile, with hostile names
-and summaries, an Undo that succeeds and one answered 409.
+and summaries, an Undo that succeeds and one answered 409. The import's
+later rules (a skill per entry, rows for records, per-entry hashes, and the
+salvage path keeping the records it has) were mutation-checked the same way
+and their SQL run against a local Postgres 16; the empty-state wording was
+run under node with a stub DOM, not in a browser.
 
 Not measured here: the container tests for the import through the real
 mount, for `GET /api/skills` against the real table, and for the restricted

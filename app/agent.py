@@ -1312,8 +1312,9 @@ async def run_reflection(
                     turn.session_id = session_id
             # Nothing suspends between here and the log call, so a pause
             # cannot save the records twice. The log call itself does wait,
-            # on the database; a pause landing there logs again from the
-            # pause handler, and the table keeps one row per record.
+            # on the database; a pause or a timeout landing there logs again
+            # (the pause handler, `_salvage_reflection_edits`) under the
+            # records already saved, and the table keeps one row per record.
             turn.skill_changes = evolve.finalise_changes(
                 turn, trigger, user_slug, _origins(turn)
             )
@@ -1426,8 +1427,23 @@ async def _salvage_reflection_edits(
     turn.pausable = False
     if logged or not turn.skill_before:
         return
+    failed_trigger = f"{trigger} (the reflection failed afterwards)"
     try:
         async with asyncio.timeout(SALVAGE_SECONDS):
+            if turn.skill_changes:
+                # The failure landed while the log write was waiting on the
+                # database: the records are saved and the files were read
+                # back to make them. Saving again would leave a second
+                # record, with its own id and its own Undo, for one change.
+                # Only the row may be missing, and a second try at it is
+                # dropped by the table if the first one landed.
+                await evolve.log_changes(
+                    turn.evolved,
+                    f"reflect-{turn.id}",
+                    failed_trigger,
+                    turn.skill_changes,
+                )
+                return
             kept, intact = await _verify_reflection_edits(turn)
             if not intact:
                 await asyncio.to_thread(evolve.restore_before, turn)
@@ -1437,7 +1453,6 @@ async def _salvage_reflection_edits(
             if not kept:
                 turn.evolved = []
                 return
-            failed_trigger = f"{trigger} (the reflection failed afterwards)"
             turn.skill_changes = evolve.finalise_changes(
                 turn, failed_trigger, user_slug, _origins(turn)
             )
