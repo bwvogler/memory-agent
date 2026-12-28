@@ -121,6 +121,26 @@ def test_an_id_clash_tries_again(monkeypatch):
     assert len(conn.calls) == 2
 
 
+@pytest.mark.parametrize(
+    ("settled", "length"), [("done", 3), ("blocked", 8), ("failed", 8)]
+)
+def test_ids_are_long_while_a_volume_ledger_waits(monkeypatch, settled, length):
+    # Checked against the table only, a short id could take one a waiting
+    # volume ledger holds and turn a blocked import into a permanent conflict.
+    monkeypatch.setitem(kb._ledger_state, "import", settled)
+    drawn: list[int] = []
+
+    def suffix(n: int) -> str:
+        drawn.append(n)
+        return "x" * n
+
+    monkeypatch.setattr(kb, "_random_suffix", suffix)
+    fake_conn(monkeypatch)
+
+    assert asyncio.run(kb.create_bead("u", "t"))
+    assert drawn == [length]
+
+
 def test_an_unknown_status_files_nothing(monkeypatch):
     conn = fake_conn(monkeypatch)
 
@@ -308,6 +328,29 @@ def test_the_import_keeps_every_id_status_and_edge():
     # bd's `blocked` is what an edge says; the old value is kept as a note.
     assert rows["kb-blk"].status == "open"
     assert any("blocked" in n for n in rows["kb-blk"].notes)
+
+
+def test_bd_comments_are_imported_as_notes():
+    # The volume ledger is read once; a comment not copied is lost for good.
+    issue = {
+        "id": "kb-c1",
+        "title": "t",
+        "notes": "the notes field",
+        "comments": [
+            {
+                "author": "alice",
+                "text": "first comment",
+                "created_at": "2026-12-01T00:00:00Z",
+            },
+            {"author": "bob", "text": "", "created_at": "2026-12-02T00:00:00Z"},
+            "not a dict",
+        ],
+    }
+    (row,) = kb.parse_bd_export(json.dumps(issue), "alice")
+    assert row.notes[0] == "the notes field"
+    assert len(row.notes) == 2
+    assert "alice" in row.notes[1]
+    assert "first comment" in row.notes[1]
 
 
 def test_a_line_that_will_not_parse_stops_the_import():
@@ -513,6 +556,16 @@ def _bash(command: str, turn: Any = None) -> dict:
         "BD_NON_INTERACTIVE=1 bd update kb-1 --status closed",
         "/usr/local/bin/bd note kb-1 hi",
         "echo $(bd ready)",
+        # Review of #70: a multi-line block from skill prose, a quoted
+        # script, and prefixes that run the next word as a command.
+        "echo start\nbd create --title=x",
+        'bash -c "bd note kb-1 hi"',
+        "sh -c 'bd close kb-1'",
+        "echo kb-1 | xargs bd close",
+        "command bd ready",
+        "exec bd list",
+        "time bd ready",
+        "env BD_X=1 bd list",
     ],
 )
 def test_bd_is_refused_with_the_tool_that_replaced_it(command):
@@ -526,7 +579,8 @@ def test_bd_is_refused_with_the_tool_that_replaced_it(command):
 
 
 @pytest.mark.parametrize(
-    "command", ["echo bd", "ls /work/bd/", "grep -r abd .", "git log"]
+    "command",
+    ["echo bd", "ls /work/bd/", "grep -r abd .", "git log", 'echo "use bd"', "bdx run"],
 )
 def test_other_commands_are_not_the_ledger_guards_business(command):
     assert _bash(command) == {}
@@ -556,3 +610,63 @@ def test_no_shipped_skill_tells_the_agent_to_run_bd(path):
     `bd` binary leaves the image in the next release."""
     text = (ROOT / path).read_text(encoding="utf-8")
     assert not _BD_LINE.search(text), f"{path} still shows a bd command"
+
+
+# --- the laptop export --------------------------------------------------------
+
+
+def _task(task_id: str = "kb-n1") -> dict[str, Any]:
+    return {
+        "id": task_id,
+        "title": "t",
+        "description": "",
+        "status": "open",
+        "priority": 2,
+        "issue_type": "task",
+        "labels": ["image"],
+        "created_at": "2026-12-28T00:00:00+00:00",
+        "updated_at": "2026-12-28T00:00:00+00:00",
+    }
+
+
+def test_the_export_carries_notes_so_the_pull_keeps_them():
+    # `bd import` reads a row without `notes` as "clear the notes": an export
+    # that dropped them wiped the repo copy's notes on every newer prod row.
+    notes = [
+        {"body": "evidence", "author": "alice", "at": "2026-12-27T10:00:00+00:00"},
+        {
+            "body": "shipped (commit abc)",
+            "author": "shipped",
+            "at": "2026-12-28T10:00:00+00:00",
+        },
+    ]
+    row = json.loads(tasks._export_line(_task(), notes))
+    assert row["notes"].index("evidence") < row["notes"].index("shipped (commit abc)")
+    assert "alice" in row["notes"]
+
+
+def test_a_task_with_no_notes_exports_no_notes_key():
+    assert "notes" not in json.loads(tasks._export_line(_task()))
+
+
+def test_the_export_command_reads_the_notes(monkeypatch, capsys):
+    async def listing(**_kwargs: Any) -> list[dict]:
+        return [_task("kb-n1"), _task("kb-n2")]
+
+    async def notes(ids: list[str]) -> dict[str, list[dict]]:
+        assert ids == ["kb-n1", "kb-n2"]
+        return {
+            "kb-n1": [{"body": "hi", "author": "a", "at": "2026-12-28T00:00:00+00:00"}]
+        }
+
+    async def closed() -> None:
+        return None
+
+    monkeypatch.setattr(kb, "list_beads", listing)
+    monkeypatch.setattr(kb, "notes_by_task", notes)
+    monkeypatch.setattr(kb, "close_pool", closed)
+
+    assert asyncio.run(tasks._cli(["export", "--label", "image"])) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert "hi" in rows[0]["notes"]
+    assert "notes" not in rows[1]

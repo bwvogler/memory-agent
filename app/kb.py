@@ -1155,6 +1155,11 @@ _ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 # Three characters reads like the ids already cited everywhere (`kb-3sv`); a
 # clash tries again, a little longer each time.
 _ID_LENGTHS = (3, 3, 3, 4, 4, 5, 6, 8)
+# While a volume ledger is still waiting to be imported, a fresh id is checked
+# against the table only, and bd's ids are mostly three characters: one taken
+# here would turn a blocked import into a conflict no volume edit can clear.
+# Longer ids make that clash negligible until the import settles.
+_UNSETTLED_ID_LENGTHS = (8, 8, 10)
 
 
 def _random_suffix(length: int) -> str:
@@ -1212,7 +1217,8 @@ async def create_bead(
     task_id = None
     try:
         async with _ledger_conn() as conn:
-            for length in _ID_LENGTHS:
+            lengths = _ID_LENGTHS if import_settled() else _UNSETTLED_ID_LENGTHS
+            for length in lengths:
                 task_id = await conn.fetchval(
                     "INSERT INTO public.tasks (id, title, body, status, priority, "
                     " issue_type, labels, filed_by, closed_at) "
@@ -1232,7 +1238,7 @@ async def create_bead(
                 if task_id:
                     break
             else:
-                log.warning("no free task id after %d tries", len(_ID_LENGTHS))
+                log.warning("no free task id after %d tries", len(lengths))
                 return None
             for blocker in blocked_by:
                 if blocker and blocker != task_id:
@@ -1307,6 +1313,26 @@ async def list_beads(
             t for t in tasks if t["status"] == "open" and not t["dependency_count"]
         ]
     return tasks
+
+
+async def notes_by_task(task_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """Every note on these tasks, oldest first, keyed by task id. Raises on a fault."""
+    rows = await _read(
+        "fetch",
+        "SELECT task_id, body, author, created_at FROM public.task_notes "
+        "WHERE task_id = ANY($1::text[]) ORDER BY id",
+        list(task_ids),
+    )
+    out: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        out.setdefault(r["task_id"], []).append(
+            {
+                "body": r["body"],
+                "author": r["author"],
+                "at": r["created_at"].isoformat(),
+            }
+        )
+    return out
 
 
 async def get_task(task_id: str) -> dict[str, Any] | None:
@@ -1621,6 +1647,14 @@ def _translate(issue: dict[str, Any], source: str) -> ImportedTask:
     notes: list[str] = []
     if text_notes := issue.get("notes"):
         notes.append(str(text_notes))
+    # `bd comments add` entries, which `bd export` carries beside `notes`. The
+    # volume ledger is read once, so anything not copied here is lost for good.
+    for comment in issue.get("comments") or []:
+        if not isinstance(comment, dict) or not comment.get("text"):
+            continue
+        who = comment.get("author") or "unknown"
+        when = comment.get("created_at") or "an unknown date"
+        notes.append(f"bd comment by {who} on {when}:\n\n{comment['text']}")
     raw_status = str(issue.get("status") or "open")
     status = _BD_STATUS.get(raw_status, raw_status)
     if status not in TASK_STATUSES:

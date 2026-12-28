@@ -332,7 +332,16 @@ def tasks_server_for(user_slug: str, turn: Turn | None = None) -> McpSdkServerCo
 # imports through `bd` and keeps its stale-skip.
 
 
-def _export_line(task: Mapping[str, Any]) -> str:
+def _export_notes(notes: Sequence[Mapping[str, Any]]) -> str:
+    """bd has one `notes` text field; the table has rows. Oldest first."""
+    return "\n\n".join(
+        f"[{n['at'][:10]} {n.get('author') or 'unknown'}] {n['body']}" for n in notes
+    )
+
+
+def _export_line(
+    task: Mapping[str, Any], notes: Sequence[Mapping[str, Any]] = ()
+) -> str:
     row = {
         "id": task["id"],
         "title": task["title"],
@@ -344,6 +353,13 @@ def _export_line(task: Mapping[str, Any]) -> str:
         "created_at": task.get("created_at"),
         "updated_at": task.get("updated_at"),
     }
+    # Omitted, not empty, when there are none: `bd import` reads a missing
+    # key and an empty one alike as "clear the notes", and a task with none
+    # here should not wipe notes its repo copy gained some other way. With
+    # notes, the key is what carries prod's evidence and the shipped note to
+    # the repo (review of #70).
+    if notes:
+        row["notes"] = _export_notes(notes)
     if task.get("closed_at"):
         row["closed_at"] = task["closed_at"]
         row["close_reason"] = task.get("close_reason") or ""
@@ -379,8 +395,13 @@ async def _cli(argv: Sequence[str]) -> int:
             if tasks is None:
                 print("the task ledger could not be reached", file=sys.stderr)  # noqa: T201
                 return 1
+            try:
+                notes = await kb.notes_by_task([t["id"] for t in tasks])
+            except Exception as exc:  # noqa: BLE001 - say so, export nothing partial
+                print(f"could not read task notes: {exc}", file=sys.stderr)  # noqa: T201
+                return 1
             for task in tasks:
-                print(_export_line(task))  # noqa: T201
+                print(_export_line(task, notes.get(task["id"], ())))  # noqa: T201
             return 0
         if args.command in {"update", "note"}:
             if args.command == "update":

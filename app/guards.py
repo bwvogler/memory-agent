@@ -501,7 +501,12 @@ def plan_guard_for(turn: Any = None) -> Any:
 # from inventing a workaround (ADR 0007). Fails open, like every guard here.
 
 _BD_COMMAND = re.compile(
-    r"(?:^|[;&|(]|\$\(|`)\s*(?:\w+=\S*\s+)*(?:env\s+)?(?:\S+/)?bd(?:\s|$)"
+    # Where a command can start: the start of any line, after a separator, a
+    # subshell, or an opening quote (`bash -c "bd ..."`); then any of the
+    # prefixes that run the next word as a command.
+    r"(?:^|[;&|(\n\"']|\$\(|`)\s*"
+    r"(?:(?:\w+=\S*|env|xargs|command|exec|time|nohup|sudo)(?:\s+-\S+)*\s+)*"
+    r"(?:\S+/)?bd(?:\s|$|[\"';&|)`])"
 )
 
 _LEDGER_MOVED = (
