@@ -33,6 +33,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import (
     agent,
+    chat_search,
     decide,
     evolve,
     interact,
@@ -192,6 +193,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     signals.attach_store(store)
     decide.attach_store(store)
     conversations.attach_store(store)
+    # Never raises: a failure turns chat search off and /healthz says so.
+    await chat_search.start(store)
     await _relabel_search_reads()
     # Before the first request, while no turn can be running.
     if closed := await conversations.close_orphaned_turns():
@@ -201,6 +204,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     if cleared := await conversations.delete_empty():
         log.info("deleted %d conversation(s) nothing was ever said in", cleared)
     conversations.start_flusher()
+    # After the orphans above are closed, so their turns have ended and can
+    # be read. On the first deploy this is the whole backfill.
+    spawn(chat_search.index(), name="chat-search-backfill")
     dispatcher = spawn(_drain_outbox(), name="outbox")
 
     # The MCP surface is a MOUNTED sub-app, and a mount's own lifespan never
@@ -308,6 +314,11 @@ async def healthz() -> JSONResponse:
             # must not be indistinguishable from outside. See
             # docs/decisions/0020.
             "search": search.status(),
+            # Search over what was said in chat (app/chat_search.py): `ready`,
+            # `unconfigured` (no session database, so no chats to search) or
+            # `unavailable` (its tables could not be created). Not part of
+            # `ok`, like the wiki's search above it.
+            "chat_search": chat_search.status(),
             # The typed-decision model (app/decide.py). `state` is `off` (no
             # TYPESAFE_API_KEY - the shipped default, and it means no request
             # is ever made), `ready`, or `unavailable` (the last call failed).

@@ -30,6 +30,9 @@ the TigerFS workspace.
   (`docs/decisions/0028`)
 - `app/outbox.py` — messages accepted while the instance was busy, started by
   `main._drain_outbox` the moment it frees (amendment to `docs/decisions/0017`)
+- `app/chat_search.py` — search over what was said in chat: whole messages
+  rebuilt from the event log, ranked by wording, for a turn that is itself in
+  a chat (`docs/decisions/0029`)
 - `app/conversations.py` — the durable, household-shared event log a
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
@@ -252,6 +255,42 @@ a failed one. State is reported at `/healthz` as `search.state`
 (`hybrid`/`lexical`/`unavailable`), deliberately not folded into `ok` - an
 unset key is a correct, supported deployment. Glob and Grep are untouched and
 remain the only way to answer "what is there" (ADR 0018, ADR 0020).
+
+**What was said in chat is searched too, as whole messages.**
+`mcp__chats__search` and `mcp__chats__read` (`app/chat_search.py`) answer
+"what did we say about the boiler" from the conversations themselves, which
+the wiki's search never saw. The index is not on `conversation_events`, and
+that is the part to keep: a reply is stored one `text_delta` per token, so no
+row holds a word that streamed in two pieces. `build_passages` joins a turn's
+deltas back into the message a person read - a tool call in between becomes
+a paragraph break, a message sent into the turn ends the stretch - and
+`conversation_passages` holds those, with a `tsvector` over each.
+
+Only a turn that has ended is indexed. `conversation_index_state` keeps a mark
+per chat and a pass never moves it into a turn that may still be running,
+which can only be the one that spoke last. So a passage is written once and
+never revised. The pass is detached after every conversation turn and once at
+startup, which is also the backfill.
+
+Three choices that look arbitrary and are not. Every query term is optional
+and a passage with all of them ranks first, because a question asked in
+passing uses words the passage did not, and AND finds nothing. Each chat's
+first three matches rank ahead of any chat's fourth, but the rest follow, and
+the chat being searched from is marked rather than left out: a household that
+keeps one long chat has all its history there. And it is wording only, in the
+session database: no embedding, because sending chat to Voyage would be a new
+place household conversation goes.
+
+Reflection and `/mcp` turns get neither tool (`chat_search.available_to`), nor
+do the named subagents, since `kb-query` also answers `/mcp`. Every result
+says it is a record of what was said then and not a request now, and notes a
+turn that was later reverted or flagged; that framing is a prompt, not a
+guard. The tables are created by `chat_search.start`, outside
+`session_store.SCHEMA`, so a failure turns search off rather than taking
+conversations down, and `/healthz` reports `chat_search.state`
+(`ready`/`unconfigured`/`unavailable`). A `/?c=<id>` link in a reply switches
+chat in place (`CHAT_LINK` in `static/app.js`). No model has called either
+tool yet. See `docs/decisions/0029`.
 
 **A skill is reached because the system prompt names it, and nothing else.**
 This is the load-bearing fact about skills here, and it was wrong in this file
@@ -1566,7 +1605,8 @@ person twice.
 Not done in this pass, each for a stated reason in `docs/decisions/0017`:
 presence/typing indicators, the `SessionStore` SDK-protocol rewrite that
 would close `img-2jj`, and most of the Phase-5 backlog (`@agent` addressing,
-search, KB provenance links, revert-to-a-message, a context budget warning).
+KB provenance links, revert-to-a-message, a context budget warning). Search
+over the conversations came later, as `docs/decisions/0029`.
 
 **Auto-titling landed separately from that backlog, as its own small piece.**
 A titleless conversation gets a name from `agent._maybe_title_conversation`,

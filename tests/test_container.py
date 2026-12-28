@@ -17,6 +17,7 @@ import json
 import os
 import re
 import time
+import uuid
 
 import httpx
 import pytest
@@ -1974,3 +1975,199 @@ def test_a_chat_is_listed_once_something_is_said_in_it(stack):
     assert response.status_code == 202, response.text
     assert conversation_id in listed()
     wait_until_idle(stack)
+
+
+# --- search over what was said in chat (docs/decisions/0029) -----------------
+#
+# The fast tier covers how a chat becomes passages. These are the parts only
+# Postgres can answer: that the generated column and the OR query are accepted
+# at all, that a word streamed in two pieces is found, and what ranks first.
+
+CHAT_SEARCH_SCRIPT = """
+import asyncio
+import json
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from app import chat_search
+from app.config import config
+from app.session_store import PostgresSessionStore
+
+# Letters only: a hex id tokenises as a number, which the stemmer treats
+# differently from the words a person types.
+TOK = 'zq' + ''.join(chr(ord('a') + int(c, 16)) for c in uuid.uuid4().hex[:10])
+ids = {k: uuid.uuid4().hex
+       for k in ('long', 'other', 'gone', 't1', 't2', 't3', 't4', 't5')}
+
+
+def msg(text):
+    return json.dumps({'text': text})
+
+
+def turn(seq, turn_id, question, *pieces, done=True):
+    events = [{'seq': seq, 'turn_id': turn_id, 'kind': 'user_message',
+               'data': msg(question), 'actor': 'dev@localhost'}]
+    for piece in pieces:
+        events.append({'seq': seq + len(events), 'turn_id': turn_id,
+                       'kind': 'text_delta', 'data': piece})
+    if done:
+        events.append({'seq': seq + len(events), 'turn_id': turn_id,
+                       'kind': 'turn_done', 'data': '{}'})
+    return events
+
+
+async def main_():
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+    await chat_search.start(s)
+    await chat_search.start(s)  # the schema is safe to create twice
+    assert chat_search.status()['state'] == 'ready', chat_search.status()
+
+    long, other, gone = ids['long'], ids['other'], ids['gone']
+    await s.create_conversation(long, 'dev@localhost', 'Boiler service')
+    await s.create_conversation(other, 'dev@localhost', 'Dinner')
+    await s.create_conversation(gone, 'dev@localhost', 'Deleted')
+
+    # The token is streamed in two pieces, so no event row holds it whole.
+    first = turn(1, ids['t1'], 'when is the boiler due',
+                 'The ' + TOK[:5], TOK[5:] + ' boiler is due in March.')
+    filler = turn(len(first) + 1, ids['t2'], TOK + ' again',
+                  TOK + ' once. ', TOK + ' twice.')
+    filler += turn(len(first) + len(filler) + 1, ids['t5'], TOK + ' a third time',
+                   TOK + ' and a fourth.')
+    await s.append_conversation_events(long, first + filler)
+    await s.append_conversation_events(
+        other, turn(1, ids['t3'], 'what is for dinner',
+                    TOK + ' stew, with dumplings and carrots and leeks, and '
+                    'bread from the bakery on the corner if it is still open.'))
+    await s.append_conversation_events(
+        gone, turn(1, ids['t4'], TOK + ' in a chat that goes away', 'Noted.'))
+    await s.record_turn_outcome(ids['t1'], 'dev@localhost', 'ok', None, [],
+                                kind='chat', usage={})
+    await s.mark_turn_outcome(ids['t1'], 'flagged')
+
+    written = sum([await chat_search.index(c) for c in (long, other, gone)])
+    assert written == 10, written
+    assert await chat_search.index(long) == 0
+
+    # 1. A word that arrived as two deltas is found, in the agent's reply.
+    hits = await chat_search.search(TOK, limit=20)
+    mine = [h for h in hits if h.conversation_id in (long, other, gone)]
+    assert len(mine) == 7, [(h.title, h.seq, h.snippet) for h in mine]
+    reply = next(h for h in mine if h.conversation_id == long and h.seq == 2)
+    assert reply.role == 'agent', reply
+    assert '**' + TOK + '**' in reply.snippet, reply.snippet
+    assert reply.outcome == 'flagged', reply
+    assert reply.title == 'Boiler service', reply
+
+    # 2. Every term is optional, and a passage holding all of them is first.
+    hits = await chat_search.search(TOK + ' boiler march', limit=20)
+    assert hits[0].conversation_id == long and hits[0].seq == 2, hits[0]
+    assert hits[0].has_all, hits[0]
+    assert any(not h.has_all for h in hits), hits
+    hits = await chat_search.search(TOK + ' dishwasher', limit=20)
+    assert len([h for h in hits if TOK in h.snippet.replace('**', '')]) == 7, hits
+
+    # 3. One chat's fourth match waits behind another chat's first - here
+    #    the other chat's only match is its weakest, a long passage that
+    #    names the word once, so on score alone it would come last.
+    hits = await chat_search.search(TOK, limit=20)
+    order = [h.conversation_id for h in hits if h.conversation_id in (long, other)]
+    assert order.count(long) == 5 and order.count(other) == 1, order
+    assert other in order[:4] and order[4:] == [long, long], order
+
+    # 4. Dates bound it, and a query of nothing but stopwords finds nothing.
+    tomorrow = datetime.now(tz=UTC) + timedelta(days=1)
+    assert await chat_search.search(TOK, after=tomorrow) == []
+    assert len(await chat_search.search(TOK, before=tomorrow, limit=20)) == 7
+    assert await chat_search.search('what did we') == []
+    assert await chat_search.search('') == []
+
+    # 5. A turn still running is not indexed; once it ends, it is, whole.
+    open_turn = uuid.uuid4().hex
+    tail = len(first) + len(filler) + 1
+    await s.append_conversation_events(
+        long, turn(tail, open_turn, 'and the radiators', TOK + 'x half', done=False))
+    assert await chat_search.index(long) == 0
+    assert (await s.conversations_to_index(long))[0][1] == tail - 1
+    await s.append_conversation_events(long, [
+        {'seq': tail + 2, 'turn_id': open_turn, 'kind': 'text_delta',
+         'data': ' an answer.'},
+        {'seq': tail + 3, 'turn_id': open_turn, 'kind': 'turn_done', 'data': '{}'},
+    ])
+    assert await chat_search.index(long) == 2
+    chat, around = await s.read_passages_around(long, tail + 1, 2)
+    assert chat['title'] == 'Boiler service', chat
+    assert [r['seq'] for r in around] == sorted(r['seq'] for r in around), around
+    assert around[-1]['content'] == TOK + 'x half an answer.', around
+    assert around[-2]['content'] == 'and the radiators', around
+    assert len(around) == 3, around
+    text = await chat_search.read(long, tail + 1, 2)
+    assert 'the passage you asked for' in text, text
+
+    # 6. The mark only moves forward, and a deleted chat takes its passages.
+    mark = (await s.conversations_to_index(long))[0][1]
+    await s.write_passages(long, [], 1)
+    assert (await s.conversations_to_index(long))[0][1] == mark
+    async with s._conn() as conn:
+        await conn.execute('DELETE FROM conversations WHERE id = $1', gone)
+    hits = await chat_search.search(TOK, limit=20)
+    assert gone not in {h.conversation_id for h in hits}, hits
+    assert (await s.read_passages_around(gone, 1, 2)) == (None, [])
+    await s.close()
+
+asyncio.run(main_())
+"""
+
+
+def test_what_was_said_in_chat_is_found_on_the_real_store(stack):
+    app_exec("python", "-c", CHAT_SEARCH_SCRIPT)
+
+
+CHAT_SEARCH_LOOKUP_SCRIPT = """
+import asyncio
+import sys
+
+from app import chat_search
+from app.config import config
+from app.session_store import PostgresSessionStore
+
+
+async def main_():
+    s = PostgresSessionStore(config.session_database_url)
+    await s.start()
+    await chat_search.start(s)
+    hits = await chat_search.search(sys.argv[1], limit=20)
+    print('FOUND=' + ','.join(h.conversation_id for h in hits))
+    await s.close()
+
+asyncio.run(main_())
+"""
+
+
+def test_the_running_app_indexes_a_chat_when_its_turn_ends(stack):
+    """The wiring, not the query: nothing here calls `index` itself."""
+    health = httpx.get(f"{stack}/healthz", timeout=10).json()
+    assert health["chat_search"]["state"] == "ready", health["chat_search"]
+    wait_until_idle(stack)
+    word = "zq" + "".join(chr(ord("a") + int(c, 16)) for c in uuid.uuid4().hex[:10])
+    conversation_id = httpx.post(f"{stack}/api/conversations", timeout=10).json()[
+        "conversation_id"
+    ]
+    response = httpx.post(
+        f"{stack}/api/conversations/{conversation_id}/messages",
+        json={"message": f"remember the word {word}"},
+        timeout=30,
+    )
+    assert response.status_code == 202, response.text
+    wait_until_idle(stack)
+
+    found = ""
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        out = app_exec("python", "-c", CHAT_SEARCH_LOOKUP_SCRIPT, word).stdout
+        found = out.split("FOUND=", 1)[1].strip()
+        if found:
+            break
+        time.sleep(1)
+    assert found == conversation_id, found
