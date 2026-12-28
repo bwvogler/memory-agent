@@ -59,6 +59,10 @@ services:
       # How many turns that went well may be reviewed for something worth
       # keeping, per 24 hours. Each is a whole agent turn; 0 turns it off.
       REVIEW_MAX_PER_DAY: ${REVIEW_MAX_PER_DAY:-3}
+      # The stronger model behind the `consultant` subagent. `-`, not `:-`,
+      # as for JEV_PURPOSES above: `CONSULTANT_MODEL=` in .env must reach
+      # the app as empty, which is what turns the consultant off.
+      CONSULTANT_MODEL: ${CONSULTANT_MODEL-claude-opus-5-5}
     ports: ["8080:8080"]
     cap_add: ["SYS_ADMIN"]
     devices: ["/dev/fuse"]

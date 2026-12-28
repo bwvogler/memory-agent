@@ -869,6 +869,8 @@ def _consultant(workspace: Path, turn: Turn | None) -> dict[str, AgentDefinition
 # Appended only when a consultant is declared. Short on purpose - see the
 # note in _system_prompt_append about paragraphs crowding out the beads rules -
 # and specific about the brief, because that is the whole of what it is told.
+# `{reach}` is filled by `_consulting`: the consultant is lent the chat tools
+# only on a turn that has them, and this text must not promise them elsewhere.
 _CONSULTING = """\
 `consultant` is a subagent on a stronger model than you. Ask it when a decision
 is hard and being wrong would be costly to undo: sources that contradict each
@@ -876,8 +878,8 @@ other, how to restructure pages many others link to, a plan for a change across
 several files, or a second attempt that failed the same way as the first. Do
 not ask it about routine edits or lookups - each call is expensive.
 
-It sees nothing of this turn except your prompt, though it can search the wiki
-and earlier chats itself. Give it the question, what you have found so far with
+It sees nothing of this turn except your prompt, though it can search {reach}
+itself. Give it the question, what you have found so far with
 the absolute paths, the options you are weighing, and what you lean towards.
 Its answer is advice: you decide, you make the edits, and you tell the person
 what was decided.
@@ -899,7 +901,13 @@ first message. Do not assume "you" always means the same person:
 """
 
 
-def _system_prompt_append(*, shared: bool = False) -> str:
+def _consulting(*, chats: bool) -> str:
+    """The consultant's paragraph, naming only what this turn's one can reach."""
+    reach = "the wiki and earlier chats" if chats else "the wiki"
+    return _CONSULTING.format(reach=reach)
+
+
+def _system_prompt_append(*, shared: bool = False, chats: bool = False) -> str:
     guide = _read_guide()
     skills = _read_skills()
     parts = [
@@ -972,7 +980,7 @@ def _system_prompt_append(*, shared: bool = False) -> str:
         parts.append(_RECALLING)
     parts.append(_ASKING)
     if config.consultant_model:
-        parts.append(_CONSULTING)
+        parts.append(_consulting(chats=chats))
     if skills:
         parts.append(skills)
     if shared:
@@ -1041,7 +1049,8 @@ def _options(
             "type": "preset",
             "preset": "claude_code",
             "append": _system_prompt_append(
-                shared=turn is not None and turn.conversation_id is not None
+                shared=turn is not None and turn.conversation_id is not None,
+                chats=chat_search.available_to(turn),
             ),
         },
         # Still acceptEdits, so writing the wiki never prompts - that is the

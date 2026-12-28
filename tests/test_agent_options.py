@@ -234,7 +234,18 @@ def test_an_empty_consultant_model_declares_none_and_says_nothing(isolated):
     opts = agent._options("alice", None, _turn())
 
     assert "consultant" not in (opts.agents or {})
-    assert agent._CONSULTING not in _appended(opts)
+    assert "`consultant`" not in _appended(opts)
+
+
+def test_the_prompt_promises_chat_search_only_where_the_consultant_has_it(isolated):
+    """An /mcp turn's consultant has no chat tools, so the prompt must not say so."""
+    in_chat = _turn()
+    in_chat.conversation_id = "c1"
+
+    assert "earlier chats\nitself" in _appended(agent._options("alice", None, in_chat))
+    alone = _appended(agent._options("alice", None, _turn(interactive=False)))
+    assert "`consultant`" in alone
+    assert "search the wiki\nitself" in alone
 
 
 def test_reflection_gets_no_interaction_surface_at_all(isolated):

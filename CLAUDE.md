@@ -905,6 +905,8 @@ Only its final message comes back. It is the one subagent lent the chat
 search tools, and only on a turn that has them itself (the amendment in
 `docs/decisions/0029`). Set the variable empty and it is neither
 declared nor named. Its spend is its own line under `models` in `/api/costs`.
+A subagent's own tool calls no longer count towards `Turn.tool_calls`, or one
+consultation would make a short turn look worth reviewing.
 
 Switching `Task` on alone would have corrupted the transcript: `_render`
 forwarded every `text_delta` regardless of `parent_tool_use_id`, so a subagent's
