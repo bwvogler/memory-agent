@@ -1876,6 +1876,10 @@ function continueAgentBubble(userWrap) {
   const msg = addMessage('agent', '');
   msg.wrap.dataset.turnId = turnUI.turnId;
   if (turnUI.working) msg.wrap.appendChild(turnUI.working); // moves it
+  // A status line drawn mid-turn (a failed savepoint) qualifies the whole
+  // turn, so it follows the turn's last bubble, as finishTurn expects.
+  const status = prev.querySelector(':scope > .turn-status');
+  if (status) msg.wrap.appendChild(status);
   turnUI.msg = msg;
   turnUI.currentBody = msg.body;
   turnUI.currentActivity = null;

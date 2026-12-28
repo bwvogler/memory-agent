@@ -7,7 +7,7 @@ before seeing it underneath it, as if they answered it. So the message carries
 a uuid to the CLI, the CLI reports taking it in, and `agent._mark_read`
 appends `user_message_read` at exactly that point in the event log.
 
-These pin the server half. The client half (static/app.js: markQueued, the
+These pin the server half. The client half (static/app.js: markUnread, the
 `user_message_read` listener) has no Python tier; it was checked in a
 headless browser.
 """
