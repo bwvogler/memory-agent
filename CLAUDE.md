@@ -279,7 +279,10 @@ that is the part to keep: a reply is stored one `text_delta` per token, so no
 row holds a word that streamed in two pieces. `build_passages` joins a turn's
 deltas back into the message a person read - a tool call in between becomes
 a paragraph break, a message sent into the turn ends the stretch - and
-`conversation_passages` holds those, with a `tsvector` over each.
+`conversation_passages` holds those, with a `tsvector` over each. That
+message is filed where the agent read it, as the pane draws it: at the seq of
+the `user_message_read` naming it, or of the turn's terminal event if it was
+never read. Two read in one step share that seq and differ by `part`.
 
 A message over 1,500 characters is several passages sharing a seq, and a
 turn's whole reply is one message, so **a passage's address is `(seq, part)`**:

@@ -241,6 +241,11 @@ CREATE TABLE IF NOT EXISTS conversation_turns_undone (
 # follow, because a household that keeps a single chat has nowhere else for
 # its matches to be. The headline is computed in the outer select, for the
 # rows returned and no others.
+# The event kinds whose payload a chat-index pass needs. Named here because
+# the query that drops every other payload is here, and a kind added to
+# `chat_search.build_passages` without being added to this arrives empty.
+INDEX_DATA_KINDS = ("user_message", "text_delta", "text", "user_message_read")
+
 _PASSAGE_SEARCH_SQL = """
 WITH q AS (
     SELECT plainto_tsquery('english', $1) AS all_terms,
@@ -1394,13 +1399,17 @@ class PostgresSessionStore:
         Every event is returned, since which turn it belongs to is what
         tells where a reply breaks and whether its turn has ended. But a
         tool result can be megabytes and none of it is indexed, so only the
-        three kinds a passage is built from bring their `data` along.
+        kinds `build_passages` reads bring their `data` along
+        (`INDEX_DATA_KINDS`): the three a passage's text comes from, and
+        `user_message_read`, whose few uuids say which message was read.
+        Without the last, a message sent mid-turn is filed after the whole
+        reply - and no test with an in-memory store could see it.
         """
         async with self._conn() as conn:
             rows = await conn.fetch(
                 """
                 SELECT seq, turn_id, kind, actor, created_at,
-                       CASE WHEN kind IN ('user_message', 'text_delta', 'text')
+                       CASE WHEN kind = ANY($3::text[])
                             THEN data ELSE '' END AS data
                 FROM   conversation_events
                 WHERE  conversation_id = $1 AND seq > $2
@@ -1408,6 +1417,7 @@ class PostgresSessionStore:
                 """,
                 conversation_id,
                 after_seq,
+                list(INDEX_DATA_KINDS),
                 timeout=SESSION_INDEX_READ_TIMEOUT_SECONDS,
             )
         return [dict(r) for r in rows]
