@@ -1098,6 +1098,22 @@ enough, since the reset is the slow part, and a turn admitted during it would
 savepoint a half-reset tree. While it holds, a message gets the usual 409, a
 flag's waiting reflection keeps waiting, and a deploy waits.
 
+**A savepoint that fails is said, and Revert names what no savepoint
+does.** Failing open is still the rule - the turn answers - but a crash once
+left HEAD's commit object zero bytes and every savepoint failed for four
+months with nothing on screen. Now a conversation turn appends
+`savepoint_failed` (a plain-words reason, never git output) and the chat
+draws it under the turn; `/healthz` reports `savepoints`
+(`ok`/`failing`/`broken`/`unknown`, not in `ok`); startup runs `git cat-file
+-e HEAD^{commit}` (`kb.check_savepoint_head`) because `rev-parse` alone
+passed on the broken repository; and a failed `git add` fails the savepoint
+rather than committing an index that is not the workspace. Revert's `later`
+also lists every conversation turn since the target with no savepoint, and
+any reflection or `/mcp` savepoint this process saw fail, marked
+`no_savepoint` and named `turn-<id>`/`reflect-<id>` so `confirm` must name
+them; `unlisted` says what cannot be named. See the amendment in
+`docs/decisions/0003`.
+
 **What happens after `turn_done` is told to the conversation.** Signals are
 recorded, and reflection starts, after the turn has already streamed `done` -
 so until this nothing on screen said a bead was filed or a reflection ran.
