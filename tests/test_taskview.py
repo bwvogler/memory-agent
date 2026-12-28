@@ -343,11 +343,18 @@ OLD_BACKLOG = (
     "# Backlog\n\nGenerated from the task ledger after each turn. Do not edit by "
     "hand -\nit is overwritten.\n\n## Open\n\n- **P1** `kb-a` soup\n"
 )
+# The header every version before the tasks table wrote; a revert to a
+# savepoint from then restores it.
+BEAD_GRAPH_BACKLOG = (
+    "# Backlog\n\nGenerated from the bead graph after each turn. Do not edit by "
+    "hand -\nit is overwritten. Use `bd` to change anything here.\n\n## Open\n"
+)
 
 
-def test_the_old_backlog_projection_is_removed(monkeypatch, tmp_path):
+@pytest.mark.parametrize("page", [OLD_BACKLOG, BEAD_GRAPH_BACKLOG])
+def test_the_old_backlog_projection_is_removed(monkeypatch, tmp_path, page):
     monkeypatch.setattr(kb, "workspace_root", lambda: tmp_path)
-    (tmp_path / "backlog.md").write_text(OLD_BACKLOG, encoding="utf-8")
+    (tmp_path / "backlog.md").write_text(page, encoding="utf-8")
 
     assert kb.retire_backlog_page() is True
     assert not (tmp_path / "backlog.md").exists()

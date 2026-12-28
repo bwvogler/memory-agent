@@ -1543,8 +1543,12 @@ def effective_beads_prefix() -> str:
 # The first lines `_render_backlog` used to write. Only a file that starts
 # this way is the app's; a page a household wrote and happened to name
 # `backlog.md` is theirs and is left alone.
-_BACKLOG_MARKER = (
-    "# Backlog\n\nGenerated from the task ledger after each turn. Do not edit by hand"
+# Both headers the projection was ever written with: the bead-graph one up to
+# ADR 0024's tasks table, the task-ledger one after. A savepoint from before
+# the table, restored by a revert, holds the first.
+_BACKLOG_MARKERS = (
+    "# Backlog\n\nGenerated from the bead graph after each turn. Do not edit by hand",
+    "# Backlog\n\nGenerated from the task ledger after each turn. Do not edit by hand",
 )
 
 
@@ -1562,7 +1566,7 @@ def retire_backlog_page() -> bool:
     try:
         if not path.is_file():
             return False
-        if not path.read_text(encoding="utf-8").startswith(_BACKLOG_MARKER):
+        if not path.read_text(encoding="utf-8").startswith(_BACKLOG_MARKERS):
             log.warning("leaving %s alone: it is not the app's projection", path)
             return False
         path.unlink()

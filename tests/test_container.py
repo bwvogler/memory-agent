@@ -518,7 +518,22 @@ def test_the_tasks_tab_reads_a_task_filed_through_the_real_ledger(tasks_ready):
     finally:
         ledger("update_task", task_id, status="closed", reason="smoke cleanup")
 
+    # Nothing writes the page any more, so put one there: the deletion has to
+    # work through FUSE on a body TigerFS stored and served back, not just on
+    # a plain directory as the fast tier checks it.
+    app_exec("python", "-c", RETIRE_BACKLOG_SCRIPT)
     assert "backlog.md" not in app_exec("ls", "/mnt/kb/memory/").stdout
+
+
+RETIRE_BACKLOG_SCRIPT = """
+from pathlib import Path
+from app import kb
+p = Path('/mnt/kb/memory/backlog.md')
+p.write_text('# Backlog\\n\\nGenerated from the bead graph after each turn. '
+             'Do not edit by hand -\\nit is overwritten.\\n\\n## Open\\n')
+assert p.exists()
+assert kb.retire_backlog_page() is True, p.read_text()
+"""
 
 
 PROBE_WRITE_SCRIPT = """
