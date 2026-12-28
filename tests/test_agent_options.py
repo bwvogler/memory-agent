@@ -92,7 +92,7 @@ def test_beads_overrides_are_appended_when_bd_context_is_present(isolated):
     opts = agent._options("alice", None, "# Beads Workflow Context")
     appended = _appended(opts)
 
-    assert "memory/CLAUDE.md" in appended
+    assert "in AGENT_GUIDE.md" in appended
     assert "Never run git commands" in appended
 
 

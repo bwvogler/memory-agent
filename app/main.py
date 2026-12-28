@@ -164,6 +164,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     else:
         log.info("KB mount healthy: %s", kb.probe_control_surface())
         agent.seed_guide()
+        agent.retire_memory_file()
         agent.seed_bootstrap()
 
     # After seeding, so a first deploy of this feature indexes the seeded

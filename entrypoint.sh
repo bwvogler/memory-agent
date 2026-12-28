@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Mount the knowledge base BEFORE serving traffic.
 #
-# This ordering is not cosmetic. A missing CLAUDE.md is silently skipped by the
-# agent SDK and an absent knowledge base produces no error anywhere - just an
-# agent that mysteriously knows nothing. Failing loudly here turns a two-hour
+# This ordering is not cosmetic. An absent knowledge base produces no error
+# anywhere - just an agent that mysteriously knows nothing. Failing loudly here turns a two-hour
 # debugging session into a five-second one.
 set -euo pipefail
 
@@ -92,13 +91,6 @@ else
       [[ -d "$KB_MOUNT/memory" ]] && break
       sleep 1
     done
-  fi
-  # Seed a minimal CLAUDE.md so the agent has a starting point.
-  if [[ -d "$KB_MOUNT/memory" && ! -f "$KB_MOUNT/memory/CLAUDE.md" ]]; then
-    log "seeding memory/CLAUDE.md"
-    printf '# Memory\n\nThis is the agent knowledge base. Add notes here.\n' \
-      > "$KB_MOUNT/memory/CLAUDE.md" \
-      || log "WARNING: could not seed CLAUDE.md — agent will start without memory"
   fi
 
   # Initialise the git repo that backs savepoints/undo. The repo lives on the

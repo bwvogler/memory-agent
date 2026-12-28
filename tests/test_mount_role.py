@@ -124,7 +124,9 @@ try:
     out["probe_public_schema"] = names(PROBE / ".schemas" / "public")
 
     # Read what the real mount wrote.
-    out["reads_seeded_memory"] = bool((PROBE / "memory" / "CLAUDE.md").read_text())
+    out["reads_seeded_memory"] = bool(
+        (PROBE / "memory" / "AGENT_GUIDE.md").read_text()
+    )
 
     # Every operation a turn performs on a page, through the restricted role,
     # each checked from the real mount rather than trusted.

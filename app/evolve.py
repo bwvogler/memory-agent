@@ -35,7 +35,7 @@ which means the entire policy is unit-testable without an agent.
 - The `reflect` skill's own instructions. It keeps the old narrow bound
   (description and `## Learned`): the procedure for changing skills is the one
   skill a reflection should not be rewriting.
-- `AGENT_GUIDE.md`, `memory/CLAUDE.md` and every wiki page.
+- `AGENT_GUIDE.md` and every wiki page.
 - Everything in ADR 0007. Two of this system's load-bearing behaviours turned
   out not to be skill-shaped at all and now live in hooks. Those are guarantees,
   not config, and evolution must not reach them.
@@ -1927,7 +1927,7 @@ def is_guide_gap_target(path_str: str) -> bool:
     denial names the overlay as the way in, and the way in is inside the remit.
     Filing a bead there would be noise about a case that has a correct local
     answer. What earns a bead is reflection reaching for something that is not
-    a skill file at all - `AGENT_GUIDE.md`, `memory/CLAUDE.md`, a wiki page -
+    a skill file at all - `AGENT_GUIDE.md`, a wiki page -
     because that is the shape of "the fix is somewhere else entirely".
     """
     try:

@@ -67,3 +67,31 @@ against current docs before depending on them.
 - <https://code.claude.com/docs/en/memory>
 - <https://code.claude.com/docs/en/agent-sdk/modifying-system-prompts>
 - <https://code.claude.com/docs/en/agent-sdk/session-storage>
+
+## Amendment: the guide is the memory, and `CLAUDE.md` is gone
+
+Two files at the workspace root were loaded on every turn: `AGENT_GUIDE.md`,
+meant as the human's conventions, and `CLAUDE.md`, meant as the agent's notes.
+Both were prose the agent edits when asked, so the split decided nothing except
+which file a fact was lost in. Now there is one, `AGENT_GUIDE.md`, with a
+`## Notes` section. Explicit loading, and the reasons for it above, are
+unchanged; the unreadable-file warning moved to the guide.
+
+**The system prompt contradicted the old rule and never stated it.** It said the
+only files allowed at the workspace root were `AGENT_GUIDE.md` and
+`backlog.md`. Where a preference belongs was written only in the `kb-curator`
+skill. In 24 trial turns no turn opened that skill, and none of the six turns
+that saved something under that prompt wrote to `CLAUDE.md`. The rule is now one
+paragraph in the prompt. Those trials ran the real prompt and options against a
+plain folder with invented pages, before this change; the new wording has not
+been put to a model.
+
+**Existing notes are moved, not dropped.** `agent.retire_memory_file` runs at
+startup, appends the old file's notes to the guide, reads the guide back, and
+deletes the old file only if every line is there. A failure leaves the file and
+logs a warning. An untouched seed stub is deleted without being copied.
+
+The cost: reflection may not write `AGENT_GUIDE.md`, and could not write
+`CLAUDE.md` either, so nothing is lost there. But conventions and notes now
+share one file, and a turn that rewrites the notes carelessly can damage the
+conventions. Savepoints and version history are the recovery.

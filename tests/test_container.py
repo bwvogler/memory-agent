@@ -1982,3 +1982,34 @@ def test_a_chat_is_listed_once_something_is_said_in_it(stack):
     assert response.status_code == 202, response.text
     assert conversation_id in listed()
     wait_until_idle(stack)
+
+
+RETIRE_PROBE = """
+from app import agent, kb
+root = kb.workspace_root()
+old, guide = root / "CLAUDE.md", root / "AGENT_GUIDE.md"
+before = guide.read_text()
+print("seeded", old.exists(), "## Notes" in before)
+notes = (
+    "# Memory\\n\\nBins go out on *Tuesday*.\\n* star bullet\\n- dash   spaced\\n"
+    "    1. nested\\n\\n| a | b |\\n|---|---|\\n| 1 | 2 |\\n\\n## App\\n\\nLast line"
+)
+old.write_text(notes)
+try:
+    agent.retire_memory_file()
+    after = guide.read_text()
+    print("moved", not old.exists(), "Bins go out" in after, "Last line" in after)
+    print("kept", after.startswith(before.rstrip()))
+finally:
+    guide.write_text(before)
+    old.unlink(missing_ok=True)
+"""
+
+
+def test_the_retired_memory_file_moves_into_the_guide_on_the_real_store(stack):
+    """The delete waits on a read-back, and the store re-serialises markdown."""
+    out = app_exec("python", "-c", RETIRE_PROBE).stdout
+
+    assert "seeded False True" in out, out
+    assert "moved True True True" in out, out
+    assert "kept True" in out, out

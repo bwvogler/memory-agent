@@ -2,8 +2,8 @@
 
 Design notes that matter more than the code:
 
-1. Memory is loaded EXPLICITLY, not discovered.
-   We read the memory file out of the KB mount ourselves and pass it as an
+1. The workspace guide is loaded EXPLICITLY, not discovered.
+   We read AGENT_GUIDE.md out of the KB mount ourselves and pass it as an
    appended system prompt, rather than letting the SDK find a CLAUDE.md by
    walking the filesystem. Three reasons:
      * A missing CLAUDE.md is silently skipped by the SDK - no error, no
@@ -14,7 +14,7 @@ Design notes that matter more than the code:
        headless container.
      * `setting_sources=[]` keeps one user's filesystem settings from leaking
        into another user's session, and explicit loading is compatible with it.
-   Loading memory this way costs nothing in prompt-cache terms: the SDK injects
+   Loading it this way costs nothing in prompt-cache terms: the SDK injects
    CLAUDE.md-style content into the conversation, not the cached system-prompt
    prefix. See docs/decisions/0004-memory-lives-in-the-kb.md.
 
@@ -33,7 +33,7 @@ Design notes that matter more than the code:
    we run `bd prime` and inject the output rather than hand-maintaining a copy
    that rots at the next version bump. bd would normally install a SessionStart
    hook to do this, but `setting_sources=[]` means project settings are never
-   read, so we do it explicitly - the same pattern as memory in (1).
+   read, so we do it explicitly - the same pattern as the guide in (1).
    See docs/decisions/0006-beads-is-the-work-ledger.md.
 
     !! Option names to confirm against your installed SDK version !!
@@ -100,8 +100,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-MEMORY_RELATIVE_PATH = "memory/CLAUDE.md"
 GUIDE_RELATIVE_PATH = "AGENT_GUIDE.md"
+# Where notes lived before they moved into the guide. See retire_memory_file.
+RETIRED_MEMORY_PATH = "CLAUDE.md"
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
 BOOTSTRAP_DIR = Path(__file__).resolve().parent.parent / "bootstrap"
 SEED_STATE_FILE = ".bootstrap-state.json"
@@ -215,39 +216,23 @@ def _read_skills() -> str:
     )
 
 
-def _read_memory() -> str:
-    """Load the agent's memory from the knowledge base.
-
-    Returns an empty string if unavailable - but logs a warning, because a
-    silently missing memory file is the single most confusing failure mode in
-    this architecture.
-    """
-    path = kb.mount_root() / MEMORY_RELATIVE_PATH
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        log.warning(
-            "memory file %s unreadable (%s) - the agent will run WITHOUT its "
-            "accumulated memory. Check that the KB mount is live.",
-            path,
-            exc,
-        )
-        return ""
-    log.info("loaded %d bytes of memory from %s", len(text), path)
-    return text
-
-
 def _read_guide() -> str:
     """Load the per-instance workspace guide from the knowledge base.
 
-    Returns an empty string if the file does not exist yet (expected on first
-    run before seeding completes).
+    Returns an empty string if unavailable - but logs a warning, because this
+    is the only per-wiki context a turn gets, and an agent quietly running
+    without it is the most confusing failure this architecture has.
     """
     path = kb.workspace_root() / GUIDE_RELATIVE_PATH
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError:
-        log.debug("guide file %s not found - running without workspace guide", path)
+    except OSError as exc:
+        log.warning(
+            "workspace guide %s unreadable (%s) - the agent will run WITHOUT its "
+            "guide and notes. Check that the KB mount is live.",
+            path,
+            exc,
+        )
         return ""
     log.info("loaded %d bytes of workspace guide from %s", len(text), path)
     return text
@@ -295,6 +280,11 @@ spec; do not hand-maintain an index page that a view could generate.
 
 When adding content, look for an existing file to extend before creating a new one.
 Correct facts in place — the version history preserves what was there before.
+
+## Notes
+
+Short facts that should affect everything you do here. This file is loaded on
+every turn, so keep this section small and prune it when you touch it.
 """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -302,6 +292,61 @@ Correct facts in place — the version history preserves what was there before.
         log.info("seeded workspace guide at %s", path)
     except OSError as exc:
         log.warning("could not seed guide at %s: %s", path, exc)
+
+
+# What entrypoint.sh used to write into a new wiki's CLAUDE.md. Nobody's notes.
+_MEMORY_STUB = "This is the agent knowledge base. Add notes here."
+
+
+def _lines(text: str) -> list[str]:
+    """Non-blank lines, stripped: the store may respace what it is given."""
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _holds(text: str, notes: list[str]) -> bool:
+    """Whether `notes` appear in `text` as one unbroken run of lines."""
+    have = _lines(text)
+    return any(
+        have[i : i + len(notes)] == notes for i in range(len(have) - len(notes) + 1)
+    )
+
+
+def retire_memory_file() -> None:
+    """Move an existing CLAUDE.md into AGENT_GUIDE.md, then delete it.
+
+    There used to be two files loaded on every turn. Runs at each startup and
+    does nothing once the file is gone. The delete happens only after the
+    guide has been read back with every line of the notes in it, so any
+    failure leaves the original in place for the next start to retry.
+    """
+    if not kb.is_mounted():
+        return
+    old = kb.workspace_root() / RETIRED_MEMORY_PATH
+    guide = kb.workspace_root() / GUIDE_RELATIVE_PATH
+    try:
+        if not old.exists():
+            return
+        body = old.read_text(encoding="utf-8").strip().removeprefix("# Memory\n")
+        notes = _lines(body)
+        if notes and notes != [_MEMORY_STUB]:
+            text = guide.read_text(encoding="utf-8")
+            if not _holds(text, notes):
+                guide.write_text(
+                    f"{text.rstrip()}\n\n## Notes carried over from CLAUDE.md\n\n"
+                    f"{body.strip()}\n",
+                    encoding="utf-8",
+                )
+                if not _holds(guide.read_text(encoding="utf-8"), notes):
+                    log.warning(
+                        "%s did not read back with the notes from %s; keeping both",
+                        guide,
+                        old,
+                    )
+                    return
+        old.unlink()
+        log.info("moved the notes in %s into %s", old, guide)
+    except (OSError, UnicodeDecodeError) as exc:
+        log.warning("could not retire %s: %s - its notes are NOT loaded", old, exc)
 
 
 def _digest(data: bytes) -> str:
@@ -473,7 +518,7 @@ These win wherever they conflict with the beads block.
 
 1. Memory stays in the knowledge base. Ignore the instruction to use
    `bd remember` / `bd memories` for persistent knowledge. This deployment
-   keeps accumulated memory in the KB at memory/CLAUDE.md, where it is
+   keeps lasting notes in the KB, in AGENT_GUIDE.md, where they are
    Postgres-backed, versioned, and readable by the human in the /kb browser.
    The bead graph lives on a volume with no replication, so memory placed
    there would be both less durable and invisible. See
@@ -691,7 +736,6 @@ first message. Do not assume "you" always means the same person:
 
 def _system_prompt_append(bd_context: str = "", *, shared: bool = False) -> str:
     guide = _read_guide()
-    memory = _read_memory()
     skills = _read_skills()
     parts = [
         f"You have a knowledge base mounted at {config.kb_mount}.",
@@ -706,8 +750,17 @@ def _system_prompt_append(bd_context: str = "", *, shared: bool = False) -> str:
         "Note that some control paths are path-accessible but deliberately "
         "hidden from `ls`, so do not conclude they are absent just because a "
         "directory listing does not show them.",
-        "The only files allowed at the workspace root are `AGENT_GUIDE.md` and "
-        "`backlog.md`; everything else belongs under `wiki/` or `skills/`.",
+        "The only file you may write at the workspace root is `AGENT_GUIDE.md`; "
+        "the application writes `backlog.md` and `evolution.md` there, and "
+        "everything else belongs under `wiki/` or `skills/`.",
+        # Here and not only in the kb-curator skill, because a turn that never
+        # opens that skill still has to know where a remembered fact goes:
+        # none of 24 trial turns opened it.
+        "`AGENT_GUIDE.md` is also your memory: it is loaded on every turn, so "
+        "when you are told or learn something that should affect everything you "
+        "do, add it there as one short line. A preference tied to one activity "
+        "goes in that activity's skill or folder `GUIDE.md` instead, and a "
+        "fact about a person goes on their page in the wiki.",
         # Kept deliberately short. Appends are refused structurally by the
         # PreToolUse hook in app/guards.py, whose denial message explains the
         # safe pattern at the moment it is needed. An earlier version spelled
@@ -766,8 +819,6 @@ def _system_prompt_append(bd_context: str = "", *, shared: bool = False) -> str:
         parts.append(_LEDGER_RULE)
     if guide:
         parts.append("--- Workspace guide ---\n" + guide)
-    if memory:
-        parts.append("--- Accumulated memory ---\n" + memory)
     return "\n\n".join(parts)
 
 
@@ -980,9 +1031,8 @@ def _reflection_options(
     * The evolution guard replaces nothing - it is added *alongside* the KB
       write guard, so a reflection turn is strictly more constrained than a
       normal one, never less.
-    * No workspace guide and no accumulated memory in the prompt: neither is
-      evidence about a skill, and both are things reflection must not treat as
-      editable.
+    * No workspace guide in the prompt: it is not evidence about a skill, and
+      reflection must not treat it as editable.
     * None of the interaction surface from app/interact.py: no question tool, no
       permission callback, no subagents. Reflection is triggered by a signal,
       not by a person - `maybe_reflect` gives it the synthetic owner
