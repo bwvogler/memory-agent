@@ -48,6 +48,7 @@ def isolated(tmp_path, monkeypatch):
         agent_model="claude-sonnet-4-6",
         max_turns=30,
         tool_search="true",
+        consultant_model="claude-opus-5-5",
     )
     monkeypatch.setattr(agent, "config", fake)
     monkeypatch.setattr(agent.kb, "scratch_dir_for", lambda slug: tmp_path / slug)

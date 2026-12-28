@@ -595,8 +595,76 @@ def _named_agents() -> dict[str, AgentDefinition]:
             tools=["Read", "Glob", "Grep", "Bash", "mcp__wiki__search", "ToolSearch"],
             model="inherit",
         ),
+        **_consultant(workspace),
     }
 
+
+# How many rounds one consultation may take. It is the only subagent here on a
+# model dearer than the main one, and it starts cold, so every round is billed
+# uncached at that model's price; a consultation that needs more reading than
+# this was given too thin a brief.
+CONSULTANT_MAX_TURNS = 12
+
+
+def _consultant(workspace: Path) -> dict[str, AgentDefinition]:
+    """A stronger model the main one can ask, declared only when one is set.
+
+    The inverse of routing a turn to a cheaper model up front: nothing has to
+    predict difficulty, the main model asks when it meets some, and a turn that
+    never asks is exactly the turn it was before.
+
+    Read-only for the reason kb-query is, and it matters more here. Advice the
+    caller weighs cannot corrupt anything; a second writer on a different model
+    would put edits in the savepoint that the turn's visible transcript never
+    showed. Only its final message returns to the caller - the reading it did
+    stays in its own context, billed to its own model.
+    """
+    if not config.consultant_model:
+        return {}
+    return {
+        "consultant": AgentDefinition(
+            description=(
+                "A stronger model to ask for a second opinion on a hard "
+                "judgement call. Read-only. It knows nothing about your turn "
+                "except what you write in the prompt."
+            ),
+            prompt=(
+                "Another agent, running on a smaller model, is partway through "
+                f"a task on the wiki at {workspace} and has asked for your "
+                "judgement. You see only the brief it wrote, not its "
+                "conversation.\n\n"
+                "Read whatever you need to check the brief against the wiki "
+                "itself - `mcp__wiki__search` to find pages, then Read them - "
+                "but only that: you are being paid for judgement, not for "
+                "redoing the task.\n\n"
+                "Answer with a recommendation the caller can act on, first, "
+                "then the reasons that would change it. Say what you could not "
+                "verify, and say so plainly if the brief left out something "
+                "you needed. You cannot write, file or ask the person "
+                "anything; the caller can do all three."
+            ),
+            tools=["Read", "Glob", "Grep", "mcp__wiki__search", "ToolSearch"],
+            model=config.consultant_model,
+            maxTurns=CONSULTANT_MAX_TURNS,
+        ),
+    }
+
+
+# Appended only when a consultant is declared. Short on purpose - see the
+# note in _system_prompt_append about paragraphs crowding out the beads rules -
+# and specific about the brief, because that is the whole of what it is told.
+_CONSULTING = """\
+`consultant` is a subagent on a stronger model than you. Ask it when a decision
+is hard and being wrong would be costly to undo: sources that contradict each
+other, how to restructure pages many others link to, a plan for a change across
+several files, or a second attempt that failed the same way as the first. Do
+not ask it about routine edits or lookups - each call is expensive.
+
+It sees only your prompt. Give it the question, what you have found so far with
+the absolute paths, the options you are weighing, and what you lean towards.
+Its answer is advice: you decide, you make the edits, and you tell the person
+what was decided.
+"""
 
 _SHARED_CONVERSATION = """\
 --- This is a shared household conversation ---
@@ -676,6 +744,8 @@ def _system_prompt_append(bd_context: str = "", *, shared: bool = False) -> str:
     ]
     parts.append(_SEARCHING)
     parts.append(_ASKING)
+    if config.consultant_model:
+        parts.append(_CONSULTING)
     if skills:
         parts.append(skills)
     if shared:
