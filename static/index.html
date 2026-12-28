@@ -23,6 +23,9 @@
     <span class="dot" id="health" title="knowledge base mount"></span>
   </span>
   <h1>memory-agent</h1>
+  <!-- The Tasks view is reached from here and not from the pane tabs: it is
+       not one of the three day-to-day panes (docs/decisions/0024). -->
+  <a class="icon-btn open-tasks" id="open-tasks" href="/tasks" title="Tasks" aria-label="Tasks"><span class="icon-slot" data-icon="checklist"></span></a>
   <span class="who" id="who">…</span>
 </header>
 
@@ -81,6 +84,7 @@
 
 <script src="/static/vendor/marked.min.js"></script>
 <script src="/static/view.js"></script>
+<script src="/static/tasks.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

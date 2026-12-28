@@ -35,7 +35,6 @@ this work.
 | Signal capture | yes | no |
 | Conversation event log | yes | no |
 | `AGENT_GUIDE.md` in the prompt | yes | no — read it yourself |
-| `backlog.md` regenerated | yes | no |
 | Revert button in the web UI | yes | no |
 
 ## Non-Negotiable Rules

@@ -486,14 +486,39 @@ def test_the_ledger_is_tables_beside_the_wiki_not_in_it(tasks_ready):
     )
 
 
-def test_backlog_page_is_exported_into_the_kb(tasks_ready):
-    """The human-readable projection of the ledger, in the browser for free."""
-    assert ledger("export_backlog")
+def test_the_tasks_tab_reads_a_task_filed_through_the_real_ledger(tasks_ready):
+    """`GET /api/tasks` replaced `memory/backlog.md` (docs/decisions/0024).
+    A task filed the way the app files one is listed, opens in full with its
+    note, and the retired page is not on the mount."""
+    task_id = ledger(
+        "create_bead",
+        "smoke",
+        "smoke tasks tab",
+        "its description",
+        priority=1,
+        labels=["smoke-tab"],
+    )
+    assert task_id
+    try:
+        assert ledger("note_bead", "smoke", task_id, "a note")
+        listed = httpx.get(
+            f"{tasks_ready}/api/tasks",
+            params={"label": "smoke-tab", "status": "all"},
+            timeout=10,
+        )
+        assert listed.status_code == 200, listed.text
+        body = listed.json()
+        assert [t["id"] for t in body["tasks"]] == [task_id]
+        assert "import" in body["ledger"]
+        assert body["shown"] + sum(h["count"] for h in body["hidden"]) == body["total"]
 
-    body = httpx.get(
-        f"{tasks_ready}/api/kb/file", params={"path": "backlog.md"}, timeout=10
-    ).json()["content"]
-    assert body.startswith("# Backlog")
+        detail = httpx.get(f"{tasks_ready}/api/tasks/{task_id}", timeout=10).json()
+        assert detail["task"]["description"] == "its description"
+        assert [n["body"] for n in detail["task"]["notes"]] == ["a note"]
+    finally:
+        ledger("update_task", task_id, status="closed", reason="smoke cleanup")
+
+    assert "backlog.md" not in app_exec("ls", "/mnt/kb/memory/").stdout
 
 
 PROBE_WRITE_SCRIPT = """
@@ -510,10 +535,9 @@ def test_the_path_the_ui_would_open_is_the_path_the_api_accepts(stack):
     Everything else about the three-pane UI's "follow the agent's write"
     feature is unit-tested against an assumption: that /api/kb/files and
     /api/kb/file are rooted at $KB_MOUNT/memory, not $KB_MOUNT. That is only
-    provable against a real mount - `export_backlog` writes 'backlog.md', not
-    'memory/backlog.md', which is the evidence, but this pins the actual
-    contract so a future change to the recursive CTE's root cannot silently
-    reintroduce a 404 on every file the agent writes. Starts no turn.
+    provable against a real mount, and this pins the actual contract so a
+    future change to the recursive CTE's root cannot silently reintroduce a
+    404 on every file the agent writes. Starts no turn.
     """
     app_exec("python", "-c", PROBE_WRITE_SCRIPT)
 

@@ -214,7 +214,9 @@ The KB has a hidden control surface for reading history and rolling back
 changes. Read `references/tigerfs.md` when you need to answer "what changed?"
 or "what did this say before?", or before undoing anything.
 
-## The backlog page
+## There is no backlog page
 
-`memory/backlog.md` is regenerated from the task ledger after every turn. Never
-edit it by hand — your edit will be overwritten. Change the tasks instead.
+The task ledger is not in the wiki. There used to be a `memory/backlog.md`
+regenerated from it; it is gone, and the household reads tasks in the app's
+Tasks view instead. To answer "what is outstanding", call `mcp__tasks__list`;
+never write a backlog page into the wiki, which would go stale at once.

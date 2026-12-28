@@ -13,6 +13,8 @@ the TigerFS workspace.
   import from the old volume ledgers
 - `app/tasks.py` — the task ledger as `mcp__tasks__*` tools for the agent, and
   `python -m app.tasks` for a laptop (`docs/decisions/0024`)
+- `app/taskview.py` — the Tasks view's filtering, sorting and hidden-counts,
+  pure (`docs/decisions/0024`); `static/tasks.js` paints it
 - `app/kbview.py` — a directory's `VIEW.md` spec: normalising it, and building
   the sorted, grouped entries its index renders (`docs/decisions/0018`)
 - `app/signals.py` — records which skills each turn used and files a task when
@@ -243,8 +245,9 @@ Reindexing is a hash diff (`body || title || headers::text`) run detached
 after every turn, after reflection, and after a revert - never awaited inline,
 since it is a network round trip to a third party and has no place between a
 turn finishing and the client seeing `done`. A no-op rewrite costs no
-embedding call; `backlog.md` is never indexed, since `kb.export_backlog`
-rewrites it after every single turn.
+embedding call; `backlog.md` is never indexed - it was the ledger's
+projection, rewritten after every turn, and a revert can still bring a stale
+copy back for a moment (see the Tasks view below).
 
 The lexical half is always on and needs no key - full-text search over data
 this app already reads is not a data-flow change. The dense half needs
@@ -450,9 +453,8 @@ is `public.tasks`, `task_blocks` and `task_notes` in the KB database, reached
 by the agent through the in-process `mcp__tasks__*` server (`app/tasks.py`)
 and by the app through the same `kb` functions it always called
 (`create_bead`, `list_beads`, `note_bead`). Skills file discovered work as
-tasks instead of reporting it into chat, and `memory/backlog.md` is
-regenerated from the table after every turn as a human-readable projection.
-"Ready" is one query: open, with no open blocker. Who filed a task is a
+tasks instead of reporting it into chat, and people read them in the Tasks
+view (below), not in a page in the wiki. "Ready" is one query: open, with no open blocker. Who filed a task is a
 column, which is the whole of ADR 0012's fix.
 
 The tables are in `public` and granted to nobody else **on purpose**: the
@@ -467,10 +469,37 @@ move keeps the ids. At startup, `kb.import_volume_ledgers` copies every
 image for), recorded in `task_imports` so a second boot reads nothing. An id
 held twice **blocks** the import rather than picking a winner. While it is
 blocked or failed, new tasks still file, so evidence is never dropped, but
-the backlog and the shipped reconcile wait. `/healthz` reports it under
+the shipped reconcile waits and the Tasks view says the list may be short. `/healthz` reports it under
 `ledger`. The volume ledgers are never written, which is what makes rolling
 back to an older image work, minus whatever was filed into the table since.
 See the amendment in `docs/decisions/0024`.
+
+**The ledger is read in a Tasks view, and `memory/backlog.md` is gone.** The
+page was rewritten after every turn, could not sort or filter, churned every
+savepoint, and - being inside savepoints while the table is not - was rolled
+back by a Revert into disagreeing with the ledger. Now `GET /api/tasks` and
+`GET /api/tasks/{id}` read the table, `app/taskview.py` filters, sorts and
+counts (pure, like `kbview.py`, so pytest sees it) and `static/tasks.js`
+paints (pure, like `view.js`, to the same `textContent`/`kbFmt`/`Map`/no-href
+rules). Read-only: a task is changed by asking the agent. An unreachable
+ledger is a 503 the view shows as an error, never an empty list.
+
+It is **not a fourth pane**, on purpose: the ledger is consulted, not lived
+in, so it is one icon button in the app bar (`#open-tasks`), addressable as
+`/tasks` and `/tasks/<id>`, opening in the centre pane the way a plan does
+and leaving by its own Close. The phone's navigation bar keeps its three
+items.
+
+It filters, which ADR 0018 forbids an index to do, under the condition that
+makes it acceptable: **every active filter says how many tasks it hides**,
+beside a button that removes it, and the counts add up to exactly
+`total - shown` because each hidden task is charged to the first filter in a
+fixed order that excludes it. The default hides `deferred` and
+`signal`-labelled tasks behind one toggle - most of the ledger is that
+evidence. Nothing writes `backlog.md` any more; `kb.retire_backlog_page`
+deletes the old copy at startup and after every revert (a pre-release
+savepoint still holds it), and only a file starting with the header the app
+wrote. See the last amendment in `docs/decisions/0024`.
 
 **One machine, and the reason is the volume.** `kb.git` and per-user scratch
 live on `/work`, which attaches to exactly one machine, while the KB, and now
@@ -817,7 +846,7 @@ maps to `MCP_IDENTITY_EMAIL`; empty `MCP_CLIENT_IDS` (the default) keeps the old
 refusal exactly, and the mapped email still faces ADR 0005's allowlist.
 
 `app/mcp_server.py` mounts `ingest`, `query`, `lint` and `reflect` at `/mcp` over
-streamable HTTP. Each runs a **real turn** — savepoint, guards, signals, backlog
+streamable HTTP. Each runs a **real turn** — savepoint, guards, signals, reindex
 — so an MCP call is revertable from the web UI, and the response carries the
 savepoint name for that. `reflect` goes through `maybe_reflect` rather than
 imitating reflection. Auth there is hand-rolled because a *mounted* ASGI app does

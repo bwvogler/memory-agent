@@ -392,39 +392,39 @@ def test_no_store_means_nothing_to_close():
     assert asyncio.run(ConversationRegistry().close_orphaned_turns()) == []
 
 
-# --- the backlog export ------------------------------------------------------
+# --- the retired backlog page -------------------------------------------------
 
 
-def test_a_slow_backlog_export_does_not_fail_a_finished_reply(
-    monkeypatch, quiet_tail, short_timeout
-):
+def test_a_finished_turn_writes_no_backlog_page(monkeypatch, tmp_path, quiet_tail):
+    """The Tasks tab replaced `memory/backlog.md` (docs/decisions/0024). A
+    turn used to rewrite it on the way out; nothing may now, even with a
+    ledger that has tasks to render."""
+    monkeypatch.setattr(agent.kb, "workspace_root", lambda: tmp_path)
     reg = Registry()
     turn = reg.begin(user_email="a@e.com")
 
     async def ok(*_args, **_kwargs):
         return True
 
-    async def empty(*_args, **_kwargs):
-        return ""
+    async def some_tasks(*_args, **_kwargs):
+        return [{"id": "kb-a", "title": "a", "status": "open", "priority": 1}]
 
     async def no_messages(**_kwargs):
         return
         yield
 
-    async def slow_export(_slug):
-        await asyncio.sleep(0.5)  # past the 0.3s turn timeout
-
     monkeypatch.setattr(agent.kb, "create_savepoint", ok)
-    monkeypatch.setattr(agent.kb, "export_backlog", slow_export)
+    monkeypatch.setattr(agent.kb, "list_beads", some_tasks)
     monkeypatch.setattr(agent, "_options", lambda *_a, **_k: None)
     monkeypatch.setattr(agent, "query", no_messages)
 
-    async def go():
-        await agent.run_turn(turn, prompt="hi", user_slug="a")
-
-    asyncio.run(asyncio.wait_for(go(), timeout=5))
+    asyncio.run(
+        asyncio.wait_for(agent.run_turn(turn, prompt="hi", user_slug="a"), timeout=5)
+    )
 
     assert turn.state is TurnState.DONE
+    assert not (tmp_path / "backlog.md").exists()
+    assert not hasattr(agent.kb, "export_backlog")
 
 
 # --- when the input stream closes --------------------------------------------

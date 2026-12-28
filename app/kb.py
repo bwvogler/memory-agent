@@ -749,10 +749,11 @@ def toggle_checkbox(rel_path: str, index: int, *, checked: bool) -> str | None:
 # so an empty block (`---\n---\n`) still matches.
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(?:.*?\n)?---[ \t]*(?:\n|\Z)", re.DOTALL)
 
-# Files the application regenerates or writes itself, and the one file that is
-# nothing but frontmatter. A hand edit to the first two is overwritten by the
-# next turn; a body-only edit to the third has no body to edit.
-_APP_WRITTEN = {"backlog.md", "evolution.md"}
+# The file the application writes itself, and the one file that is nothing
+# but frontmatter. A hand edit to the first is overwritten by the next
+# reflection; a body-only edit to the second has no body to edit. `backlog.md`
+# was in this set until the Tasks tab retired it (docs/decisions/0024).
+_APP_WRITTEN = {"evolution.md"}
 
 EDIT_SAVED = "saved"
 EDIT_UNCHANGED = "unchanged"
@@ -1107,10 +1108,10 @@ def ledger_status() -> dict[str, Any]:
 def import_settled() -> bool:
     """Whether every volume ledger has been copied in (or there were none).
 
-    Two things wait on this. The backlog projection, because rendering a
-    ledger missing every imported task would overwrite a real backlog with a
-    fraction of it. And the shipped reconcile, because "not in the table" only
-    means "never existed" once nothing is still waiting to arrive.
+    The shipped reconcile waits on this, because "not in the table" only
+    means "never existed" once nothing is still waiting to arrive. The
+    backlog projection used to wait too; it is gone (docs/decisions/0024),
+    and the Tasks tab says itself when the import is unsettled.
     """
     return _ledger_state.get("import") in {"done", "none"}
 
@@ -1286,9 +1287,9 @@ async def list_beads(
     """Tasks as dicts, closed ones left out unless asked for (as `bd list` did).
 
     Returns None - not [] - when the ledger could not be reached. The
-    distinction matters: export_backlog overwrites a file with this, and an
-    empty list from a transient failure would silently replace a real backlog
-    with "Nothing open."
+    distinction matters: the Tasks tab draws this, and an empty list from a
+    transient failure would read as "nothing to do" (`main.tasks_list`
+    answers 503 instead).
 
     `ready` is the one query ADR 0024 promised: open, with no open blocker.
     `deferred` is not ready, which is what keeps signal evidence out of it.
@@ -1368,6 +1369,23 @@ async def get_task(task_id: str) -> dict[str, Any] | None:
     ]
     task["blocks"] = [e["blocked"] for e in edges if e["blocker"] == task_id]
     return task
+
+
+async def task_summaries(task_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Title and status for each of these ids that exists. Raises on a fault.
+
+    For the Tasks tab's detail view, which links a task's blockers and what it
+    blocks by title. An id with no row - an edge to another prefix, which
+    blocks nothing (see `task_blocks`) - is simply absent.
+    """
+    if not task_ids:
+        return {}
+    rows = await _read(
+        "fetch",
+        "SELECT id, title, status FROM public.tasks WHERE id = ANY($1::text[])",
+        list(task_ids),
+    )
+    return {r["id"]: {"title": r["title"], "status": r["status"]} for r in rows}
 
 
 async def update_task(
@@ -1522,71 +1540,37 @@ def effective_beads_prefix() -> str:
     return config.beads_prefix
 
 
-async def export_backlog(user_slug: str | None = None) -> bool:
-    """Render the ledger to memory/backlog.md in the KB.
+# The first lines `_render_backlog` used to write. Only a file that starts
+# this way is the app's; a page a household wrote and happened to name
+# `backlog.md` is theirs and is left alone.
+_BACKLOG_MARKER = (
+    "# Backlog\n\nGenerated from the task ledger after each turn. Do not edit by hand"
+)
 
-    The table is the source of truth; this is a projection that renders in the
-    /kb browser for free. It no longer exists to get a copy off an unreplicated
-    volume, and it no longer flips between users, since there is one graph.
+
+def retire_backlog_page() -> bool:
+    """Delete the old `memory/backlog.md` projection, if it is still there.
+
+    The ledger used to be rendered to that page after every turn. The Tasks
+    tab replaced it (docs/decisions/0024), and nothing writes it any more, so
+    a copy left on the mount would sit in the tree going stale - or come back
+    from a savepoint when a turn from before this release is reverted, since
+    the page was inside savepoints and the table never was. Called at startup
+    and after every revert for that second reason. Idempotent, never raises.
     """
-    del user_slug
-    if not import_settled():
-        log.info("not exporting %s while the volume import is unsettled", BACKLOG_FILE)
-        return False
-    issues = await list_beads()
-    if issues is None:
-        return False
-
+    path = workspace_root() / BACKLOG_FILE
     try:
-        (workspace_root() / BACKLOG_FILE).write_text(_render_backlog(issues))
+        if not path.is_file():
+            return False
+        if not path.read_text(encoding="utf-8").startswith(_BACKLOG_MARKER):
+            log.warning("leaving %s alone: it is not the app's projection", path)
+            return False
+        path.unlink()
     except OSError as exc:
-        log.warning("could not write %s: %s", BACKLOG_FILE, exc)
+        log.warning("could not remove %s: %s", BACKLOG_FILE, exc)
         return False
+    log.info("removed the retired %s projection", BACKLOG_FILE)
     return True
-
-
-def _render_backlog(issues: list[dict]) -> str:
-    lines = [
-        "# Backlog",
-        "",
-        "Generated from the task ledger after each turn. Do not edit by hand -",
-        "it is overwritten. Use the `mcp__tasks__*` tools to change anything here.",
-        "",
-        "Descriptions are reproduced in full; notes are not, and closed tasks",
-        "are left out.",
-        "",
-    ]
-    if not issues:
-        lines += ["Nothing open.", ""]
-        return "\n".join(lines)
-
-    by_status: dict[str, list[dict]] = {}
-    for issue in issues:
-        by_status.setdefault(issue.get("status", "open"), []).append(issue)
-
-    # Unknown statuses sort last rather than vanishing.
-    for status in sorted(by_status, key=lambda s: [*_STATUS_ORDER, s].index(s)):
-        lines.append(f"## {status.replace('_', ' ').title()}")
-        lines.append("")
-        for issue in sorted(by_status[status], key=lambda i: i.get("priority", 4)):
-            lines.append(
-                f"- **P{issue.get('priority', 4)}** `{issue['id']}` "
-                f"{issue.get('title', '(untitled)')}"
-            )
-            if labels := issue.get("labels"):
-                lines.append(f"  - labels: {', '.join(labels)}")
-            if blockers := issue.get("dependency_count"):
-                lines.append(f"  - blocked by {blockers} issue(s)")
-            if desc := issue.get("description"):
-                # In full, deliberately. This used to render the first line
-                # capped at 200 characters, which quietly dropped every design
-                # note and acceptance criterion - and those are exactly what a
-                # reader needs if this file is ever the only copy left.
-                lines.append("")
-                for line in desc.rstrip().splitlines():
-                    lines.append(f"  {line}" if line.strip() else "")
-        lines.append("")
-    return "\n".join(lines)
 
 
 # --- the one-shot import of the volume ledgers -------------------------------
@@ -1771,7 +1755,7 @@ async def import_volume_ledgers() -> dict[str, Any]:
     if result["import"] in {"blocked", "failed"}:
         log.error(
             "volume ledgers NOT imported (%s): %s. New tasks still file into the "
-            "table; the backlog page and the shipped reconcile wait until it is.",
+            "table; the shipped reconcile waits until it is.",
             result["import"],
             result.get("detail"),
         )

@@ -483,7 +483,6 @@ def test_a_review_runs_as_a_reflection_with_its_own_prompt(monkeypatch):
     monkeypatch.setattr(agent, "_reflection_options", options)
     monkeypatch.setattr(agent, "_settle_reflection", nothing)
     monkeypatch.setattr(agent.kb, "create_savepoint", ok)
-    monkeypatch.setattr(agent.kb, "export_backlog", nothing)
     monkeypatch.setattr(agent.search, "reindex", nothing)
     monkeypatch.setattr(agent.signals, "evidence_summary", nothing)
     monkeypatch.setattr(agent.signals, "no_skill_failures", must_not_count)
