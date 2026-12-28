@@ -475,3 +475,12 @@ pages and not guides. A `GUIDE.md` chunk that meets the rule is offered by
 itself, with a note worded for that case. The message in question put its
 guide first in both halves with two shared words at a distance of 0.48,
 which meets the rule; the note it would have produced was not looked at.
+
+`scripts/related_fit.py` is that measurement made repeatable, for wherever a
+real database can be reached. It takes messages someone would really send,
+each with the page it should find, runs them through `search.candidates` on
+one connection opened read-only, and prints what each ceiling would offer.
+It never calls `search.start()`, which creates tables. With `--redact` it
+prints no path and no message, so the summary can be shared. Run against the
+invented wiki it reproduces the figures above; it has not yet been run
+against a real one.

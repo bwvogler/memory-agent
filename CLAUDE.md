@@ -312,7 +312,9 @@ run on real embeddings, where it passed over a page both halves ranked first.
 `fly.toml`.** There and not a default, because it is a number about one
 embedding model: with voyage-4-lite on invented pages, the right page for a
 paraphrase sat at 0.40-0.58 and the nearest page to chit-chat never under
-0.68. It is not fitted on a real wiki. Every message with candidates appends
+0.68. It is not fitted on a real wiki: `scripts/related_fit.py` takes that
+measurement on one, read-only, from a laptop that can reach the database.
+Every message with candidates appends
 a `related` event, including one that offered nothing, and the candidates
 passed over are in it with their ranks and distances: that is the data to fit it
 from. The event is appended when the message is handed to the model
