@@ -127,10 +127,11 @@ entries, which is information only they can see.
 
 One bead per unfinished thing, described so a cold reader can act on it:
 
-```bash
-bd create --title="Backfill cuisine and time on the remaining wiki/recipes pages" \
-  --description="wiki/recipes/VIEW.md now groups by cuisine and shows time. 12 of 40 pages carry both; the rest show the empty labels. Backfill every page under wiki/recipes/ missing either key, reading each page and writing it back whole." \
-  --type=task --priority=2
+```
+mcp__tasks__add
+  title: "Backfill cuisine and time on the remaining wiki/recipes pages"
+  description: "wiki/recipes/VIEW.md now groups by cuisine and shows time. 12 of 40 pages carry both; the rest show the empty labels. Backfill every page under wiki/recipes/ missing either key, reading each page and writing it back whole."
+  priority: 2
 ```
 
 The other cases worth a bead: a field the human wants but could not decide on,

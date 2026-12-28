@@ -2,18 +2,26 @@
 # Look at the deployed machine and its volume from a laptop.
 #
 # The knowledge base needs none of this - it lives in Postgres and
-# scripts/mount-kb.sh mounts it locally. This is for the other tier: the bead
-# ledger, kb.git, per-user scratch and the SDK transcripts, all of which live on
-# a Fly volume attached to exactly one machine (docs/decisions/0009).
+# scripts/mount-kb.sh mounts it locally. This is for the other tier: kb.git,
+# per-user scratch and the SDK transcripts, all of which live on a Fly volume
+# attached to exactly one machine (docs/decisions/0009).
+#
+# The work ledger moved off the volume into the KB database (docs/decisions/
+# 0024). `tasks` reaches it through the app's own code, on the machine, because
+# that is where its connection string is. `bd` still reaches the OLD per-user
+# ledgers, which the app imported once and never writes again: read them, do not
+# write them, since nothing reads a write there any more.
 #
 # Usage:
-#   scripts/fly.sh doctor                  # slug, disk, bd versions
-#   scripts/fly.sh bd ready --json         # the deployed ledger
+#   scripts/fly.sh doctor                     # slug, disk, bd versions
+#   scripts/fly.sh tasks export --label image # the deployed ledger, as JSONL
+#   scripts/fly.sh --write tasks add --title "..." --label image --status deferred
+#   scripts/fly.sh bd list --json             # an old, imported volume ledger
 #   scripts/fly.sh run ls -la /work
-#   scripts/fly.sh shell                   # interactive
+#   scripts/fly.sh shell                      # interactive
 #
-# Read-only by default. Anything that mutates the ledger needs --write, because
-# that graph sits on an unreplicated volume with no savepoint covering it.
+# Read-only by default. Anything that mutates a ledger needs --write: no
+# savepoint covers either one.
 set -euo pipefail
 
 APP="${FLY_APP:-memory-agent-proud-island-3747}"
@@ -168,6 +176,26 @@ env = dict(os.environ, BD_NON_INTERACTIVE='1', CI='true')
 sys.exit(subprocess.run(${argv}, env=env).returncode)"
 }
 
+# The deployed task ledger, through `python -m app.tasks` (app/tasks.py), which
+# reads the same config the app does. `export` reads; `add`, `update` and `note`
+# write, so they need --write. Run from /srv, the image's WORKDIR, so `app` imports.
+cmd_tasks() {
+    [[ $# -gt 0 ]] || die "usage: scripts/fly.sh tasks export|add|update|note <args...>"
+    case "$1" in
+        export) ;;
+        add|update|note) [[ $WRITE == 1 ]] || die "\`tasks $1\` changes the deployed ledger.
+Pass --write if you mean it:
+    scripts/fly.sh --write tasks $1 ...
+No savepoint covers it." ;;
+        *) die "unknown tasks command: $1 (export, add, update or note)" ;;
+    esac
+    wake
+    local argv
+    argv="$(python3 -c 'import sys;print(repr(["python","-m","app.tasks"]+sys.argv[1:]))' "$@")"
+    remote_py "import subprocess,sys
+sys.exit(subprocess.run(${argv}, cwd='/srv').returncode)"
+}
+
 cmd_doctor() {
     local s
     s="$(slug)"
@@ -200,7 +228,9 @@ usage: scripts/fly.sh [--write] [--user SLUG] <command>
 
   doctor            slug, volume usage, bd versions local vs deployed
   slug              print the discovered user slug
-  bd <args...>      run bd against the deployed ledger (read-only)
+  tasks <cmd>       the deployed task ledger: export | add | update | note
+                    (all but export need --write)
+  bd <args...>      run bd against an old, imported volume ledger (read-only)
   run <cmd...>      run any command on the machine
   shell             interactive session
 
@@ -228,6 +258,7 @@ subcommand="$1"; shift
 case "$subcommand" in
     doctor) wake; cmd_doctor ;;
     slug)   wake; slug ;;
+    tasks)  cmd_tasks "$@" ;;
     bd)     cmd_bd "$@" ;;
     run)    [[ $# -gt 0 ]] || die "usage: scripts/fly.sh run <cmd...>"
             wake; remote_run "$@" ;;

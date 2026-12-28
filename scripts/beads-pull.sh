@@ -3,17 +3,23 @@
 #
 # The agent is the first user of its own product and files the best ideas about
 # it, but it cannot act on any of them: it has no repo, no git, and the image is
-# immutable. So those ideas are filed on prod with `--labels image --status
-# deferred` and collected here, where the work can actually happen.
+# immutable. So those ideas are filed on prod with `labels: ["image"]` and
+# `status: "deferred"` and collected here, where the work can actually happen.
 #
-# Only `image` beads travel. Beads about the *content* of the knowledge base
-# stay on the volume, where the agent that filed them can also work them.
+# Only `image` tasks travel. Tasks about the *content* of the knowledge base
+# stay in the deployed ledger, where the agent that filed them can also work
+# them.
+#
+# The deployed ledger is a table in the KB database now (docs/decisions/0024),
+# read through `python -m app.tasks export` on the machine, which prints the
+# same JSONL `bd export` did - so this side still imports through `bd` and
+# keeps its stale-skip. This repo's own ledger stays on bd.
 #
 # Ids are preserved across the pull: kb-1m7 on prod is kb-1m7 here, which is
 # what lets docs/shipped-beads.jsonl close it by name after we ship. See
 # docs/decisions/0010.
 #
-# Usage: scripts/beads-pull.sh [user_slug]
+# Usage: scripts/beads-pull.sh
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -22,17 +28,12 @@ for tool in flyctl jq bd; do
     command -v "$tool" >/dev/null || { echo "need $tool on PATH" >&2; exit 1; }
 done
 
-# Waking the suspended machine, discovering which /work directory holds the
-# ledger, and getting a quoted command past `flyctl ssh -C` all live in
-# scripts/fly.sh. They were inline here first; a second caller is exactly when
-# that stops being fine, and the slug in particular was a default that happened
-# to be right rather than something anybody had checked.
-export FLY_USER_SLUG="${1:-}"
+# Waking the suspended machine and getting a command past `flyctl ssh -C` live
+# in scripts/fly.sh. There is no slug to discover any more: the deployed ledger
+# is one graph per household.
+raw="$(scripts/fly.sh tasks export --label image)"
 
-# `bd export` has no --label filter, so filter here. Anything that is not JSON
-# is not ours.
-raw="$(scripts/fly.sh bd export)"
-
+# Filtered again here, and anything that is not JSON is not ours.
 image="$(printf '%s\n' "$raw" \
     | grep '^{' \
     | jq -c 'select(.labels != null and (.labels | index("image")))')"

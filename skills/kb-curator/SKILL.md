@@ -2,7 +2,7 @@
 name: kb-curator
 description: >
   Extend and correct the TigerFS knowledge base mounted at /mnt/kb, and track
-  wiki work in beads. Use this before writing anything into the knowledge base;
+  wiki work in the task ledger. Use this before writing anything into the knowledge base;
   when the user says something worth remembering; when asked what needs doing,
   what is outstanding, or what the backlog looks like; when you notice a problem
   you are not fixing right now; and when asked to review, diff, or undo a recent
@@ -25,18 +25,14 @@ work in front of you, and recording the work you noticed but did not do.
 
 Before substantive work, see what is already outstanding:
 
-```bash
-bd ready --json
-```
+`mcp__tasks__list` with `ready: true`.
 
 If anything there overlaps what the user just asked for, say so before you
 start — the point of the ledger is that a past session's findings reach this
 one. Claim what you are about to work on so a later session does not repeat it:
 
-```bash
-bd update <id> --claim
-bd close <id> --reason="..."   # when actually done, not before
-```
+`mcp__tasks__update` with `status: "in_progress"`, and later `status:
+"closed"` with a `reason` — when actually done, not before.
 
 For a quick question ("what does the wiki say about X?") skip this. The ledger
 is for work, not for lookups.
@@ -60,25 +56,20 @@ defined, a directory with no `GUIDE.md`.
 
 Do not mention these only in chat, where they scroll away. File them:
 
-```bash
-bd create --title="Short, specific title" \
-  --description="What is wrong, where, and how you would fix it." \
-  --type=task --priority=2
-```
+`mcp__tasks__add`, with a short, specific `title` and a `description` saying
+what is wrong, where, and how you would fix it.
 
 Write the description for someone with no memory of this conversation, because
 that is exactly who will read it. A title like "fix the notes page" is useless
-in a month. Use `--type=bug` for something actually wrong, `task` for tidying,
-`feature` for something missing.
+in a month.
 
 When one piece of work genuinely cannot start until another finishes, record it
 rather than describing it in prose:
 
-```bash
-bd dep add <blocked-id> <blocker-id>
-```
+`blocked_by: ["<blocker-id>"]` on `mcp__tasks__add`, or on
+`mcp__tasks__update` for a task that already exists.
 
-Do not file a bead for every step of the task you are actively doing. Beads are
+Do not file a task for every step of the task you are actively doing. Tasks are
 for work that outlives the turn.
 
 ### When the fix belongs in the app, not the wiki
@@ -90,19 +81,11 @@ no amount of editing the wiki will do it, because it lives in the image.
 
 File those too, but mark them, and never claim one:
 
-```bash
-bd create --title="Short, specific title" \
-  --description="What should change, and what made you want it." \
-  --type=feature --priority=2 --labels image
-bd update <id> --status deferred
-```
+`mcp__tasks__add` with `labels: ["image"]` and `status: "deferred"`, and a
+description saying what should change and what made you want it. The status
+goes on the same call, so check the id came back.
 
-Two commands, and it has to be two: `bd create` has no `--status` flag on the
-version running here, and passing one does not warn — it prints `unknown flag`
-and **creates nothing at all**. Set the status in a second call and check the
-id came back.
-
-`deferred` keeps it out of `bd ready`, which is the frontier of work *you* can
+`deferred` keeps it out of the ready list, which is the frontier of work *you* can
 actually do — the same reason signal beads are deferred. You cannot ship an
 image: you have no repo, no git, and the one you are running is read-only.
 
@@ -194,10 +177,10 @@ should always read as the truth, not as an argument with itself.
 ## Lasting notes
 
 Things you have learned that should survive this conversation go in
-`memory/AGENT_GUIDE.md`, under `## Notes` — not in `bd remember`, whatever the
-beads instructions say. Keep them short and high-signal: the guide loads into
-every future conversation, so a page of stale detail costs more than it is
-worth. Prune the section when you touch it.
+`memory/AGENT_GUIDE.md`, under `## Notes` — never in the task ledger. Keep them
+short and high-signal: the guide loads into every future conversation, so a
+page of stale detail costs more than it is worth. Prune the section when you
+touch it.
 
 Notes are for facts that shape how you work. Beads are for work to be done.
 "Keep replies short" is a note; "convert the recipes to metric" is a bead.
@@ -233,5 +216,5 @@ or "what did this say before?", or before undoing anything.
 
 ## The backlog page
 
-`memory/backlog.md` is regenerated from the bead graph after every turn. Never
-edit it by hand — your edit will be overwritten. Change the beads instead.
+`memory/backlog.md` is regenerated from the task ledger after every turn. Never
+edit it by hand — your edit will be overwritten. Change the tasks instead.
