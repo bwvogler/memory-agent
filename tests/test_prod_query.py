@@ -179,6 +179,40 @@ def test_no_message_carries_the_url_or_its_password():
     assert "[redacted]" in str(refusal.value)
 
 
+def test_a_password_cut_in_half_by_the_length_limit_is_still_redacted():
+    padding = "x" * (600 - len("the database refused it: ") - 4)
+    client = _client(status=400, body={"message": f"{padding}s3cret-pw and more"})
+
+    with pytest.raises(pq.Refused) as refusal:
+        pq.run("SELECT 1", URL, client=client)
+
+    assert "s3cr" not in str(refusal.value)
+
+
+def test_a_percent_encoded_password_is_redacted_in_both_spellings():
+    url = "postgresql://dev_readonly:p%40ss%2Fword@db.example.test/neondb"
+    client = _client(status=400, body={"message": "bad p@ss/word or p%40ss%2Fword"})
+
+    with pytest.raises(pq.Refused) as refusal:
+        pq.run("SELECT 1", url, client=client)
+
+    assert "p@ss" not in str(refusal.value)
+    assert "p%40ss" not in str(refusal.value)
+
+
+@pytest.mark.parametrize("owner", pq.OWNER_ENVS)
+def test_the_owning_roles_url_under_the_read_only_name_is_refused(owner):
+    with pytest.raises(pq.Refused, match="owning"):
+        pq.database_url({pq.ENV: URL, owner: f" {URL} "})
+
+
+def test_a_comment_marker_inside_a_literal_fails_closed():
+    statement, _ = pq.checked("SELECT 1 WHERE 'a' LIKE '%--%'; DROP TABLE x")
+
+    # Cut at the marker: the rest, second statement included, is never sent.
+    assert statement == "SELECT 1 WHERE 'a' LIKE '%"
+
+
 def test_a_connection_failure_is_a_refusal_without_the_password():
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError(f"no route to {URL}", request=request)

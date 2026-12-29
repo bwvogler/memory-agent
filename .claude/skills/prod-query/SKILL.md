@@ -89,6 +89,13 @@ Two things that trip a first query:
   `EXPLAIN`, `SHOW`, `TABLE` or `VALUES`.
 - `one statement at a time`: there is a `;` inside the query. That includes
   one inside a string literal; use `chr(59)` if you need the character.
+- A syntax error on a query that looks right: `--` or `/*` inside a string
+  literal is cut as a comment. Build the literal another way (`'-' || '-'`).
+- `holds the same URL as KB_DATABASE_URL`: the variable was set to the owning
+  role's URL. Tell the person; do not work around it.
+- A table in the map is `permission denied` or missing: the wiki and the
+  session tables may be separate databases, or made by different roles. The
+  role file says what to run where.
 - `could not reach the database`: the host is unreachable from here. On a
   cloud session check the environment's network settings; do not retry in a
   loop.

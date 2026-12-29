@@ -35,11 +35,13 @@ import re
 import sys
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
 ENV = "PROD_READONLY_DATABASE_URL"
+# The app's own connection strings. Never used, and refused if copied in.
+OWNER_ENVS = ("KB_DATABASE_URL", "SESSION_DATABASE_URL", "KB_MOUNT_DATABASE_URL")
 DEFAULT_LIMIT = 200
 MAX_CELL = 80
 TIMEOUT_SECONDS = 60.0
@@ -120,8 +122,10 @@ def strip_comments(sql: str) -> str:
 def checked(sql: str) -> tuple[str, str]:
     """The statement, without a trailing semicolon, and its first word.
 
-    Refuses what is plainly not one read. Not a parser: a semicolon inside a
-    string literal is refused too, and that is the right way round.
+    Refuses what is plainly not one read. Not a parser, and it errs towards
+    refusing: a semicolon inside a string literal is refused, and `--` or
+    `/*` inside one is cut as a comment, which the database then rejects as a
+    syntax error. Neither lets a second statement through.
     """
     bare = strip_comments(sql).strip().rstrip(";").strip()
     if not bare:
@@ -156,7 +160,9 @@ def endpoint(url: str) -> str:
 def redact(text: str, url: str) -> str:
     """No message may carry the URL or its password, wherever it came from."""
     password = urlsplit(url).password
-    for secret in filter(None, (url, password)):
+    # As written and decoded: a server quoting the password back would quote
+    # what it received, which for `p%40ss` is `p@ss`.
+    for secret in filter(None, (url, password, unquote(password or ""))):
         text = text.replace(secret, "[redacted]")
     return text
 
@@ -170,6 +176,12 @@ def database_url(environ: dict[str, str]) -> str:
             "environment's variables. KB_DATABASE_URL is deliberately not "
             "used instead: it is the owning role and can write."
         )
+    for owner in OWNER_ENVS:
+        if url == environ.get(owner, "").strip():
+            raise Refused(
+                f"{ENV} holds the same URL as {owner}, which is the owning "
+                "role. This script reads as the read-only role or not at all."
+            )
     return url
 
 
@@ -207,7 +219,10 @@ def run(
             message = response.json().get("message") or response.text
         except ValueError:
             message = response.text
-        raise Refused(redact(f"the database refused it: {message}"[:600], url))
+        # Redacted before it is cut: a cut through the middle of the password
+        # would leave half of it that no longer matches.
+        refusal = redact(f"the database refused it: {message}", url)
+        raise Refused(refusal[:600])
     rows = response.json()["results"][0].get("rows") or []
     wrapped = limit > 0 and first in WRAPPED
     more = wrapped and len(rows) > limit

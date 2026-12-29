@@ -18,10 +18,24 @@
 -- which should list dev_readonly and nothing else.
 --
 -- Two layers, because either alone has a hole. The grants are SELECT only, so
--- a write is refused whatever the session sets. The role's default
--- transaction is read-only as well, which also refuses a temporary table and
--- is what a tool sees if it asks. A session can turn that default off for
--- itself; it cannot give itself a grant.
+-- a write to any table is refused whatever the session sets. The role's
+-- default transaction is read-only as well, and a session can turn that
+-- default off for itself; it cannot give itself a grant.
+--
+-- What the grants alone do NOT stop, measured on Postgres 16, is whatever
+-- PUBLIC may do: with the read-only default switched off the role can make a
+-- temporary table, create a large object, and call any function PUBLIC may
+-- execute, including a SECURITY DEFINER one (the app defines none). With the
+-- default on, all of those are refused, but an advisory lock is still taken,
+-- and app/kb.py claims a schedule with one - so do not call pg_advisory_lock
+-- as this role. scripts/prod_query.py also asks the server for a read-only
+-- transaction on every query, which a query cannot switch off.
+--
+-- One database, one owner. If the session tables (SESSION_DATABASE_URL) are
+-- in a different database from the wiki (KB_DATABASE_URL), run this in each
+-- and expect one URL to reach only that database's tables. If a different
+-- role creates tables in either schema, run the two ALTER DEFAULT PRIVILEGES
+-- lines as that role too, or its future tables will be unreadable.
 --
 -- ALTER DEFAULT PRIVILEGES covers tables the owning role creates later, so a
 -- new ledger table is readable without running this again. It applies to the

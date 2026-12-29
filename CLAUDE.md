@@ -830,8 +830,14 @@ fall back to `KB_DATABASE_URL`**, which in the cloud environment is the owning
 role. A fallback would make the script work on day one and make the role
 decoration. `tests/test_dev_readonly_role.py` (container tier) runs the grants
 file and shows every write refused twice over - by the read-only default, and
-by the missing grant once a session switches that default off. The one thing a
-session can then do is create a temporary table, which nobody else can see.
+by the missing grant once a session switches that default off. What a session
+can still do then is whatever PUBLIC may: a temporary table, a large object,
+any function PUBLIC may execute. And an advisory lock is taken even with the
+default on, which matters because `kb.claim_schedule` uses one. None of that
+is reachable through the script, whose every query runs in a transaction the
+server is told is read-only; it is what a direct connection as the role can
+do. The script also refuses a `PROD_READONLY_DATABASE_URL` that equals one of
+the app's own connection strings.
 
 **Ideas about the image live in a second ledger, in git.** The agent is the
 only user who sees this product from the inside, and most of what it files is
