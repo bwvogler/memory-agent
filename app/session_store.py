@@ -101,6 +101,9 @@ ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS model_rounds INTEGER;
 -- cost_usd}}. It is how a subagent's spend is told from the main model's.
 -- NULL for a turn recorded before this existed, like the columns above.
 ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS model_usage JSONB;
+-- The reasoning effort the CLI reported for the turn's own model. NULL for a
+-- turn from before this existed, and for one whose hooks never said.
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS effort TEXT;
 
 -- Model calls that are not turns. Today that is one: the conversation title
 -- (agent._maybe_title_conversation). They are kept out of turn_outcomes
@@ -155,6 +158,10 @@ CREATE TABLE IF NOT EXISTS conversations (
     archived BOOLEAN NOT NULL DEFAULT false
 );
 
+-- When a scheduled run last left something here nobody has been told about
+-- (app/schedule.py). Each device compares it with when it last opened the chat.
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS news_at TIMESTAMPTZ;
+
 CREATE TABLE IF NOT EXISTS conversation_events (
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     seq BIGINT NOT NULL,
@@ -186,6 +193,8 @@ CREATE TABLE IF NOT EXISTS conversation_turns (
     started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     ended_at TIMESTAMPTZ
 );
+-- `Turn.kind`: `chat` or `scheduled`. Null for turns from before the column.
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS kind TEXT;
 
 CREATE INDEX IF NOT EXISTS conversation_turns_conv_idx
     ON conversation_turns (conversation_id);
@@ -530,6 +539,7 @@ class PostgresSessionStore:
         *,
         kind: str | None = None,
         usage: dict[str, Any] | None = None,
+        effort: str | None = None,
     ) -> None:
         """Record one finished turn, the skills it used and what it cost.
 
@@ -544,9 +554,10 @@ class PostgresSessionStore:
                 INSERT INTO turn_outcomes
                     (turn_id, user_email, outcome, terminal_reason, kind,
                      input_tokens, output_tokens, cache_read_tokens,
-                     cache_write_tokens, cost_usd, model_rounds, model_usage)
+                     cache_write_tokens, cost_usd, model_rounds, model_usage,
+                     effort)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                        $12::jsonb)
+                        $12::jsonb, $13)
                 ON CONFLICT (turn_id) DO UPDATE
                     SET outcome = EXCLUDED.outcome,
                         terminal_reason = EXCLUDED.terminal_reason,
@@ -557,7 +568,8 @@ class PostgresSessionStore:
                         cache_write_tokens = EXCLUDED.cache_write_tokens,
                         cost_usd = EXCLUDED.cost_usd,
                         model_rounds = EXCLUDED.model_rounds,
-                        model_usage = EXCLUDED.model_usage
+                        model_usage = EXCLUDED.model_usage,
+                        effort = EXCLUDED.effort
                 """,
                 turn_id,
                 user_email,
@@ -571,6 +583,7 @@ class PostgresSessionStore:
                 usage.get("cost_usd"),
                 usage.get("model_rounds"),
                 json.dumps(models) if models else None,
+                effort,
             )
             if skills:
                 await conn.executemany(
@@ -704,6 +717,35 @@ class PostgresSessionStore:
                 FROM   turn_outcomes
                 GROUP  BY 1, 2
                 ORDER  BY 1 DESC, 2
+                """
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
+    async def cost_by_effort(self) -> list[dict]:
+        """Spend by week, kind of turn and reasoning effort, newest week first.
+
+        The same money as `cost_summary`, divided by the level the CLI said
+        the turn's own model ran at. `not reported` is a turn from before the
+        column existed or one whose hooks never said, kept as its own row so
+        it is not read as a level.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT to_char(date_trunc('week', recorded_at), 'YYYY-MM-DD') AS week,
+                       COALESCE(kind, 'unknown')                  AS kind,
+                       COALESCE(effort, 'not reported')           AS effort,
+                       count(*)                                   AS turns,
+                       count(cost_usd)                            AS costed,
+                       COALESCE(sum(cost_usd), 0)::float8         AS cost_usd,
+                       (percentile_cont(0.5) WITHIN GROUP (ORDER BY cost_usd))::float8
+                                                                  AS median_cost_usd,
+                       COALESCE(sum(output_tokens), 0)::bigint    AS output_tokens,
+                       COALESCE(sum(model_rounds), 0)::bigint     AS model_rounds
+                FROM   turn_outcomes
+                GROUP  BY 1, 2, 3
+                ORDER  BY 1 DESC, 2, 3
                 """
             )
         return [dict(r) for r in rows]
@@ -1004,15 +1046,26 @@ class PostgresSessionStore:
 
     @_retry_read
     async def list_conversations(self, *, limit: int = 100) -> list[dict]:
-        """Newest first. `last_actor` is whoever started the most recent turn."""
+        """Newest first. `last_actor` is whoever started the most recent turn.
+
+        `unattended` is a chat a scheduled run spoke in last, with nobody in
+        it since: the page does not open one by itself. A chat with news and
+        no turn at all holds only a note that a run was skipped.
+        """
         async with self._conn() as conn:
             rows = await conn.fetch(
                 """
                 SELECT c.id, c.title, c.created_by, c.created_at, c.updated_at,
-                       c.archived,
+                       c.archived, c.news_at,
                        (SELECT t.actor_email FROM conversation_turns t
                         WHERE t.conversation_id = c.id
-                        ORDER BY t.started_at DESC LIMIT 1) AS last_actor
+                        ORDER BY t.started_at DESC LIMIT 1) AS last_actor,
+                       coalesce(
+                           (SELECT coalesce(t.kind, 'chat') = 'scheduled'
+                            FROM conversation_turns t
+                            WHERE t.conversation_id = c.id
+                            ORDER BY t.started_at DESC LIMIT 1),
+                           c.news_at IS NOT NULL) AS unattended
                 FROM conversations c
                 WHERE NOT c.archived
                 ORDER BY c.updated_at DESC
@@ -1041,6 +1094,16 @@ class PostgresSessionStore:
                 "WHERE id = $1",
                 conversation_id,
                 session_id,
+            )
+
+    async def set_conversation_news(self, conversation_id: str) -> None:
+        """Mark a chat as holding something new. Brings an archived one back:
+        a schedule still reporting into a chat nobody can see is lost news."""
+        async with self._conn() as conn:
+            await conn.execute(
+                "UPDATE conversations SET news_at = now(), archived = false "
+                "WHERE id = $1",
+                conversation_id,
             )
 
     async def set_conversation_title(self, conversation_id: str, title: str) -> None:
@@ -1184,17 +1247,18 @@ class PostgresSessionStore:
         return [dict(r) for r in rows]
 
     async def create_conversation_turn(
-        self, turn_id: str, conversation_id: str, actor_email: str
+        self, turn_id: str, conversation_id: str, actor_email: str, kind: str = "chat"
     ) -> None:
         async with self._conn() as conn:
             await conn.execute(
                 "INSERT INTO conversation_turns "
-                "(turn_id, conversation_id, actor_email, state) "
-                "VALUES ($1, $2, $3, 'running') "
+                "(turn_id, conversation_id, actor_email, kind, state) "
+                "VALUES ($1, $2, $3, $4, 'running') "
                 "ON CONFLICT (turn_id) DO NOTHING",
                 turn_id,
                 conversation_id,
                 actor_email,
+                kind,
             )
 
     @_retry_read

@@ -588,3 +588,13 @@ Holding the event opened one gap, found by the next review: a second message
 sent into the turn before the first was read was looked up against a log
 that did not yet know the first one's pages, and was offered them again. The
 lookup now counts the notes still held on the turn as offered.
+
+### A scheduled run gets no note
+
+Schedules (ADR 0030) arrived on main while this was in review. A run is
+launched the way a message is, so it would have been given a note. It is not:
+nobody typed its prompt, which is the same text every time, and it starts
+without `resume`. A path is offered once per conversation because the note
+stays in the transcript, and across cold runs it does not, so the first run
+would have used the pages up for every later one. A person's reply in that
+chat is an ordinary message and gets a note as usual.

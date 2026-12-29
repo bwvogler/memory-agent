@@ -43,7 +43,9 @@ def _name_map(name: str) -> dict[str, str]:
 # Every decision app/decide.py may ask Jev about. A name outside this set in
 # JEV_PURPOSES or JEV_ENFORCE is a typo, and a typo there is silent - the
 # purpose is simply never asked, or never acts - so validate() reports it.
-JEV_PURPOSES = ("reflect", "search", "deferral")
+JEV_PURPOSES = ("reflect", "search", "deferral", "effort")
+# The reasoning-effort levels the CLI accepts (`--effort`).
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 
 # Shared with scripts/deploy_plan.py, which checks deploy/households.json
@@ -55,7 +57,13 @@ REPO_BEADS_PREFIX = "img"
 @dataclass(frozen=True)
 class Config:
     anthropic_api_key: str = os.environ.get("ANTHROPIC_API_KEY", "")
-    agent_model: str = os.environ.get("AGENT_MODEL", "claude-sonnet-4-6")
+    agent_model: str = os.environ.get("AGENT_MODEL", "claude-sonnet-5-5")
+    # The reasoning effort every turn starts at. Set explicitly, because the
+    # CLI's own default differs by model and has moved between versions
+    # (measured: `high` for Sonnet 4.6, `medium` for Sonnet 5.5). Set but
+    # empty passes nothing and leaves the choice to the CLI. The `effort`
+    # decision purpose (app/decide.py) may raise a conversation above it.
+    agent_effort: str = os.environ.get("AGENT_EFFORT", "medium")
     # Passed to the CLI as ENABLE_TOOL_SEARCH: "true" defers every MCP tool's
     # schema until a turn searches for it, "false" loads them all upfront. Not
     # "auto" - that flips at a context-share threshold which moves whenever a
@@ -124,6 +132,13 @@ class Config:
     # (docs/decisions/0020 has the measurement). Each `related` event records
     # the distances it saw, so it can be fitted on a real wiki.
     related_max_distance: float | None = _optional_float("RELATED_MAX_DISTANCE")
+    # How many scheduled runs may start per 24 hours, across every schedule
+    # (app/schedule.py). Each is a whole agent turn with nobody watching, so
+    # the cap bounds the spend whatever has been scheduled; 0 turns the
+    # scheduler off.
+    schedule_max_runs_per_day: int = int(
+        os.environ.get("SCHEDULE_MAX_RUNS_PER_DAY", "8")
+    )
 
     # Display names for the household chat, since Cloudflare Access does not
     # reliably carry a name claim. Reviewed config, same shape and same
@@ -255,6 +270,12 @@ class Config:
             problems.append(
                 "MCP_CLIENT_IDS is set but MCP_IDENTITY_EMAIL is not, so every "
                 "machine caller will be rejected"
+            )
+        if self.agent_effort and self.agent_effort not in EFFORT_LEVELS:
+            # The CLI would refuse it, and every turn would fail at start.
+            problems.append(
+                f"AGENT_EFFORT {self.agent_effort!r} is not one of "
+                f"{list(EFFORT_LEVELS)}"
             )
         unknown = sorted(
             (set(self.jev_purposes) | set(self.jev_enforce)) - set(JEV_PURPOSES)

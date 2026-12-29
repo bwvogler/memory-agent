@@ -675,6 +675,22 @@ class _RecordingStore(_BrokenStore):
         self.rows.append((args, kwargs))
 
 
+def test_the_ledger_row_carries_the_effort_the_cli_reported(monkeypatch):
+    monkeypatch.setattr(signals.kb, "list_beads", _empty_list)
+    store = _RecordingStore()
+    signals.attach_store(store)
+    try:
+        turn = _turn(state=TurnState.DONE, conversation_id="c1", effort="medium")
+        asyncio.run(signals.record_turn(turn, "dev_localhost"))
+        silent = _turn(state=TurnState.DONE, conversation_id="c1")
+        asyncio.run(signals.record_turn(silent, "dev_localhost"))
+    finally:
+        signals.attach_store(None)
+
+    # Unreported stays None, so the ledger says "not reported", not a level.
+    assert [kwargs["effort"] for _, kwargs in store.rows] == ["medium", None]
+
+
 def test_the_ledger_row_carries_the_kind_and_the_cost(monkeypatch):
     monkeypatch.setattr(signals.kb, "list_beads", _empty_list)
     store = _RecordingStore()
@@ -690,7 +706,11 @@ def test_the_ledger_row_carries_the_kind_and_the_cost(monkeypatch):
         signals.attach_store(None)
 
     ((_, kwargs),) = store.rows
-    assert kwargs == {"kind": "chat", "usage": {"cost_usd": 0.05, "input_tokens": 7}}
+    assert kwargs == {
+        "kind": "chat",
+        "usage": {"cost_usd": 0.05, "input_tokens": 7},
+        "effort": None,
+    }
 
 
 # --- describing a turn to a reader that has to judge it ---------------------

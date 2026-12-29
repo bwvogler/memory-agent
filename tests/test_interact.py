@@ -738,9 +738,68 @@ def test_subagent_lifecycle_is_recorded_on_the_turn():
     assert [e.kind for e in turn.events] == ["agent_start", "agent_stop"]
 
 
+def test_the_effort_level_the_cli_reports_is_kept_on_the_turn():
+    """What the CLI says it applied is the record of the level a turn ran at.
+    Every observer notes it, whatever else it is there for."""
+    turn = _turn()
+    assert turn.effort is None
+
+    _run_hook(
+        interact.tool_result_for(turn),
+        {"tool_name": "Read", "tool_use_id": "tu1", "effort": {"level": "medium"}},
+    )
+
+    assert turn.effort == "medium"
+
+
+def test_a_turn_with_no_tool_call_still_reports_its_effort():
+    """The other observers fire on tools; a plain answer reaches only Stop."""
+    turn = _turn()
+
+    _run_hook(interact.effort_for(turn), {"effort": {"level": "high"}})
+
+    assert turn.effort == "high"
+    assert turn.events == []
+
+
+def test_a_subagents_effort_is_not_taken_for_the_turns_own():
+    """The consultant is another model at its own level; the row is about the
+    main one."""
+    turn = _turn()
+    _run_hook(interact.effort_for(turn), {"effort": {"level": "medium"}})
+
+    _run_hook(
+        interact.tool_result_for(turn),
+        {
+            "tool_name": "Read",
+            "tool_use_id": "tu2",
+            "agent_id": "a1",
+            "effort": {"level": "xhigh"},
+        },
+    )
+
+    assert turn.effort == "medium"
+
+
+@pytest.mark.parametrize("effort", [None, "high", {}, {"level": ""}, {"level": 3}])
+def test_an_effort_field_of_another_shape_records_nothing(effort):
+    """Absent on a model without effort; anything else is drift, not a level."""
+    turn = _turn()
+
+    _run_hook(interact.effort_for(turn), {"effort": effort})
+
+    assert turn.effort is None
+
+
 @pytest.mark.parametrize(
     "factory",
-    ["tool_result_for", "tool_failure_for", "subagent_start_for", "subagent_stop_for"],
+    [
+        "tool_result_for",
+        "tool_failure_for",
+        "subagent_start_for",
+        "subagent_stop_for",
+        "effort_for",
+    ],
 )
 def test_a_broken_observer_does_not_break_the_turn(factory):
     """Same rule as app/guards.py: fail open, never take down what you watch."""

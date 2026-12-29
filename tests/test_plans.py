@@ -315,6 +315,7 @@ def test_the_plan_guard_is_installed_and_the_tool_is_preapproved(tmp_path, monke
         max_turns=30,
         tool_search="true",
         consultant_model="claude-opus-5-5",
+        agent_effort="medium",
     )
     monkeypatch.setattr(agent, "config", fake)
     monkeypatch.setattr(agent.kb, "scratch_dir_for", lambda slug: tmp_path / slug)
@@ -365,6 +366,7 @@ def test_an_ordinary_message_is_not_plan_mode(reg, launched):
     asyncio.run(go())
     (only,) = launched
     assert not only["turn"].plan_mode
+    assert not only["turn"].decides, "a typed request is what Jev is asked about"
     assert only["edit_note"] == ""
     assert "plan" not in _data("c1", "user_message")[0]
 
@@ -450,6 +452,7 @@ def test_approving_starts_an_ordinary_turn_that_carries_the_plan(reg, launched):
     plan_id, result = asyncio.run(go())
     (only,) = launched
     assert not only["turn"].plan_mode, "approval is what ends plan mode"
+    assert only["turn"].decides, "one line, so the effort question skips it"
     assert only["prompt"] == "Approved the plan “Tidy recipes”."
     assert "1. Write `wiki/a.md`" in only["edit_note"], (
         "the plan rides along, so approval does not depend on a resumed session"

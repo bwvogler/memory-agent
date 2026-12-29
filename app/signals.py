@@ -103,6 +103,7 @@ class TurnOutcomeStore(Protocol):
         *,
         kind: str | None = None,
         usage: dict[str, Any] | None = None,
+        effort: str | None = None,
     ) -> None: ...
 
     async def mark_turn_outcome(self, turn_id: str, outcome: str) -> None: ...
@@ -379,7 +380,9 @@ def worth_reviewing(turn: Turn) -> str | None:
     """
     if turn.reflection or not turn.conversation_id or turn.human_label:
         return None
-    if turn.plan_mode:
+    # Nor a scheduled run: it would spend a second turn nobody asked for on
+    # the back of every long unattended one.
+    if turn.plan_mode or turn.scheduled:
         return None
     if turn.state is not TurnState.DONE or _outcome(turn) != OUTCOME_OK:
         return None
@@ -549,6 +552,7 @@ async def record_turn(turn: Turn, user_slug: str) -> list[str]:
                     sorted(turn.skills),
                     kind=turn.kind,
                     usage=turn.usage,
+                    effort=turn.effort,
                 )
             except Exception:  # the beads below still matter
                 log.exception(

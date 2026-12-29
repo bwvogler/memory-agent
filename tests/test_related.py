@@ -893,8 +893,13 @@ class _Req:
         return self.body
 
 
-def test_a_message_asks_for_pages_and_a_plan_decision_does_not(monkeypatch):
-    """`_launch` decides: an approval's text is "approved", not a subject."""
+@pytest.mark.parametrize(
+    "unspoken", [{"plan_ref": "p1"}, {"scheduled": {"run_id": "r1", "name": "bins"}}]
+)
+def test_only_what_a_person_said_asks_for_pages(monkeypatch, unspoken):
+    """`_launch` decides. An approval's text is "approved", not a subject, and
+    a scheduled run's is a stored prompt: it starts without `resume`, so its
+    first run would use the pages up for every later one."""
     started: list[dict[str, Any]] = []
 
     async def fake_run_turn(turn, **kwargs):
@@ -905,6 +910,11 @@ def test_a_message_asks_for_pages_and_a_plan_decision_does_not(monkeypatch):
     monkeypatch.setattr(agent, "registry", fresh)
     monkeypatch.setattr(main, "store", None)
     monkeypatch.setattr(main.agent, "run_turn", fake_run_turn)
+
+    async def run_it(_run, _turn, work):
+        await work
+
+    monkeypatch.setattr(main, "_run_scheduled", run_it)
     main.outbox.clear()
     brian = auth.Identity(email="brian@e.com", subject="s")
 
@@ -926,9 +936,9 @@ def test_a_message_asks_for_pages_and_a_plan_decision_does_not(monkeypatch):
                 conversation_id=CONV,
                 actor_email="brian@e.com",
                 user_slug="brian",
-                prompt="Approved the plan.",
-                note="the plan",
-                plan_ref="p1",
+                prompt="Not typed by anyone.",
+                note="context",
+                **unspoken,
             ),
         )
         await asyncio.sleep(0)

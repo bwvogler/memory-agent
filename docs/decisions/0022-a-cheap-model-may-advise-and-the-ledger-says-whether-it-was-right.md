@@ -435,3 +435,55 @@ with its model and token counts, and `/api/costs` reports them under
 `side_calls`. Tokens and not dollars, because a direct Messages call reports
 no cost and this app keeps no price table. A call that failed is not
 recorded; one whose title lost the race is, since it was paid for.
+
+## Amendment: a fourth purpose, `effort`, which can only raise
+
+Every turn now starts at an explicit reasoning effort (`AGENT_EFFORT`,
+`medium`) on `claude-sonnet-5-5`, where it used to run at whatever the CLI
+chose for the model - measured as `high` for Sonnet 4.6 and `medium` for
+Sonnet 5.5. Medium is right for most of what a household asks and thin for a
+few requests, and nothing inside the app predicts which. So the request is
+put to Jev as one yes/no question (`agent._EFFORT_QUESTIONS`), and at 0.7 or
+above the verdict is `high`.
+
+| Purpose | Sent to TypeSafe |
+|---|---|
+| `effort` | the first 600 characters of what the person typed, before any attachment or viewer note is put in front of it |
+
+That is chat text, the class `reflect` already sends for a failed turn, now
+sent for every turn in a conversation. An `/mcp` turn is not asked about: its
+prompt is a skill preamble followed by the caller's material, and there is no
+conversation for a raise to be kept on. Nor is a turn whose message
+is a decision on a plan or a question card's answers. That message is one
+line ("Approved the plan X.") and the work it starts is in a model-only note,
+so asking would log a miss about work Jev was never shown. `JEV_PURPOSES` without
+`effort` keeps it in-process.
+
+The three rules hold. In shadow (the default) the question runs on a detached
+task and the turn starts at once; only an enforcing purpose is awaited, with a
+3 second bound, before the first token. No answer means the configured level.
+
+Two limits are the design rather than caution:
+
+- **Upward only.** A wrong raise costs money. A wrong drop costs a skipped
+  search or an unchecked edit in a turn that still ends `ok`, which nothing
+  here would notice. With `AGENT_EFFORT` at `high` or above nothing is asked.
+- **Once per conversation.** A raise is kept on the `Conversation` and later
+  turns are not asked. Anthropic's caching documentation says a changed
+  effort can invalidate cached history; Claude Code's says the cache is kept
+  on Sonnet 5.5 and later with an API key. Which applies here is not
+  measured: each turn is a new CLI process given `--effort` and `resume`,
+  and against a stub API the resumed request carried the new level at the
+  top level and, on Sonnet 5.5 only, an extra `system` message at the point
+  of change. A stub cannot show a cache hit. One raise is at most one
+  re-billed history either way.
+
+The recovery is the usual shape: a wrong raise is a dearer conversation, and
+the raise is held in memory, so a restart returns it to `AGENT_EFFORT`.
+
+The outcome is settled from the turn itself (`agent.effort_outcome`): `long`
+at 8 or more tool calls, `short` below, `did_not_finish` otherwise, beside the
+level it ran at, its rounds and its cost. Whether a person flagged or reverted
+it is a join on the decision's turn id. That table is what says whether the
+turns Jev would raise are the ones that turned out to need it; until it does,
+`effort` stays out of `JEV_ENFORCE`. No real turn has asked the question yet.
