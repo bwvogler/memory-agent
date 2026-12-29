@@ -237,9 +237,14 @@ class Turn:
     # A reflection started to look at a turn that went well, rather than by
     # a signal or a person (agent.review_turn).
     review: bool = False
-    # How many tool calls the turn made, subagents' included. Read by
-    # signals.worth_reviewing: a long turn is where a procedure was worked out.
+    # How many tool calls the turn's own model made; a subagent's are left
+    # out. Read by signals.worth_reviewing: a long turn is where a procedure
+    # was worked out.
     tool_calls: int = 0
+    # The reasoning effort the CLI says the turn's own model ran at ("medium",
+    # "high", ...), as its hooks report it. Nothing here sets effort, so this
+    # is the only way to know which default applied. None until a hook says.
+    effort: str | None = None
     # The one skill this reflection has changed. The evolution guard sets it
     # at the first accepted write and refuses a write to any other skill.
     evolving_skill: str | None = None

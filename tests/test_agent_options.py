@@ -342,3 +342,14 @@ def test_search_reading_subagents_can_reach_tool_search(isolated):
     for name, definition in agent._named_agents().items():
         assert "mcp__wiki__search" in (definition.tools or []), name
         assert "ToolSearch" in (definition.tools or []), name
+
+
+def test_the_effort_observer_sits_beside_the_stop_guard_not_over_it(isolated):
+    """Both option builders spread _observer_hooks after "Stop", so an
+    observer keyed there would replace the guard. It is listed with it."""
+    hooks = agent._options("alice", None, _turn()).hooks
+    assert hooks is not None
+    stop = hooks["Stop"]
+
+    assert stop[0].hooks == [agent.guards.stop_guard]
+    assert len(stop) == 2

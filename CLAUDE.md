@@ -1125,6 +1125,23 @@ the latest is kept. Summing the second pair would charge the first run twice.
 reports it as `models`: the same money as `weeks` divided by model, which is
 what tells a subagent's spend from the main model's.
 
+**The effort a turn ran at is recorded, because nothing here sets it.**
+`ClaudeAgentOptions.effort` is never passed, so the level is whichever default
+the CLI picks for the model, and that differs by model and has moved between
+CLI versions. Every hook input carries the level in effect, so
+`interact.note_effort` copies it onto `Turn.effort` from each observer hook,
+and a `Stop` observer (`interact.effort_for`) covers a turn that calls no
+tool. It sits in the `Stop` list beside the guard, not in `_observer_hooks`,
+whose keys are spread afterwards and would replace the guard. A hook fired
+inside a subagent is skipped: the row is about the main model.
+`turn_outcomes.effort` holds it and `/api/costs` reports `effort`, the same
+money as `weeks` divided by level, with `not reported` as its own row.
+
+Measured with CLI 2.1.353 against a stub Messages API, no effort set: Sonnet
+4.6 is sent `high`, Sonnet 5.5 and Opus 5.5 `medium`, and the hook reports
+what the request carried. The image installs the SDK by range, so its CLI may
+differ; the ledger is the answer for production.
+
 **A cheap model may advise; it may not act until the ledger says it was
 right.** `app/decide.py` asks TypeSafe's Jev - a model that returns a
 probability per typed question and writes no text - about three decisions a

@@ -1183,7 +1183,13 @@ def _options(
             ],
             # Catches the turn that names future work and then drops it. The
             # instruction below was not enough on its own; see app/guards.py.
-            "Stop": [HookMatcher(hooks=[guards.stop_guard])],
+            # The second only observes: see interact.effort_for. It is listed
+            # here, not in _observer_hooks, whose keys are spread after this
+            # one and would replace the guard.
+            "Stop": [
+                HookMatcher(hooks=[guards.stop_guard]),
+                *([HookMatcher(hooks=[interact.effort_for(turn)])] if turn else []),
+            ],
             **_observer_hooks(turn),
         },
         # Stream tokens as they arrive so the UI can show them in real time.
@@ -1321,7 +1327,8 @@ def _reflection_options(
             "Stop": [
                 HookMatcher(
                     hooks=[guards.reflection_stop_guard(turn, no_skill_failures)]
-                )
+                ),
+                HookMatcher(hooks=[interact.effort_for(turn)]),
             ],
             **_observer_hooks(turn),
         },

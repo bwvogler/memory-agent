@@ -1907,14 +1907,15 @@ async def cost_summary() -> dict[str, Any]:
     before the CLI reported a result never will - so a median is over `costed`
     turns, not `turns`.
 
-    `weeks` is the whole of what turns cost. `models` is that same money
-    divided another way and must not be added to it; `side_calls` is extra,
-    and is in tokens because nothing reports its price.
+    `weeks` is the whole of what turns cost. `models` and `effort` are that
+    same money divided two other ways and must not be added to it;
+    `side_calls` is extra, and is in tokens because nothing reports its price.
     """
     if not store:
         return {
             "weeks": [],
             "models": [],
+            "effort": [],
             "side_calls": [],
             "note": "no session store configured",
         }
@@ -1923,6 +1924,9 @@ async def cost_summary() -> dict[str, Any]:
         # The same spend split by model, from the CLI's own per-model figures:
         # a subagent on a different model is a row of its own.
         "models": await store.cost_by_model(),
+        # And by the reasoning effort the CLI reported. The app sets none, so
+        # this is how to see which default production actually runs at.
+        "effort": await store.cost_by_effort(),
         # Model calls that are not turns (conversation titles). Tokens only -
         # a direct API call reports no cost and no price table is kept here.
         "side_calls": await store.side_call_summary(),
