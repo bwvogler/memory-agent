@@ -42,6 +42,9 @@ the TigerFS workspace.
 - `app/chat_search.py` — search over what was said in chat: whole messages
   rebuilt from the event log, ranked by wording, for a turn a chat started
   (`docs/decisions/0029`)
+- `app/schedule.py` — what runs on a timer: when a schedule is due, its tools
+  and the hook in front of them, and how a run ended
+  (`docs/decisions/0030`). `static/schedules.js` paints the Schedules view
 - `app/conversations.py` — the durable, household-shared event log a
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
@@ -428,8 +431,8 @@ rules on what may be written about people live in the folder's `GUIDE.md`
 rather than a guard: routines and arrangements, never a verdict on a person,
 and nothing that is private to one member, which a shared wiki cannot keep.
 
-What it does not have: a scheduler, so an idea only develops when someone
-talks to the agent, and a `trying` idea's review date is a bead; and any
+What it does not have: a schedule of its own, so an idea only develops when
+someone talks to the agent or asks for a scheduled run (ADR 0030), and a `trying` idea's review date is a bead; and any
 enforcement, so the tone rules are a prompt and nothing more. No real turn has
 used it yet.
 
@@ -449,7 +452,7 @@ There is no session log and no running list, deliberately: the first draft
 kept one, and the household's objection was that everything else here is
 structured in place.
 
-Nothing in `app/` runs on a timer and the machine suspends when idle, so the
+A scheduled run (ADR 0030) marks a chat and does not notify a phone, so the
 notification is a recurring Google Calendar event the agent creates on
 request (a permission card, since calendar writes are not auto-approved)
 whose description links to `/1on1`. That route serves the same page as `/`;
@@ -564,10 +567,10 @@ in, so it is one icon button in the app bar (`#open-tasks`), addressable as
 `/tasks` and `/tasks/<id>`, opening in the centre pane the way a plan does
 and leaving by its own Close. The phone's navigation bar keeps its three
 items. That button now opens **one area with sections**: a switcher (Tasks |
-Skills) sits above whichever is showing, `openBackstage(section, id)` in
+Skills | Schedules) sits above whichever is showing, `openBackstage(section, id)` in
 `static/app.js` is the door to both, the button opens the section used last,
 and `/skills`, `/skills/<name>` and `/skills/<name>/<file>` are addressable
-too. Later views of the
+too, as are `/schedules` and `/schedules/<id>` (ADR 0030). Later views of the
 same kind (costs, signals, health) are further sections, not further icons.
 
 It filters, which ADR 0018 forbids an index to do, under the condition that
@@ -1128,13 +1131,43 @@ the latest is kept. Summing the second pair would charge the first run twice.
 reports it as `models`: the same money as `weeks` divided by model, which is
 what tells a subagent's spend from the main model's.
 
+**Every turn starts at a set effort, and the level it ran at is recorded.**
+`AGENT_EFFORT` (default `medium`) is passed as `ClaudeAgentOptions.effort` on
+every turn and reflection, because the CLI's own default differs by model and
+has moved between versions. Every hook input carries the level in effect, so
+`interact.note_effort` copies it onto `Turn.effort` from each observer hook,
+and a `Stop` observer (`interact.effort_for`) covers a turn that calls no
+tool. It sits in the `Stop` list beside the guard, not in `_observer_hooks`,
+whose keys are spread afterwards and would replace the guard. A hook fired
+inside a subagent is skipped: the row is about the main model.
+`turn_outcomes.effort` holds it and `/api/costs` reports `effort`, the same
+money as `weeks` divided by level, with `not reported` as its own row.
+
+Measured with CLI 2.1.353 against a stub Messages API, no effort set: Sonnet
+4.6 is sent `high`, Sonnet 5.5 and Opus 5.5 `medium`, and the hook reports
+what the request carried. The image installs the SDK by range, so its CLI may
+differ; the ledger is the answer for production.
+
+**Jev may raise a conversation's effort, upward only and once.** The `effort`
+purpose (`agent._effort_for`) puts the first 600 characters of each request
+in a conversation to Jev as one question (never an `/mcp` prompt, which is
+the caller's material, nor a plan or card decision, which is one line); at 0.7 or above the verdict is `high`. In shadow, the
+default, that is logged and settled against how the turn went
+(`agent.effort_outcome`). Enforcing, the raise is kept on the `Conversation`
+and later turns are not asked: a wrong raise costs money, a wrong drop would
+cost a skipped check nothing notices, and a level that moved every turn could
+re-bill the cached history every turn. Held in memory, so a restart returns a
+conversation to `AGENT_EFFORT`. Whether a raise costs a cache miss on Sonnet
+5.5 is not measured. See the last amendment in `docs/decisions/0022`.
+
 **A cheap model may advise; it may not act until the ledger says it was
 right.** `app/decide.py` asks TypeSafe's Jev - a model that returns a
 probability per typed question and writes no text - about three decisions a
 blunter rule already makes: whether a filed signal is worth a reflection turn
 (`agent._reflection_gate`), which search candidates are relevant
 (`search.rank_for_agent`), and whether a `_DEFERRAL` regex hit really deferred
-anything (`guards._false_alarm`). Three rules hold for all of them:
+anything (`guards._false_alarm`). A fourth, `effort`, came later and is
+described above. Three rules hold for all of them:
 
 - **No key, no request.** `decide.mode()` is checked before an
   `httpx.AsyncClient` exists, exactly as `embed.enabled()` is. A test
@@ -1143,7 +1176,7 @@ anything (`guards._false_alarm`). Three rules hold for all of them:
   retries; a timeout, a 429, a partial answer and an unset key are all `None`,
   and every caller treats `None` as yesterday's behaviour.
 - **Asked is not acted.** `JEV_PURPOSES` is what may be *sent* (default: all
-  three); `JEV_ENFORCE` is what may *act* (default: nothing). In shadow the
+  of them); `JEV_ENFORCE` is what may *act* (default: nothing). In shadow the
   question runs on a detached task, so collecting evidence adds no latency.
   That holds for all three now and did not at first: the reflection gate
   awaited its answer between a turn finishing and `Registry.begin`, so a
@@ -1575,7 +1608,7 @@ back, and deletes it only after reading them back. See the amendment in
 argues that a Fair Play card is a capability contract, because the system's own
 Conception / Planning / Execution split is already an agent-capability split —
 Planning is beads and works, Execution has skills but no integrations, and
-Conception has nothing at all, since there is no scheduler in `app/`. Cards
+Conception had nothing at all until schedules (ADR 0030). Cards
 would carry YAML frontmatter (a documented exception to the wiki's prose
 convention, because code reads them across 105 files), skills would be earned
 rather than generated one-per-card, and the deck reaches every turn through one
@@ -1664,6 +1697,45 @@ wiki. What is not yet done is production: the role does not exist there, and
 the app has never *booted* on a restricted mount, only been probed beside one.
 `/healthz` reports `mount_exposes` - the names beside `memory/` at the mount
 root - so `[]` is how you know it worked.
+
+**The agent runs on a timer, and the clock is outside the app.** A schedule is
+a stored request a person approved; a run is an ordinary conversation turn
+nobody typed (`app/schedule.py`). `.github/workflows/tick.yml` requests
+`/healthz` every 15 minutes, which wakes the suspended machine, and keeps
+requesting it while `busy` is true - the host counts proxy requests, so that
+polling is what stops an unattended run being frozen halfway. `busy` therefore
+includes a due schedule (`schedule.due_now`, cached, never a query).
+
+What to keep. **The database is the queue**: a due row stays due until
+`main._dispatch_outbox` finds the instance free and nobody waiting, and
+`_start_scheduled` begins the turn *before* `kb.claim_schedule` spends the
+occurrence. The next time is computed from now, so a missed week is one late
+run. **`add`, `update` and `remove` must never be allowlisted**: leaving them
+out is what puts the permission card in front of them, and is the whole
+approval. `schedule.gate_for` refuses first what could only fail, and
+everything on a turn with nobody present, so a run cannot schedule anything;
+the tool refuses again behind it, since hooks fail open. A run has
+`interactive=False`, no `resume`, `Turn.kind` `scheduled`, is never offered for
+review, and is never joined by a message (`Pending.joins`). Its stored prompt
+is left out of chat search, being the same text every time.
+
+`NOTHING TO REPORT` with no page changed leaves the chat unmarked; anything
+else sets `conversations.news_at`, which each device compares with what it last
+opened. "Changed" is read from the store's copy of the turn, since the in-memory
+tail drops a long run's early write, and counts `kb_removed`. A failure always
+marks it and the third in a row pauses the schedule. A skill change a run's
+reflection made marks it too (`schedule.mark_skill_change`), because the wide
+remit rests on someone being shown it. A run lifts its chat in the list, so
+`list_conversations` returns `unattended` (from `conversation_turns.kind`) and
+the page lands in the newest chat without it. A start that fails keeps `busy`
+true for `HOLD_MISSES` tries a minute apart, or the retry would run with nothing
+holding the machine. A
+run left `started` is one a restart cut off: it is made due once more, which is
+why `schedule.finish` does nothing once `schedule.stop()` has been called - the
+cancel a shutdown sends looks like someone pressing Stop. Times are "around",
+never exact, and GitHub turns the timer off after 60 days without a commit. No
+model has called any of it and `tick.yml` has never run. See
+`docs/decisions/0030`.
 
 **A permission card shows the whole call.** `describe_tool_input` is one
 argument clipped to 200 characters, which is right for a tool line and was
@@ -1960,7 +2032,8 @@ rather than the index and says so when they differ.
 
 See `app/config.py` for the full list. Required: `ANTHROPIC_API_KEY`,
 `KB_DATABASE_URL`. Notable optional: `KB_MOUNT` (default `/mnt/kb`),
-`WORK_DIR` (default `/work`), `AGENT_MODEL` (default `claude-sonnet-4-6`),
+`WORK_DIR` (default `/work`), `AGENT_MODEL` (default `claude-sonnet-5-5`),
+`AGENT_EFFORT` (default `medium`; empty leaves the level to the CLI),
 `CONSULTANT_MODEL` (default `claude-opus-5-5`; empty declares no consultant),
 `MAX_UPLOAD_BYTES` / `MAX_UPLOAD_TOTAL_BYTES` (10 MB per attachment, 25 MB per
 request — the UI mirrors the first of these, and the server is the authority),
@@ -1971,6 +2044,9 @@ waits for a person, and they resolve in opposite directions).
 `REVIEW_MAX_PER_DAY` (3) is how many turns that went well may be reviewed for
 a skill worth keeping per 24 hours; each is a whole agent turn, and 0 turns
 reviews off without touching reflection on failures.
+
+`SCHEDULE_MAX_RUNS_PER_DAY` (8) is how many scheduled runs may start per 24
+hours across every schedule; 0 turns the scheduler off.
 
 Outbound MCP servers (`app/mcp_catalog.py`) add their own variables, one set per
 entry in `CATALOG`, named by the entry rather than listed in `config.py`. Today
@@ -2002,7 +2078,7 @@ mapped onto `MCP_IDENTITY_EMAIL`. Empty (the default) refuses every real
 identity here exactly as before.
 
 `TYPESAFE_API_KEY` enables `app/decide.py`; unset (the default) means no
-request is ever made. `JEV_PURPOSES` (default `reflect,search,deferral`; set
+request is ever made. `JEV_PURPOSES` (default `reflect,search,deferral,effort`; set
 but empty asks nothing) is what may be sent, `JEV_ENFORCE` (default empty) is
 what may act, and `JEV_MODEL` is pinned to `jev-1.14.0`. `config.validate()`
 reports a misspelt purpose, because the alternative is one that is silently

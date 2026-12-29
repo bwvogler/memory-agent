@@ -456,9 +456,16 @@ def test_a_reflection_that_fails_after_a_write_still_records_it(
         raise RuntimeError(msg)
         yield  # pragma: no cover
 
+    marked = []
+
+    async def mark(conversation_id):
+        marked.append(conversation_id)
+
+    monkeypatch.setattr(agent.schedule, "mark_skill_change", mark)
     turn, announced = _reflection(workspace, monkeypatch, write_then_die)
 
     assert turn.state is TurnState.ERROR
+    assert marked == [announced[1][0]]
     assert path.read_text(encoding="utf-8") == REWRITTEN
     kinds = [kind for _c, kind, _p in announced]
     assert kinds == ["reflection", "skill_change"]

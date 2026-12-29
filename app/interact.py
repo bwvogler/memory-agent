@@ -887,12 +887,40 @@ def _hook(turn: Turn, handler, what: str):
         _context: Any,
     ) -> SyncHookJSONOutput:
         try:
+            note_effort(turn, input_data)
             handler(turn, input_data)
         except Exception:
             log.exception("%s hook failed for turn %s; continuing", what, turn.id)
         return {}
 
     return hook
+
+
+def note_effort(turn: Turn, data: Mapping[str, Any]) -> None:
+    """Keep the effort level the CLI says this turn's model is running at.
+
+    The app asks for AGENT_EFFORT, or the level a conversation was raised
+    to; this is what the CLI says it applied, which is the record of it.
+    Every hook input within a tool-use context carries it, "after any
+    downgrade for the selected model". A hook fired inside a subagent reports
+    that subagent's level - the consultant is another model - so it is left
+    out; the turn's row is about the main model.
+    """
+    if data.get("agent_id"):
+        return
+    effort = data.get("effort")
+    level = effort.get("level") if isinstance(effort, dict) else None
+    if isinstance(level, str) and level:
+        turn.effort = level
+
+
+def effort_for(turn: Turn):
+    """A Stop hook that only notes the effort level.
+
+    The other observers fire on tool calls, and a turn that answers without
+    one would otherwise record nothing.
+    """
+    return _hook(turn, lambda _turn, _data: None, "Stop")
 
 
 LOCATE_TOOL = "mcp__ask__locate_user"

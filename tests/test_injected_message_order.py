@@ -110,6 +110,7 @@ def test_the_replay_echo_is_asked_for_only_with_injection(tmp_path, monkeypatch)
             max_turns=3,
             tool_search="true",
             consultant_model="claude-opus-5-5",
+            agent_effort="medium",
         ),
     )
     monkeypatch.setattr(agent.kb, "scratch_dir_for", lambda slug: tmp_path / slug)

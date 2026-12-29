@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
 import logging
@@ -17,6 +18,7 @@ import re
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import quote
@@ -43,6 +45,7 @@ from . import (
     mcp_server,
     plans,
     questions,
+    schedule,
     search,
     signals,
     taskview,
@@ -63,7 +66,7 @@ from .turns import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
 
     from starlette.staticfiles import PathLike
     from starlette.types import Scope
@@ -225,6 +228,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # After the orphans above are closed, so their turns have ended and can
     # be read. On the first deploy this is the whole backfill.
     spawn(chat_search.index(), name="chat-search-backfill")
+    # Before the dispatcher, which is what starts a run.
+    await schedule.start()
     dispatcher = spawn(_drain_outbox(), name="outbox")
 
     # The MCP surface is a MOUNTED sub-app, and a mount's own lifespan never
@@ -233,6 +238,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     async with mcp_server.session_manager():
         yield
 
+    schedule.stop()
     dispatcher.cancel()
     await _shutdown()
 
@@ -310,7 +316,13 @@ async def healthz() -> JSONResponse:
             "mount_exposes": kb.exposed_tables(),
             # A queued message counts: a deploy that restarted now would drop
             # it, so the pipeline's wait-for-idle waits for the queue as well.
-            "busy": registry.any_running() or len(outbox) > 0,
+            # So does a schedule that is due: the timer that woke the machine
+            # polls until this is false, which keeps it up for the run.
+            "busy": registry.any_running() or len(outbox) > 0 or schedule.due_now(),
+            # What runs on a timer. `next_due` well in the past while the
+            # machine is awake, or a `last_run` that stopped moving, means
+            # something is wrong here or with .github/workflows/tick.yml.
+            "schedules": schedule.status(),
             "queued": len(outbox),
             # Which household's ledger this is: the configured prefix, and the
             # prefixes the ledger's ids actually use (read at startup, after
@@ -728,6 +740,9 @@ def _plan_marks(item: Pending) -> dict[str, Any]:
         # A question card's answers: the server composed the text, so the
         # bubble may render it as markdown, as it does a plan decision.
         marks["card_ref"] = item.plan_ref
+    if item.scheduled:
+        # Nobody typed this; the bubble says what did.
+        marks["scheduled"] = item.scheduled["name"]
     return marks
 
 
@@ -789,6 +804,11 @@ def _waiting_for(running: Turn | None, conversation_id: str) -> dict[str, str]:
         return {
             "waiting_kind": "reflection",
             "waiting_for": "a background reflection to pause",
+        }
+    if running.scheduled:
+        return {
+            "waiting_kind": "scheduled",
+            "waiting_for": "a scheduled run to finish",
         }
     if running.conversation_id == conversation_id:
         return {
@@ -882,6 +902,9 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
         _record_decision(conv, item)
         if item.resolution_kind == questions.RESOLVED_KIND:
             turn.card_ref = item.plan_ref
+        # A plan decision or a card's answers: the message is one line and
+        # the work it starts is in the note (agent._effort_for).
+        turn.decides = bool(item.plan_ref)
         # After the append, bounded by its seq: a queued message is told about
         # edits made while it waited, and nothing it sent is what clears them.
         # Never raises, so it cannot strand the turn.
@@ -906,7 +929,8 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
             )
 
         resume = None
-        if store:
+        # A scheduled run starts cold: it judges today, not last week's tail.
+        if store and not item.scheduled:
             try:
                 conv_row = await store.get_conversation(item.conversation_id)
                 resume = (conv_row or {}).get("session_id")
@@ -919,19 +943,19 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
                     item.conversation_id,
                 )
 
-        turn.task = spawn(
-            agent.run_turn(
-                turn,
-                prompt=item.prompt,
-                user_slug=item.user_slug,
-                resume=resume,
-                images=item.images or None,
-                files=staged or None,
-                viewer_context=item.viewer_context,
-                edit_note=note,
-            ),
-            name=f"turn-{turn.id}",
+        work = agent.run_turn(
+            turn,
+            prompt=item.prompt,
+            user_slug=item.user_slug,
+            resume=resume,
+            images=item.images or None,
+            files=staged or None,
+            viewer_context=item.viewer_context,
+            edit_note=note,
         )
+        if item.scheduled:
+            work = _run_scheduled(item.scheduled, turn, work)
+        turn.task = spawn(work, name=f"turn-{turn.id}")
     except BaseException:
         if not turn.finished:
             turn.finish(TurnState.ERROR, error="the turn could not be started")
@@ -973,7 +997,17 @@ async def _dispatch_outbox() -> None:
     while registry.running() is None:
         head = next(iter(outbox), None)
         if head is None:
-            await agent.start_pending_reflection()
+            # A schedule goes behind people and ahead of housekeeping.
+            row = await schedule.due()
+            if row is not None:
+                try:
+                    await _start_scheduled(row)
+                except Exception:
+                    log.exception("could not start schedule %s", row["id"])
+                    schedule.back_off()
+                return
+            if registry.running() is None and not len(outbox):
+                await agent.start_pending_reflection()
             return
         # Loaded before begin(), because no await may sit between a turn
         # being admitted and its user_message being appended: a message for
@@ -1026,6 +1060,61 @@ async def _dispatch_outbox() -> None:
             _inject(turn, conv, follower)
         await conversations.flush_one(item.conversation_id)
         return
+
+
+async def _start_scheduled(row: dict[str, Any]) -> None:
+    """Start one due schedule as a turn in its own chat.
+
+    The turn is begun BEFORE the claim, so the occurrence is only ever spent
+    by a caller already holding the instance. Until it is claimed the turn has
+    said nothing, and nobody's message can join it (`Pending.joins`).
+    """
+    conversation_id = row["conversation_id"]
+    email = row["created_by"]
+    await conversations.ensure_row(
+        conversation_id, email, schedule.chat_title(row["name"])
+    )
+    conv = await conversations.get_or_load(conversation_id)
+    if registry.running() is not None or len(outbox):
+        return
+    turn = registry.begin(
+        user_email=email,
+        interactive=False,
+        conversation_id=conversation_id,
+        actor_email=email,
+    )
+    turn.scheduled = row["id"]
+    run = None
+    try:
+        run = await schedule.claim(row, turn.id)
+    finally:
+        if run is None:
+            turn.finish(TurnState.DONE)
+            await schedule.refresh()
+    if run is None:
+        return
+    item = Pending(
+        conversation_id=conversation_id,
+        actor_email=email,
+        user_slug=Identity(email=email, subject="").slug,
+        prompt=row["prompt"],
+        note=schedule.run_note(run, datetime.now(UTC)),
+        scheduled=run,
+    )
+    try:
+        await _launch(turn, conv, item)
+    except Exception:
+        log.exception("could not start scheduled run %s", run["run_id"])
+        await schedule.finish(run, turn)
+    await conversations.flush_one(conversation_id)
+
+
+async def _run_scheduled(run: dict[str, Any], turn: Turn, work: Any) -> None:
+    """A run's turn, and the record of how it ended on every way out."""
+    try:
+        await work
+    finally:
+        await schedule.finish(run, turn)
 
 
 @app.delete("/api/conversations/{conversation_id}/queue/{queue_id}")
@@ -1957,14 +2046,15 @@ async def cost_summary() -> dict[str, Any]:
     before the CLI reported a result never will - so a median is over `costed`
     turns, not `turns`.
 
-    `weeks` is the whole of what turns cost. `models` is that same money
-    divided another way and must not be added to it; `side_calls` is extra,
-    and is in tokens because nothing reports its price.
+    `weeks` is the whole of what turns cost. `models` and `effort` are that
+    same money divided two other ways and must not be added to it;
+    `side_calls` is extra, and is in tokens because nothing reports its price.
     """
     if not store:
         return {
             "weeks": [],
             "models": [],
+            "effort": [],
             "side_calls": [],
             "note": "no session store configured",
         }
@@ -1973,6 +2063,9 @@ async def cost_summary() -> dict[str, Any]:
         # The same spend split by model, from the CLI's own per-model figures:
         # a subagent on a different model is a row of its own.
         "models": await store.cost_by_model(),
+        # And by the reasoning effort the CLI reported: AGENT_EFFORT as it
+        # was applied, after any downgrade for the model or a raise.
+        "effort": await store.cost_by_effort(),
         # Model calls that are not turns (conversation titles). Tokens only -
         # a direct API call reports no cost and no price table is kept here.
         "side_calls": await store.side_call_summary(),
@@ -2011,6 +2104,107 @@ async def decision_summary() -> dict[str, Any]:
 # A task id arrives in a URL. Real ones are short (`kb-3sv`); this only stops a
 # pasted essay from becoming a query parameter.
 MAX_TASK_ID_CHARS = 64
+
+
+def _schedule_json(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **_iso_row(row),
+        "when": schedule.describe(row["spec"]),
+        "created_by_name": display_name_for(row["created_by"]),
+    }
+
+
+def _iso_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value.isoformat() if isinstance(value, datetime) else value
+        for key, value in row.items()
+    }
+
+
+@contextlib.contextmanager
+def _schedules_reachable() -> Iterator[None]:
+    """503 for a database fault: "nothing is scheduled" must never be a guess."""
+    try:
+        yield
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.exception("the schedules could not be reached")
+        raise HTTPException(503, "the schedules could not be reached") from exc
+
+
+@app.get("/api/schedules", dependencies=AUTHENTICATED)
+async def schedules_list() -> dict[str, Any]:
+    """Everything that runs on a timer. Created by asking the agent, which puts
+    a permission card in front of it (app/schedule.py)."""
+    with _schedules_reachable():
+        rows = await kb.list_schedules()
+    return {
+        "schedules": [_schedule_json(r) for r in rows],
+        "enabled": schedule.enabled(),
+        "max_per_day": config.schedule_max_runs_per_day,
+    }
+
+
+@app.get("/api/schedules/{schedule_id}", dependencies=AUTHENTICATED)
+async def schedule_detail(schedule_id: str) -> dict[str, Any]:
+    with _schedules_reachable():
+        row = await kb.get_schedule(schedule_id)
+        runs = await kb.list_schedule_runs(schedule_id) if row else []
+    if row is None:
+        raise HTTPException(404, "no such schedule")
+    return {**_schedule_json(row), "runs": [_iso_row(r) for r in runs]}
+
+
+@app.post("/api/schedules/{schedule_id}")
+async def schedule_change(
+    schedule_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Pause (`{"enabled": false}`) or resume one. Any household member may,
+    as with Stop and Revert (ADR 0017)."""
+    on = (await request.json()).get("enabled")
+    if not isinstance(on, bool):
+        raise HTTPException(400, "enabled must be true or false")
+    with _schedules_reachable():
+        try:
+            row = await schedule.set_enabled(schedule_id, on=on)
+        except schedule.ScheduleError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    if row is None:
+        raise HTTPException(404, "no such schedule")
+    log.info("%s set schedule %s enabled=%s", identity.email, schedule_id, on)
+    return _schedule_json(row)
+
+
+@app.post("/api/schedules/{schedule_id}/run", status_code=202)
+async def schedule_run_now(schedule_id: str, identity: CurrentUser) -> dict[str, Any]:
+    """Make one due now. It starts when the instance is free, and counts
+    toward the daily cap like any other run."""
+    if not schedule.enabled():
+        raise HTTPException(409, "scheduled runs are turned off here")
+    with _schedules_reachable():
+        row = await kb.get_schedule(schedule_id)
+        if row is None:
+            raise HTTPException(404, "no such schedule")
+        if not row["enabled"]:
+            raise HTTPException(409, "it is paused - resume it first")
+        row = await schedule.run_now(schedule_id)
+    if row is None:
+        raise HTTPException(404, "no such schedule")
+    log.info("%s asked schedule %s to run now", identity.email, schedule_id)
+    notify_instance_change()
+    return _schedule_json(row)
+
+
+@app.delete("/api/schedules/{schedule_id}")
+async def schedule_delete(schedule_id: str, identity: CurrentUser) -> dict[str, Any]:
+    """Delete one. Its chat, and everything its runs wrote, stay."""
+    with _schedules_reachable():
+        gone = await schedule.remove(schedule_id)
+    if not gone:
+        raise HTTPException(404, "no such schedule")
+    log.info("%s deleted schedule %s", identity.email, schedule_id)
+    return {"deleted": schedule_id}
 
 
 @app.get("/api/tasks", dependencies=AUTHENTICATED)
@@ -2436,6 +2630,8 @@ def _sse_escape(text: str) -> str:
 @app.get("/1on1", dependencies=AUTHENTICATED)
 @app.get("/tasks", dependencies=AUTHENTICATED)
 @app.get("/tasks/{task_id}", dependencies=AUTHENTICATED)
+@app.get("/schedules", dependencies=AUTHENTICATED)
+@app.get("/schedules/{schedule_id}", dependencies=AUTHENTICATED)
 @app.get("/skills", dependencies=AUTHENTICATED)
 @app.get("/skills/{skill_name}", dependencies=AUTHENTICATED)
 @app.get("/skills/{skill_name}/{file_path:path}", dependencies=AUTHENTICATED)

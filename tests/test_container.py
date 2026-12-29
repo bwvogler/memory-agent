@@ -2104,6 +2104,17 @@ async def main():
     assert by_model['small-model']['cost_usd'] >= 0.01 - 1e-9, by_model
     assert by_model['main-model']['cache_read_tokens'] >= 100, by_model
 
+    # The effort the CLI reported is a third way to divide the same money, and
+    # a turn that reported none is its own row rather than a level.
+    await s.record_turn_outcome('cost-5', 'dev@localhost', 'ok', None, [],
+                                kind='chat', usage={'cost_usd': 0.02},
+                                effort='medium')
+    by_effort = {r['effort']: r for r in await s.cost_by_effort()
+                 if r['kind'] == 'chat'}
+    assert by_effort['medium']['turns'] >= 1, by_effort
+    assert by_effort['medium']['cost_usd'] >= 0.02 - 1e-9, by_effort
+    assert by_effort['not reported']['turns'] >= 3, by_effort
+
     await s.record_side_call('title', 'title-model', 57, 6)
     await s.record_side_call('title', 'title-model', None, None)
     titles = [r for r in await s.side_call_summary() if r['model'] == 'title-model'][0]
@@ -2189,6 +2200,7 @@ def test_the_cost_ledger_and_decision_log_work_against_real_postgres(stack):
     costs = httpx.get(f"{stack}/api/costs", timeout=10).json()
     assert any(w["kind"] == "chat" and w["costed"] >= 2 for w in costs["weeks"])
     assert any(m["model"] == "small-model" for m in costs["models"])
+    assert any(e["effort"] == "medium" for e in costs["effort"])
     assert any(c["purpose"] == "title" for c in costs["side_calls"])
 
     decisions = httpx.get(f"{stack}/api/decisions", timeout=10).json()
@@ -2415,6 +2427,21 @@ async def main_():
     left = {k for k, conv in ids.items() if await s.get_conversation(conv)}
     assert left == {'event', 'turn', 'session', 'title'}, left
     assert await s.delete_empty_conversations() == 0
+
+    # Which chats the page may open by itself: not one a run spoke in last.
+    async def unattended(conv):
+        rows = await s.list_conversations()
+        return next(r['unattended'] for r in rows if r['id'] == conv)
+
+    conv = ids['title']
+    seen = [await unattended(conv)]
+    await s.set_conversation_news(conv)  # a note about a skipped run, no turn
+    seen.append(await unattended(conv))
+    await s.create_conversation_turn('r-' + conv, conv, 'dev@localhost', 'scheduled')
+    seen.append(await unattended(conv))
+    await s.create_conversation_turn('p-' + conv, conv, 'dev@localhost', 'chat')
+    seen.append(await unattended(conv))
+    assert seen == [False, True, True, False], seen
     await s.close()
 
 asyncio.run(main_())
@@ -2831,3 +2858,203 @@ def test_the_retired_memory_file_moves_into_the_guide_on_the_real_store(stack):
     assert "seeded False True" in out, out
     assert "moved True True True" in out, out
     assert "kept True" in out, out
+
+
+# --- schedules (docs/decisions/0030) -----------------------------------------
+
+SCHEDULE_SQL = r"""
+import asyncio, json, os, uuid
+from datetime import UTC, datetime, timedelta
+
+import asyncpg
+
+# A database of its own: the running app reads these tables too, and would
+# start whatever this makes due.
+OWNER = os.environ["KB_DATABASE_URL"]
+PROBE = "schedule_probe"
+base, _, query = OWNER.partition("?")
+os.environ["KB_DATABASE_URL"] = (
+    base.rpartition("/")[0] + "/" + PROBE + ("?" + query if query else "")
+)
+
+from app import kb, schedule
+
+
+async def admin(sql):
+    conn = await asyncpg.connect(OWNER)
+    try:
+        await conn.execute(sql)
+    finally:
+        await conn.close()
+
+
+async def due_later(row):
+    fresh = await kb.get_schedule(row["id"])
+    return fresh["next_run_at"] > datetime.now(UTC)
+
+
+async def add(name, **more):
+    return await kb.create_schedule(
+        name=name, prompt="p", created_by="dev@localhost",
+        spec={"every": "daily", "at": "19:00", "timezone": "Europe/Zurich"},
+        next_run_at=datetime.now(UTC) + timedelta(days=1),
+        conversation_id="f" * 32, limit=more.get("limit", 20),
+    )
+
+
+async def claim(row, due, cap=1000):
+    return await kb.claim_schedule(
+        row["id"], due, datetime.now(UTC) + timedelta(days=1),
+        run_id=uuid.uuid4().hex, turn_id="t", max_per_day=cap,
+    )
+
+
+async def make_due(row):
+    due = datetime.now(UTC) - timedelta(minutes=5)
+    await kb.update_schedule(row["id"], next_run_at=due)
+    return due
+
+
+async def main():
+    out = {}
+    row = await add("probe")
+    out["spec"] = row["spec"]
+    out["full"] = await add("one too many", limit=1)
+
+    # Two claims of one occurrence, on two connections: one wins.
+    due = await make_due(row)
+    first, second = await asyncio.gather(claim(row, due), claim(row, due))
+    out["winners"] = sum(r is not None for r in (first, second))
+    run = first or second
+
+    # A restart: made due again, once.
+    out["rearmed"] = await kb.rearm_interrupted_runs() == [row["id"]]
+    again = await kb.get_schedule(row["id"])
+    out["due_again"] = again["next_run_at"] <= datetime.now(UTC)
+    retry = await claim(row, again["next_run_at"])
+    out["chats"] = [await kb.is_schedule_chat(c) for c in ("f" * 32, "e" * 32)]
+    out["is_retry"] = retry["retry"]
+    await kb.rearm_interrupted_runs()
+    out["not_twice"] = await due_later(row)
+    # Closed already, so a late finish changes nothing.
+    out["late_finish"] = await kb.finish_schedule_run(
+        run["run_id"], "failed", None, max_failures=1
+    )
+
+    # Three failures in a row pause it; a good run in between would not have.
+    paused = []
+    for state in ("failed", "failed", "done", "failed", "failed", "failed"):
+        due = await make_due(row)
+        run = await claim(row, due)
+        paused.append(
+            await kb.finish_schedule_run(run["run_id"], state, "e", max_failures=3)
+        )
+    out["paused"] = paused
+    row = await kb.get_schedule(row["id"])
+    out["reason"] = row["paused_reason"]
+    out["claim_paused"] = await claim(row, row["next_run_at"])
+    row = await schedule.set_enabled(row["id"], on=True)
+    out["resumed"] = [row["enabled"], row["paused_reason"], row["failures"]]
+
+    # Over the cap: recorded, moved on, not counted.
+    due = await make_due(row)
+    skipped = await claim(row, due, cap=1)
+    out["skipped"] = skipped["state"]
+    out["moved_on"] = await due_later(row)
+
+    # Deleting it does not hand back what it spent.
+    row2 = await add("second")
+    out["deleted"] = await kb.delete_schedule(row["id"])
+    due = await make_due(row2)
+    out["cap_after_delete"] = (await claim(row2, due, cap=1))["state"]
+    await kb.delete_schedule(row2["id"])
+
+    conn_rows = await kb.list_schedules()
+    out["left"] = [r["name"] for r in conn_rows]
+    return out
+
+
+async def run():
+    await admin(f"DROP DATABASE IF EXISTS {PROBE}")
+    await admin(f"CREATE DATABASE {PROBE}")
+    try:
+        assert await kb.ensure_schedules()
+        assert await kb.ensure_schedules()  # again, as every restart does
+        print(json.dumps(await main(), default=str))
+    finally:
+        await admin(f"DROP DATABASE {PROBE} WITH (FORCE)")
+
+
+asyncio.run(run())
+"""
+
+
+def test_a_schedule_is_claimed_once_and_paused_on_the_real_tables(stack):
+    out = json.loads(app_exec("python", "-c", SCHEDULE_SQL).stdout.splitlines()[-1])
+
+    assert out["spec"]["timezone"] == "Europe/Zurich"
+    assert out["full"] is None
+    assert out["winners"] == 1
+    assert out["rearmed"]
+    assert out["due_again"]
+    assert out["is_retry"]
+    assert out["chats"] == [True, False]
+    assert out["not_twice"]
+    assert out["late_finish"] is False
+    assert out["paused"] == [False, False, False, False, False, True]
+    assert out["reason"] == "3 failed runs in a row"
+    assert out["claim_paused"] is None
+    assert out["resumed"] == [True, None, 0]
+    assert out["skipped"] == "skipped"
+    assert out["moved_on"]
+    assert out["deleted"]
+    assert out["cap_after_delete"] == "skipped"
+    assert out["left"] == []
+
+
+def test_a_due_schedule_runs_through_the_app_and_marks_its_chat(stack):
+    """The whole path except a model: the placeholder key makes the run fail,
+    which is a run all the same, and a failure is always news."""
+    wait_until_idle(stack)
+    body = httpx.get(f"{stack}/healthz").json()["schedules"]
+    assert body["state"] == "ready"
+
+    made = json.loads(
+        app_exec(
+            "python",
+            "-c",
+            "import asyncio, json\n"
+            "from app import schedule\n"
+            "row = asyncio.run(schedule.create('dev@localhost', {\n"
+            "    'name': 'Smoke run', 'prompt': 'Say hello.', 'every': 'daily',\n"
+            "    'at': '03:00', 'timezone': 'Europe/Zurich'}))\n"
+            "print(json.dumps([row['id'], row['conversation_id']]))\n",
+        ).stdout.splitlines()[-1]
+    )
+    schedule_id, conversation_id = made
+    try:
+        assert httpx.post(f"{stack}/api/schedules/{schedule_id}/run").status_code == 202
+        deadline = time.time() + 90
+        runs: list[dict] = []
+        while time.time() < deadline:
+            runs = httpx.get(f"{stack}/api/schedules/{schedule_id}").json()["runs"]
+            if runs and runs[0]["state"] != "started":
+                break
+            time.sleep(1)
+        assert [r["state"] for r in runs] == ["failed"]
+
+        listed = httpx.get(f"{stack}/api/conversations").json()["conversations"]
+        (chat,) = [c for c in listed if c["id"] == conversation_id]
+        assert chat["title"] == "Scheduled: Smoke run"
+        assert chat["news_at"]
+        assert chat["unattended"]
+
+        paused = httpx.post(
+            f"{stack}/api/schedules/{schedule_id}", json={"enabled": False}
+        )
+        assert paused.json()["enabled"] is False
+        assert httpx.post(f"{stack}/api/schedules/{schedule_id}/run").status_code == 409
+    finally:
+        assert httpx.delete(f"{stack}/api/schedules/{schedule_id}").status_code == 200
+    assert httpx.get(f"{stack}/api/schedules/{schedule_id}").status_code == 404
+    wait_until_idle(stack)

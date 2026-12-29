@@ -187,3 +187,10 @@ The stubbed browser check does not exercise the server's event stream. The
 research cited in the plan was read from search summaries, not the papers.
 Whether the household calendar's notifications reach a given phone was not
 checked.
+
+## Amendment: a scheduler exists now, and the reminder is still a calendar event
+
+This record says nothing in `app/` runs on a timer. Since ADR 0030 that is no
+longer true: a person can ask for a weekly run that prepares the 1:1. The
+calendar event stays, because a scheduled run reaches people as a mark on a
+chat and not as a notification on a phone, which is what the 1:1 needs.
