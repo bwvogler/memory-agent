@@ -15,9 +15,11 @@ the TigerFS workspace.
   `python -m app.tasks` for a laptop (`docs/decisions/0024`)
 - `app/taskview.py` — the Tasks view's filtering, sorting and hidden-counts,
   pure (`docs/decisions/0024`); `static/tasks.js` paints it. `static/skills.js`
-  paints the Skills view beside it, from `GET /api/skills`
+  paints the Skills view beside it, from `GET /api/skills`: every skill, its
+  instructions and files, and the history of changes
 - `app/kbview.py` — a directory's `VIEW.md` spec: normalising it, and building
-  the sorted, grouped entries its index renders (`docs/decisions/0018`)
+  the sorted, grouped entries its index renders (`docs/decisions/0018`); also
+  which two folders the tree and the root index leave to the Skills view
 - `app/signals.py` — records which skills each turn used and files a task when
   a turn is reverted, errors, or is denied a tool
 - `app/guards.py` — SDK hooks enforcing two rules the prompt could not: no
@@ -567,8 +569,8 @@ and leaving by its own Close. The phone's navigation bar keeps its three
 items. That button now opens **one area with sections**: a switcher (Tasks |
 Skills | Schedules) sits above whichever is showing, `openBackstage(section, id)` in
 `static/app.js` is the door to both, the button opens the section used last,
-and `/skills` and `/skills/<name>` are addressable too, as are `/schedules`
-and `/schedules/<id>` (ADR 0030). Later views of the
+and `/skills`, `/skills/<name>` and `/skills/<name>/<file>` are addressable
+too, as are `/schedules` and `/schedules/<id>` (ADR 0030). Later views of the
 same kind (costs, signals, health) are further sections, not further icons.
 
 It filters, which ADR 0018 forbids an index to do, under the condition that
@@ -1457,7 +1459,8 @@ changes.
 
 Nothing here is evidence that reflection improves the skills; `kb-3sv`'s gate
 is overridden a second time, and replay-testing a change before keeping it
-(`kb-56n`) is still not built. See the last amendment in `docs/decisions/0008`.
+(`kb-56n`) is still not built. See the "shown and undone alone" amendment
+in `docs/decisions/0008`.
 
 A skill shipped in the image is still unwritable, but its *lessons* are not: it
 keeps an overlay at `memory/skills/<skill>/LEARNED.md`, seeded from
@@ -1511,8 +1514,48 @@ is `log: null` with `log_error`, never an empty list. A pause can land while
 the log write waits on the database, and the pause handler logs again, so
 the table has a unique index on `(change_id, kind)`; a timeout landing there
 reaches `_salvage_reflection_edits`, which logs under the records already
-saved instead of saving a second set. See the last amendment
+saved instead of saving a second set. See the Skills-view amendment
 in `docs/decisions/0008`.
+
+**A skill is read and edited in the Skills view, and `skills/` and
+`retired-skills/` are not in the file tree.** A skill's page shows its
+instructions in full and lists its other files; a file opens in the same pane
+at `/skills/<name>/<file>` with a way back. That is an exception to ADR
+0018's "an index never drops an entry that exists" (the tree and the root's
+index both omit the two folders, by `kbview.SKILLS_VIEW_DIRS`, at the root
+only), and it stands on a condition a test holds: **every file under the two
+folders that `kb.sql_list_files` returns is listed in the view** - on a
+skill's page (`evolve.skill_files`, `files`) or under "Other files" on the
+list (`evolve.loose_skill_files`, `loose_files`: `skills/GUIDE.md`, or a
+directory with no `SKILL.md`) - **and every such path still opens there.**
+Either list is null with `files_error` when the listing could not be read,
+never empty.
+
+The second half is client code, so it is one function: `skillsLocOf` in
+`static/app.js` says where a path under either folder goes, and `openKbPath`,
+`openKbFile` and `openKbDir` each ask it first. Do not add a fourth way to
+open a wiki path without it: a chat link, an agent write followed into the
+pane, a search hit, a `/kb/skills/...` deep link and both chat cards all rely
+on it. `/api/kb/files` still returns every path as `files`, since links are
+checked against that, plus `tree`, the subset the tree draws; the split is on
+the server so pytest can hold it to those two folders.
+
+The built-in `kb-curator` is two parts and its page says so: the image's
+instructions, read-only, under a line saying they change only by a
+repository change and a deploy, then the wiki's `LEARNED.md` in full with
+Edit, labelled as the part that evolves (`evolve.mark_inline`). The image's
+files come from `GET /api/skills/source`, the one route that reads the
+image's disk for a client: the skill must match a directory the image holds
+before any path is built, and the file is resolved, then checked for
+containment, for being markdown and for size
+(`evolve.read_image_skill_file`). Knowledge-base files use the wiki's own
+routes, so hand edits are ADR 0026's unchanged - the view draws its own Edit
+per file from the server's `editable` (never the image, never `VIEW.md`), the
+app-bar Edit is hidden there, and the editor returns to the skill or file it
+came from. Markdown reaches `skills.js` only through
+`h.renderMarkdown`, app.js's sanitising renderer; a built-in file's relative
+link is followed only to another listed file of the same skill. See the
+amendments in `docs/decisions/0018`, `0008` and `0026`.
 
 It fires on a Stage-2 signal or a turn worth reviewing, and can be triggered directly with
 `POST /api/reflect`. The manual path is not a convenience: bead `kb-3sv` gated
@@ -1717,6 +1760,8 @@ injection would shape.
 `static/kb.html` navigated away from the chat entirely, which lost the
 session, so a turn that said "I updated your recipes index" gave you no way
 to look without leaving. `/` is authenticated now that it *is* the wiki. The
+tree is the wiki without `skills/` and `retired-skills/`, which are read in
+the Skills view (below, under the skill log). The
 centre pane is driven by the tree, and separately pushed to by chat: a
 successful KB write auto-opens (`interact.describe_tool_target` adds a
 `target` to the `tool_use` payload, correlated against `tool_result`'s `ok`

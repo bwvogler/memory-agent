@@ -602,6 +602,109 @@ def test_the_skills_view_reads_a_change_logged_through_the_real_table(tasks_read
     assert "/static/skills.js" in page.text
 
 
+def test_a_skills_files_are_listed_from_the_real_mount(stack):
+    """The Skills view is where a skill's files are read (the amendment in
+    docs/decisions/0018). The fast tier feeds `evolve.skill_files` a list of
+    paths; only this proves the list the store really returns has the shape
+    it matches on - a seeded skill's two references, nested one directory
+    down, with the paths the wiki's own file route then opens."""
+    body = httpx.get(f"{stack}/api/skills", params={"skill": "views"}, timeout=10)
+    assert body.status_code == 200, body.text
+    page = body.json()
+    assert page["files"] is not None, page.get("files_error")
+    files = {(f["tier"], f["file"]): f for f in page["files"]}
+    assert files["kb", "SKILL.md"]["inline"] == "instructions"
+    references = sorted(f for t, f in files if f.startswith("references/"))
+    assert references == [
+        "references/backfilling.md",
+        "references/choosing-a-layout.md",
+    ]
+    for entry in page["files"]:
+        assert entry["editable"] is True
+        opened = httpx.get(
+            f"{stack}/api/kb/file", params={"path": entry["kb_path"]}, timeout=10
+        )
+        assert opened.status_code == 200, entry
+        assert opened.json()["content"].strip()
+
+    # One file of a skill has its own address, served as the page.
+    deep = httpx.get(f"{stack}/skills/views/references/backfilling.md", timeout=10)
+    assert deep.status_code == 200
+    assert "/static/skills.js" in deep.text
+
+
+def test_the_built_in_skill_is_read_through_its_own_route(stack):
+    """`kb-curator`'s instructions are on the image's disk and in no wiki
+    route. Its page is two tiers: those, and the wiki's `LEARNED.md`."""
+    page = httpx.get(
+        f"{stack}/api/skills", params={"skill": "kb-curator"}, timeout=10
+    ).json()
+    files = {(f["tier"], f["file"]): f for f in page["files"]}
+    assert files["image", "SKILL.md"]["inline"] == "instructions"
+    assert files["image", "SKILL.md"]["editable"] is False
+    assert files["kb", "LEARNED.md"]["inline"] == "lessons"
+    assert files["kb", "LEARNED.md"]["editable"] is True
+
+    source = httpx.get(
+        f"{stack}/api/skills/source",
+        params={"skill": "kb-curator", "file": "SKILL.md"},
+        timeout=10,
+    )
+    assert source.status_code == 200, source.text
+    assert "TigerFS" in source.json()["content"]
+    assert not source.json()["content"].startswith("---")
+    for entry in page["files"]:
+        if entry["tier"] == "image":
+            got = httpx.get(
+                f"{stack}/api/skills/source",
+                params={"skill": "kb-curator", "file": entry["file"]},
+                timeout=10,
+            )
+            assert got.status_code == 200, entry
+
+    def status(skill, file):
+        return httpx.get(
+            f"{stack}/api/skills/source",
+            params={"skill": skill, "file": file},
+            timeout=10,
+        ).status_code
+
+    assert status("kb-curator", "../../app/config.py") == 400
+    assert status("kb-curator", "/etc/passwd") == 400
+    assert status("views", "SKILL.md") == 404
+
+
+def test_the_tree_and_root_index_leave_the_skill_folders_to_the_skills_view(stack):
+    """And everything they leave out is listed there: the same completeness
+    the fast tier holds, against the paths the real store returns."""
+    listing = httpx.get(f"{stack}/api/kb/files", timeout=10).json()
+    hidden = sorted(set(listing["files"]) - set(listing["tree"]))
+    assert hidden, "the seeded skills should be in the listing"
+    assert all(p.startswith(("skills/", "retired-skills/")) for p in hidden)
+    assert not any(
+        p.startswith(("skills/", "retired-skills/")) for p in listing["tree"]
+    )
+
+    root = httpx.get(f"{stack}/api/kb/dir", params={"path": ""}, timeout=10).json()
+    names = {d["name"] for d in root["dirs"]}
+    assert "wiki" in names
+    assert not names & {"skills", "retired-skills"}
+
+    top = httpx.get(f"{stack}/api/skills", timeout=10).json()
+    assert top["loose_files"] is not None, top.get("files_error")
+    seen = [f["path"] for f in top["loose_files"]]
+    assert "skills/GUIDE.md" in seen
+    for name in sorted({s["name"] for s in top["skills"]}):
+        page = httpx.get(
+            f"{stack}/api/skills", params={"skill": name}, timeout=10
+        ).json()
+        seen += [f["kb_path"] for f in page["files"] if f["kb_path"]]
+    # At least everything hidden when the tree was listed: other tests add
+    # and remove skills while this runs, so it is a subset and not equality.
+    current = set(httpx.get(f"{stack}/api/kb/files", timeout=10).json()["files"])
+    assert set(hidden) & current <= set(seen)
+
+
 IMPORT_EVOLUTION_SCRIPT = """
 import asyncio, uuid
 from pathlib import Path
