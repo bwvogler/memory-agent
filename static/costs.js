@@ -129,14 +129,16 @@ function costDates(p, h) {
   const box = kbEl('div', 'costs-dates');
   const row = kbEl('div', 'tasks-selects');
   const custom = p.range === 'custom';
-  const today = new Date().toISOString().slice(0, 10);
+  // Read when asked, not once: a view left open past midnight UTC would
+  // otherwise refuse the new day and call yesterday today.
+  const utcToday = () => new Date().toISOString().slice(0, 10);
   const inputs = [['From', custom ? p.from : ''], ['To', custom ? p.to : '']].map(([label, value]) => {
     const wrap = kbEl('label', 'tasks-select');
     wrap.appendChild(kbEl('span', 'tasks-select-label', label));
     const input = document.createElement('input');
     input.type = 'date';
     input.min = COST_EARLIEST_DAY;
-    input.max = today;
+    input.max = utcToday();
     if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) input.value = value;
     wrap.appendChild(input);
     row.appendChild(wrap);
@@ -147,6 +149,8 @@ function costDates(p, h) {
   problem.setAttribute('role', 'status');
   const apply = () => {
     const [from, to] = inputs.map((input) => input.value);
+    const today = utcToday();
+    inputs.forEach((input) => { input.max = today; });
     const ok = from && to && from <= to && from >= COST_EARLIEST_DAY && to <= today;
     problem.hidden = Boolean(ok);
     problem.textContent = ok ? '' : 'Pick two dates in order, from 2025 to today. Days are UTC, and today is ' + today + '.';
