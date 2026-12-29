@@ -1303,6 +1303,21 @@ the latest is kept. Summing the second pair would charge the first run twice.
 reports it as `models`: the same money as `weeks` divided by model, which is
 what tells a subagent's spend from the main model's.
 
+Those two running totals are the **session's**, not the turn's, and that was
+missed at first. A conversation's later turns resume its session and the
+totals come back with it - measured, three resumed turns reported 0.0378,
+0.0400, 0.0422 - so recording the total as the turn's cost charged the first
+turn again on every later one, and production's ledger summed to $41 where
+the turns had cost $14. `app/costing.py` takes a turn's share as the total
+less what the session's previous turn recorded (`session_baseline`), per
+model too; a total below its baseline is a session that started over.
+`signals.per_turn` applies it once in `record_turn` and leaves it on
+`Turn.usage`. The totals stay beside it in `session_cost_usd` and
+`session_model_usage`, because the next baseline is read from them, and a
+baseline that cannot be read records the cost as NULL rather than as the
+total. `repair_session_costs` re-measures older rows at startup. `usage`
+(the token columns) was always the turn's own. See the amendment in ADR 0022.
+
 **Every turn starts at a set effort, and the level it ran at is recorded.**
 `AGENT_EFFORT` (default `medium`) is passed as `ClaudeAgentOptions.effort` on
 every turn and reflection, because the CLI's own default differs by model and

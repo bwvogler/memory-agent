@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
+from . import costing
 from .pool_close import close_pool
 
 if TYPE_CHECKING:
@@ -101,6 +102,17 @@ ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS model_rounds INTEGER;
 -- cost_usd}}. It is how a subagent's spend is told from the main model's.
 -- NULL for a turn recorded before this existed, like the columns above.
 ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS model_usage JSONB;
+-- `cost_usd` and `model_usage` are THIS TURN's. The CLI reports both as
+-- running totals for its session, which later turns resume (app/costing.py),
+-- so the totals are kept as reported in these three and the turn's own share
+-- is the difference from the session's previous row. NULL `session_cost_usd`
+-- on a row with a cost marks one written before this existed, whose
+-- `cost_usd` is still a session total: repair_session_costs fixes those.
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS session_id TEXT;
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS session_cost_usd DOUBLE PRECISION;
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS session_model_usage JSONB;
+CREATE INDEX IF NOT EXISTS turn_outcomes_session_idx
+    ON turn_outcomes (session_id, recorded_at);
 -- The reasoning effort the CLI reported for the turn's own model. NULL for a
 -- turn from before this existed, and for one whose hooks never said.
 ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS effort TEXT;
@@ -183,6 +195,10 @@ CREATE INDEX IF NOT EXISTS conversation_events_related_idx
     ON conversation_events (created_at) WHERE kind = 'related';
 CREATE INDEX IF NOT EXISTS conversation_events_tool_use_idx
     ON conversation_events (conversation_id, turn_id, seq) WHERE kind = 'tool_use';
+-- One per turn: the CLI session a turn began or resumed. session_baseline
+-- asks whether a scheduled run got as far as beginning one.
+CREATE INDEX IF NOT EXISTS conversation_events_session_idx
+    ON conversation_events (conversation_id, turn_id) WHERE kind = 'session';
 
 CREATE TABLE IF NOT EXISTS conversation_turns (
     turn_id TEXT PRIMARY KEY,
@@ -366,6 +382,17 @@ SESSION_IDLE_EXPIRE_SECONDS = 240.0
 # detached (app/chat_search.py), so nobody is waiting on it.
 SESSION_INDEX_READ_TIMEOUT_SECONDS = 60.0
 
+
+def _jsonb(value: object) -> Any:
+    """A JSONB column as Python. asyncpg hands one back as its text."""
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+
 # What a dead or dying connection raises. A SQL error is not in here.
 _CONNECTION_FAULTS = (
     TimeoutError,
@@ -543,11 +570,13 @@ class PostgresSessionStore:
     ) -> None:
         """Record one finished turn, the skills it used and what it cost.
 
-        `usage` is the turn's total as signals.add_usage built it; a key it
-        does not carry is stored as NULL, not 0.
+        `usage` is the turn's own figures as signals.per_turn left them,
+        with the session's running totals beside them; a key it does not
+        carry is stored as NULL, not 0.
         """
         usage = usage or {}
         models = usage.get("models")
+        session_models = usage.get("session_models")
         async with self._conn() as conn, conn.transaction():
             await conn.execute(
                 """
@@ -555,9 +584,9 @@ class PostgresSessionStore:
                     (turn_id, user_email, outcome, terminal_reason, kind,
                      input_tokens, output_tokens, cache_read_tokens,
                      cache_write_tokens, cost_usd, model_rounds, model_usage,
-                     effort)
+                     effort, session_id, session_cost_usd, session_model_usage)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                        $12::jsonb, $13)
+                        $12::jsonb, $13, $14, $15, $16::jsonb)
                 ON CONFLICT (turn_id) DO UPDATE
                     SET outcome = EXCLUDED.outcome,
                         terminal_reason = EXCLUDED.terminal_reason,
@@ -569,7 +598,10 @@ class PostgresSessionStore:
                         cost_usd = EXCLUDED.cost_usd,
                         model_rounds = EXCLUDED.model_rounds,
                         model_usage = EXCLUDED.model_usage,
-                        effort = EXCLUDED.effort
+                        effort = EXCLUDED.effort,
+                        session_id = EXCLUDED.session_id,
+                        session_cost_usd = EXCLUDED.session_cost_usd,
+                        session_model_usage = EXCLUDED.session_model_usage
                 """,
                 turn_id,
                 user_email,
@@ -584,6 +616,9 @@ class PostgresSessionStore:
                 usage.get("model_rounds"),
                 json.dumps(models) if models else None,
                 effort,
+                usage.get("session_id"),
+                usage.get("session_cost_usd"),
+                json.dumps(session_models) if session_models else None,
             )
             if skills:
                 await conn.executemany(
@@ -591,6 +626,193 @@ class PostgresSessionStore:
                     "VALUES ($1, $2) ON CONFLICT DO NOTHING",
                     [(turn_id, skill) for skill in skills],
                 )
+
+    @_retry_read
+    async def session_baseline(
+        self, session_id: str, turn_id: str
+    ) -> dict[str, Any] | None:
+        """The running totals the session's latest earlier turn recorded.
+
+        What `turn_id`'s own cost is measured from (app/costing.py). None for
+        a session's first recorded turn. `turn_id` itself is left out so that
+        recording a turn twice does not measure it from itself.
+
+        One case is answered ahead of the session's own rows. If the latest
+        costed turn before this one in its conversation is a row the startup
+        repair has not reached - the repair failed, or an older image wrote
+        it after a rollback - that row still holds the session's total in
+        `cost_usd`, and it is newer than anything a row naming the session
+        can say. Measuring from it is what stops this turn being charged the
+        whole total, which is the defect the repair exists to undo. A
+        scheduled run is never measured this way: it starts a session of its
+        own, so nothing came before it.
+        """
+        async with self._conn() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT o.cost_usd AS session_cost_usd,
+                       o.model_usage AS session_model_usage,
+                       (o.session_cost_usd IS NULL
+                        AND o.session_model_usage IS NULL
+                        AND (o.cost_usd IS NOT NULL
+                             OR o.model_usage IS NOT NULL)) AS unrepaired
+                FROM   conversation_turns mine
+                JOIN   conversation_turns t
+                       ON  t.conversation_id = mine.conversation_id
+                       AND t.turn_id <> mine.turn_id
+                JOIN   turn_outcomes o ON o.turn_id = t.turn_id
+                WHERE  mine.turn_id = $1
+                  AND  mine.kind IS DISTINCT FROM 'scheduled'
+                  -- A scheduled run that began a session counts with or
+                  -- without figures: nothing before it is this turn's
+                  -- baseline, and the search stops there. Its `session`
+                  -- event is the proof it began one; a run that failed in
+                  -- setup has none, and the old session carries on past it.
+                  AND  ((t.kind = 'scheduled' AND EXISTS (
+                            SELECT 1 FROM conversation_events e
+                            WHERE  e.conversation_id = t.conversation_id
+                              AND  e.turn_id = t.turn_id
+                              AND  e.kind = 'session'))
+                        OR o.cost_usd IS NOT NULL OR o.model_usage IS NOT NULL
+                        OR o.session_cost_usd IS NOT NULL
+                        OR o.session_model_usage IS NOT NULL)
+                ORDER  BY t.started_at DESC, o.recorded_at DESC
+                LIMIT  1
+                """,
+                turn_id,
+            )
+            if row is None or not row["unrepaired"]:
+                row = await conn.fetchrow(
+                    """
+                    SELECT session_cost_usd, session_model_usage
+                    FROM   turn_outcomes
+                    WHERE  session_id = $1
+                      AND  turn_id <> $2
+                      AND  (session_cost_usd IS NOT NULL
+                            OR session_model_usage IS NOT NULL)
+                    ORDER  BY recorded_at DESC
+                    LIMIT  1
+                    """,
+                    session_id,
+                    turn_id,
+                )
+        if row is None:
+            return None
+        return {
+            "cost_usd": row["session_cost_usd"],
+            "models": _jsonb(row["session_model_usage"]),
+        }
+
+    async def repair_session_costs(self, limit: int = 5000) -> int:
+        """Turn costs recorded as session totals into each turn's own.
+
+        Rows written before `session_cost_usd` existed carry the CLI's running
+        total in `cost_usd` and `model_usage`. For a conversation's turns that
+        total grew with every turn, so each is re-measured from the one before
+        it in the same conversation, in the order they started; a turn outside
+        any conversation (reflection, review, MCP) ran in a session of its
+        own, and its total already was its cost. Either way the total moves to
+        the `session_*` columns, which is also what marks a row as done - a
+        second run finds nothing. The conversation's current session id is
+        written on its rows so the next live turn measures from the last of
+        them. Returns how many rows were rewritten.
+
+        A conversation's already-repaired rows are read too, and only read:
+        an unrepaired row is measured from whatever came before it, repaired
+        or not. Without that, rows an older image wrote after a rollback, or
+        the rest of a conversation a `limit` had cut in two, were measured as
+        if their session had just begun and the money counted twice. `limit`
+        bounds the rows rewritten in one run, not the rows read.
+
+        A scheduled run starts a session of its own (`resume` is not passed),
+        and the chat's later turns resume that one, so its row is measured
+        from nothing. A total that does not fall is otherwise indistinguishable
+        from a continued session, and that is the limit of this repair: a
+        fresh session started for any other reason, whose first total
+        happens to be above the old session's last, is under-charged by the
+        old total.
+        """
+        async with self._conn() as conn, conn.transaction():
+            rows = await conn.fetch(
+                """
+                WITH todo AS (
+                    SELECT o.turn_id, t.conversation_id
+                    FROM   turn_outcomes o
+                    LEFT   JOIN conversation_turns t USING (turn_id)
+                    WHERE  o.session_cost_usd IS NULL
+                      AND  o.session_model_usage IS NULL
+                      AND  (o.cost_usd IS NOT NULL OR o.model_usage IS NOT NULL)
+                    ORDER  BY t.conversation_id NULLS LAST,
+                              COALESCE(t.started_at, o.recorded_at), o.recorded_at
+                    LIMIT  $1
+                )
+                SELECT o.turn_id, o.cost_usd, o.model_usage,
+                       o.session_cost_usd, o.session_model_usage,
+                       t.conversation_id, t.kind AS turn_kind, c.session_id,
+                       o.turn_id IN (SELECT turn_id FROM todo) AS unrepaired,
+                       (o.session_cost_usd IS NULL
+                        AND o.session_model_usage IS NULL) AS total_in_cost
+                FROM   turn_outcomes o
+                LEFT   JOIN conversation_turns t USING (turn_id)
+                LEFT   JOIN conversations c ON c.id = t.conversation_id
+                WHERE  (o.cost_usd IS NOT NULL OR o.model_usage IS NOT NULL
+                        OR o.session_cost_usd IS NOT NULL
+                        OR o.session_model_usage IS NOT NULL)
+                  AND  (o.turn_id IN (SELECT turn_id FROM todo)
+                        OR t.conversation_id IN (
+                             SELECT conversation_id FROM todo
+                             WHERE  conversation_id IS NOT NULL))
+                ORDER  BY t.conversation_id NULLS LAST,
+                          COALESCE(t.started_at, o.recorded_at), o.recorded_at
+                FOR UPDATE OF o
+                """,
+                limit,
+            )
+            updates = []
+            last: tuple[str | None, float | None, Any] = (None, None, None)
+            for row in rows:
+                conversation = row["conversation_id"]
+                if not row["unrepaired"]:
+                    # Read, not rewritten: a repaired row's totals are in its
+                    # session columns; one past the limit still has them in
+                    # `cost_usd` and waits for the next run.
+                    held = ("cost_usd", "model_usage")
+                    if not row["total_in_cost"]:
+                        held = ("session_cost_usd", "session_model_usage")
+                    last = (conversation, row[held[0]], _jsonb(row[held[1]]))
+                    continue
+                total, models = row["cost_usd"], _jsonb(row["model_usage"])
+                same = (
+                    conversation is not None
+                    and conversation == last[0]
+                    and row["turn_kind"] != "scheduled"
+                )
+                cost, share = costing.turn_share(
+                    total, models, last[1] if same else None, last[2] if same else None
+                )
+                last = (conversation, total, models)
+                updates.append(
+                    (
+                        row["turn_id"],
+                        cost,
+                        json.dumps(share) if share else None,
+                        row["session_id"],
+                        total,
+                        json.dumps(models) if models else None,
+                    )
+                )
+            if updates:
+                await conn.executemany(
+                    """
+                    UPDATE turn_outcomes
+                    SET    cost_usd = $2, model_usage = $3::jsonb,
+                           session_id = $4, session_cost_usd = $5,
+                           session_model_usage = $6::jsonb
+                    WHERE  turn_id = $1
+                    """,
+                    updates,
+                )
+        return len(updates)
 
     async def mark_turn_outcome(self, turn_id: str, outcome: str) -> None:
         """Overwrite a finished turn's outcome, e.g. when it is reverted."""

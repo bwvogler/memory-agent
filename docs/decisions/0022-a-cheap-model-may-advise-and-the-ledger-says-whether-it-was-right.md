@@ -487,3 +487,73 @@ level it ran at, its rounds and its cost. Whether a person flagged or reverted
 it is a join on the decision's turn id. That table is what says whether the
 turns Jev would raise are the ones that turned out to need it; until it does,
 `effort` stays out of `JEV_ENFORCE`. No real turn has asked the question yet.
+
+## Amendment: the recorded cost was the session's, not the turn's
+
+The `img-mba` amendment above says keeping the latest `total_cost_usd` "was
+exact for cost". It was exact for a session's first turn and wrong for every
+turn after it. That measurement sent two messages into one run and stopped
+there; it never asked what a *resumed* session reports, and every turn of a
+conversation after the first resumes one.
+
+Found in production's own rows: inside every conversation `cost_usd` only ever
+rose (0.13, 0.23, 0.56 ... 2.98, 3.33 in one of them), and a turn of one model
+round and 953 output tokens was recorded at $2.88. Then measured directly,
+three turns on one session with `resume=`:
+
+| Turn | `total_cost_usd` | `model_usage` cache writes | `usage` cache writes |
+|---|---|---|---|
+| 1 | 0.0378 | 18,696 | 18,696 |
+| 2 | 0.0400 | 18,788 | 92 |
+| 3 | 0.0422 | 18,865 | 77 |
+
+The session id was the same on all three. So `total_cost_usd` and
+`model_usage` are running totals for the session and survive a resume, and
+`usage` is the turn's own. Summing the ledger charged a conversation's first
+turn again on each later one: 68 costed turns summed to $41.43, and
+re-measured they come to $14.17.
+
+**What changed.** `app/costing.py` takes a turn's share as the session's total
+less the total its previous turn recorded, per model as well, and a total
+below its baseline is a session that started over. `signals.per_turn` applies
+it once, in `record_turn`, before the ledger write, and leaves the result on
+`Turn.usage` - so the `effort` outcome settled afterwards carries the turn's
+own cost too, which it did not. The totals are kept as reported in
+`turn_outcomes.session_cost_usd` and `session_model_usage`, with the CLI's
+`session_id`, because the next turn's baseline is read back from them
+(`PostgresSessionStore.session_baseline`). If that read fails the cost is
+recorded as NULL: unknown, where the total would be a confident wrong number.
+
+**Rows already written.** `repair_session_costs` runs at startup, before the
+first request. A conversation's turns are re-measured from each other in the
+order they started; a turn outside any conversation ran in a session of its
+own and is left as it was. Each row's total moves to the `session_*` columns,
+which is also what marks it done, and the conversation's current session id is
+written on its rows so the first live turn after the deploy is measured from
+the last of them. Run against a copy of production's rows without writing: 68
+rows, none negative, chat $9.89, reflection $3.07, review $0.82, MCP $0.39.
+
+**What this does not fix.** A session's totals are a baseline only if the
+previous turn recorded them. A turn that died before its result leaves none,
+and the turn after it is then charged for both; the money is still counted
+once. `effort` outcomes settled before this hold a session total in
+`cost_usd` and are not rewritten. And nothing here would have caught the
+defect sooner than a person reading rows: a check that flags a turn whose
+cost is out of line with its own tokens is part of the cost view that follows.
+
+Review of the change found two holes in that repair, both closed before it
+merged. It measured unrepaired rows only from each other, so rows an older
+image wrote after a rollback, or the second half of a conversation a limit
+had cut, began from nothing and counted money twice; it now reads the
+conversation's repaired rows as well. And it treated a conversation as one
+session, where a scheduled run starts its own; that row is now measured from
+nothing. A live turn in a conversation the repair has not reached is
+measured from the conversation's newest unrepaired total, ahead of any row
+that names its session (after a rollback those are stale), unless a
+scheduled run that began a session came between, with or without figures of
+its own. Its `session` event is what says it began one: a run that failed in
+setup has none, and the chat's old session carries on past it. What stays: a fresh session started for any other reason, whose first
+total is not below the old session's last, cannot be told from a continued
+one and is under-charged by the old total. The reviewer also measured, with
+the CLI against a stub API, that a session's totals carry on per session id
+when another session runs in between.
