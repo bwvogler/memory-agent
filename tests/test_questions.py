@@ -173,6 +173,7 @@ def test_answers_start_an_ordinary_turn_that_says_where_each_belongs(reg, launch
     card_id, result = asyncio.run(go())
     (only,) = launched
     assert not only["turn"].plan_mode
+    assert only["turn"].decides, "the pages are in the note, not the message"
     assert only["prompt"] == (
         "My answers:\n\n**Who is Maya?**\nLiam's friend from school.\n\n"
         "**Which swim club?**\n(skip for now)"

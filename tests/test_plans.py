@@ -366,6 +366,7 @@ def test_an_ordinary_message_is_not_plan_mode(reg, launched):
     asyncio.run(go())
     (only,) = launched
     assert not only["turn"].plan_mode
+    assert not only["turn"].decides, "a typed request is what Jev is asked about"
     assert only["edit_note"] == ""
     assert "plan" not in _data("c1", "user_message")[0]
 
@@ -451,6 +452,7 @@ def test_approving_starts_an_ordinary_turn_that_carries_the_plan(reg, launched):
     plan_id, result = asyncio.run(go())
     (only,) = launched
     assert not only["turn"].plan_mode, "approval is what ends plan mode"
+    assert only["turn"].decides, "one line, so the effort question skips it"
     assert only["prompt"] == "Approved the plan “Tidy recipes”."
     assert "1. Write `wiki/a.md`" in only["edit_note"], (
         "the plan rides along, so approval does not depend on a resumed session"
