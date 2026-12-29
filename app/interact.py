@@ -899,8 +899,8 @@ def _hook(turn: Turn, handler, what: str):
 def note_effort(turn: Turn, data: Mapping[str, Any]) -> None:
     """Keep the effort level the CLI says this turn's model is running at.
 
-    The app passes no effort, so the level is whichever default the CLI and
-    the model settle on, and those have disagreed and moved between versions.
+    The app asks for AGENT_EFFORT, or the level a conversation was raised
+    to; this is what the CLI says it applied, which is the record of it.
     Every hook input within a tool-use context carries it, "after any
     downgrade for the selected model". A hook fired inside a subagent reports
     that subagent's level - the consultant is another model - so it is left

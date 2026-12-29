@@ -882,6 +882,9 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
         _record_decision(conv, item)
         if item.resolution_kind == questions.RESOLVED_KIND:
             turn.card_ref = item.plan_ref
+        # A plan decision or a card's answers: the message is one line and
+        # the work it starts is in the note (agent._effort_for).
+        turn.decides = bool(item.plan_ref)
         # After the append, bounded by its seq: a queued message is told about
         # edits made while it waited, and nothing it sent is what clears them.
         # Never raises, so it cannot strand the turn.
@@ -1924,8 +1927,8 @@ async def cost_summary() -> dict[str, Any]:
         # The same spend split by model, from the CLI's own per-model figures:
         # a subagent on a different model is a row of its own.
         "models": await store.cost_by_model(),
-        # And by the reasoning effort the CLI reported. The app sets none, so
-        # this is how to see which default production actually runs at.
+        # And by the reasoning effort the CLI reported: AGENT_EFFORT as it
+        # was applied, after any downgrade for the model or a raise.
         "effort": await store.cost_by_effort(),
         # Model calls that are not turns (conversation titles). Tokens only -
         # a direct API call reports no cost and no price table is kept here.

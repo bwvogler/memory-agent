@@ -2809,6 +2809,11 @@ async def _effort_for(turn: Turn, asked: str) -> str | None:
     gate = decide.mode("effort")
     if gate == "off" or base not in _RAISABLE or not asked.strip():
         return None
+    if turn.decides:
+        # "Approved the plan X." reads as the short follow-up the question's
+        # own `false` example describes, while the turn carries the plan
+        # out. Asked, it would log a miss about work Jev was never shown.
+        return None
     if gate == "shadow":
         turn.effort_ask = spawn(
             _ask_effort(turn, asked, base, act=False), name=f"ask-effort-{turn.id}"
@@ -2828,7 +2833,14 @@ def effort_outcome(turn: Turn) -> str:
     was worked out. Whether a person later flagged or reverted it is joined
     from `turn_outcomes` by the decision's turn id, not copied here.
     """
-    if turn.state is not TurnState.DONE or turn.terminal_reason:
+    # The CLI ends a clean run with "completed", and an older one with
+    # nothing; `run_failed` covers an earlier run of the turn that did not.
+    finished = (
+        turn.state is TurnState.DONE
+        and turn.terminal_reason in (None, "completed")
+        and not turn.run_failed
+    )
+    if not finished:
         return "did_not_finish"
     return "long" if turn.tool_calls >= signals.REVIEW_MIN_TOOL_CALLS else "short"
 

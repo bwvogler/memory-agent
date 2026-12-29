@@ -159,6 +159,16 @@ def test_with_the_purpose_off_nothing_is_asked(jev):
     assert jev.asked == []
 
 
+def test_a_decision_on_a_plan_or_a_card_is_not_asked_about(jev):
+    """Its message is one line; the work is in a note Jev is never sent."""
+    jev.use(enforce=("effort",))
+    turn = _turn()
+    turn.decides = True
+
+    assert asyncio.run(_decide(turn, "Approved the plan “Merge the pages”.")) is None
+    assert jev.asked == []
+
+
 def test_an_empty_request_is_not_asked_about(jev):
     assert asyncio.run(_decide(_turn(), "  ")) is None
     assert jev.asked == []
@@ -233,18 +243,24 @@ def test_a_broken_question_does_not_cost_the_turn(jev, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("state", "reason", "calls", "label"),
+    ("state", "reason", "failed", "calls", "label"),
     [
-        (TurnState.DONE, None, 2, "short"),
-        (TurnState.DONE, None, 8, "long"),
-        (TurnState.ERROR, None, 12, "did_not_finish"),
-        (TurnState.DONE, "stopped", 12, "did_not_finish"),
+        (TurnState.DONE, None, False, 2, "short"),
+        (TurnState.DONE, None, False, 8, "long"),
+        # What the CLI reports for a clean run: the ordinary ending.
+        (TurnState.DONE, "completed", False, 2, "short"),
+        (TurnState.DONE, "completed", False, 12, "long"),
+        (TurnState.ERROR, None, False, 12, "did_not_finish"),
+        (TurnState.DONE, "stopped", False, 12, "did_not_finish"),
+        # An earlier run of the turn ran out of rounds; the last completed.
+        (TurnState.DONE, "completed", True, 12, "did_not_finish"),
     ],
 )
 def test_the_outcome_label_comes_from_facts_the_turn_already_holds(
-    state, reason, calls, label
+    state, reason, failed, calls, label
 ):
     turn = _turn()
     turn.state, turn.terminal_reason, turn.tool_calls = state, reason, calls
+    turn.run_failed = failed
 
     assert agent.effort_outcome(turn) == label
