@@ -322,7 +322,11 @@ each filter hides. This meets it differently:
    skill (`evolve.loose_skill_files`: `skills/GUIDE.md`, and anything in a
    directory with no `SKILL.md`). Both are built from `kb.sql_list_files`,
    the listing the tree is built from, and sorted into exactly those two
-   places with no third outcome.
+   places with no third outcome. That has to hold for any directory name
+   the store will hold, not only the ones a reflection can make: the route
+   once cut the requested name to 64 characters and stripped it, so a skill
+   named with 70, or with a trailing space, had its files on neither page.
+   The name is now used exactly as asked.
    `test_every_file_the_tree_stopped_showing_is_listed_in_the_skills_view`
    holds it, with a name both live and retired, a shadowed copy of a built-in
    skill and a loose file in each folder.
@@ -354,7 +358,8 @@ still answers; nothing in the page asks it.
 
 Measured: the fast tier holds the three rules above and each was
 mutation-checked (a loose file dropped, a non-skill directory dropped, the
-retired folder not gathered, the filter widened to `wiki`, matched at any
+retired folder not gathered, the requested name cut or stripped, the filter
+widened to `wiki`, matched at any
 depth, or applied below the root, an unread listing returned as empty, `files`
 losing the hidden paths). The routing was run in headless Chromium against the
 real `static/` with the API stubbed, desktop light and dark and a phone

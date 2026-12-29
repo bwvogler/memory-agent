@@ -1752,10 +1752,6 @@ async def reflect(identity: CurrentUser) -> JSONResponse:
     return JSONResponse({"turn_id": turn.id}, status_code=202)
 
 
-# A skill name arrives in a URL. Real ones are short; this only bounds it.
-MAX_SKILL_NAME_CHARS = 64
-
-
 @app.get("/api/skills", dependencies=AUTHENTICATED)
 async def skills_overview(skill: str | None = None) -> dict[str, Any]:
     """What the agent's skills are, how each is doing, and what changed.
@@ -1791,7 +1787,13 @@ async def skills_overview(skill: str | None = None) -> dict[str, Any]:
     showing, which is the condition that amendment rests on. Either is
     **null with `files_error`** when the wiki's listing could not be read.
     """
-    wanted = (skill or "").strip()[:MAX_SKILL_NAME_CHARS] or None
+    # The name exactly as asked, neither cut nor stripped. A skill is any
+    # directory holding a `SKILL.md`, and the store will hold one named with
+    # 70 characters or a trailing space; cutting the name here once put such
+    # a skill's files on no page at all - not its own, since the prefix no
+    # longer matched, and not "Other files", since its full name is listed.
+    # It is only ever compared and passed as a query parameter.
+    wanted = skill or None
     listed = await asyncio.to_thread(agent.skill_inventory)
     retired = await asyncio.to_thread(evolve.retired_skills)
     kb_paths: list[str] | None
@@ -1856,9 +1858,7 @@ async def skill_source(skill: str = "", file: str = "") -> dict[str, Any]:
     any path is built, and the file is resolved, then checked for
     containment, then for being markdown, then for size.
     """
-    body, why = await asyncio.to_thread(
-        evolve.read_image_skill_file, skill[:MAX_SKILL_NAME_CHARS], file
-    )
+    body, why = await asyncio.to_thread(evolve.read_image_skill_file, skill, file)
     if body is None:
         if why == evolve.IMAGE_FILE_REFUSED:
             raise HTTPException(400, "not a markdown file of this skill")

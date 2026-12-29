@@ -686,6 +686,10 @@ the real `static/` with the API stubbed, desktop light and dark and a phone
 profile: a skill, a reference and back, a save and a 409 that kept the typed
 text, the built-in skill with one Edit and none on its instructions, and
 `<script>`, `<img onerror>` and `javascript:` in a skill body and a file name,
-none of which ran or became an element. Not measured here: the container
+none of which ran or became an element. Two races were run there too, since
+the editor is drawn in the Skills view's own pane: an Undo answering after
+Edit, and the view's refresh timer firing while Edit was still fetching the
+page. Either used to paint the view over the editor; `editorHoldsPane` in
+`static/app.js` is what a reload now asks first. Not measured here: the container
 tests for the listing and the source route on the real mount were written and
 left to CI, and no household has used it.

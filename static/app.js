@@ -322,7 +322,9 @@ function skillsLocOf(path) {
   if (!tier) return null;
   if (parts.length === 1) return {};
   const name = parts[1];
-  if (parts.length === 2) return /\.[a-z0-9]+$/i.test(name) ? { loose: clean } : { name };
+  // Directly in the folder, a markdown file is loose and anything else is a
+  // skill's directory - `v1.2` is a name, and the listing is markdown only.
+  if (parts.length === 2) return /\.md$/i.test(name) ? { loose: clean } : { name };
   const file = parts.slice(2).join('/');
   // A skill's own SKILL.md is its page; a directory inside one is its page too.
   if (!/\.[a-z0-9]+$/i.test(file) || (tier === 'kb' && file === 'SKILL.md')) return { name };
@@ -695,7 +697,9 @@ const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 // instead. The synthetic https: origin is just a resolver; only the
 // resulting path is used.
 function resolveKbHref(href, baseDir) {
-  const base = 'https://kb.invalid/' + (baseDir ? baseDir + '/' : '');
+  // The directory is a path, not URL text: one named `a?b#c` or `50%` would
+  // otherwise turn into a query, a fragment or a bad escape.
+  const base = 'https://kb.invalid/' + (baseDir ? baseDir.split('/').map(encodeURIComponent).join('/') + '/' : '');
   let url;
   try { url = new URL(href, base); } catch { return href; }
   return decodeURIComponent(url.pathname.replace(/^\/+/, ''));
@@ -970,6 +974,18 @@ document.addEventListener('selectionchange', handleSelectionChange);
 const editBtn = document.getElementById('edit-page');
 // {path, returnTo, sha, original, area, status, save, saving}
 let editing = null;
+// The pane token startEdit took, while it waits for the page's source and
+// `editing` is not set yet. The editor is drawn in whatever pane it was
+// opened from, and in the Skills view that pane stays current underneath it,
+// so anything that redraws that view in place must know an editor is up or
+// on its way: see editorHoldsPane.
+let editorOpeningSeq = null;
+
+// True while the centre pane is the editor's, or about to be. A navigation
+// bumps paneSeq, which ends "about to be" without anyone clearing it.
+function editorHoldsPane() {
+  return !!editing || editorOpeningSeq === paneSeq;
+}
 
 // Mirrors kb.edit_refusal. The server is the authority; this only keeps the
 // button from offering something that would be refused.
@@ -1033,6 +1049,7 @@ async function startEdit(target) {
   // Takes the pane token, so a render still in flight cannot paint over the
   // editor once it is up.
   const seq = ++paneSeq;
+  editorOpeningSeq = seq; // before the first await
   editBtn.disabled = true;
   let source;
   try {
@@ -1044,6 +1061,7 @@ async function startEdit(target) {
     return;
   } finally {
     editBtn.disabled = false;
+    if (editorOpeningSeq === seq) editorOpeningSeq = null;
   }
   if (seq !== paneSeq) return;
 
@@ -1973,19 +1991,28 @@ async function fetchSkillDoc(name, entry) {
 
 // `quiet` redraws in place, without the Loading placeholder: after an undo,
 // or when the conversation says a skill just changed.
+//
+// The editor opened from this view is drawn in this pane while the pane is
+// still this view's, and startEdit bumps paneSeq BEFORE its own fetch - so a
+// reload that starts after that bump passes the seq check and would paint
+// over the editor, leaving `editing` set with nothing on screen. Hence
+// editorHoldsPane, asked before starting and again after every await. A real
+// navigation never meets it: openBackstage has already left the editor and
+// moved paneSeq on.
 async function loadSkills(loc, opts) {
   const at = loc || {};
+  if (editorHoldsPane()) return;
   const seq = paneSeq;
   if (!(opts && opts.quiet)) backstageLoading('skills');
   let data;
   try {
     data = await tasksFetch('/api/skills' + (at.name ? '?skill=' + encodeURIComponent(at.name) : ''));
   } catch (e) {
-    if (seq !== paneSeq) return;
+    if (seq !== paneSeq || editorHoldsPane()) return;
     renderSkillsError(backstageBody('skills'), e && e.message, skillHandlers);
     return;
   }
-  if (seq !== paneSeq || !showingSkills(at)) return;
+  if (seq !== paneSeq || editorHoldsPane() || !showingSkills(at)) return;
   if (!at.name && !at.loose) {
     renderSkillsView(data, backstageBody('skills'), skillHandlers);
     return;
@@ -2018,7 +2045,7 @@ async function loadSkills(loc, opts) {
   await Promise.all(shown.map(async (entry) => {
     docs.set(skillDocKey(entry.tier, entry.file), await fetchSkillDoc(at.name, entry));
   }));
-  if (seq !== paneSeq || !showingSkills(at)) return;
+  if (seq !== paneSeq || editorHoldsPane() || !showingSkills(at)) return;
 
   const body = backstageBody('skills');
   if (at.loose || at.file) {
@@ -2048,7 +2075,7 @@ function refreshSkillsIfOpen() {
   if (!currentPane || currentPane.kind !== 'skills') return;
   clearTimeout(skillsRefreshTimer);
   skillsRefreshTimer = setTimeout(() => {
-    if (!editing && currentPane && currentPane.kind === 'skills') loadSkills(currentPane.loc, { quiet: true });
+    if (!editorHoldsPane() && currentPane && currentPane.kind === 'skills') loadSkills(currentPane.loc, { quiet: true });
   }, 600);
 }
 

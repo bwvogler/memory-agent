@@ -83,6 +83,11 @@ def world(tmp_path, monkeypatch):
     _put(workspace, "skills/GUIDE.md", "# How skills are written\n")
     _put(workspace, "retired-skills/README.md", "# Retired\n")
     _put(workspace, "skills/half-made/notes.md", "no SKILL.md here\n")
+    # Any directory name the store can hold is a skill if it has a SKILL.md.
+    for odd in ODD_NAMES:
+        _put(workspace, f"skills/{odd}/SKILL.md", SKILL.format(name="odd"))
+        _put(workspace, f"skills/{odd}/references/deep.md", "# Deep\n")
+    _put(workspace, f"retired-skills/{LONG_NAME}/SKILL.md", "# Retired copy\n")
     # Not the Skills view's at all.
     _put(workspace, "wiki/skills/knots.md", "# Knots\n")
     _put(workspace, "wiki/recipes/soup.md", "# Soup\n")
@@ -114,6 +119,12 @@ def by_key(files):
     return {(f["tier"], f["file"]): f for f in files}
 
 
+# Names a reflection cannot make (`evolve._SKILL_NAME`) and the store will
+# still hold, because an ordinary turn's Write or a person can make them.
+LONG_NAME = "a-very-long-skill-name-" + "x" * 60
+ODD_NAMES = (LONG_NAME, " spaced name ", "odd %?#&=+name", "v1.2", "Ünï-cødé")
+
+
 # --- the condition the ADR 0018 amendment rests on ---------------------------
 
 
@@ -123,7 +134,8 @@ def test_every_file_the_tree_stopped_showing_is_listed_in_the_skills_view(world)
     a file on two skills' pages would be one of them lying about whose it is."""
     _, workspace = world
     hidden = [p for p in _md_under(workspace) if kbview.in_skills_view(p)]
-    assert len(hidden) == 15  # the fixture, so an empty comparison cannot pass
+    assert len(hidden) == 26  # the fixture, so an empty comparison cannot pass
+    assert len(LONG_NAME) > 64
 
     top = overview()
     seen = [f["path"] for f in top["loose_files"]]
@@ -133,6 +145,20 @@ def test_every_file_the_tree_stopped_showing_is_listed_in_the_skills_view(world)
 
     assert sorted(seen) == sorted(hidden)
     assert len(seen) == len(set(seen))
+
+
+@pytest.mark.parametrize("name", ODD_NAMES)
+def test_a_skill_with_an_awkward_name_has_its_files_on_its_own_page(world, name):
+    """Over 64 characters, outer whitespace, URL punctuation, a dot: the page
+    is asked for by the name exactly as the listing gave it, and holds the
+    skill's files. The name was once cut and stripped on the way in, so the
+    prefix matched nothing and the page said the skill had no SKILL.md."""
+    assert name in {s["name"] for s in overview()["skills"]}
+    files = by_key(overview(name)["files"])
+    assert files["kb", "SKILL.md"]["kb_path"] == f"skills/{name}/SKILL.md"
+    assert files["kb", "SKILL.md"]["inline"] == "instructions"
+    assert files["kb", "references/deep.md"]["kind"] == "reference"
+    assert not any(name in f["path"] for f in overview()["loose_files"])
 
 
 def test_the_tree_and_the_root_index_omit_the_two_folders_and_nothing_else(world):
