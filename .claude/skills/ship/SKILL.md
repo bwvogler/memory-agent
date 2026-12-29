@@ -15,7 +15,9 @@ disable-model-invocation: true
 
 This repo's bead ledger (`.beads/`) is retired: do not run `bd close` or
 `bd export`, and do not commit `.beads/issues.jsonl`. An `img-` id has no
-copy in prod and needs nothing from this skill.
+copy in prod and needs nothing from this skill. Work on the app is a GitHub
+issue on this repo, closed by its pull request's `Fixes #N`; `.beads/MOVED.md`
+says which issue an old bead id became.
 
 What is left is the manifest. A task in prod's ledger (usually a `kb-` id) is
 closed by a line in `docs/shipped-beads.jsonl`, applied by

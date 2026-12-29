@@ -599,14 +599,17 @@ _DEFERRAL = re.compile(
 # this code: there `bd` files into this repository's own ledger and
 # `python -m app.tasks add` into the household's. Reopening or annotating an
 # existing task counts too - the work reached the ledger either way, which is
-# the whole requirement.
+# the whole requirement. That repository ledger is retired now: a laptop
+# session files app work as a GitHub issue, which the hook recognises itself
+# (`filed_an_issue`), and `bd` stays in the pattern only so an old habit is
+# not blocked twice.
 #
 # The names are spelled here rather than imported from app/tasks.py because
 # this module must import under bare stdlib python3 for the laptop hook, and
 # app/tasks.py imports the SDK. tests/test_tasks.py pins the two as equal.
 FILING_TOOLS = frozenset({"mcp__tasks__add", "mcp__tasks__update", "mcp__tasks__note"})
 _FILED = re.compile(
-    # bd is still how this repo's own ledger is filed from a laptop; the other
+    # bd was how this repo's own ledger was filed from a laptop; the other
     # two are the deployed ledger, from the app's CLI or through scripts/fly.sh.
     r"\bbd\s+(create|quick|note|update|dep\s+add)\b"
     r"|\bapp\.tasks\s+add\b|\bfly\.sh\b.*\btasks\s+add\b"

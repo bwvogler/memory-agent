@@ -997,7 +997,8 @@ comes back rather than being nagged about.
 The deferred-work guard is scoped to sessions with a live mount, since this is
 also where the app is developed, and it offers two ledgers: wiki content to
 prod's task ledger (`scripts/fly.sh --write tasks add`) where the household
-agent can act on it, app work to this repo's committed `.beads/`.
+agent can act on it, app work to a GitHub issue on this repository, and a
+command that creates one counts as filing (`filed_an_issue`).
 
 What stays lost is stated rather than patched: no signal bead, no conversation
 event, no `AGENT_GUIDE.md` in the prompt, no Revert button. The `kb-direct`
@@ -1479,7 +1480,7 @@ were taken from TypeSafe's OpenAPI document and then checked against the
 service: `tests/test_live_decide.py` (needs `--live` and a key) passes, and
 the amendment in ADR 0022 records the first measured answers and latencies.
 That proves the wire format and that a passage inside a question is read; it
-fits no threshold, so `img-u33` still gates enforcing anything. `conftest.py`
+fits no threshold, so `img-u33` (issue #90) still gates enforcing anything. `conftest.py`
 blanks the key for every fast-tier
 test and for the container stack in both tiers, for the reason it blanks
 Voyage's. See `docs/decisions/0022`, including what each purpose sends.
@@ -2432,15 +2433,37 @@ overwritten.
 
 **This repository's bead ledger is retired.** Do not file, close, pull or
 export a bead: no `bd create`, `bd close`, `scripts/beads-pull.sh` or
-`bd export`, and no `.beads/issues.jsonl` in a commit. Work on the app is
-carried by its pull request, and by the ADR when a decision is worth keeping.
-Something found and not done is said to the person and written in the pull
-request's description; nothing here files it for you.
+`bd export`, and no `.beads/issues.jsonl` in a commit.
 
-`.beads/issues.jsonl` stays in the repository as the record of what was open
-on the day the ledger stopped: 22 beads, among them `img-u33`, the gate on
-enforcing any Jev decision. They were not moved anywhere. An `img-` or `kb-`
-id in this file, an ADR or a commit message still names a line in that file.
+**Work on the app or this repository is tracked as GitHub issues on this
+repository.** Something found and not done is filed as an issue, in the same
+session that found it, and named in the pull request's description; saying it
+in chat is not filing it. The pull request that does the work closes the issue
+(`Fixes #N`). A decision worth keeping still goes in an ADR. From a cloud
+session:
+
+```sh
+gh api repos/bwvogler/memory-agent/issues -f title="Short, specific title" \
+  -F body=@issue.md -f 'labels[]=bug'     # or enhancement
+```
+
+and `gh issue create` does the same from a laptop. Write the body for someone
+with no memory of the session: what needs doing, where, and why.
+
+Two limits. **This repository is public, so an issue is public**: it never
+quotes wiki content, chat text, a production row or anything else about the
+household, and a defect found by reading production is described, not pasted.
+And an issue is for the app. Work on the wiki's *content* (a page to write, a
+folder to restructure) goes to production's task ledger, where the household
+agent can act on it: `scripts/fly.sh --write tasks add`, with the person's
+say-so.
+
+`.beads/issues.jsonl` stays in the repository as the frozen record of the old
+ledger. The beads that were open on the day it stopped and still worth doing
+are issues now, labelled `from-beads`; `.beads/MOVED.md` maps each bead id to
+its issue, and says which were already done. An `img-` or `kb-` id in this
+file, an ADR or a commit message still names a line in `issues.jsonl`, and
+that table says where it went.
 
 Three things are not retired, and are easy to take for part of it:
 

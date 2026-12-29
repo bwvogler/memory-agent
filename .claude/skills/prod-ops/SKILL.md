@@ -55,6 +55,11 @@ run `scripts/beads-pull.sh`: it imports into `.beads/` and exports
 `.beads/issues.jsonl`, which is no longer committed to. Prod's tasks are read
 where they are.
 
+An `image` task there that should be worked becomes a GitHub issue on this
+repo. Write it fresh: say what is wrong with the app and where, and name the
+task id. Do not paste the task's text, which can quote a household prompt or
+a page, into a public issue.
+
 ### Look at prod's tasks
 
 ```sh
@@ -71,7 +76,6 @@ agent marks an idea about the app rather than the wiki.
 ```sh
 scripts/fly.sh --write tasks update <id> --add-label image
 ```
-then pull.
 
 ### Undo an accidental close
 

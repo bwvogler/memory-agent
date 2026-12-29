@@ -20,6 +20,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 _HOOK = Path(__file__).resolve().parent.parent / "scripts" / "kb_guard_hook.py"
 _spec = importlib.util.spec_from_file_location("kb_guard_hook", _HOOK)
 assert _spec and _spec.loader
@@ -266,7 +268,9 @@ def test_the_stop_guard_blocks_unfiled_deferral_on_a_live_mount(tmp_path):
     assert out["decision"] == "block"
     # Both ledgers, because which one is right depends on the subject.
     assert "scripts/fly.sh --write tasks add" in out["reason"]
-    assert "--labels image" in out["reason"]
+    assert "gh issue create" in out["reason"]
+    # The retired ledger's command is no longer offered as a way to file.
+    assert "--labels image" not in out["reason"]
 
 
 def test_the_stop_guard_blocks_at_most_once(tmp_path):
@@ -287,6 +291,60 @@ def test_a_subagents_deferral_does_not_block_the_parent(tmp_path):
         [_user("go"), _says("I'll leave that as a follow-up", sidechain=True)],
     )
     assert hook.handle_stop({"transcript_path": path}, repo) == {}
+
+
+def _runs(command: str, text: str = "That's a follow-up for a later session.") -> dict:
+    return {
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": text},
+                {"type": "tool_use", "input": {"command": command}},
+            ],
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'gh issue create --title "x" --body "y" --label bug',
+        "gh api repos/o/r/issues -f title=x -F body=@issue.md",
+        "gh api -X POST repos/o/r/issues -F body=@issue.md -f title='a b'",
+    ],
+)
+def test_a_turn_that_filed_a_github_issue_is_not_blocked(tmp_path, command):
+    """App work is filed as an issue on this repo, so that is filing too."""
+    repo = make_repo(tmp_path, mounted=True)
+    path = _transcript(tmp_path, [_user("go"), _runs(command)])
+    assert hook.handle_stop({"transcript_path": path}, repo) == {}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh issue list --label from-beads",
+        "gh api repos/o/r/issues?state=open",
+        "gh api repos/o/r/issues/90/comments -f body=x -f title=y",
+        "gh api repos/o/r/pulls -f title=x",
+    ],
+)
+def test_reading_issues_is_not_filing_one(tmp_path, command):
+    repo = make_repo(tmp_path, mounted=True)
+    path = _transcript(tmp_path, [_user("go"), _runs(command)])
+    assert hook.handle_stop({"transcript_path": path}, repo)["decision"] == "block"
+
+
+def test_an_issue_filed_for_an_earlier_request_does_not_excuse_this_one(tmp_path):
+    repo = make_repo(tmp_path, mounted=True)
+    rows = [
+        _user("first"),
+        _runs('gh issue create --title "x"', text="Filed it."),
+        _user("second"),
+        _says("I'll leave that as a follow-up for a later session."),
+    ]
+    path = _transcript(tmp_path, rows)
+    assert hook.handle_stop({"transcript_path": path}, repo)["decision"] == "block"
 
 
 def test_a_turn_that_filed_a_bead_is_not_blocked(tmp_path):
