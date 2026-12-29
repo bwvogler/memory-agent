@@ -21,7 +21,9 @@
 # `pytest --container`, which is the only tier that would have caught the mcp
 # break, because it is the only one that boots the thing.
 
-claude-agent-sdk>=0.2.0,<0.3.0
+# The floor is the first release with `snapshot` on the preset system prompt
+# (app/agent.py), which an older one would ignore without a word.
+claude-agent-sdk>=0.2.153,<0.3.0
 
 # Declared explicitly, not leaned on as a transitive dependency of the agent
 # SDK - claude-agent-sdk wraps the CLI subprocess and does not pull this in.

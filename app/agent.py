@@ -1078,6 +1078,14 @@ def _options(
                 shared=turn is not None and turn.conversation_id is not None,
                 chats=chat_search.available_to(turn),
             ),
+            # Without this the CLI records the prompt on a session's first
+            # request and re-sends that copy on every `resume`, so a chat that
+            # already exists never sees an edited AGENT_GUIDE.md, a skill
+            # description reflection rewrote, or a prompt a deploy changed -
+            # not until it compacts, which a small chat never does. An
+            # unchanged prompt is still a cache hit; a changed one re-sends
+            # this chat's history once. See docs/decisions/0004.
+            "snapshot": False,
         },
         # Still acceptEdits, so writing the wiki never prompts - that is the
         # product. What changed is that a tool this does NOT cover used to be

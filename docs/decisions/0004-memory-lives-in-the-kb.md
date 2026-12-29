@@ -98,3 +98,32 @@ The cost: reflection may not write `AGENT_GUIDE.md`, and could not write
 `CLAUDE.md` either, so nothing is lost there. But conventions and notes now
 share one file, and a turn that rewrites the notes carelessly can damage the
 conventions. Savepoints and version history are the recovery.
+
+## Amendment: an existing chat did not see an edited guide
+
+"Loaded on every turn" was true of this app and not of what reached the model.
+The CLI records a session's system prompt on its first request and re-sends the
+recorded copy on every `resume`, until the session compacts. `_options` built a
+fresh prompt each turn and the CLI discarded it. So in a chat that already
+existed, an edited `AGENT_GUIDE.md`, a skill description reflection had
+rewritten and a prompt changed by a deploy all did nothing.
+
+Measured with SDK 0.2.205 and CLI 2.1.358, the versions production ran, using
+the app's own `_options` against a stub Messages API: edit the guide, resume,
+and the old text was sent; after `/compact`, or in a new chat, the new one.
+Production's contexts were typically 26-36k tokens, far too small to compact by
+themselves, so the stale prompt could last as long as the chat.
+
+`_options` now sets `"snapshot": False`, and the prompt is rebuilt on every
+request. **The cost** is that a changed prompt misses the cache, so the next
+turn of each continued chat re-sends its history: about $0.08 at those sizes on
+Sonnet 5.5, and nothing extra if the five-minute cache had already expired. The
+SDK's documentation advises against this in production, for that cost and
+because the model can lose its earlier thinking when the prompt changes. It is
+accepted here because the guide is the agent's memory. What it asks in return
+is that `_system_prompt_append` stays byte-identical while its files do.
+
+A paused reflection still resumes with its recorded prompt; it is a short
+continuation of one piece of work, told separately what changed. `tests/
+test_resumed_prompt.py` drives the bundled CLI, so an SDK release that changes
+what the option means fails there.

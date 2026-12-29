@@ -354,6 +354,15 @@ a real skill would. It is read fresh every turn because a reflection turn's
 *entire* permitted change is a description, so a cached listing would make
 self-improvement land somewhere nothing re-reads.
 
+**Reading it fresh is not enough; `_options` must also send it.** By default
+the CLI records a session's system prompt on its first request and re-sends
+that copy on every `resume`, so an existing chat kept its original guide, skill
+listing and prompt until it compacted. `"snapshot": False` on the preset turns
+that off, and `tests/test_resumed_prompt.py` runs the real CLI against a stub
+API to prove it. A changed prompt costs that chat one uncached re-send of its
+history; an unchanged one costs nothing, so nothing that varies per turn may go
+into `_system_prompt_append`. See the last amendment in `docs/decisions/0004`.
+
 Two rules fall out. An image skill wins over a same-named KB directory, because
 `memory/skills/kb-curator/` holds only a `LEARNED.md` overlay and letting it win
 would drop the real skill. And a skill whose description will not parse is left
