@@ -332,8 +332,10 @@ nav .section-header .icon, nav .dir-header .icon, nav a .icon {
    once expanded, so the two need matching centers or the line reads as
    offset from the arrow that opens it - which is exactly what a 14px toggle
    next to an 18px guide looked like. */
+/* Full row height, cancelling the row's padding as .tree-guide does: the rest
+   of the row opens the directory, so a near miss here must still toggle. */
 nav .dir-toggle {
-  width: 18px; height: 18px; flex-shrink: 0; align-self: center; position: relative;
+  width: 18px; flex-shrink: 0; align-self: stretch; margin: -4px 0; position: relative;
 }
 /* A CSS-drawn chevron rather than a Unicode triangle glyph - a font's own
    glyph metrics rarely center a triangle exactly in its box (part of why the
