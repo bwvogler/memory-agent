@@ -447,6 +447,10 @@ measurement driven over HTTP:
   about two seconds, so a savepoint taken sooner does not see the change and
   the next one does. Setting the file's time through the mount did not close
   the gap. The test polls rather than sleeps.
+- `view:` with no value, `view: null` and `view: ~` are each stored as
+  `{"view": null}`, a present key of type `null`, not a dropped one; the set
+  statement treats that like an absent key, since the page reads it as the
+  default view and it holds nothing to lose.
 - `jsonb_set` returns its target unchanged, without error, when `view` is
   absent and when `view` is not an object. `ON CONFLICT` is refused on this
   table ("does not support deferrable unique constraints").

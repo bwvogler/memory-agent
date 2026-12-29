@@ -2646,12 +2646,17 @@ WHERE  filetype = '{DIRECTORY_FILETYPE}' AND path = $1
 # `view` is missing (hence the `||`), and when `view` is not an object (hence
 # the WHERE, and `ICON_UNREADABLE`); and `ON CONFLICT` cannot be used on this
 # table at all, because its unique constraint is deferrable.
+#
+# An empty `view:` is not a missing one: the store keeps `view:`, `view: null`
+# and `view: ~` as `{"view": null}` (measured), a key that is present and
+# whose type is `null`. The page reads that as the default view, and it holds
+# nothing a write could lose, so it takes the same branch as an absent key.
 _ICON_SET_SQL = (
     _PATHS_CTE
     + """
 UPDATE tigerfs.memory m
 SET    headers = jsonb_set(
-           CASE WHEN m.headers ? 'view' THEN m.headers
+           CASE WHEN jsonb_typeof(m.headers -> 'view') = 'object' THEN m.headers
                 ELSE coalesce(m.headers, '{}'::jsonb) || '{"view": {}}'::jsonb
            END,
            '{view,icon}', to_jsonb($2::text), true)
@@ -2659,7 +2664,7 @@ FROM   paths
 WHERE  m.id = paths.id AND paths.filetype = 'file' AND paths.path = $1
   AND  (m.headers IS NULL OR jsonb_typeof(m.headers) = 'object')
   AND  (m.headers IS NULL OR NOT m.headers ? 'view'
-        OR jsonb_typeof(m.headers -> 'view') = 'object')
+        OR jsonb_typeof(m.headers -> 'view') IN ('object', 'null'))
 RETURNING m.headers
 """
 )

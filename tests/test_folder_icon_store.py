@@ -37,6 +37,7 @@ ROOT = "icon-probe"
 FULL = f"{ROOT}/full"
 BARE = f"{ROOT}/bare"
 ODD = f"{ROOT}/odd"
+EMPTY = ("blank", "null", "tilde")
 
 # Runs inside the app container. `setup` builds three folders through the
 # mount, the way an agent would; `state` reports each folder's `VIEW.md` as
@@ -99,7 +100,7 @@ async def row(rel):
 
 async def state():
     out = {}
-    for name in ("full", "bare", "odd"):
+    for name in ("full", "bare", "odd", "blank", "null", "tilde"):
         rel = f"icon-probe/{name}/VIEW.md"
         on_mount = ROOT / name / "VIEW.md"
         out[name] = {
@@ -135,6 +136,13 @@ async def main():
             (ROOT / "full" / "soup.md").write_text("# Soup\n")
             (ROOT / "bare" / "page.md").write_text("# A page\n")
             (ROOT / "odd" / "VIEW.md").write_text("---\nview: just some text\n---\n")
+            # Three ways to write a `view:` with nothing in it, each beside a
+            # `page:` block and a body that must survive.
+            for name, value in (("blank", ""), ("null", " null"), ("tilde", " ~")):
+                (ROOT / name).mkdir(parents=True, exist_ok=True)
+                (ROOT / name / "VIEW.md").write_text(
+                    f"---\nview:{value}\npage:\n  header: [when]\n---\nKept.\n"
+                )
             out = {"savepoint": await kb.create_savepoint(args[0])}
         elif cmd == "state":
             out = await state()
@@ -201,6 +209,13 @@ def measure(stack: str) -> dict:
     m["after_bare"] = probe("state")
     m["dir_bare"] = view_of(stack, BARE)
     m["savepoint_2"] = probe("savepoint", "icon-probe-2", f"{BARE}/VIEW.md")
+
+    # 2b. a `view:` with nothing in it takes an icon like a missing one
+    m["set_empty"] = {n: put(stack, f"{ROOT}/{n}", "star").status_code for n in EMPTY}
+    m["after_empty"] = probe("state")
+    m["dir_empty"] = {n: view_of(stack, f"{ROOT}/{n}") for n in EMPTY}
+    m["clear_empty"] = {n: put(stack, f"{ROOT}/{n}", None).status_code for n in EMPTY}
+    m["after_clear_empty"] = probe("state")
 
     # 3. what is refused, and leaves everything as it was
     m["refusals"] = {
@@ -312,6 +327,33 @@ def test_a_folder_with_no_view_gets_one_holding_only_the_icon(m):
     # ...and a savepoint holds it.
     assert m["savepoint_2"]["seen"] is True
     assert f"{BARE}/VIEW.md" in m["savepoint_2"]["files"]
+
+
+def test_an_empty_view_is_a_null_key_and_takes_an_icon_like_a_missing_one(m):
+    """`view:` with no value, `view: null` and `view: ~` are all stored as a
+    key that is present and null. The page reads that as the default view, so
+    the picker must not call it unreadable."""
+    for name in EMPTY:
+        before = m["before"][name]["row"]
+        # The store's behaviour this case exists for. If the key is ever
+        # dropped instead, the null branch in the statement is dead.
+        assert before["headers"] == {"view": None, "page": {"header": ["when"]}}, name
+        assert m["set_empty"][name] == 200, name
+        after = m["after_empty"][name]["row"]
+        assert after["headers"] == {
+            "view": {"icon": "star"},
+            "page": {"header": ["when"]},
+        }, name
+        assert after["body"] == before["body"], name
+        assert "Kept." in after["body"]
+        assert m["dir_empty"][name]["view"]["icon"] == "star", name
+        assert m["dir_empty"][name]["page"] == {"header": ["when"]}, name
+        assert m["dir_empty"][name]["warnings"] == [], name
+        assert m["clear_empty"][name] == 200, name
+        assert m["after_clear_empty"][name]["row"]["headers"] == {
+            "view": {},
+            "page": {"header": ["when"]},
+        }, name
 
 
 def test_what_is_refused_changes_nothing(m):

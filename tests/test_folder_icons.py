@@ -465,6 +465,10 @@ def test_the_statements_touch_one_key_and_never_replace_the_column():
     """The shape the container tier measures, pinned so a rewrite that sent
     the whole `headers` back would have to change this test."""
     assert "jsonb_set" in kb._ICON_SET_SQL
+    # An empty `view:` is stored as a null key and takes an icon like a
+    # missing one; text or a list there is still refused.
+    assert "IN ('object', 'null')" in kb._ICON_SET_SQL
+    assert "m.headers ? 'view' THEN" not in kb._ICON_SET_SQL
     assert "'{view,icon}'" in kb._ICON_SET_SQL
     assert "$3" not in kb._ICON_SET_SQL
     assert "#- '{view,icon}'" in kb._ICON_CLEAR_SQL
