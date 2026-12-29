@@ -596,5 +596,9 @@ launched the way a message is, so it would have been given a note. It is not:
 nobody typed its prompt, which is the same text every time, and it starts
 without `resume`. A path is offered once per conversation because the note
 stays in the transcript, and across cold runs it does not, so the first run
-would have used the pages up for every later one. A person's reply in that
-chat is an ordinary message and gets a note as usual.
+would have used the pages up for every later one.
+
+A person's reply in that chat is an ordinary message and gets a note. A run's
+session becomes the chat's, though, so a reply after it resumes a transcript
+without the notes from before. What was offered is therefore counted from the
+chat's last scheduled run, not from its beginning.

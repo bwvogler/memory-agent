@@ -798,6 +798,53 @@ def test_two_messages_sent_before_either_is_read_share_no_page(searched, monkeyp
     assert offered.count("wiki/projects/patio.md") == 1
 
 
+def test_a_note_read_while_the_log_is_being_read_is_still_counted(
+    searched, monkeypatch
+):
+    """The agent reads the first message after the store has answered and
+    before the lookup sees the answer: the note has left the turn, and its
+    event is not in the answer."""
+    from claude_agent_sdk import UserMessage  # noqa: PLC0415
+
+    turn = _turn()
+    _open()
+    first = asyncio.run(related.find(turn, MESSAGE))
+    assert first is not None
+    turn.awaiting_read.append("u-1")
+    related.hold(turn, first, "u-1")
+    real = conversations.events_of_kinds
+
+    async def overtaken(*args, **kwargs):
+        rows = await real(*args, **kwargs)
+        agent._mark_read(turn, UserMessage(content=[], uuid="u-1"))
+        return rows
+
+    monkeypatch.setattr(conversations, "events_of_kinds", overtaken)
+    assert asyncio.run(related.find(turn, MESSAGE)) is None
+    assert len(_events()) == 1
+
+
+def test_a_scheduled_run_makes_earlier_pages_new_again(searched):
+    """Its session replaces the chat's, so the next reply resumes a
+    transcript that holds none of the notes from before it."""
+    turn = _turn()
+    _open()
+    related.record(turn, asyncio.run(related.find(turn, MESSAGE)))
+    conv = conversations.get(CONV)
+    assert conv is not None
+
+    # What a person says does not, even when they say the word.
+    conv.append("user_message", json.dumps({"text": '"scheduled": "x"'}))
+    assert asyncio.run(related.find(turn, MESSAGE)) is None
+
+    conv.append("user_message", json.dumps({"text": "p", "scheduled": "bins"}))
+    again = asyncio.run(related.find(turn, MESSAGE))
+    assert again is not None
+    assert "wiki/projects/patio.md" in again.note
+    related.record(turn, again)
+    assert asyncio.run(related.find(turn, MESSAGE)) is None
+
+
 def test_a_note_with_no_read_marker_to_wait_for_is_recorded_at_the_send():
     """Held for a marker that never comes, the event would never be written
     and the same pages would be offered on every later message."""

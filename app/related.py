@@ -276,17 +276,32 @@ async def _guides_for(pages: Iterable[Page], skip: frozenset[str]) -> list[str]:
     return guides
 
 
+# What `offered_before` reads: the offers, and the messages because one a
+# schedule sent starts the chat's session afresh.
+_SPOKEN = "user_message"
+_OFFER_KINDS = (EVENT, _SPOKEN)
+
+
 def offered_before(events: Iterable[tuple[str, str]]) -> frozenset[str]:
-    """Every path earlier `related` events in a conversation offered."""
+    """Every path a conversation's `related` events have offered, in order.
+
+    Forgotten at a scheduled run's `user_message`: a run starts without
+    `resume` and its session becomes the chat's (app/schedule.py), so the
+    notes before it are not in the transcript the next reply resumes.
+    """
     seen: set[str] = set()
     for kind, data in events:
-        if kind != EVENT:
+        if kind not in _OFFER_KINDS:
             continue
         try:
             payload = json.loads(data)
         except ValueError:
             continue
         if not isinstance(payload, dict):
+            continue
+        if kind == _SPOKEN:
+            if payload.get("scheduled"):
+                seen.clear()
             continue
         for page in payload.get("pages") or []:
             if isinstance(page, dict) and page.get("path"):
@@ -412,14 +427,17 @@ async def _find(
     candidates = await search.candidates(text[:QUERY_CHARS], never=NEVER_OFFERED)
     if not candidates:
         return None
-    seen = offered_before(
-        await conversations.events_of_kinds(conversation_id, (EVENT,), mentioning="")
-    )
     # Notes this turn has sent and the agent has not read yet are in no
     # event (`hold`), and a second message sent before the first is read
-    # would be offered the same pages. Read after the await above, so a note
-    # held while the log was being read is counted too.
-    seen |= offered_before((EVENT, held.event) for held in turn.related_unread.values())
+    # would be offered the same pages. Taken before the log is read: one the
+    # agent reads during that await leaves here for a log already answered,
+    # and taken afterwards it would be in neither.
+    held = offered_before((EVENT, h.event) for h in turn.related_unread.values())
+    seen = held | offered_before(
+        await conversations.events_of_kinds(
+            conversation_id, _OFFER_KINDS, mentioning=""
+        )
+    )
     if open_path:
         seen |= {open_path.lstrip("/")}
     offer = select(

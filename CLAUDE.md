@@ -297,7 +297,8 @@ bounded and stripped of bidi controls, because this is wiki text arriving
 unasked on every message. **Once per conversation**: the note stays in the
 transcript across `resume=`, so a path already offered is never repeated, and
 that is read back from the conversation's own `related` events rather than
-held in memory. **It says it is a ranking**, as every search result does.
+held in memory - counted from the chat's last scheduled run, whose fresh
+session replaces the one the earlier notes were in. **It says it is a ranking**, as every search result does.
 And **any failure is no note**: no search state, a 2s timeout, an exception -
 the turn runs as it did before, and only cancellation is let through. That
 timeout can land inside a conversation flush the lookup started, which is
