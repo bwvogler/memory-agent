@@ -921,9 +921,8 @@ let editing = null;
 
 // Mirrors kb.edit_refusal. The server is the authority; this only keeps the
 // button from offering something that would be refused.
-const NOT_HAND_EDITABLE = new Set(['evolution.md']);
 function canEditPath(path) {
-  return !!path && !NOT_HAND_EDITABLE.has(path) && path.split('/').pop() !== 'VIEW.md';
+  return !!path && path.split('/').pop() !== 'VIEW.md';
 }
 
 function editorDirty() {
@@ -1521,6 +1520,12 @@ function openInPane(target) {
 // which is where a person asks the agent to change a task. Addressable as
 // /tasks and /tasks/<id>. static/tasks.js paints; app/taskview.py decides
 // what is shown and counts what is hidden.
+//
+// It shares that place with the Skills view (the Skills-view amendment in
+// docs/decisions/0008): one area behind the one app-bar button, with a
+// switcher above whichever section is showing. `openBackstage(section, id)`
+// is the door to both; the button opens the section used last. /skills and
+// /skills/<name> are addressable the same way, and static/skills.js paints.
 
 const TASKS_FILTERS_KEY = 'memory-agent:tasks-filters';
 const TASKS_DEFAULTS = { status: 'active', quiet: true, label: null, priority: null, filed_by: null, q: '', sort: 'priority' };
@@ -1538,18 +1543,59 @@ function loadTaskFilters() {
   return f;
 }
 let taskFilters = loadTaskFilters();
-// Where Close goes: the wiki path the centre pane showed before Tasks opened.
+// Where Close goes: the wiki path the centre pane showed before the area
+// opened. One value for both sections, since switching between them is not
+// leaving.
 let tasksReturnTo = null;
 let taskSearchDebounce = null;
 
-function tasksRouteFromUrl() {
-  const m = location.pathname.match(/^\/tasks(?:\/([^/]+))?\/?$/);
-  if (!m) return null;
-  return { id: m[1] ? decodeURIComponent(m[1]) : null };
+const BACKSTAGE_SECTION_KEY = 'memory-agent:backstage-section';
+
+// The section the app-bar button opens: whichever was looked at last.
+function lastBackstageSection() {
+  let saved = null;
+  try { saved = localStorage.getItem(BACKSTAGE_SECTION_KEY); } catch { saved = null; }
+  return saved === 'skills' ? 'skills' : 'tasks';
 }
 
-function tasksUrl(taskId) {
-  return '/tasks' + (taskId ? '/' + encodeURIComponent(taskId) : '');
+function backstageRouteFromUrl() {
+  const m = location.pathname.match(/^\/(tasks|skills)(?:\/([^/]+))?\/?$/);
+  if (!m) return null;
+  if (m[1] === 'tasks') return { section: 'tasks', id: m[2] ? decodeURIComponent(m[2]) : null };
+  let name = null;
+  // A hand-typed `%` must not stop the page booting.
+  try { name = m[2] ? decodeURIComponent(m[2]) : null; } catch { name = null; }
+  return { section: 'skills', id: name };
+}
+
+function backstageUrl(section, id) {
+  return '/' + (section === 'skills' ? 'skills' : 'tasks') + (id ? '/' + encodeURIComponent(id) : '');
+}
+
+// The switcher and, under it, the node a section paints into. Built once per
+// visit to the area and reused, so a list refreshing in place keeps its
+// scroll and its search focus exactly as it did before there was a switcher.
+function backstageBody(section) {
+  let wrap = content.firstElementChild;
+  if (!wrap || !wrap.classList.contains('backstage') || content.children.length !== 1) {
+    wrap = kbEl('div', 'backstage');
+    wrap.appendChild(kbEl('div', 'backstage-head'));
+    wrap.appendChild(kbEl('div', 'backstage-body'));
+    content.textContent = '';
+    content.appendChild(wrap);
+  }
+  renderBackstageSwitcher(wrap.firstElementChild, section, {
+    onSection: (name) => openBackstage(name, null),
+  });
+  return wrap.lastElementChild;
+}
+
+function backstageLoading(section) {
+  const body = backstageBody(section);
+  body.textContent = '';
+  const prose = kbEl('div', 'prose');
+  prose.appendChild(kbEl('div', 'empty', 'Loading…'));
+  body.appendChild(prose);
 }
 
 function taskQuery(f) {
@@ -1589,27 +1635,38 @@ const taskHandlers = {
   },
 };
 
-async function openTasks(taskId, opts) {
+async function openBackstage(section, id, opts) {
   if (!leaveEditor()) return;
   if (currentPane && (currentPane.kind === 'kb' || currentPane.kind === 'kbdir')) {
     tasksReturnTo = currentPane.path;
   }
-  ++paneSeq; // an article still loading must not land on top of the tasks
-  currentPane = { kind: 'tasks', taskId: taskId || null, filePath: null };
+  const skills = section === 'skills';
+  ++paneSeq; // an article still loading must not land on top of the view
+  currentPane = skills
+    ? { kind: 'skills', skillName: id || null, filePath: null }
+    : { kind: 'tasks', taskId: id || null, filePath: null };
+  try { localStorage.setItem(BACKSTAGE_SECTION_KEY, skills ? 'skills' : 'tasks'); } catch { /* private mode */ }
   updateOneOnOneBar();
   renderViewerContextChip();
   clearPendingSelection();
   setActiveTreeLink(null);
   updateEditButton();
-  if (!(opts && opts.push === false)) history.pushState({}, '', tasksUrl(taskId));
+  if (!(opts && opts.push === false)) history.pushState({}, '', backstageUrl(section, id));
   mainPane.scrollTop = 0;
-  if (taskId) await loadTaskDetail(taskId);
+  if (skills) await loadSkills(id || null);
+  else if (id) await loadTaskDetail(id);
   else await refreshTaskList(false);
 }
 
+function openTasks(taskId, opts) {
+  return openBackstage('tasks', taskId, opts);
+}
+
 function showTasksLoading() {
-  if (content.querySelector('.tasks')) return; // keep the list while it refreshes
-  content.innerHTML = '<div class="prose"><div class="empty">Loading…</div></div>';
+  // Keep the list while it refreshes - the task list, not the Skills view
+  // this may have been switched from.
+  if (content.querySelector('.backstage-body > .tasks:not(.skills)')) return;
+  backstageLoading('tasks');
 }
 
 async function tasksFetch(url) {
@@ -1631,7 +1688,7 @@ async function refreshTaskList(keepSearchFocus) {
     data = await tasksFetch('/api/tasks?' + taskQuery(taskFilters));
   } catch (e) {
     if (seq !== paneSeq) return;
-    renderTasksError(content, e && e.message, taskHandlers);
+    renderTasksError(backstageBody('tasks'), e && e.message, taskHandlers);
     return;
   }
   if (seq !== paneSeq || !currentPane || currentPane.kind !== 'tasks' || currentPane.taskId) return;
@@ -1644,7 +1701,7 @@ async function refreshTaskList(keepSearchFocus) {
   const typing = keepSearchFocus && document.activeElement && document.activeElement.closest
     && document.activeElement.closest('.tasks-search');
   const caret = typing ? document.activeElement.selectionStart : null;
-  const { search } = renderTasksView(data, content, taskHandlers);
+  const { search } = renderTasksView(data, backstageBody('tasks'), taskHandlers);
   if (typing) {
     search.focus();
     search.setSelectionRange(caret, caret);
@@ -1653,7 +1710,7 @@ async function refreshTaskList(keepSearchFocus) {
 
 async function loadTaskDetail(taskId) {
   const seq = paneSeq;
-  content.innerHTML = '<div class="prose"><div class="empty">Loading…</div></div>';
+  backstageLoading('tasks');
   let data;
   try {
     data = await tasksFetch('/api/tasks/' + encodeURIComponent(taskId));
@@ -1661,7 +1718,7 @@ async function loadTaskDetail(taskId) {
     if (seq !== paneSeq) return;
     const message = e && e.status === 404 ? 'There is no task ' + taskId + '.' : (e && e.message);
     const missing = e && e.status === 404;
-    renderTasksError(content, message, {
+    renderTasksError(backstageBody('tasks'), message, {
       ...taskHandlers,
       heading: missing ? 'Not found.' : null,
       onRetry: missing ? null : taskHandlers.onRetry,
@@ -1669,12 +1726,73 @@ async function loadTaskDetail(taskId) {
     return;
   }
   if (seq !== paneSeq) return;
-  renderTaskDetail(data, content, taskHandlers);
+  renderTaskDetail(data, backstageBody('tasks'), taskHandlers);
+}
+
+// --- the Skills section ----------------------------------------------------
+
+function showingSkills(name) {
+  return !!currentPane && currentPane.kind === 'skills' && (currentPane.skillName || null) === (name || null);
+}
+
+const skillHandlers = {
+  icon,
+  onOpen: (name) => openBackstage('skills', name),
+  onBack: () => openBackstage('skills', null),
+  onClose: closeTasks,
+  onRetry: () => openBackstage(
+    'skills', currentPane && currentPane.kind === 'skills' ? currentPane.skillName : null, { push: false }),
+  // The same route the chat card's button uses. A refusal - the skill has
+  // changed since, most often - comes back as its reason for the row to show.
+  onUndo: async (changeId) => {
+    const name = currentPane && currentPane.kind === 'skills' ? currentPane.skillName : null;
+    let res = null;
+    try {
+      res = await fetch('/api/skills/changes/' + encodeURIComponent(changeId) + '/undo', { method: 'POST' });
+    } catch { /* reported below */ }
+    if (!res) return { ok: false, message: 'Could not reach the server.' };
+    if (!res.ok) return { ok: false, message: await responseDetail(res, 'Undo failed (HTTP ' + res.status + ').') };
+    markSkillChangeUndone(changeId);
+    loadFiles(); // an undone creation or retirement changes the tree
+    if (showingSkills(name)) await loadSkills(name, { quiet: true });
+    return { ok: true };
+  },
+};
+
+// `quiet` redraws in place, without the Loading placeholder: after an undo,
+// or when the conversation says a skill just changed.
+async function loadSkills(name, opts) {
+  const seq = paneSeq;
+  if (!(opts && opts.quiet)) backstageLoading('skills');
+  let data;
+  try {
+    data = await tasksFetch('/api/skills' + (name ? '?skill=' + encodeURIComponent(name) : ''));
+  } catch (e) {
+    if (seq !== paneSeq) return;
+    renderSkillsError(backstageBody('skills'), e && e.message, skillHandlers);
+    return;
+  }
+  if (seq !== paneSeq || !showingSkills(name)) return;
+  if (name) renderSkillDetail(data, name, backstageBody('skills'), skillHandlers);
+  else renderSkillsView(data, backstageBody('skills'), skillHandlers);
+}
+
+// A skill changed or a change was undone while the view is open: it is the
+// page that claims to say what the skills are, so it follows.
+// Debounced: a conversation replayed from the start delivers every change
+// it ever announced at once, and that is one refresh, not one each.
+let skillsRefreshTimer = null;
+function refreshSkillsIfOpen() {
+  if (!currentPane || currentPane.kind !== 'skills') return;
+  clearTimeout(skillsRefreshTimer);
+  skillsRefreshTimer = setTimeout(() => {
+    if (currentPane && currentPane.kind === 'skills') loadSkills(currentPane.skillName, { quiet: true });
+  }, 600);
 }
 
 openTasksBtn.addEventListener('click', (e) => {
   e.preventDefault();
-  openTasks(null);
+  openBackstage(lastBackstageSection(), null);
   goToArticleOnMobile();
 });
 
@@ -1689,8 +1807,8 @@ window.addEventListener('popstate', () => {
       return;
     }
   }
-  const tasksAt = tasksRouteFromUrl();
-  if (tasksAt) { openTasks(tasksAt.id, { push: false }); return; }
+  const backstageAt = backstageRouteFromUrl();
+  if (backstageAt) { openBackstage(backstageAt.section, backstageAt.id, { push: false }); return; }
   openKbPath(initialKbPathFromUrl() || '', { push: false });
 });
 
@@ -3643,9 +3761,11 @@ function wireStreamHandlers(stream) {
     skillCards.set(d.change_id, card);
     (turnStatusBox(d.turn_id || '') || chatLog).appendChild(card);
     scroll();
+    refreshSkillsIfOpen();
   });
   stream.addEventListener('skill_change_undone', (e) => {
     const d = parse(e); if (d) markSkillChangeUndone(d.change_id, d.by);
+    if (d) refreshSkillsIfOpen();
   });
 
   stream.addEventListener('title', (e) => {
@@ -3885,8 +4005,8 @@ async function boot() {
   // know what to show, so the reader gets their page without waiting on the
   // tree. An empty path is the workspace root, which is a directory view.
   loadFiles();
-  const tasksAt = tasksRouteFromUrl();
-  if (tasksAt) openTasks(tasksAt.id, { push: false });
+  const tasksAt = backstageRouteFromUrl();
+  if (tasksAt) openBackstage(tasksAt.section, tasksAt.id, { push: false });
   else openKbPath(initialKbPath || '', { push: false });
 
   const conversationList = await loadConversations();

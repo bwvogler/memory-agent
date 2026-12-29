@@ -305,9 +305,14 @@ def observe_message(turn: Turn, message: object) -> None:
     """Fold one SDK message into the turn's signal state. Never raises."""
     try:
         if isinstance(message, AssistantMessage):
+            # A subagent's own calls are not this turn's work: counted, one
+            # consultation that reads seven pages would make a short turn
+            # look like a long procedure worth reviewing (worth_reviewing).
+            # The skills it read still count - kb-lint reads its skill there.
+            delegated = bool(getattr(message, "parent_tool_use_id", None))
             for block in message.content:
                 if isinstance(block, ToolUseBlock):
-                    turn.tool_calls += 1
+                    turn.tool_calls += 0 if delegated else 1
                     turn.skills |= skills_from_tool_use(block.name, block.input or {})
 
         elif isinstance(message, ResultMessage):
@@ -350,7 +355,7 @@ def _outcome(turn: Turn) -> str:
 # A turn this long worked something out. Deliberately high: most turns are a
 # read and an answer, and a review costs a whole agent turn. A starting
 # point, not a fitted value - `/api/costs` reports what reviews spend and
-# evolution.md what they bought.
+# the Skills view what they bought.
 REVIEW_MIN_TOOL_CALLS = 8
 REVIEW_WINDOW_SECONDS = 24 * 3600.0
 

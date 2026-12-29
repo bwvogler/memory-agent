@@ -61,6 +61,12 @@ class Config:
     # "auto" - that flips at a context-share threshold which moves whenever a
     # server is added, so the agent's world would change under it unannounced.
     tool_search: str = os.environ.get("AGENT_TOOL_SEARCH", "true")
+    # The model behind the `consultant` subagent (agent._named_agents): a
+    # stronger model the main one may ask for a second opinion, which costs
+    # nothing on a turn that does not ask. A full ID rather than the `opus`
+    # alias, so the bill does not change when an alias moves. Set but empty
+    # declares no consultant at all.
+    consultant_model: str = os.environ.get("CONSULTANT_MODEL", "claude-opus-5-5")
 
     kb_database_url: str = os.environ.get("KB_DATABASE_URL", "")
     kb_mount: str = os.environ.get("KB_MOUNT", "/mnt/kb")

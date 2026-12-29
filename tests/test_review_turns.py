@@ -17,6 +17,7 @@ import json
 import types
 
 import pytest
+from claude_agent_sdk import AssistantMessage, ToolUseBlock
 
 from app import agent, evolve, plans, signals
 from app import conversations as conv_module
@@ -34,6 +35,21 @@ def _turn(**kwargs) -> Turn:
 
 
 # --- which turns --------------------------------------------------------------
+
+
+def test_a_subagents_own_calls_do_not_make_the_turn_look_long():
+    """One consultation that reads seven pages is not a procedure worth keeping."""
+
+    def message(parent: str | None) -> AssistantMessage:
+        block = ToolUseBlock(id="t", name="Read", input={"file_path": "/x/SKILL.md"})
+        return AssistantMessage(content=[block], model="m", parent_tool_use_id=parent)
+
+    turn = _turn()
+    signals.observe_message(turn, message(None))
+    for _ in range(signals.REVIEW_MIN_TOOL_CALLS):
+        signals.observe_message(turn, message("task-1"))
+
+    assert turn.tool_calls == 1
 
 
 def test_an_ordinary_turn_is_not_worth_a_review():

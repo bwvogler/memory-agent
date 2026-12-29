@@ -63,6 +63,10 @@ services:
       # off; the distance is unset unless one has been fitted.
       RELATED_MAX_PAGES: ${RELATED_MAX_PAGES:-5}
       RELATED_MAX_DISTANCE: ${RELATED_MAX_DISTANCE:-}
+      # The stronger model behind the `consultant` subagent. `-`, not `:-`,
+      # as for JEV_PURPOSES above: `CONSULTANT_MODEL=` in .env must reach
+      # the app as empty, which is what turns the consultant off.
+      CONSULTANT_MODEL: ${CONSULTANT_MODEL-claude-opus-5-5}
     ports: ["8080:8080"]
     cap_add: ["SYS_ADMIN"]
     devices: ["/dev/fuse"]

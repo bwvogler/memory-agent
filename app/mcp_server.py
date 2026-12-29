@@ -247,8 +247,9 @@ async def reflect() -> dict[str, Any]:
         "turn_id": turn_id,
         "note": "Reflection started. It runs detached, and with no "
         "conversation to show a change in it keeps the narrow remit (a "
-        "description, or a lesson under ## Learned). Read what it changed in "
-        "memory/evolution.md, which names the route that undoes one change.",
+        "description, or a lesson under ## Learned). What it changed is listed "
+        "by GET /api/skills (the Skills view in the web app), each change "
+        "with the id that POST /api/skills/changes/<id>/undo takes.",
     }
 
 
