@@ -22,7 +22,7 @@ from .conftest import app_exec
 pytestmark = pytest.mark.container
 
 PROBE = r"""
-import asyncio, json, os, pathlib
+import asyncio, json, os, pathlib, re
 
 import asyncpg
 
@@ -30,6 +30,16 @@ OWNER = os.environ["KB_DATABASE_URL"]
 GRANTS = pathlib.Path(
     os.environ.get("DEV_ROLE_SQL", "/srv/scripts/dev-readonly-role.sql")
 ).read_text()
+# The query tool's own guard, as shipped: the text it sends ahead of every
+# query to ask whether the role it connected as can change a table.
+QUOTES = '"' * 3
+GUARD = re.search(
+    "GUARD = " + QUOTES + "(.*?)" + QUOTES,
+    pathlib.Path(
+        os.environ.get("PROD_QUERY_PY", "/srv/scripts/prod_query.py")
+    ).read_text(),
+    re.S,
+).group(1)
 WRITES = {
     "insert": "INSERT INTO dev_role_probe (n) VALUES (2)",
     "update": "UPDATE dev_role_probe SET n = 3",
@@ -101,6 +111,8 @@ async def main():
             out["statement_timeout"] = await role.fetchval(
                 "SELECT current_setting('statement_timeout')"
             )
+            async with role.transaction(readonly=True):
+                out["guard_as_role"] = await role.fetchval(GUARD)
             out["by_default"] = {k: await attempt(role, v) for k, v in WRITES.items()}
             # A session can switch its own default off. The grants must still
             # hold, or the role's safety would be one SET away from gone.
@@ -113,6 +125,8 @@ async def main():
             }
         finally:
             await role.close()
+        async with owner.transaction(readonly=True):
+            out["guard_as_owner"] = await owner.fetchval(GUARD)
         out["probe_row_survived"] = await owner.fetchval(
             "SELECT n FROM dev_role_probe"
         )
@@ -175,6 +189,15 @@ def test_the_grants_still_refuse_once_the_default_is_switched_off(dev_role):
         k: v for k, v in dev_role["with_default_off"].items() if k not in SESSION_LOCAL
     }
     assert set(durable.values()) == {"refused: InsufficientPrivilegeError"}, durable
+
+
+def test_the_query_tools_guard_tells_the_two_roles_apart(dev_role):
+    """scripts/prod_query.py sends this ahead of every query and sends the
+    query only on a plain false. The fast tests answer it from a mock, so
+    this is the one place its SQL meets a database: a slip in its schema list
+    would otherwise pass the owner with every test green."""
+    assert dev_role["guard_as_role"] is False
+    assert dev_role["guard_as_owner"] is True
 
 
 def test_nothing_was_changed(dev_role):
