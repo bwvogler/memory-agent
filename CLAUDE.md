@@ -15,9 +15,11 @@ the TigerFS workspace.
   `python -m app.tasks` for a laptop (`docs/decisions/0024`)
 - `app/taskview.py` — the Tasks view's filtering, sorting and hidden-counts,
   pure (`docs/decisions/0024`); `static/tasks.js` paints it. `static/skills.js`
-  paints the Skills view beside it, from `GET /api/skills`
+  paints the Skills view beside it, from `GET /api/skills`: every skill, its
+  instructions and files, and the history of changes
 - `app/kbview.py` — a directory's `VIEW.md` spec: normalising it, and building
-  the sorted, grouped entries its index renders (`docs/decisions/0018`)
+  the sorted, grouped entries its index renders (`docs/decisions/0018`); also
+  which two folders the tree and the root index leave to the Skills view
 - `app/signals.py` — records which skills each turn used and files a task when
   a turn is reverted, errors, or is denied a tool
 - `app/guards.py` — SDK hooks enforcing two rules the prompt could not: no
@@ -32,6 +34,9 @@ the TigerFS workspace.
 - `app/plans.py` — plan mode: the `propose_plan` tool, and turning a person's
   decision on a plan into the conversation's next message
   (`docs/decisions/0027`)
+- `app/related.py` — pages the wiki already holds about a message, put in
+  front of it as a model-only note and logged as a `related` event (last
+  amendment to `docs/decisions/0020`)
 - `app/questions.py` — the question card: several short questions shown at
   once for the weekly 1:1, answered by the conversation's next message
   (`docs/decisions/0028`)
@@ -273,6 +278,115 @@ a failed one. State is reported at `/healthz` as `search.state`
 (`hybrid`/`lexical`/`unavailable`), deliberately not folded into `ok` - an
 unset key is a correct, supported deployment. Glob and Grep are untouched and
 remain the only way to answer "what is there" (ADR 0018, ADR 0020).
+
+**The app searches for what a person says, so the agent does not have to
+remember to.** The prompt tells the agent to search before it writes. Someone
+thinking aloud about an idea is not asking it to write, so it answers without
+the pages the wiki already has on the subject. `app/related.py` runs that
+search on the words of each message and puts a `[Related pages]` note in
+front of it: paths and headings of a few pages, and the `GUIDE.md` nearest
+above each. It costs no model round. The note travels with the hand-edit note
+(`agent.with_edit_note`): in front of the request for the model, behind it in
+`turn.prompt`. `_launch` asks for it for every message except a plan
+decision, whose text is "approved" and not a subject (a question card's
+answers are sent the same way and get none either) and a scheduled run, which
+nobody typed and which starts without `resume`, so its first run would use
+the pages up for every later one; an injected message
+gets its own in `agent._input_stream`; reflection and `/mcp` turns get none.
+
+Four things to keep. **Pointers, never passages** - a path and a heading,
+bounded and stripped of bidi controls, because this is wiki text arriving
+unasked on every message. **Once per conversation**: the note stays in the
+transcript across `resume=`, so a path already offered is never repeated, and
+that is read back from the conversation's own `related` events rather than
+held in memory - counted from the chat's last scheduled run, whose fresh
+session replaces the one the earlier notes were in. **It says it is a ranking**, as every search result does.
+And **any failure is no note**: no search state, a 2s timeout, an exception -
+the turn runs as it did before, and only cancellation is let through. That
+timeout can land inside a conversation flush the lookup started, which is
+why `Conversation.flush` puts its batch back on a cancel and not only on an
+error: before that, the events were in neither the pending list nor Postgres.
+
+It has its own query, `search.candidates`, because a message is not a query.
+`websearch_to_tsquery` ANDs every word, so a sentence matches only a chunk
+holding all of its words - measured in the container tier, where a sentence
+containing a unique marker finds nothing through `search.search` and finds
+the page through `candidates`. That statement ORs the message's lexemes and
+ranks by how many distinct ones a chunk holds. The lexemes are joined into a
+tsquery by string, so only alphanumeric ones are kept. It registers nothing
+with the reranker, so `search.observe_message` never labels it. Files that
+are never offered (skills, root files, `VIEW.md`) are left out *before*
+either half is ranked: `related.NEVER_OFFERED` is one regular expression,
+matched by Postgres there and by Python in `select`, so keep it to syntax
+both read alike. For the dense half "before" means an exact scan
+(`dense_all`, MATERIALIZED): a `WHERE` beside an HNSW scan filters the 40
+rows the index already returned, so never-offered chunks still used the
+slots up. That statement gives up the vector index on purpose. And the embedding call has its own one-second bound inside
+`candidates`, because Voyage's retry waits five and a rate-limited key would
+otherwise mean no candidates where no key would have found the lexical ones.
+
+The rule (`related.select`, pure) is agreement, and the reason is that the
+fused score cannot gate anything: it is built from ranks, so the best hit for
+"thanks, go ahead" scores what the best hit for a real question does. A chunk
+is offered when both halves put it in their own top ten and it shares two
+words with the message (`AGREE_WORDS`). The words are part of the rule: the
+lexical half is an OR, so two top tens overlapping is only another rank test.
+With no embedding key there is one half and nothing to agree with, so the bar
+is half the message's words, between two and four. One shared word is never
+enough in either mode, so a message with one word left after stop words gets
+nothing on wording. Half the message was the bar with a key too until it was
+run on real embeddings, where it passed over a page both halves ranked first.
+
+**A page near in meaning that shares no word is offered under
+`RELATED_MAX_DISTANCE`, which is unset in the code and set to 0.6 in
+`fly.toml`.** There and not a default, because it is a number about one
+embedding model: with voyage-4-lite on invented pages, the right page for a
+paraphrase sat at 0.40-0.58 and the nearest page to chit-chat never under
+0.68. It is not fitted on a real wiki: `scripts/related_fit.py` takes that
+measurement on one, read-only, from a laptop that can reach the database.
+Every message with candidates appends
+a `related` event, including one that offered nothing, and the candidates
+passed over are in it with their ranks and distances: that is the data to fit it
+from. The event is appended when the message is handed to the model
+(`related.record`, called from `agent._input_stream`), not when the pages
+were found (`related.find`), because the event is what uses a page up: a
+turn stopped or failed in between showed nobody the note. For a message sent
+into a running turn, handed over is not read: the CLI holds it until its step
+ends, so that event waits (`related.hold`) and `agent._mark_read` appends it
+straight after `user_message_read`. One still held when the turn ends is
+dropped. The wait is also what keeps it out of the middle of a streamed
+reply, where the chat index would have broken a word in two;
+`chat_search.build_passages` ignores the kind as well.
+
+**`GET /api/related` is how you tell whether the timings or the distance are
+a problem, and it reads the events, not a ledger of its own.** Each event
+carries `ms`, how long the lookup took, and `fallback`, set when embeddings
+are on and the lookup got no dense half. A lookup that times out or raises
+now leaves an event too (`status` `timeout` or `error`, no pages, so it uses
+none up): before that the only trace was a warning in the host's logs, gone
+within days. `related.summarise` is pure and answers three things from the
+latest `SUMMARY_LOOKUPS` events: timings over lookups that finished, with
+the ones that did not counted beside them; the distances of pages offered
+on meaning alone against those of candidates in the dense top ten that were
+turned down, which is what moving the ceiling would add; and how many
+offered pages the same turn went on to `Read`. That last is matched through
+`interact.describe_tool_input`, the function that wrote the `tool_use`
+line, and not a second copy of its trimming. Two things it cannot say: a
+message with no candidates leaves no event, so it counts lookups and not
+messages; and a page read in a later turn, where the note still is, is not
+counted. The query has two partial indexes of its own in
+`session_store.SCHEMA`, and the second is not optional: "later in the same
+turn" otherwise walks the primary key to the end of the conversation once
+per lookup, which on one 600,000-event conversation ran past the pool's ten
+seconds and with the index took 20 ms. Both are built at the first startup
+after the deploy, inside the schema statement's 120 seconds.
+
+Two costs. With `VOYAGE_API_KEY` set, the text of every message of four
+words or more is sent to Voyage to be embedded, where before only page text
+and the agent's own queries were. And nothing draws the event yet: it is in
+the durable log for a chip row under the message, which is not built. No real
+agent turn has read one of these notes, so `/api/related` has summarised
+only events a test wrote.
 
 **What was said in chat is searched too, as whole messages.**
 `mcp__chats__search` and `mcp__chats__read` (`app/chat_search.py`) answer
@@ -576,8 +690,8 @@ and leaving by its own Close. The phone's navigation bar keeps its three
 items. That button now opens **one area with sections**: a switcher (Tasks |
 Skills | Schedules) sits above whichever is showing, `openBackstage(section, id)` in
 `static/app.js` is the door to both, the button opens the section used last,
-and `/skills` and `/skills/<name>` are addressable too, as are `/schedules`
-and `/schedules/<id>` (ADR 0030). Later views of the
+and `/skills`, `/skills/<name>` and `/skills/<name>/<file>` are addressable
+too, as are `/schedules` and `/schedules/<id>` (ADR 0030). Later views of the
 same kind (costs, signals, health) are further sections, not further icons.
 
 It filters, which ADR 0018 forbids an index to do, under the condition that
@@ -1466,7 +1580,8 @@ changes.
 
 Nothing here is evidence that reflection improves the skills; `kb-3sv`'s gate
 is overridden a second time, and replay-testing a change before keeping it
-(`kb-56n`) is still not built. See the last amendment in `docs/decisions/0008`.
+(`kb-56n`) is still not built. See the "shown and undone alone" amendment
+in `docs/decisions/0008`.
 
 A skill shipped in the image is still unwritable, but its *lessons* are not: it
 keeps an overlay at `memory/skills/<skill>/LEARNED.md`, seeded from
@@ -1520,8 +1635,48 @@ is `log: null` with `log_error`, never an empty list. A pause can land while
 the log write waits on the database, and the pause handler logs again, so
 the table has a unique index on `(change_id, kind)`; a timeout landing there
 reaches `_salvage_reflection_edits`, which logs under the records already
-saved instead of saving a second set. See the last amendment
+saved instead of saving a second set. See the Skills-view amendment
 in `docs/decisions/0008`.
+
+**A skill is read and edited in the Skills view, and `skills/` and
+`retired-skills/` are not in the file tree.** A skill's page shows its
+instructions in full and lists its other files; a file opens in the same pane
+at `/skills/<name>/<file>` with a way back. That is an exception to ADR
+0018's "an index never drops an entry that exists" (the tree and the root's
+index both omit the two folders, by `kbview.SKILLS_VIEW_DIRS`, at the root
+only), and it stands on a condition a test holds: **every file under the two
+folders that `kb.sql_list_files` returns is listed in the view** - on a
+skill's page (`evolve.skill_files`, `files`) or under "Other files" on the
+list (`evolve.loose_skill_files`, `loose_files`: `skills/GUIDE.md`, or a
+directory with no `SKILL.md`) - **and every such path still opens there.**
+Either list is null with `files_error` when the listing could not be read,
+never empty.
+
+The second half is client code, so it is one function: `skillsLocOf` in
+`static/app.js` says where a path under either folder goes, and `openKbPath`,
+`openKbFile` and `openKbDir` each ask it first. Do not add a fourth way to
+open a wiki path without it: a chat link, an agent write followed into the
+pane, a search hit, a `/kb/skills/...` deep link and both chat cards all rely
+on it. `/api/kb/files` still returns every path as `files`, since links are
+checked against that, plus `tree`, the subset the tree draws; the split is on
+the server so pytest can hold it to those two folders.
+
+The built-in `kb-curator` is two parts and its page says so: the image's
+instructions, read-only, under a line saying they change only by a
+repository change and a deploy, then the wiki's `LEARNED.md` in full with
+Edit, labelled as the part that evolves (`evolve.mark_inline`). The image's
+files come from `GET /api/skills/source`, the one route that reads the
+image's disk for a client: the skill must match a directory the image holds
+before any path is built, and the file is resolved, then checked for
+containment, for being markdown and for size
+(`evolve.read_image_skill_file`). Knowledge-base files use the wiki's own
+routes, so hand edits are ADR 0026's unchanged - the view draws its own Edit
+per file from the server's `editable` (never the image, never `VIEW.md`), the
+app-bar Edit is hidden there, and the editor returns to the skill or file it
+came from. Markdown reaches `skills.js` only through
+`h.renderMarkdown`, app.js's sanitising renderer; a built-in file's relative
+link is followed only to another listed file of the same skill. See the
+amendments in `docs/decisions/0018`, `0008` and `0026`.
 
 It fires on a Stage-2 signal or a turn worth reviewing, and can be triggered directly with
 `POST /api/reflect`. The manual path is not a convenience: bead `kb-3sv` gated
@@ -1667,7 +1822,7 @@ root - so `[]` is how you know it worked.
 **The agent runs on a timer, and the clock is outside the app.** A schedule is
 a stored request a person approved; a run is an ordinary conversation turn
 nobody typed (`app/schedule.py`). `.github/workflows/tick.yml` requests
-`/healthz` every 15 minutes, which wakes the suspended machine, and keeps
+`/healthz` every hour, which wakes the suspended machine, and keeps
 requesting it while `busy` is true - the host counts proxy requests, so that
 polling is what stops an unattended run being frozen halfway. `busy` therefore
 includes a due schedule (`schedule.due_now`, cached, never a query).
@@ -1699,8 +1854,9 @@ holding the machine. A
 run left `started` is one a restart cut off: it is made due once more, which is
 why `schedule.finish` does nothing once `schedule.stop()` has been called - the
 cancel a shutdown sends looks like someone pressing Stop. Times are "around",
-never exact, and GitHub turns the timer off after 60 days without a commit. No
-model has called any of it and `tick.yml` has never run. See
+never exact, and GitHub drops most ticks: at 15 minutes it ran one of about
+forty in its first eleven hours. It also turns the timer off after 60 days
+without a commit. No model has called any of it. See
 `docs/decisions/0030`.
 
 **A permission card shows the whole call.** `describe_tool_input` is one
@@ -1726,6 +1882,8 @@ injection would shape.
 `static/kb.html` navigated away from the chat entirely, which lost the
 session, so a turn that said "I updated your recipes index" gave you no way
 to look without leaving. `/` is authenticated now that it *is* the wiki. The
+tree is the wiki without `skills/` and `retired-skills/`, which are read in
+the Skills view (below, under the skill log). The
 centre pane is driven by the tree, and separately pushed to by chat: a
 successful KB write auto-opens (`interact.describe_tool_target` adds a
 `target` to the `tool_use` payload, correlated against `tool_result`'s `ok`
@@ -2005,6 +2163,10 @@ request — the UI mirrors the first of these, and the server is the authority),
 waits for a person, and they resolve in opposite directions).
 `LOCATE_TIMEOUT_SECONDS` (60) is how long `locate_user` waits for a device.
 `MAX_EDIT_BYTES` (1 MB) caps the body a hand edit may save.
+`RELATED_MAX_PAGES` (5) is how many wiki pages may be offered in front of a
+message (`app/related.py`); 0 turns that off. `RELATED_MAX_DISTANCE` (unset
+in the code, 0.6 in `fly.toml`) is the cosine distance within which a page is
+offered on meaning alone.
 `REVIEW_MAX_PER_DAY` (3) is how many turns that went well may be reviewed for
 a skill worth keeping per 24 hours; each is a whole agent turn, and 0 turns
 reviews off without touching reflection on failures.

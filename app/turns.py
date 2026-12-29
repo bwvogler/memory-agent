@@ -150,6 +150,10 @@ class Turn:
     # appending `user_message_read` so the client can place the message where
     # the agent actually saw it rather than where it arrived.
     awaiting_read: list[str] = field(default_factory=list, repr=False)
+    # Related-pages lookups for injected messages the CLI has not read yet,
+    # by message uuid. Their `related` events are appended with the read
+    # marker (`related.record_read`), not at the send: see `related.hold`.
+    related_unread: dict[str, Any] = field(default_factory=dict, repr=False)
     session_id: str | None = None
     savepoint: str | None = None
     state: TurnState = TurnState.RUNNING

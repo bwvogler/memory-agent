@@ -79,6 +79,7 @@ from . import (
     mcp_catalog,
     plans,
     questions,
+    related,
     schedule,
     search,
     signals,
@@ -2208,7 +2209,12 @@ def _content_message(
     return message
 
 
-async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None):
+async def _input_stream(
+    turn: Turn,
+    text: str,
+    images: list[dict] | None = None,
+    offered: related.Found | None = None,
+):
     """Yield the turn's user message(s), in the SDK's streaming-input form.
 
     Every turn goes through this. For a reflection/mcp turn (`turn.inbox` is
@@ -2225,6 +2231,10 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
     so a household member who never replies cannot wedge this open forever.
     """
     turn.prompts_sent += 1
+    # `offered` is the related-pages note already in `text`. Its event is
+    # written here, when the SDK takes the message for a CLI that started,
+    # and not where the pages were found: see `related.record`.
+    related.record(turn, offered)
     yield _content_message(text, images, turn.actor_email)
     if turn.inbox is None:
         return
@@ -2242,6 +2252,13 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
         # every prompt sent has a result, and a result landing during that
         # await would otherwise close it under this message.
         turn.prompts_sent += 1
+        # Asked with the words the person typed, before the notes below are
+        # stacked on them, and placed nearest the request. An injected
+        # message is never a plan decision (`Pending.injectable`), so there
+        # is no case here to leave out.
+        found = await related.find(turn, next_text or "", next_context)
+        if found and found.note:
+            next_text = f"{found.note}\n\n{next_text}"
         if next_seq and turn.conversation_id:
             # Hand edits made since the previous message (docs/decisions/0026),
             # bounded by this message's seq so a later one cannot claim them.
@@ -2255,6 +2272,10 @@ async def _input_stream(turn: Turn, text: str, images: list[dict] | None = None)
             note = _viewer_context_note(next_context, next_actor)
             if note:
                 next_text = f"{note}\n\n{next_text}" if next_text else note
+        # After the awaits above, not beside `find`: a turn stopped during
+        # one of them never sent this message. And held until the CLI reports
+        # reading it, since sent is not read: see `related.hold`.
+        related.hold(turn, found, next_uuid)
         yield _content_message(next_text, next_images, next_actor, next_uuid)
 
 
@@ -2490,6 +2511,8 @@ async def run_turn(
     files: list[Path] | None = None,
     viewer_context: dict[str, str] | None = None,
     edit_note: str = "",
+    *,
+    offer_related: bool = False,
 ) -> None:
     """Run one agent turn to completion, streaming events into the turn buffer.
 
@@ -2511,7 +2534,15 @@ async def run_turn(
     """
     try:
         await _run_turn(
-            turn, prompt, user_slug, resume, images, files, viewer_context, edit_note
+            turn,
+            prompt,
+            user_slug,
+            resume,
+            images,
+            files,
+            viewer_context,
+            edit_note,
+            offer_related=offer_related,
         )
     except Exception as exc:  # surface everything to the client
         # Guarded on `finished` because _run_turn has an inner handler that
@@ -2561,6 +2592,8 @@ async def _run_turn(
     files: list[Path] | None,
     viewer_context: dict[str, str] | None = None,
     edit_note: str = "",
+    *,
+    offer_related: bool = False,
 ) -> None:
     try:
         # A whole-turn backstop, independent of max_turns (which counts model
@@ -2623,13 +2656,24 @@ async def _run_turn(
                 if note:
                     prompt = f"{note}\n\n{prompt}" if prompt else note
 
+            found: related.Found | None = None
+            if offer_related:
+                # Pages the wiki already has on what was just said
+                # (app/related.py), asked with the person's own words rather
+                # than the notes stacked on them above. It travels with the
+                # edit note: in front of the request for the model, behind
+                # it in the record a bead quotes.
+                found = await related.find(turn, turn.prompt, viewer_context)
+                if found:
+                    edit_note = "\n\n".join(p for p in (edit_note, found.note) if p)
+
             # Kept for the signal layer: a revert files a bead quoting the prompt, and
             # by then run_turn is long gone.
             prompt, turn.prompt = with_edit_note(prompt, edit_note)
             turn.append("status", "started")
 
             async for message in query(
-                prompt=_input_stream(turn, prompt, images),
+                prompt=_input_stream(turn, prompt, images, found),
                 options=_options(
                     user_slug, resume, turn, effort=await _effort_for(turn, asked)
                 ),
@@ -3424,6 +3468,9 @@ def _mark_read(turn: Turn, message: object) -> None:
     turn.append(
         "user_message_read", interact.json_event(turn_id=turn.id, message_uuids=read)
     )
+    # After the marker, which ends the stretch of reply before it: the event
+    # then sits between two stretches and never inside one.
+    related.record_read(turn, read)
 
 
 def _extract_session_id(message: object) -> str | None:

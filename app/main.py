@@ -45,6 +45,7 @@ from . import (
     mcp_server,
     plans,
     questions,
+    related,
     schedule,
     search,
     signals,
@@ -952,6 +953,14 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
             files=staged or None,
             viewer_context=item.viewer_context,
             edit_note=note,
+            # Not for a plan decision: its text is "approved" and the plan,
+            # which is nothing a person said about the wiki. A question card's
+            # answers carry `plan_ref` too, so they get none either. That
+            # falls out of the flag, and was not decided for them. Nor for a
+            # scheduled run, which nobody typed: its prompt is the same every
+            # time and it starts without `resume`, so the first run would use
+            # the pages up for the later ones and for whoever replies.
+            offer_related=not (item.plan_ref or item.scheduled),
         )
         if item.scheduled:
             work = _run_scheduled(item.scheduled, turn, work)
@@ -1841,10 +1850,6 @@ async def reflect(identity: CurrentUser) -> JSONResponse:
     return JSONResponse({"turn_id": turn.id}, status_code=202)
 
 
-# A skill name arrives in a URL. Real ones are short; this only bounds it.
-MAX_SKILL_NAME_CHARS = 64
-
-
 @app.get("/api/skills", dependencies=AUTHENTICATED)
 async def skills_overview(skill: str | None = None) -> dict[str, Any]:
     """What the agent's skills are, how each is doing, and what changed.
@@ -1870,10 +1875,31 @@ async def skills_overview(skill: str | None = None) -> dict[str, Any]:
     `evolution.md` name no single skill and so are on no skill's page (null
     if they could not be counted). The page says so, because an empty `log`
     for one skill is otherwise read as "never changed".
+
+    The view is also where a skill's files are read, since the file tree
+    leaves `skills/` and `retired-skills/` to it (the amendment in
+    docs/decisions/0018). With `?skill=`, `files` is every markdown file of
+    that skill in the image and in both folders (`evolve.skill_files`);
+    without it, `loose_files` is what lies under the two folders and belongs
+    to no listed skill. Between them they hold every path the tree stopped
+    showing, which is the condition that amendment rests on. Either is
+    **null with `files_error`** when the wiki's listing could not be read.
     """
-    wanted = (skill or "").strip()[:MAX_SKILL_NAME_CHARS] or None
+    # The name exactly as asked, neither cut nor stripped. A skill is any
+    # directory holding a `SKILL.md`, and the store will hold one named with
+    # 70 characters or a trailing space; cutting the name here once put such
+    # a skill's files on no page at all - not its own, since the prefix no
+    # longer matched, and not "Other files", since its full name is listed.
+    # It is only ever compared and passed as a query parameter.
+    wanted = skill or None
     listed = await asyncio.to_thread(agent.skill_inventory)
     retired = await asyncio.to_thread(evolve.retired_skills)
+    kb_paths: list[str] | None
+    try:
+        kb_paths = await kb.sql_list_files()
+    except Exception:
+        log.exception("could not list the wiki's files for the Skills view")
+        kb_paths = None
     usage: dict[str, dict] = {}
     if store:
         try:
@@ -1889,6 +1915,17 @@ async def skills_overview(skill: str | None = None) -> dict[str, Any]:
         "ledger": "ready" if store else "unconfigured",
         "skill": wanted,
     }
+    if wanted:
+        files = evolve.skill_files(wanted, kb_paths)
+        if files is not None:
+            tier = next((e["tier"] for e in out["skills"] if e["name"] == wanted), None)
+            evolve.mark_inline(files, str(tier) if tier else None)
+        out["files"] = files
+    else:
+        names = {str(e["name"]) for e in out["skills"]}
+        out["loose_files"] = evolve.loose_skill_files(kb_paths, names)
+    if kb_paths is None:
+        out["files_error"] = "the wiki's file listing could not be read"
     if history is None:
         return out | {
             "log": None,
@@ -1905,6 +1942,28 @@ async def skills_overview(skill: str | None = None) -> dict[str, Any]:
         }
         | ({"log_unattributed": history.get("unattributed")} if wanted else {})
     )
+
+
+@app.get("/api/skills/source", dependencies=AUTHENTICATED)
+async def skill_source(skill: str = "", file: str = "") -> dict[str, Any]:
+    """The body of one file of a built-in skill, to be read and not edited.
+
+    For the image tier only: `kb-curator`'s instructions and references are
+    on the container's disk, not in the wiki, so no wiki route can show them.
+    A knowledge-base skill's files need no route of their own - they are read
+    and saved by path like any page. `evolve.read_image_skill_file` is the
+    whole of the checking: a name that is not an image skill is a 404 before
+    any path is built, and the file is resolved, then checked for
+    containment, then for being markdown, then for size.
+    """
+    body, why = await asyncio.to_thread(evolve.read_image_skill_file, skill, file)
+    if body is None:
+        if why == evolve.IMAGE_FILE_REFUSED:
+            raise HTTPException(400, "not a markdown file of this skill")
+        if why == evolve.IMAGE_FILE_TOO_LARGE:
+            raise HTTPException(413, "too large to show")
+        raise HTTPException(404, "not found")
+    return {"skill": skill, "file": file, "content": body}
 
 
 @app.post("/api/skills/changes/{change_id}/undo")
@@ -2019,6 +2078,35 @@ async def cost_summary() -> dict[str, Any]:
         # Model calls that are not turns (conversation titles). Tokens only -
         # a direct API call reports no cost and no price table is kept here.
         "side_calls": await store.side_call_summary(),
+    }
+
+
+@app.get("/api/related", dependencies=AUTHENTICATED)
+async def related_summary() -> dict[str, Any]:
+    """What the related-pages lookups did: how long they took, how many gave
+    up, what they offered at which distance, and what the agent then read.
+
+    Read from the `related` events in the conversation log, newest
+    `related.SUMMARY_LOOKUPS` of them, so it needs no ledger of its own and
+    starts with the first lookup after a deploy. `settings` is beside the
+    figures because both numbers being judged - the distance ceiling and the
+    time budget - are settings, and a figure without the setting it was
+    measured under says nothing. See `related.summarise` for what each block
+    answers and the two things it cannot see.
+    """
+    settings = {
+        "max_pages": config.related_max_pages,
+        "max_distance": config.related_max_distance,
+        "timeout_ms": round(related.TIMEOUT_SECONDS * 1000),
+        "search": search.status().get("state"),
+    }
+    if not store:
+        return {"settings": settings, "note": "no session store configured"}
+    rows = await store.related_lookups(related.SUMMARY_LOOKUPS)
+    return {
+        "settings": settings,
+        "limit": related.SUMMARY_LOOKUPS,
+        **related.summarise(rows),
     }
 
 
@@ -2234,8 +2322,16 @@ async def kb_log() -> dict[str, Any]:
 
 @app.get("/api/kb/files", dependencies=AUTHENTICATED)
 async def kb_files() -> dict[str, Any]:
-    """List markdown files in the KB workspace (single SQL query)."""
-    return {"files": await kb.sql_list_files()}
+    """List markdown files in the KB workspace (single SQL query).
+
+    `files` is every one, which is what a link in chat is checked against.
+    `tree` is the ones the file tree draws: all but those under `skills/` and
+    `retired-skills/`, which are read in the Skills view instead (the
+    amendment in docs/decisions/0018). Split here and not in the page so a
+    test can say that nothing else is ever left out.
+    """
+    files = await kb.sql_list_files()
+    return {"files": files, "tree": kbview.tree_files(files)}
 
 
 @app.get("/api/kb/file", dependencies=AUTHENTICATED)
@@ -2455,12 +2551,18 @@ async def kb_dir(path: str = "") -> dict[str, Any]:
     # children are folders renders as "Nothing here yet." over a `recipes/`
     # that plainly exists - which is the same lie as a filter, arrived at by
     # omission rather than by design.
-    dirs = [
-        {"path": c["path"], "name": c["filename"]}
-        for c in children
-        if c.get("filetype") == kb.DIRECTORY_FILETYPE
-        and not c["filename"].startswith(".")
-    ]
+    # With one exception, and only at the workspace root: `skills/` and
+    # `retired-skills/` are read in the Skills view, which lists every file
+    # in them (`kbview.listed_dirs`, and the amendment in ADR 0018).
+    dirs = kbview.listed_dirs(
+        dir_path,
+        [
+            {"path": c["path"], "name": c["filename"]}
+            for c in children
+            if c.get("filetype") == kb.DIRECTORY_FILETYPE
+            and not c["filename"].startswith(".")
+        ],
+    )
 
     return {
         "path": dir_path,
@@ -2570,6 +2672,7 @@ def _sse_escape(text: str) -> str:
 @app.get("/schedules/{schedule_id}", dependencies=AUTHENTICATED)
 @app.get("/skills", dependencies=AUTHENTICATED)
 @app.get("/skills/{skill_name}", dependencies=AUTHENTICATED)
+@app.get("/skills/{skill_name}/{file_path:path}", dependencies=AUTHENTICATED)
 async def index() -> HTMLResponse:
     """The merged tree/renderer/chat page, at every URL that used to be two.
 
@@ -2589,7 +2692,8 @@ async def index() -> HTMLResponse:
     starts the conversation. Opening it sends nothing. `/tasks` and
     `/tasks/{task_id}` open the Tasks view, read-only (docs/decisions/0024),
     and `/skills` and `/skills/{skill_name}` the Skills view beside it (the
-    amendment in docs/decisions/0008).
+    amendment in docs/decisions/0008); `/skills/{skill_name}/{file_path}` is
+    one file of a skill, read in that view.
 
     `Cache-Control: no-cache` forces revalidation on every load rather than
     disabling caching outright - `ETag`/`Last-Modified` still short-circuit to

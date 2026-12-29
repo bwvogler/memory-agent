@@ -4,15 +4,19 @@ name: tick
 # host suspends the app when nobody is using it, and a suspended app has no
 # clock, so something outside has to wake it.
 #
-# Three things to know. GitHub starts these late, often by 5-30 minutes and
-# sometimes not at all, which is why a schedule is "around 19:00". GitHub turns
+# Hourly because an empty wake-up is not free: the machine stays up, and billed,
+# until the host next looks for idle ones, which is every few minutes.
+#
+# Three things to know. GitHub starts these late, and often not at all, which is
+# why a schedule is "around 19:00" and may be hours after it. GitHub turns
 # the timer off after 60 days without a commit to a public repository; the
 # Actions tab has the button to turn it back on. And it only ever runs from the
 # default branch.
 on:
   schedule:
-    # Off the hour and quarter hours, when GitHub's queue is longest.
-    - cron: "7,22,37,52 * * * *"
+    # Just after the hour, since most schedules are set for one, and not on it,
+    # when GitHub's queue is longest.
+    - cron: "7 * * * *"
   workflow_dispatch:
 
 # A tick that is holding the app awake through a run is left to finish, and the
