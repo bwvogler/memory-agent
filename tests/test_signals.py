@@ -494,6 +494,7 @@ def test_usage_and_cost_are_read_off_the_result():
         "output_tokens": 340,
         "cache_read_tokens": 9000,
         "cache_write_tokens": 1500,
+        "cache_write_1h_tokens": None,
         "cost_usd": 0.0421,
         "model_rounds": 4,
         "models": None,
@@ -893,3 +894,26 @@ def test_describe_bounds_what_it_quotes():
 
     assert text.count("e" * 501) == 0
     assert text.count("p" * (signals.MAX_PROMPT_CHARS + 1)) == 0
+
+
+def test_the_hours_share_of_a_cache_write_is_read_and_summed_across_runs():
+    """`usage.cache_creation` splits a write by lifetime, and the hour's costs
+    2x an input token where the five-minute one costs 1.25x."""
+    one = signals.usage_of(
+        _result(
+            usage={
+                "cache_creation_input_tokens": 1500,
+                "cache_creation": {
+                    "ephemeral_1h_input_tokens": 1200,
+                    "ephemeral_5m_input_tokens": 300,
+                },
+            }
+        )
+    )
+    two = signals.usage_of(
+        _result(usage={"cache_creation_input_tokens": 50, "cache_creation": "?"})
+    )
+
+    assert one["cache_write_1h_tokens"] == 1200
+    assert two["cache_write_1h_tokens"] is None
+    assert signals.add_usage(one, two)["cache_write_1h_tokens"] == 1200

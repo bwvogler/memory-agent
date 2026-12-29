@@ -13,6 +13,9 @@ the TigerFS workspace.
   import from the old volume ledgers
 - `app/tasks.py` — the task ledger as `mcp__tasks__*` tools for the agent, and
   `python -m app.tasks` for a laptop (`docs/decisions/0024`)
+- `app/costing.py` — a turn's own share of its CLI session's running cost
+- `app/costview.py` — the Costs view's sums, groupings and checks, pure
+  (`docs/decisions/0031`); `static/costs.js` paints it
 - `app/taskview.py` — the Tasks view's filtering, sorting and hidden-counts,
   pure (`docs/decisions/0024`); `static/tasks.js` paints it. `static/skills.js`
   paints the Skills view beside it, from `GET /api/skills`: every skill, its
@@ -688,7 +691,7 @@ in, so it is one icon button in the app bar (`#open-tasks`), addressable as
 `/tasks` and `/tasks/<id>`, opening in the centre pane the way a plan does
 and leaving by its own Close. The phone's navigation bar keeps its three
 items. That button now opens **one area with sections**: a switcher (Tasks |
-Skills | Schedules) sits above whichever is showing, `openBackstage(section, id)` in
+Skills | Schedules | Costs) sits above whichever is showing, `openBackstage(section, id)` in
 `static/app.js` is the door to both, the button opens the section used last,
 and `/skills`, `/skills/<name>` and `/skills/<name>/<file>` are addressable
 too, as are `/schedules` and `/schedules/<id>` (ADR 0030). Later views of the
@@ -1266,6 +1269,35 @@ model too; a total below its baseline is a session that started over.
 baseline that cannot be read records the cost as NULL rather than as the
 total. `repair_session_costs` re-measures older rows at startup. `usage`
 (the token columns) was always the turn's own. See the amendment in ADR 0022.
+
+**The ledger is read in a Costs view, the fourth backstage section.**
+`/costs` is drawn by `static/costs.js` (pure, to the rules `tasks.js`
+follows) from `GET /api/costs/explore`; `/api/costs` stays as the fixed
+weekly table the live tier reads. `store.cost_rows` returns one row per turn
+for the period and the equal period before it, and `app/costview.py` (pure,
+like `taskview.py`) does every sum, so pytest sees the arithmetic and nothing
+from the query string reaches SQL but two timestamps. Four rules to keep. A
+turn with no cost is counted and never priced: every sum sits beside a
+`costed`. A filter says how many turns it hides. All nine checks are always
+listed, and one that found nothing says "none". And a turn is ids and figures,
+never its text; a row opens its chat instead.
+
+There is no price table. The one check that needs to know what tokens ought
+to cost relative to each other uses four ratios (`costview.WEIGHTS`) and
+compares a turn only with others on its own model: cost over weighted tokens
+should be one number per model, and a turn far above it was charged for
+something its tokens do not show. That is the check that would have caught
+the session-total defect above. `turn_outcomes.cache_write_1h_tokens` is the
+part of a cache write that went to the one-hour cache. `duration_ms` was left
+out on purpose: nobody has measured whether it is per run or a running total.
+
+The chart's eight series colours are the one place `app.css` holds colours
+that are not Material roles. They are a validated categorical set with a dark
+step each, and their order is part of the validation. A series is coloured
+by a slot number (`costSlotFor` in `app.js`, kept while filters change),
+never by a class or colour built from its name. Checked in a headless
+browser against `costview.build`'s own output and a stubbed API, never
+against production's rows. See `docs/decisions/0031`.
 
 **Every turn starts at a set effort, and the level it ran at is recorded.**
 `AGENT_EFFORT` (default `medium`) is passed as `ClaudeAgentOptions.effort` on

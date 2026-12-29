@@ -1663,10 +1663,11 @@ const BACKSTAGE_SECTION_KEY = 'memory-agent:backstage-section';
 function lastBackstageSection() {
   let saved = null;
   try { saved = localStorage.getItem(BACKSTAGE_SECTION_KEY); } catch { saved = null; }
-  return saved === 'skills' || saved === 'schedules' ? saved : 'tasks';
+  return saved === 'skills' || saved === 'schedules' || saved === 'costs' ? saved : 'tasks';
 }
 
 function backstageRouteFromUrl() {
+  if (/^\/costs\/?$/.test(location.pathname)) return { section: 'costs', id: null };
   const m = location.pathname.match(/^\/(tasks|schedules)(?:\/([^/]+))?\/?$/);
   if (m) {
     let id = null;
@@ -1716,6 +1717,7 @@ function skillsUrl(loc) {
 
 function backstageUrl(section, id, loc) {
   if (section === 'skills') return skillsUrl(loc || (id ? { name: id } : {}));
+  if (section === 'costs') return '/costs';
   return '/' + (section === 'schedules' ? 'schedules' : 'tasks') + (id ? '/' + encodeURIComponent(id) : '');
 }
 
@@ -1789,14 +1791,16 @@ async function openBackstage(section, id, opts) {
   }
   const skills = section === 'skills';
   const schedules = section === 'schedules';
+  const costs = section === 'costs';
   ++paneSeq; // an article still loading must not land on top of the view
   // `loc` is where in the Skills view: the list, a skill, or one file.
   const loc = skills ? ((opts && opts.loc) || (id ? { name: id } : {})) : null;
   currentPane = skills
     ? { kind: 'skills', skillName: loc.name || null, loc, filePath: null }
     : schedules ? { kind: 'schedules', scheduleId: id || null, filePath: null }
+    : costs ? { kind: 'costs', filePath: null }
     : { kind: 'tasks', taskId: id || null, filePath: null };
-  try { localStorage.setItem(BACKSTAGE_SECTION_KEY, skills || schedules ? section : 'tasks'); } catch { /* private mode */ }
+  try { localStorage.setItem(BACKSTAGE_SECTION_KEY, skills || schedules || costs ? section : 'tasks'); } catch { /* private mode */ }
   updateOneOnOneBar();
   renderViewerContextChip();
   clearPendingSelection();
@@ -1806,6 +1810,7 @@ async function openBackstage(section, id, opts) {
   mainPane.scrollTop = 0;
   if (skills) await loadSkills(loc);
   else if (schedules) await loadSchedules(id || null);
+  else if (costs) await loadCosts();
   else if (id) await loadTaskDetail(id);
   else await refreshTaskList(false);
 }
@@ -2147,6 +2152,101 @@ async function loadSchedules(id, opts) {
   if (seq !== paneSeq || !showingSchedules(id)) return;
   if (id) renderScheduleDetail(data, backstageBody('schedules'), scheduleHandlers);
   else renderSchedulesView(data, backstageBody('schedules'), scheduleHandlers);
+}
+
+// --- the Costs view (static/costs.js, docs/decisions/0031) ---------------
+//
+// The knobs the server understands live in `costKnobs` and are sent as the
+// query string; which measure the chart draws is this page's own, since
+// every measure is already in the response.
+const COSTS_KNOBS_KEY = 'memory-agent:costs-knobs';
+const COSTS_FILTER_NAMES = ['kind', 'model', 'person', 'outcome'];
+let costKnobs = {};
+let costMetric = 'cost_usd';
+let costData = null;
+try {
+  const saved = JSON.parse(localStorage.getItem(COSTS_KNOBS_KEY) || '{}');
+  if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+    ['range', 'bucket', 'group'].forEach((name) => { if (typeof saved[name] === 'string') costKnobs[name] = saved[name]; });
+    if (typeof saved.metric === 'string') costMetric = saved.metric;
+  }
+} catch { /* a damaged value is the default view */ }
+
+// A series keeps its colour while the filters change: slots are handed out
+// in the order series are first seen under a grouping, and only reused once
+// the grouping has more series than slots.
+const costSlots = new Map();
+function costSlotFor(group, key) {
+  if (!costSlots.has(group)) costSlots.set(group, new Map());
+  const slots = costSlots.get(group);
+  if (!slots.has(key)) {
+    if (slots.size >= 8) slots.clear();
+    const taken = new Set(slots.values());
+    let slot = 1;
+    while (taken.has(slot)) slot += 1;
+    slots.set(key, slot);
+  }
+  return slots.get(key);
+}
+
+function showingCosts() {
+  return !!currentPane && currentPane.kind === 'costs';
+}
+
+function saveCostKnobs() {
+  const { range, bucket, group } = costKnobs;
+  try { localStorage.setItem(COSTS_KNOBS_KEY, JSON.stringify({ range, bucket, group, metric: costMetric })); } catch { /* private mode */ }
+}
+
+const costHandlers = {
+  icon,
+  get metric() { return costMetric; },
+  slotFor: costSlotFor,
+  onClose: closeTasks,
+  onRetry: () => loadCosts(),
+  onMetric: (metric) => {
+    costMetric = metric;
+    saveCostKnobs();
+    if (costData && showingCosts()) renderCostsView(costData, backstageBody('costs'), costHandlers);
+  },
+  onChange: (patch) => {
+    costKnobs = { ...costKnobs, ...patch };
+    Object.keys(costKnobs).forEach((name) => { if (costKnobs[name] === null || costKnobs[name] === '') delete costKnobs[name]; });
+    saveCostKnobs();
+    loadCosts({ quiet: true });
+  },
+  onOpenChat: (id) => {
+    if (id !== activeConversationId) openConversation(id);
+    goToPane('chat');
+  },
+};
+
+async function loadCosts(opts) {
+  const seq = paneSeq;
+  const quiet = opts && opts.quiet && costData;
+  // A refetch keeps the frame: the old figures dim until the new ones land.
+  if (quiet) backstageBody('costs').classList.add('is-loading');
+  else backstageLoading('costs');
+  const params = new URLSearchParams();
+  ['range', 'bucket', 'group', ...COSTS_FILTER_NAMES].forEach((name) => {
+    if (typeof costKnobs[name] === 'string') params.set(name, costKnobs[name]);
+  });
+  let data;
+  try {
+    data = await tasksFetch('/api/costs/explore?' + params.toString());
+  } catch (e) {
+    if (seq !== paneSeq || !showingCosts()) return;
+    costData = null;
+    const body = backstageBody('costs');
+    body.classList.remove('is-loading');
+    renderCostsError(body, e && e.message, costHandlers);
+    return;
+  }
+  if (seq !== paneSeq || !showingCosts()) return;
+  costData = data;
+  const body = backstageBody('costs');
+  body.classList.remove('is-loading');
+  renderCostsView(data, body, costHandlers);
 }
 
 openTasksBtn.addEventListener('click', (e) => {

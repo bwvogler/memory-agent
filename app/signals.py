@@ -210,12 +210,23 @@ def usage_of(message: ResultMessage) -> dict[str, Any]:
         "output_tokens": _count(usage.get("output_tokens")),
         "cache_read_tokens": _count(usage.get("cache_read_input_tokens")),
         "cache_write_tokens": _count(usage.get("cache_creation_input_tokens")),
+        # How much of that write went to the one-hour cache, which costs 2x
+        # an input token where the five-minute one costs 1.25x. Inside
+        # `usage`, so per run like the rest of it.
+        "cache_write_1h_tokens": _count(
+            _cache_creation(usage, "ephemeral_1h_input_tokens")
+        ),
         "cost_usd": float(cost) if isinstance(cost, int | float) else None,
         "model_rounds": _count(message.num_turns),
         "models": _models(message.model_usage),
         # Which session those two running totals belong to: see per_turn.
         "session_id": session if isinstance(session, str) and session else None,
     }
+
+
+def _cache_creation(usage: dict[str, Any], key: str) -> object:
+    split = usage.get("cache_creation")
+    return split.get(key) if isinstance(split, dict) else None
 
 
 # model_usage's camelCase keys, and the names this ledger already uses.
@@ -258,6 +269,7 @@ _SUMMED = (
     "cache_read_tokens",
     "cache_write_tokens",
     "model_rounds",
+    "cache_write_1h_tokens",
 )
 
 
