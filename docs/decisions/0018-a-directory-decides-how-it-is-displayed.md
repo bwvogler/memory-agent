@@ -292,3 +292,78 @@ a `../../etc/passwd` path. No element was created, nothing was polluted, every
 value was bounded at 200 characters, the traversal entry got no link and no
 press target, and pressing the other card opened exactly its own path. The
 fourteen classes present were all `kbview-*` literals. WebKit was not tested.
+
+## Amendment: the tree and the root index leave two folders to the Skills view
+
+This ADR says a view "may reorder and group; it may never drop an entry", and
+that `/api/kb/dir` lists `dirs` because a `recipes/` visible in the tree and
+absent from the index is the same lie reached by omission. This amendment
+makes one exception to both, deliberately, and states the condition it stands
+on.
+
+**`skills/` and `retired-skills/` at the workspace root are no longer in the
+file tree or in the root's index. They are read in the Skills view.** The
+household asked for it: a skill is not a wiki page, the Skills view (the
+amendment in ADR 0008) already listed every skill with its use and history,
+and reading one meant leaving that view for a folder in the tree - while the
+built-in `kb-curator` skill, whose instructions are on the image's disk, could
+not be read anywhere. Two places to find a skill, one of them incomplete, was
+worse than one.
+
+The rule this ADR was protecting is "the wiki says what is there". An index
+that hides files is acceptable only if what it hides is said somewhere a
+person will look, completely. ADR 0024's Tasks view met that by counting what
+each filter hides. This meets it differently:
+
+1. **Every file under the two folders is listed in the Skills view.** A
+   skill's page lists all of its files (`evolve.skill_files`: from the image,
+   from `skills/<name>/` and from `retired-skills/<name>/`, each marked), and
+   the list page has an "Other files" group for whatever belongs to no listed
+   skill (`evolve.loose_skill_files`: `skills/GUIDE.md`, and anything in a
+   directory with no `SKILL.md`). Both are built from `kb.sql_list_files`,
+   the listing the tree is built from, and sorted into exactly those two
+   places with no third outcome. That has to hold for any directory name
+   the store will hold, not only the ones a reflection can make: the route
+   once cut the requested name to 64 characters and stripped it, so a skill
+   named with 70, or with a trailing space, had its files on neither page.
+   The name is now used exactly as asked.
+   `test_every_file_the_tree_stopped_showing_is_listed_in_the_skills_view`
+   holds it, with a name both live and retired, a shadowed copy of a built-in
+   skill and a loose file in each folder.
+2. **Every such path still opens, in that view.** `skillsLocOf` in
+   `static/app.js` says where a path under either folder goes, and
+   `openKbPath`, `openKbFile` and `openKbDir` each ask it first, so a link in
+   chat, an agent write followed into the pane, a search hit, a
+   `/kb/skills/...` deep link and both chat cards arrive at the skill or the
+   file rather than at nothing. `/api/kb/files` still returns every path as
+   `files` (links are checked against it) and adds `tree`, the subset the
+   tree draws.
+3. **A listing that could not be read is said, not drawn as none.** `files`
+   and `loose_files` are null with `files_error`, and the page says the files
+   could not be listed. An empty list here would be this ADR's lie exactly.
+
+It is two folders by name, at the root only (`kbview.SKILLS_VIEW_DIRS`), and
+the split is made on the server so a test can hold it there: `wiki/skills/` is
+an ordinary folder and stays in the tree. It is not a mechanism a spec can
+reach - no `VIEW.md` key hides anything, and there is still no `filter`.
+
+What this costs. The agent still works with these files by path, and a person
+no longer sees those paths as a tree, so "open `skills/views/SKILL.md`" in a
+reply reads as a path with no folder beside it; the link still works. The
+listing is markdown only, as the tree always was, so a non-markdown file under
+either folder is in neither place, as before. And `GET /api/kb/dir?path=skills`
+still answers; nothing in the page asks it.
+
+### Note on verification
+
+Measured: the fast tier holds the three rules above and each was
+mutation-checked (a loose file dropped, a non-skill directory dropped, the
+retired folder not gathered, the requested name cut or stripped, the filter
+widened to `wiki`, matched at any
+depth, or applied below the root, an unread listing returned as empty, `files`
+losing the hidden paths). The routing was run in headless Chromium against the
+real `static/` with the API stubbed, desktop light and dark and a phone
+profile: each of the doors in rule 2 was used and landed in the Skills view,
+with the address bar corrected from `/kb/skills/...`. Not measured here: the
+container test that checks the same completeness against the paths the real
+store returns was written and left to CI.

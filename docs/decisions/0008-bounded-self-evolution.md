@@ -624,3 +624,72 @@ mount, for `GET /api/skills` against the real table, and for the restricted
 mount were written and left to CI. Nothing has run against production, whose
 `evolution.md` is the only real one there is. No reflection run by a model
 has written a row.
+
+## Amendment — a skill is read and edited in the Skills view, the built-in one included
+
+The Skills view listed every skill, its use and its history, and stopped
+there: to read what a skill says, a person opened `skills/<name>/SKILL.md`
+from the file tree. That left the record of changes in one place and the thing
+changed in another, and it left one skill unreadable. `kb-curator` is on the
+image's disk, not in the wiki; the tree showed its folder holding one file,
+`LEARNED.md`, and nothing anywhere showed the instructions every turn is
+handed.
+
+**A skill's page now shows its instructions in full and lists its other
+files, and the tree no longer shows `skills/` or `retired-skills/`.** The
+second half is an exception to ADR 0018 and is argued in the amendment there;
+this one is about what the page does.
+
+- **Instructions** are the `SKILL.md` a turn is actually given, rendered
+  through the page's one sanitising renderer: the image's for a built-in
+  skill, the retired copy for a retired one, the knowledge base's otherwise
+  (`evolve.mark_inline`). **Files** are everything else, one row each,
+  labelled by kind (reference, lessons, other) and by where it lives. A file
+  opens in the same pane with a way back to its skill, at
+  `/skills/<name>/<file>`.
+- **A built-in skill is two parts and the page says so.** Its instructions
+  are read-only, under a line saying they change only by a change to the
+  repository and a deploy. Its `LEARNED.md` is shown in full directly beneath,
+  with Edit, labelled as the part that evolves - which is the fact this ADR's
+  first amendment established and no screen had shown.
+- **Hand edits are ADR 0026's, unchanged, reached from here.** Edit opens the
+  same editor on the same routes: `base_sha` turns a page that moved into a
+  409, the frontmatter block is written back byte for byte (so a hand edit
+  cannot break the two-key rule `check_edit` depends on), the undo is per
+  edit, and the diff goes to the chat as a `kb_edit` card. The editor returns
+  to the skill or the file it was opened from. `VIEW.md` is still refused.
+  Whether a file is offered Edit is `editable` from `evolve.skill_files`, in
+  Python where a test holds it: never for the image.
+- **The image's files get one read-only route**, `GET /api/skills/source`,
+  because no wiki route can reach them. Both of its arguments come from a
+  client. The skill must match a directory the image really holds before any
+  path is built from it, and the file is resolved and then checked for
+  containment in that directory, for being markdown, and for size
+  (`evolve.read_image_skill_file`) - the posture of `kb.resolve_kb_path`.
+
+Nothing about what a reflection may change moved. The files are where they
+were, the agent's paths, the seeder, search and the write guard are
+untouched, and the view still cannot create, delete or restore a skill.
+
+One thing a reader could get wrong from the page: a knowledge-base copy of a
+built-in skill's `SKILL.md` (`skills/kb-curator/SKILL.md`, which
+`agent._skill_dirs` ignores) is listed under Files, because it is a file that
+exists, and it is not what the page shows as the instructions.
+
+Measured: the fast tier covers the listing, the two tiers, `editable`, the
+unreadable case and every refusal of the source route, and each was
+mutation-checked (containment removed, the name joined without matching a
+directory, the resolved-suffix check removed, a symlink out listed, the cap
+removed, an image file or `VIEW.md` offered Edit, the lessons file not shown
+for a built-in skill). The pages were looked at in headless Chromium against
+the real `static/` with the API stubbed, desktop light and dark and a phone
+profile: a skill, a reference and back, a save and a 409 that kept the typed
+text, the built-in skill with one Edit and none on its instructions, and
+`<script>`, `<img onerror>` and `javascript:` in a skill body and a file name,
+none of which ran or became an element. Two races were run there too, since
+the editor is drawn in the Skills view's own pane: an Undo answering after
+Edit, and the view's refresh timer firing while Edit was still fetching the
+page. Either used to paint the view over the editor; `editorHoldsPane` in
+`static/app.js` is what a reload now asks first. Not measured here: the container
+tests for the listing and the source route on the real mount were written and
+left to CI, and no household has used it.

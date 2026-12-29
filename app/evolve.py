@@ -62,7 +62,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import kb
+from . import kb, kbview
 from .config import config
 
 if TYPE_CHECKING:
@@ -1432,6 +1432,242 @@ def retired_skills() -> list[dict[str, str]]:
             description = None
         out.append({"name": name, "tier": "retired", "description": description or ""})
     return out
+
+
+# --- what files a skill has, for the Skills view ------------------------------
+#
+# The Skills view is where a person reads a skill, and the file tree no longer
+# shows `skills/` or `retired-skills/` at all (the amendment in
+# docs/decisions/0018). That is only honest if the view lists every file the
+# tree stopped showing, so the knowledge-base half of this is built from the
+# SAME listing the tree is built from (`kb.sql_list_files`, handed in as
+# `kb_paths`) and sorted into exactly two places: a file belongs to a listed
+# skill (`skill_files`) or it is loose (`loose_skill_files`). There is no third
+# outcome, and `tests/test_skill_files.py` holds that for every path.
+
+SKILLS_DIR_NAME = "skills"
+# The two top-level folders the tree leaves to the Skills view: one list, in
+# kbview, for the tree, the root index and this.
+SKILL_FOLDERS = kbview.SKILLS_VIEW_DIRS
+TIER_IMAGE = "image"
+TIER_KB = "kb"
+TIER_RETIRED = "retired"
+_FOLDER_TIER = {SKILLS_DIR_NAME: TIER_KB, RETIRED_DIR: TIER_RETIRED}
+KIND_INSTRUCTIONS = "instructions"
+KIND_LESSONS = "lessons"
+KIND_REFERENCE = "reference"
+KIND_OTHER = "other"
+_KIND_ORDER = (KIND_INSTRUCTIONS, KIND_LESSONS, KIND_REFERENCE, KIND_OTHER)
+_TIER_ORDER = (TIER_IMAGE, TIER_KB, TIER_RETIRED)
+# An image skill file is instructions or a reference: prose. This only bounds
+# what one request reads off the image's disk.
+MAX_IMAGE_SKILL_FILE_BYTES = 256 * 1024
+
+
+def in_skill_folders(rel_path: str) -> bool:
+    """Whether a workspace-relative path is one the Skills view shows.
+
+    Only the two folders at the workspace root: `wiki/skills/x.md` is a wiki
+    page like any other and stays in the tree.
+    """
+    return kbview.in_skills_view(rel_path)
+
+
+def _file_kind(file: str) -> str:
+    if file == SKILL_FILE:
+        return KIND_INSTRUCTIONS
+    if file == OVERLAY_FILE:
+        return KIND_LESSONS
+    if file.startswith(REFERENCES_DIR + "/"):
+        return KIND_REFERENCE
+    return KIND_OTHER
+
+
+def _image_skill_root(skill: str) -> Path | None:
+    """The directory of an image-tier skill, or None if `skill` is not one.
+
+    The name is matched against the directory listing and never joined into a
+    path first, so `..`, an absolute path or a name with a slash in it cannot
+    name anything: only a directory that really is a skill in the image does.
+    """
+    try:
+        children = list(IMAGE_SKILLS_DIR.iterdir())
+    except OSError:
+        return None
+    for child in children:
+        if child.name == skill and child.is_dir() and (child / SKILL_FILE).is_file():
+            return child.resolve()
+    return None
+
+
+def _image_skill_files(skill: str) -> list[str]:
+    root = _image_skill_root(skill)
+    if root is None:
+        return []
+    out = []
+    try:
+        found = sorted(root.rglob("*.md"))
+    except OSError:
+        return []
+    for path in found:
+        try:
+            resolved = path.resolve()
+            # A link out of the skill's own directory is not one of its files.
+            if resolved.is_file() and resolved.is_relative_to(root):
+                out.append(path.relative_to(root).as_posix())
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def skill_files(skill: str, kb_paths: list[str] | None) -> list[dict[str, Any]] | None:
+    """Every markdown file of one skill, wherever it lives, or None.
+
+    A name can have files in three places and all are returned, each marked
+    with its `tier`: the image (`kb-curator`'s instructions and references),
+    `skills/<name>/` in the knowledge base (a KB skill's own files, and the
+    `LEARNED.md` overlay of an image skill) and `retired-skills/<name>/`.
+    `kb_path` is the workspace-relative path of a knowledge-base file and
+    None for an image one, which has no path a wiki route can open.
+
+    `editable` is decided here, where pytest can see it, and the view draws
+    an Edit button from it and from nothing else: never for the image, and
+    for a knowledge-base file whatever `kb.edit_refusal` says of its path.
+
+    `kb_paths` is `kb.sql_list_files()`; None means it could not be read, and
+    then so is this - **None, never a list of only the image's files**, which
+    would draw "this skill has no lessons file" over one that could not be
+    looked for.
+    """
+    if kb_paths is None:
+        return None
+    out: list[dict[str, Any]] = [
+        {
+            "file": file,
+            "kind": _file_kind(file),
+            "tier": TIER_IMAGE,
+            "kb_path": None,
+            "editable": False,
+        }
+        for file in _image_skill_files(skill)
+    ]
+    for folder in SKILL_FOLDERS:
+        prefix = f"{folder}/{skill}/"
+        for path in kb_paths:
+            if not path.startswith(prefix):
+                continue
+            file = path[len(prefix) :]
+            out.append(
+                {
+                    "file": file,
+                    "kind": _file_kind(file),
+                    "tier": _FOLDER_TIER[folder],
+                    "kb_path": path,
+                    "editable": kb.edit_refusal(path) is None,
+                }
+            )
+    out.sort(
+        key=lambda f: (
+            _KIND_ORDER.index(f["kind"]),
+            _TIER_ORDER.index(f["tier"]),
+            f["file"],
+        )
+    )
+    return out
+
+
+def mark_inline(files: list[dict[str, Any]], tier: str | None) -> None:
+    """Say which files a skill's own page shows in full, by `inline`.
+
+    The instructions a turn is actually given: the image's for a built-in
+    skill, the retired copy for a retired one, the knowledge base's
+    otherwise. A built-in skill's page also shows its lessons file in full,
+    directly under instructions nobody can edit here, because that file is
+    the part of the skill that changes.
+    """
+    source = {TIER_IMAGE: TIER_IMAGE, TIER_RETIRED: TIER_RETIRED}.get(
+        tier or "", TIER_KB
+    )
+    for entry in files:
+        entry["inline"] = None
+        if entry["kind"] == KIND_INSTRUCTIONS and entry["tier"] == source:
+            entry["inline"] = KIND_INSTRUCTIONS
+        elif (
+            tier == TIER_IMAGE
+            and entry["kind"] == KIND_LESSONS
+            and entry["tier"] == TIER_KB
+        ):
+            entry["inline"] = KIND_LESSONS
+
+
+def loose_skill_files(
+    kb_paths: list[str] | None, names: set[str]
+) -> list[dict[str, Any]] | None:
+    """Files under the two folders that are on no listed skill's page.
+
+    `skills/GUIDE.md` today; also anything in a directory that is not a
+    skill the view lists (`skills/half-made/notes.md`, with no `SKILL.md`).
+    `names` is every name the view lists, live or retired, since
+    `skill_files` gathers a name's files from both folders. None when the
+    listing could not be read.
+    """
+    if kb_paths is None:
+        return None
+    out = []
+    for path in kb_paths:
+        if not in_skill_folders(path):
+            continue
+        owner, below, _ = path.partition("/")[2].partition("/")
+        if below and owner in names:
+            continue
+        out.append({"path": path, "editable": kb.edit_refusal(path) is None})
+    return out
+
+
+IMAGE_FILE_NOT_FOUND = "not_found"
+IMAGE_FILE_REFUSED = "refused"
+IMAGE_FILE_TOO_LARGE = "too_large"
+
+
+def read_image_skill_file(skill: str, file: str) -> tuple[str | None, str]:
+    """One markdown file of an image-tier skill: `(body, "")` or `(None, why)`.
+
+    Read-only, and for the image alone - a knowledge-base file is read and
+    written by path through the wiki's own routes. Both arguments come from a
+    client, so neither is trusted: the skill must be a directory the image
+    really holds (`_image_skill_root`), and the file is resolved and then
+    checked for containment in that directory, the posture of
+    `kb.resolve_kb_path`. That refuses `../`, an absolute path and a symlink
+    that leads out. Markdown only, and bounded.
+
+    The frontmatter block is left off, as `/api/kb/file` leaves it off: the
+    name and description are already on the skill's page.
+    """
+    root = _image_skill_root(skill)
+    if root is None:
+        return None, IMAGE_FILE_NOT_FOUND
+    if not file or file.startswith("/") or "\x00" in file:
+        return None, IMAGE_FILE_REFUSED
+    try:
+        candidate = (root / file).resolve()
+    except (OSError, ValueError):
+        return None, IMAGE_FILE_REFUSED
+    if not candidate.is_relative_to(root):
+        log.warning("rejected image skill path escaping %s: %r", skill, file)
+        return None, IMAGE_FILE_REFUSED
+    if candidate.suffix != ".md":
+        # Asked of the resolved file, not the name: a link called x.md may
+        # point at anything inside the directory.
+        return None, IMAGE_FILE_REFUSED
+    try:
+        if not candidate.is_file():
+            return None, IMAGE_FILE_NOT_FOUND
+        if candidate.stat().st_size > MAX_IMAGE_SKILL_FILE_BYTES:
+            return None, IMAGE_FILE_TOO_LARGE
+        text = candidate.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None, IMAGE_FILE_NOT_FOUND
+    return kb.split_frontmatter(text)[1], ""
 
 
 # --- one change, undone on its own -------------------------------------------

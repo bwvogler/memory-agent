@@ -707,6 +707,24 @@ header .open-tasks + .who { margin-left: 0; }
 .skill-row-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .skill-description { color: var(--md-sys-color-on-surface); overflow-wrap: anywhere; }
 .prose .skill-history h2 { margin-top: 1.2em; }
+/* A skill's instructions and files, read here and not in the tree. The file
+   is set in a card so its own headings read as the file's, not the page's. */
+.skill-part, .skill-files { margin: 0 0 16px; }
+.skill-part-bar { display: flex; align-items: center; gap: 8px; margin: 1.2em 0 4px; }
+.prose .skill-part-bar h2 { flex: 1; min-width: 0; margin: 0; }
+.skill-part-bar .skill-row-top { flex: 1; min-width: 0; }
+.prose .skill-files h2 { margin-top: 1.2em; }
+.skill-edit { flex: none; }
+.tasks-sub.skill-part-note { margin-bottom: 8px; }
+.skill-doc {
+  padding: 4px 16px; overflow-wrap: anywhere;
+  background: var(--md-sys-color-surface-container-low);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+.skill-doc > .kbview-warning, .skill-doc > .kbview-blank { margin: 12px 0; }
+.prose .skill-doc > :first-child { margin-top: 12px; }
+.prose .skill-doc > :last-child { margin-bottom: 12px; }
+.skill-file-row .task-row-title { overflow-wrap: anywhere; }
 .prose .skill-log { list-style: none; padding: 0; margin: 0 0 16px; }
 .prose .skill-log-item {
   display: flex; align-items: flex-start; gap: 12px; margin: 0 0 8px; padding: 12px 16px;
@@ -730,6 +748,8 @@ header .open-tasks + .who { margin-left: 0; }
   .backstage-seg { height: 48px; min-width: 0; padding: 0 14px; }
   .schedule-actions button { min-height: 48px; }
   .skill-undo { min-height: 48px; }
+  .skill-edit { min-height: 48px; }
+  .skill-doc { padding: 4px 12px; }
   .tasks-select select { height: 48px; }
   .tasks-toggle { height: 40px; }
   .task-row { min-height: 56px; }
