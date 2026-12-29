@@ -67,6 +67,10 @@ _CONTENT = frozenset({_DELTA, _TEXT, _MESSAGE})
 # agent._mark_read. It names the messages by the uuid their event carries.
 _READ = "user_message_read"
 _TERMINAL = frozenset({"turn_done", "turn_failed"})
+# Events that carry a turn's id and are the app's doing, not the turn's: the
+# related-pages lookup for a message (`related.record`). Like a hand edit or
+# a title they can land between two tokens, and must not break a reply.
+_NOT_THE_TURNS = frozenset({"related"})
 
 ROLE_PERSON = "person"
 ROLE_AGENT = "agent"
@@ -333,6 +337,8 @@ def build_passages(events: list[dict]) -> tuple[list[Passage], int | None]:
             # Only what THIS turn did breaks its reply: a hand edit or a
             # title landing mid-sentence belongs to no turn and must not
             # split a word in two.
+            if kind in _NOT_THE_TURNS:
+                continue
             if turn_id is not None and turn_id in open_replies:
                 open_replies[turn_id].broken = True
             continue

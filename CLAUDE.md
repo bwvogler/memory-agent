@@ -342,7 +342,13 @@ passed over are in it with their ranks and distances: that is the data to fit it
 from. The event is appended when the message is handed to the model
 (`related.record`, called from `agent._input_stream`), not when the pages
 were found (`related.find`), because the event is what uses a page up: a
-turn stopped or failed in between showed nobody the note.
+turn stopped or failed in between showed nobody the note. For a message sent
+into a running turn, handed over is not read: the CLI holds it until its step
+ends, so that event waits (`related.hold`) and `agent._mark_read` appends it
+straight after `user_message_read`. One still held when the turn ends is
+dropped. The wait is also what keeps it out of the middle of a streamed
+reply, where the chat index would have broken a word in two;
+`chat_search.build_passages` ignores the kind as well.
 
 **`GET /api/related` is how you tell whether the timings or the distance are
 a problem, and it reads the events, not a ledger of its own.** Each event

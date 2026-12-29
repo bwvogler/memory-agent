@@ -21,7 +21,8 @@ Four rules, each of which a simpler version got wrong on paper:
    `conversations.unseen_edits`. The event is therefore written when the
    message is handed to the model (`record`), not when the pages were found
    (`find`): a turn that is stopped or fails in between never showed anyone
-   the note, and must not use the pages up.
+   the note, and must not use the pages up. A message sent into a running
+   turn waits longer, for the CLI to report reading it (`hold`).
 3. **A ranking, not a listing, and it says so** - ADR 0020's rule for the
    search tool, for the same reason. At most `RELATED_MAX_PAGES` pages, two
    to a folder so one busy directory cannot crowd out the rest.
@@ -485,6 +486,35 @@ def record(turn: Turn, found: Found | None) -> None:
     """
     if found is not None:
         turn.append(EVENT, found.event)
+
+
+def hold(turn: Turn, found: Found | None, message_uuid: str | None) -> None:
+    """Record a note sent into a running turn when the agent reads it.
+
+    The CLI holds a message sent mid-turn until its current step ends, and a
+    turn stopped first never showed the model the note: recorded at the send,
+    its pages were used up for the rest of the conversation. The send is also
+    whenever the person typed, which can be the middle of a streamed reply,
+    and an event of the turn's own there made the chat index break that reply
+    in two mid-word. So the event waits for `agent._mark_read`, which appends
+    it beside `user_message_read` (`record_read`). A lookup still held when
+    the turn ends is dropped, and the next message may offer its pages.
+
+    A message with no uuid, or one nobody is waiting to see read, has no
+    marker to wait for and is recorded now.
+    """
+    if found is None:
+        return
+    if message_uuid and message_uuid in turn.awaiting_read:
+        turn.related_unread[message_uuid] = found
+    else:
+        record(turn, found)
+
+
+def record_read(turn: Turn, message_uuids: list[str]) -> None:
+    """Append the held events for messages the CLI has just taken in."""
+    for uuid in message_uuids:
+        record(turn, turn.related_unread.pop(uuid, None))
 
 
 # --- reading the events back ---------------------------------------------------

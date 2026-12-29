@@ -718,6 +718,69 @@ def test_an_injected_message_stopped_before_it_is_sent_spends_no_page(
     assert _events() == [], "and not recorded as offered"
 
 
+def _send_injected(turn: turns.Turn, uuid: str) -> None:
+    """Send one message into a running turn, as far as handing it to the SDK."""
+
+    async def go():
+        turn.inbox = asyncio.Queue()
+        turn.inbox.put_nowait((MESSAGE, None, "b@e.com", None, 0, uuid))
+        turn.awaiting_read.append(uuid)  # as main._inject does
+        stream = agent._input_stream(turn, "first")
+        await anext(stream)
+        await anext(stream)
+        await stream.aclose()
+
+    asyncio.run(go())
+
+
+def test_an_injected_message_is_recorded_when_the_agent_reads_it(searched, monkeypatch):
+    """The CLI holds a message sent mid-turn until its step ends. Sent is not
+    read, and the send can be the middle of a streamed reply."""
+    from claude_agent_sdk import UserMessage  # noqa: PLC0415
+
+    monkeypatch.setattr(agent, "conversations", conversations)
+    turn = _turn()
+    _send_injected(turn, "u-1")
+    assert _events() == [], "handed to the SDK, and not yet read"
+
+    agent._mark_read(turn, UserMessage(content=[], uuid="u-1"))
+
+    assert [e["pages"][0]["path"] for e in _events()] == ["wiki/projects/patio.md"]
+    conv = conversations.get(CONV)
+    assert conv is not None
+    kinds = [e.kind for e in conv.events]
+    # After the marker, which is where the chat index ends the reply before.
+    assert kinds.index(related.EVENT) == kinds.index("user_message_read") + 1
+    assert turn.related_unread == {}
+
+
+def test_an_injected_message_never_read_spends_no_page(searched, monkeypatch):
+    """A turn stopped while the CLI still held the message showed the model
+    no note, so the same pages are there for the message sent again."""
+    monkeypatch.setattr(agent, "conversations", conversations)
+    _send_injected(_turn(), "u-1")
+    assert _events() == []
+
+    again = turns.Turn(id="u" * 32, user_email="b@e.com", conversation_id=CONV)
+    found = asyncio.run(related.find(again, MESSAGE, None))
+
+    assert found is not None
+    assert "wiki/projects/patio.md" in found.note
+
+
+def test_a_note_with_no_read_marker_to_wait_for_is_recorded_at_the_send():
+    """Held for a marker that never comes, the event would never be written
+    and the same pages would be offered on every later message."""
+    turn = _turn()
+    _open()
+    found = related.Found(note="n", event="{}")
+
+    related.hold(turn, found, "u-nobody-waits-for")
+
+    assert _events() == [{}]
+    assert turn.related_unread == {}
+
+
 def _run_turn_capturing(
     monkeypatch, *, query: Any = None, **kwargs: Any
 ) -> tuple[turns.Turn, str]:

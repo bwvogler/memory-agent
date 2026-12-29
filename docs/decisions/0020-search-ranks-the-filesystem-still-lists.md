@@ -550,3 +550,36 @@ each time: reads before the event, reads in another turn, reads in another
 conversation, the oldest events kept in place of the newest, and events of
 another kind. No real lookup has written one of these events, so the
 endpoint has summarised only what a test wrote.
+
+### A note sent into a running turn is recorded when it is read
+
+A review of the branch merged with chat search and the read marker for
+mid-turn messages found two faults where they meet, both in one line: the
+`related` event for an injected message was appended when the message was
+handed to the SDK.
+
+Handed over is not read. The CLI holds a message sent mid-turn until its
+current step ends, which `agent._mark_read` exists to report. A turn stopped
+in between had the event in the log, so `offered_before` counted its pages as
+offered for the rest of the conversation, and the model had not been given
+the note. The same gap let `/api/related` count a `Read` made before the
+pickup as the turn going on to read an offered page. And the send happens
+whenever the person typed, which can be the middle of a streamed reply:
+`chat_search.build_passages` treats any event carrying the turn's id as
+something the turn did, so the reply was indexed with a paragraph break
+inside a word and chat search could not find it by that word.
+
+So the event for an injected message is held on the turn
+(`related.hold`, `Turn.related_unread`) and appended by `_mark_read` straight
+after `user_message_read`, which is where the index ends the stretch of reply
+before it. A lookup still held when the turn ends is dropped. A message with
+no uuid, or one nothing is waiting to see read, is recorded at the send as
+before. `build_passages` also skips the kind, so a `related` event cannot
+break a reply wherever it lands.
+
+The cost is the opposite error: if the CLI reads a message and the read is
+never reported, no event is written and those pages may be offered once
+more. That is the cheaper mistake. What was reasoned and not measured is
+unchanged from the review: no CLI was run to see that a message it was
+holding when stopped is absent from the transcript a later `resume=` reads.
+The split reply was reproduced with hand-built events, not a streamed one.

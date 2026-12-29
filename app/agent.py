@@ -2220,8 +2220,9 @@ async def _input_stream(
             if note:
                 next_text = f"{note}\n\n{next_text}" if next_text else note
         # After the awaits above, not beside `find`: a turn stopped during
-        # one of them never sent this message.
-        related.record(turn, found)
+        # one of them never sent this message. And held until the CLI reports
+        # reading it, since sent is not read: see `related.hold`.
+        related.hold(turn, found, next_uuid)
         yield _content_message(next_text, next_images, next_actor, next_uuid)
 
 
@@ -3237,6 +3238,9 @@ def _mark_read(turn: Turn, message: object) -> None:
     turn.append(
         "user_message_read", interact.json_event(turn_id=turn.id, message_uuids=read)
     )
+    # After the marker, which ends the stretch of reply before it: the event
+    # then sits between two stretches and never inside one.
+    related.record_read(turn, read)
 
 
 def _extract_session_id(message: object) -> str | None:
