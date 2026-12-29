@@ -735,8 +735,8 @@ _ADD_DESCRIPTION = (
     "what to look at, what to write and where, and what is worth reporting. A "
     "run can read, edit the wiki and file tasks; it cannot send anything, "
     "change the calendar or ask a question. Runs start roughly at the time "
-    "given, often up to half an hour late, so never promise a minute. If you do "
-    "not know the person's time zone, ask; never guess."
+    "given, often an hour late and sometimes more, so never promise a time. If "
+    "you do not know the person's time zone, ask; never guess."
 )
 _LIST_DESCRIPTION = (
     "The household's schedules: id, name, when, what each asks for, and how the "
