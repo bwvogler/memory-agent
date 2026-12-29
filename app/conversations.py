@@ -151,6 +151,7 @@ class Conversation:
             if not self._pending or store is None:
                 return
             batch, self._pending = self._pending, []
+            written = False
             try:
                 await store.append_conversation_events(
                     self.id,
@@ -166,16 +167,27 @@ class Conversation:
                     ],
                     touch=touch,
                 )
+                written = True
             except Exception:
                 log.exception(
                     "failed to flush %d event(s) for conversation %s; will retry",
                     len(batch),
                     self.id,
                 )
-                # Put back at the FRONT: a later flush must not reorder these
-                # ahead of events appended since, which would write seq out
-                # of order (harmless to the unique key, but confusing to read).
-                self._pending = batch + self._pending
+            finally:
+                if not written:
+                    # In `finally`, not `except Exception`: a flush can be
+                    # CANCELLED mid-write - a caller's timeout, or Stop - and
+                    # a batch put back only on an error was then in neither
+                    # this list nor Postgres, for good. The write is
+                    # idempotent on (conversation_id, seq), so a batch whose
+                    # commit did land is safe to send again.
+                    #
+                    # At the FRONT: a later flush must not reorder these
+                    # ahead of events appended since, which would write seq
+                    # out of order (harmless to the unique key, but confusing
+                    # to read).
+                    self._pending = batch + self._pending
 
 
 EDIT_KIND = "kb_edit"

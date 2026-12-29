@@ -702,6 +702,257 @@ async def search(
 
 
 # ---------------------------------------------------------------------------
+# Candidates for a whole message - app/related.py's query, not the tool's
+# ---------------------------------------------------------------------------
+#
+# `search()` is given a query somebody wrote to be a query. app/related.py
+# has only what a person typed into the chat, and the fusion SQL above is the
+# wrong shape for that in one specific way: `websearch_to_tsquery` ANDs every
+# unquoted word, so a sentence matches only a chunk containing all of its
+# words, which is none of them. The lexical half below ORs the message's
+# lexemes and ranks by how many DISTINCT ones a chunk holds - with OR,
+# ts_rank_cd alone puts a chunk that says "house" ten times above one that
+# mentions the deck and the stain once each.
+#
+# The lexemes are built into a tsquery by string, so only purely alphanumeric
+# ones are kept: nothing a message can contain reaches the cast as syntax.
+#
+# It returns what the rule in app/related.py needs and `Hit` does not carry:
+# the cosine distance, the distinct-term count, and how many terms the
+# message had. No snippet and no content - nothing here is shown to anyone.
+#
+# Paths the caller will never offer are left out BEFORE anything is ranked
+# (the `never` CTE; a regular expression over the path, "" for none). The
+# rule downstream is "in each half's top ten", and filtering afterwards left
+# skill files and AGENT_GUIDE.md holding those ranks: a message in the wiki's
+# own vocabulary is nearest to the text that describes the wiki.
+#
+# For the dense half "before" needs saying twice. A WHERE on an HNSW scan is
+# applied to what the index has already returned, at most `hnsw.ef_search`
+# rows (40), so the first version of this - a filter beside the ORDER BY -
+# still let never-offered chunks use the slots up: measured on 6,000 chunks,
+# 21 dense rows came back where 30 could be offered, and none at all with a
+# smaller ef_search. `dense_all` is MATERIALIZED so the distance is computed
+# for every chunk that can be offered and the sort is exact; nothing there
+# can use the index. That costs a scan (32 ms on those 6,000 chunks, against
+# 9 ms), once per message, which is why `search` above keeps the index and
+# this statement does not.
+
+_TERMS_CTE = """
+q AS (
+    SELECT t.terms,
+           NULLIF(array_to_string(t.terms, ' | '), '')::tsquery AS tsq
+    FROM  (SELECT ARRAY(
+               SELECT lexeme
+               FROM   unnest(to_tsvector('english', {text}))
+               WHERE  lexeme ~ '^[[:alnum:]]+$'
+           ) AS terms) t
+)"""
+
+# An array, not a join: one InitPlan, read by both halves.
+_NEVER_CTE = """
+never AS (
+    SELECT ARRAY(
+        SELECT id FROM paths WHERE {pattern} <> '' AND path ~ {pattern}
+    ) AS ids
+)"""
+
+_LEX_RAW_CTE = """
+lex_raw AS (
+    SELECT c.file_id, c.chunk_index, m.matched,
+           ts_rank_cd(c.tsv, q.tsq) AS score
+    FROM   kb_chunks c
+    CROSS  JOIN q
+    CROSS  JOIN never
+    CROSS  JOIN LATERAL (
+        SELECT count(*)::int AS matched
+        FROM   unnest(q.terms) AS t(term)
+        WHERE  t.term = ANY (tsvector_to_array(c.tsv))
+    ) m
+    WHERE  c.tsv @@ q.tsq AND c.file_id <> ALL (never.ids)
+    ORDER  BY m.matched DESC, score DESC, c.file_id, c.chunk_index
+    LIMIT  {over}
+)"""
+
+_CANDIDATES_HYBRID_SQL = (
+    kb.PATHS_CTE  # noqa: S608 - module constants, no caller input
+    + ","
+    + _TERMS_CTE.format(text="$2")
+    + ","
+    + _NEVER_CTE.format(pattern="$6")
+    + """,
+dense_all AS MATERIALIZED (
+    SELECT file_id, chunk_index, embedding <=> $1::vector AS distance
+    FROM   kb_chunks
+    WHERE  embedding IS NOT NULL
+      AND  file_id <> ALL ((SELECT ids FROM never)::uuid[])
+),
+dense_raw AS (
+    SELECT file_id, chunk_index, distance
+    FROM   dense_all
+    ORDER  BY distance
+    LIMIT  $3
+),"""
+    + _LEX_RAW_CTE.format(over="$3")
+    + ","
+    + _LIVE_CTE
+    + """,
+dense AS (
+    SELECT d.file_id, d.chunk_index, d.distance,
+           row_number() OVER (ORDER BY d.distance) AS rank
+    FROM   dense_raw d JOIN live USING (file_id, chunk_index)
+),
+lexical AS (
+    SELECT l.file_id, l.chunk_index, l.matched,
+           row_number() OVER (
+               ORDER BY l.matched DESC, l.score DESC, l.file_id, l.chunk_index
+           ) AS rank
+    FROM   lex_raw l JOIN live USING (file_id, chunk_index)
+),
+fused AS (
+    SELECT COALESCE(d.file_id, x.file_id) AS file_id,
+           COALESCE(d.chunk_index, x.chunk_index) AS chunk_index,
+           COALESCE(1.0::float8 / ($4 + d.rank), 0.0)
+               + COALESCE(1.0::float8 / ($4 + x.rank), 0.0)
+               AS score,
+           d.rank AS dense_rank, x.rank AS lexical_rank,
+           d.distance::float8 AS distance,
+           COALESCE(x.matched, 0) AS matched
+    FROM   dense d
+    FULL OUTER JOIN lexical x
+           ON d.file_id = x.file_id AND d.chunk_index = x.chunk_index
+)
+SELECT live.path, live.heading, f.score, f.dense_rank, f.lexical_rank,
+       f.distance, f.matched, cardinality(q.terms) AS terms
+FROM   fused f
+JOIN   live USING (file_id, chunk_index), q
+ORDER  BY f.score DESC, f.file_id, f.chunk_index
+LIMIT  $5
+"""
+)
+
+_CANDIDATES_LEXICAL_SQL = (
+    kb.PATHS_CTE  # noqa: S608 - module constants, no caller input
+    + ","
+    + _TERMS_CTE.format(text="$1")
+    + ","
+    + _NEVER_CTE.format(pattern="$5")
+    + ","
+    + _LEX_RAW_CTE.format(over="$2")
+    + ","
+    + _LIVE_CTE
+    + """,
+lexical AS (
+    SELECT l.file_id, l.chunk_index, l.matched,
+           row_number() OVER (
+               ORDER BY l.matched DESC, l.score DESC, l.file_id, l.chunk_index
+           ) AS rank
+    FROM   lex_raw l JOIN live USING (file_id, chunk_index)
+)
+SELECT live.path, live.heading,
+       1.0::float8 / ($3 + x.rank) AS score,
+       NULL::bigint AS dense_rank, x.rank AS lexical_rank,
+       NULL::float8 AS distance, x.matched, cardinality(q.terms) AS terms
+FROM   lexical x
+JOIN   live USING (file_id, chunk_index), q
+ORDER  BY score DESC, x.file_id, x.chunk_index
+LIMIT  $4
+"""
+)
+
+CANDIDATES_PER_SIDE = 30
+# How long `candidates` waits for the message to be embedded before it goes
+# on with the half that needs no network. The embedding call retries a 429 or
+# a 5xx after five seconds, which is right for a reindex and outlasts every
+# caller here: without this bound a rate-limited key meant no candidates at
+# all, where no key at all would have found the lexical ones.
+CANDIDATES_EMBED_SECONDS = 1.0
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """One chunk that may bear on a message, with what a rule needs to judge it."""
+
+    path: str
+    heading: str
+    score: float
+    dense_rank: int | None
+    lexical_rank: int | None
+    # Cosine distance to the message; None when the dense half did not find
+    # this chunk, or is off.
+    distance: float | None
+    # Distinct lexemes of the message this chunk holds, and how many the
+    # message had. `matched` is 0 for a chunk only the dense half found.
+    matched: int
+    terms: int
+
+
+async def _embed_within(text: str, seconds: float) -> list[float] | None:
+    """The message's vector, or None if Voyage does not answer in time."""
+    try:
+        async with asyncio.timeout(seconds):
+            return await embed.embed_query(text)
+    except TimeoutError:
+        log.warning(
+            "embedding a message took over %.1fs; its candidates are lexical", seconds
+        )
+        return None
+
+
+async def candidates(text: str, *, never: str = "") -> list[Candidate]:
+    """Chunks near a whole message, best first. Empty on any failure.
+
+    `never` is a regular expression over a chunk's path: a file it matches is
+    left out before either half is ranked, so it cannot hold a rank. It is
+    matched by Postgres, so it must mean the same there as in Python.
+
+    Never raises, and registers nothing with the reranker: this is not the
+    agent's search, and must not be labelled as one by `observe_message`.
+    The embedding call is bounded here (`CANDIDATES_EMBED_SECONDS`); the
+    statement is bounded by `kb.fetch`.
+    """
+    if _state == "unavailable" or not text.strip():
+        return []
+    per_side = CANDIDATES_PER_SIDE
+    try:
+        vector = (
+            await _embed_within(text, CANDIDATES_EMBED_SECONDS)
+            if _state == "hybrid"
+            else None
+        )
+        if vector is not None:
+            rows = await kb.fetch(
+                _CANDIDATES_HYBRID_SQL,
+                embed.to_pgvector(vector),
+                text,
+                per_side,
+                RRF_K,
+                per_side * 2,
+                never,
+            )
+        else:
+            rows = await kb.fetch(
+                _CANDIDATES_LEXICAL_SQL, text, per_side, RRF_K, per_side, never
+            )
+    except Exception:
+        log.exception("could not find candidates for a message")
+        return []
+    return [
+        Candidate(
+            path=r["path"],
+            heading=r["heading"] or "",
+            score=float(r["score"]),
+            dense_rank=r["dense_rank"],
+            lexical_rank=r["lexical_rank"],
+            distance=None if r["distance"] is None else float(r["distance"]),
+            matched=int(r["matched"]),
+            terms=int(r["terms"]),
+        )
+        for r in rows
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Reranking - the agent's tool only, never the viewer's search box
 # ---------------------------------------------------------------------------
 #
