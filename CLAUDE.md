@@ -1815,7 +1815,7 @@ root - so `[]` is how you know it worked.
 **The agent runs on a timer, and the clock is outside the app.** A schedule is
 a stored request a person approved; a run is an ordinary conversation turn
 nobody typed (`app/schedule.py`). `.github/workflows/tick.yml` requests
-`/healthz` every 15 minutes, which wakes the suspended machine, and keeps
+`/healthz` every hour, which wakes the suspended machine, and keeps
 requesting it while `busy` is true - the host counts proxy requests, so that
 polling is what stops an unattended run being frozen halfway. `busy` therefore
 includes a due schedule (`schedule.due_now`, cached, never a query).
@@ -1847,8 +1847,9 @@ holding the machine. A
 run left `started` is one a restart cut off: it is made due once more, which is
 why `schedule.finish` does nothing once `schedule.stop()` has been called - the
 cancel a shutdown sends looks like someone pressing Stop. Times are "around",
-never exact, and GitHub turns the timer off after 60 days without a commit. No
-model has called any of it and `tick.yml` has never run. See
+never exact, and GitHub drops most ticks: at 15 minutes it ran one of about
+forty in its first eleven hours. It also turns the timer off after 60 days
+without a commit. No model has called any of it. See
 `docs/decisions/0030`.
 
 **A permission card shows the whole call.** `describe_tool_input` is one
