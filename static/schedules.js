@@ -80,7 +80,7 @@ function renderSchedulesView(data, container, h) {
   } else {
     root.appendChild(kbEl('p', 'schedules-note',
       'Things the agent does by itself. Ask it in chat to add or change one. '
-      + 'Runs start around the time given, often up to half an hour late.'));
+      + 'Runs start around the time given, often an hour late and sometimes more.'));
   }
   if (!schedules.length) {
     root.appendChild(kbEl('div', 'empty', 'Nothing is scheduled.'));

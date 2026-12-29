@@ -123,3 +123,28 @@ approved one on the card, and no run has judged that it had nothing to report.
 `tick.yml` has never run, since GitHub runs scheduled workflows only from the
 default branch. Whether polling `/healthz` holds a Fly machine up for a whole
 run is taken from how its autostop is documented here, not observed.
+
+## Amendment: the timer is hourly, and GitHub runs few of the ticks it is asked for
+
+The owner asked for a much bigger gap than 15 minutes. What an empty wake-up
+costs is not the work, which is one request, but the wait for the host to notice
+the machine is idle again: Fly says only that it looks "every few minutes". On
+the assumption of five minutes, a tick every 15 keeps the machine up eight hours
+a day, about a third of the always-on bill of roughly $11 a month. Hourly is two
+hours a day and about $1. A longer gap saves less than a dollar more and makes
+a run up to that much later, so hourly it is.
+
+Those figures are arithmetic on an assumed five minutes, not a bill.
+
+**Measured after the first deploy: GitHub ran one tick in about eleven hours, of
+some forty that were due.** That one worked: it reached the app, found nothing
+due and finished in seconds. "Often by 5-30 minutes, and sometimes drops one" in
+the Consequences above was too kind. Whether this is a new workflow settling in,
+or a frequent schedule being throttled more than an hourly one would be, is not
+known. So the app now tells people that a run is often an hour late and
+sometimes more, where it said half an hour.
+
+If hourly ticks are dropped at the same rate, the timer is the wrong one, and
+the Cloudflare Worker rejected above is the replacement: `scripts/tick.sh` holds
+all the logic, and only what starts it would change. What decides it is the
+workflow's own run history.
