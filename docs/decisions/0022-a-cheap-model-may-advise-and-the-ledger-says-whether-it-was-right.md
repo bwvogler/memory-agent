@@ -451,7 +451,9 @@ above the verdict is `high`.
 | `effort` | the first 600 characters of what the person typed, before any attachment or viewer note is put in front of it |
 
 That is chat text, the class `reflect` already sends for a failed turn, now
-sent for every turn that goes through `_run_turn` - except one whose message
+sent for every turn in a conversation. An `/mcp` turn is not asked about: its
+prompt is a skill preamble followed by the caller's material, and there is no
+conversation for a raise to be kept on. Nor is a turn whose message
 is a decision on a plan or a question card's answers. That message is one
 line ("Approved the plan X.") and the work it starts is in a model-only note,
 so asking would log a miss about work Jev was never shown. `JEV_PURPOSES` without

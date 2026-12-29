@@ -2803,7 +2803,12 @@ async def _effort_for(turn: Turn, asked: str) -> str | None:
     until it has raised the conversation once.
     """
     conv = conversations.get(turn.conversation_id) if turn.conversation_id else None
-    if conv is not None and conv.effort:
+    if conv is None:
+        # An `/mcp` turn: its prompt is a skill preamble and then the
+        # caller's material, which is not a request a person typed, and
+        # there is no conversation for a raise to be kept on.
+        return None
+    if conv.effort:
         return conv.effort
     base = config.agent_effort
     gate = decide.mode("effort")
@@ -2820,7 +2825,7 @@ async def _effort_for(turn: Turn, asked: str) -> str | None:
         )
         return None
     raised = await _ask_effort(turn, asked, base, act=True)
-    if raised and conv is not None:
+    if raised:
         conv.effort = raised
     return raised
 

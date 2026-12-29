@@ -1144,7 +1144,8 @@ differ; the ledger is the answer for production.
 
 **Jev may raise a conversation's effort, upward only and once.** The `effort`
 purpose (`agent._effort_for`) puts the first 600 characters of each request
-to Jev as one question; at 0.7 or above the verdict is `high`. In shadow, the
+in a conversation to Jev as one question (never an `/mcp` prompt, which is
+the caller's material, nor a plan or card decision, which is one line); at 0.7 or above the verdict is `high`. In shadow, the
 default, that is logged and settled against how the turn went
 (`agent.effort_outcome`). Enforcing, the raise is kept on the `Conversation`
 and later turns are not asked: a wrong raise costs money, a wrong drop would

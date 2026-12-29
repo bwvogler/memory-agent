@@ -53,7 +53,9 @@ class _Store:
 @pytest.fixture
 def jev(monkeypatch):
     """Wire a fake Jev: `jev.answer` is the probability, None for no answer."""
-    state = types.SimpleNamespace(answer=0.9, asked=[], store=_Store(), conv=None)
+    state = types.SimpleNamespace(
+        answer=0.9, asked=[], store=_Store(), conv=Conversation(id="c1")
+    )
 
     async def fake_ask(sent, questions, *, purpose, **_bounds):
         state.asked.append((sent, set(questions), purpose))
@@ -166,6 +168,15 @@ def test_a_decision_on_a_plan_or_a_card_is_not_asked_about(jev):
     turn.decides = True
 
     assert asyncio.run(_decide(turn, "Approved the plan “Merge the pages”.")) is None
+    assert jev.asked == []
+
+
+def test_a_turn_outside_a_conversation_is_not_asked_about(jev):
+    """An `/mcp` prompt is the caller's material, not a typed request."""
+    jev.use(enforce=("effort",))
+    turn = _turn(None)
+
+    assert asyncio.run(_decide(turn, "Ingest the following material: ...")) is None
     assert jev.asked == []
 
 

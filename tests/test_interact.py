@@ -739,8 +739,8 @@ def test_subagent_lifecycle_is_recorded_on_the_turn():
 
 
 def test_the_effort_level_the_cli_reports_is_kept_on_the_turn():
-    """The app passes no effort, so this is the only record of which default
-    the CLI applied. Every observer notes it, whatever else it is there for."""
+    """What the CLI says it applied is the record of the level a turn ran at.
+    Every observer notes it, whatever else it is there for."""
     turn = _turn()
     assert turn.effort is None
 
