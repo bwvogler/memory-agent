@@ -833,11 +833,12 @@ file and shows every write refused twice over - by the read-only default, and
 by the missing grant once a session switches that default off. What a session
 can still do then is whatever PUBLIC may: a temporary table, a large object,
 any function PUBLIC may execute. And an advisory lock is taken even with the
-default on, which matters because `kb.claim_schedule` uses one. None of that
-is reachable through the script, whose every query runs in a transaction the
-server is told is read-only; it is what a direct connection as the role can
-do. The script also refuses a `PROD_READONLY_DATABASE_URL` that equals one of
-the app's own connection strings.
+default on, which matters because `kb.claim_schedule` uses one. The script's
+every query runs in a transaction the server is told is read-only, which
+closes all of those but the lock, so it refuses any query naming
+`pg_advisory`. It also asks the database, ahead of each query, whether the
+role it connected as owns a table, and shows nothing if so: that is how the
+owner's URL under the read-only name is caught, however it is spelled.
 
 **Ideas about the image live in a second ledger, in git.** The agent is the
 only user who sees this product from the inside, and most of what it files is

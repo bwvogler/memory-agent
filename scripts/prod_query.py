@@ -40,8 +40,18 @@ from urllib.parse import unquote, urlsplit
 import httpx
 
 ENV = "PROD_READONLY_DATABASE_URL"
-# The app's own connection strings. Never used, and refused if copied in.
-OWNER_ENVS = ("KB_DATABASE_URL", "SESSION_DATABASE_URL", "KB_MOUNT_DATABASE_URL")
+# Asked ahead of every query, in the same read-only batch: does the role this
+# connected as own a table? The read-only role owns nothing; the app's role
+# owns everything. It is how a copied owner URL is caught whatever its
+# spelling - comparing connection strings missed a dropped `?sslmode`, a
+# `postgres://` scheme and a pooler host name.
+GUARD = """
+    SELECT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c
+        JOIN   pg_catalog.pg_roles r ON r.oid = c.relowner
+        WHERE  r.rolname = current_user AND c.relkind IN ('r', 'p')
+    ) AS owns_tables
+"""
 DEFAULT_LIMIT = 200
 MAX_CELL = 80
 TIMEOUT_SECONDS = 60.0
@@ -132,6 +142,10 @@ def checked(sql: str) -> tuple[str, str]:
         raise Refused("there is no statement to run")
     if ";" in bare:
         raise Refused("one statement at a time: found a ';' inside the query")
+    if "pg_advisory" in bare.lower():
+        # Taken even in a read-only transaction, and the app claims a
+        # schedule with one (kb.claim_schedule).
+        raise Refused("advisory locks are not taken from here: the app uses them")
     first = bare.split(None, 1)[0].lower().lstrip("(")
     if first not in READS:
         raise Refused(
@@ -176,12 +190,6 @@ def database_url(environ: dict[str, str]) -> str:
             "environment's variables. KB_DATABASE_URL is deliberately not "
             "used instead: it is the owning role and can write."
         )
-    for owner in OWNER_ENVS:
-        if url == environ.get(owner, "").strip():
-            raise Refused(
-                f"{ENV} holds the same URL as {owner}, which is the owning "
-                "role. This script reads as the read-only role or not at all."
-            )
     return url
 
 
@@ -202,11 +210,14 @@ def run(
             headers={
                 "Neon-Connection-String": url,
                 # The server's own read-only transaction, whatever the role's
-                # default is. A one-statement batch is how it is asked for.
+                # default is. A batch is how it is asked for.
                 "Neon-Batch-Read-Only": "true",
             },
             json={
-                "queries": [{"query": limited(statement, first, limit), "params": []}]
+                "queries": [
+                    {"query": GUARD, "params": []},
+                    {"query": limited(statement, first, limit), "params": []},
+                ]
             },
         )
     except httpx.HTTPError as exc:
@@ -223,7 +234,14 @@ def run(
         # would leave half of it that no longer matches.
         refusal = redact(f"the database refused it: {message}", url)
         raise Refused(refusal[:600])
-    rows = response.json()["results"][0].get("rows") or []
+    guard, result = response.json()["results"]
+    if (guard.get("rows") or [{}])[0].get("owns_tables") is not False:
+        raise Refused(
+            f"the role in {ENV} owns tables in this database, so it could "
+            "change them. This script reads as a role that owns nothing "
+            "(scripts/dev-readonly-role.sql) or not at all; nothing is shown."
+        )
+    rows = result.get("rows") or []
     wrapped = limit > 0 and first in WRAPPED
     more = wrapped and len(rows) > limit
     return (rows[:limit] if wrapped else rows), more

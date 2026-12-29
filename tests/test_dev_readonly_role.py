@@ -129,9 +129,9 @@ async def main():
 asyncio.run(main())
 """
 
-# Session-local temporary tables are the one write Postgres lets a role with
-# no grants make once its read-only default is off. Nothing durable, nothing
-# anyone else can see - so it is named here rather than asserted away.
+# A session-local temporary table is one of the things PUBLIC may do once a
+# session switches its read-only default off (the role file lists the rest).
+# Nothing anyone else can see, so it is named here rather than asserted away.
 SESSION_LOCAL = {"temp_table"}
 
 

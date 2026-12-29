@@ -34,7 +34,7 @@
 -- One database, one owner. If the session tables (SESSION_DATABASE_URL) are
 -- in a different database from the wiki (KB_DATABASE_URL), run this in each
 -- and expect one URL to reach only that database's tables. If a different
--- role creates tables in either schema, run the two ALTER DEFAULT PRIVILEGES
+-- role creates tables in either schema, run the ALTER DEFAULT PRIVILEGES
 -- lines as that role too, or its future tables will be unreadable.
 --
 -- ALTER DEFAULT PRIVILEGES covers tables the owning role creates later, so a
@@ -43,10 +43,19 @@
 -- tests/test_dev_readonly_role.py runs this file. Idempotent.
 
 GRANT USAGE ON SCHEMA public TO dev_readonly;
-GRANT USAGE ON SCHEMA tigerfs TO dev_readonly;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO dev_readonly;
-GRANT SELECT ON ALL TABLES IN SCHEMA tigerfs TO dev_readonly;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO dev_readonly;
-ALTER DEFAULT PRIVILEGES IN SCHEMA tigerfs GRANT SELECT ON TABLES TO dev_readonly;
+-- Only where the wiki is: a database holding just the session tables has no
+-- `tigerfs` schema, and a bare GRANT on it would abort the whole file.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'tigerfs') THEN
+        GRANT USAGE ON SCHEMA tigerfs TO dev_readonly;
+        GRANT SELECT ON ALL TABLES IN SCHEMA tigerfs TO dev_readonly;
+        ALTER DEFAULT PRIVILEGES IN SCHEMA tigerfs
+            GRANT SELECT ON TABLES TO dev_readonly;
+    END IF;
+END
+$$;
 ALTER ROLE dev_readonly SET default_transaction_read_only = on;
 ALTER ROLE dev_readonly SET statement_timeout = '30s';
