@@ -895,7 +895,16 @@ of its own, whether the role it connected as can change any table, and does
 not send the query if so: that is how the owner's URL, or the mount role's,
 under the read-only name is caught, however it is spelled.
 
-**Ideas about the image live in a second ledger, in git.** The agent is the
+**Ideas about the image used to be pulled into a second ledger in git, and
+no longer are.** That ledger (`.beads/`) is retired: see **The work ledger**
+below. An `image` task now stays in prod's task ledger, where the Tasks view,
+`scripts/fly.sh tasks export --label image` and the `prod-query` skill read
+it. What follows is how the pull worked, kept because `kb-` ids, the
+`docs/shipped-beads.jsonl` manifest and ADR 0010 only make sense with it. The
+manifest itself is still live: it closes a task in **prod's** ledger at the
+next deploy and has nothing to do with `bd`.
+
+The agent is the
 only user who sees this product from the inside, and most of what it files is
 about the app rather than the wiki — which it cannot touch: no repo, no git, a
 read-only image. Those tasks are labelled `image` and created `deferred`, out of
@@ -2421,12 +2430,35 @@ overwritten.
 
 ## The work ledger
 
-This section is about **this repository's** ledger, which stays on `bd`; the
-deployed one is a table (ADR 0024, above). `bd ready` is the source of truth for
-what is open here. This file deliberately keeps
-no snapshot of the backlog — a list here would be wrong within a week. The
+**This repository's bead ledger is retired.** Do not file, close, pull or
+export a bead: no `bd create`, `bd close`, `scripts/beads-pull.sh` or
+`bd export`, and no `.beads/issues.jsonl` in a commit. Work on the app is
+carried by its pull request, and by the ADR when a decision is worth keeping.
+Something found and not done is said to the person and written in the pull
+request's description; nothing here files it for you.
+
+`.beads/issues.jsonl` stays in the repository as the record of what was open
+on the day the ledger stopped: 22 beads, among them `img-u33`, the gate on
+enforcing any Jev decision. They were not moved anywhere. An `img-` or `kb-`
+id in this file, an ADR or a commit message still names a line in that file.
+
+Three things are not retired, and are easy to take for part of it:
+
+- **The deployed task ledger** (ADR 0024) is a table and is in use. The
+  `prod-ops` skill reaches it.
+- **`docs/shipped-beads.jsonl`** still closes a task in prod's ledger at the
+  next deploy. Append a line when a change resolves a task that exists there.
+- **`.beads/hooks`** is where git's hooks live (`core.hooksPath`), so the
+  ruff and ty commit check runs from there. Leave the directory alone.
+
+The rest of this section is the history of the `bd` ledger: what went wrong
+with it and why. It describes nothing a session should do now.
+
+This section was about **this repository's** ledger, which stayed on `bd`; the
+deployed one is a table (ADR 0024, above). `bd ready` was the source of truth for
+what was open here. The
 `prod-ops` skill has the commands for reaching the deployed ledger, and `ship`
-has the ritual for closing a bead after its code lands.
+has what is left of the ritual for a change that resolves a prod task.
 
 **With one exception, and it is upstream's: a blocking edge between the two
 prefixes does not block.** `bd dep add kb-x img-y` is accepted, stored, and

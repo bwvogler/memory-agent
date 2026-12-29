@@ -3,9 +3,9 @@ name: prod-ops
 description: >
   Reach the deployed Fly machine or its volume safely: scripts/fly.sh's
   --write guard and verb allowlist, scripts/mount-kb.sh's read-only-vs-
-  writable production mount, scripts/beads-pull.sh's upsert semantics, and
+  writable production mount, reading and changing prod's task ledger, and
   the Google OAuth 7-day re-auth clock. Use when asked to touch production,
-  mount the prod knowledge base, pull beads from prod, or debug a Google
+  mount the prod knowledge base, look at prod's tasks, or debug a Google
   integration that went quiet.
 disable-model-invocation: true
 ---
@@ -48,32 +48,25 @@ machine and cannot write.
 
 ## Task Recipes
 
-### Pull image-labelled beads from prod
+### Do not pull beads from prod
 
-```sh
-scripts/beads-pull.sh
-```
+This repo's bead ledger is retired (CLAUDE.md, "The work ledger"). Do not
+run `scripts/beads-pull.sh`: it imports into `.beads/` and exports
+`.beads/issues.jsonl`, which is no longer committed to. Prod's tasks are read
+where they are.
 
-Safe to re-run — an upsert. It ends with `bd export`, so **check `git status`
-/ `git diff .beads/issues.jsonl`, not the "Imported N issues" line** (bd
-prints that count even for rows re-applied unchanged; a clean diff means
-nothing new arrived regardless of what the number says). Read the
-changed-field list it prints. Never reach for `--allow-stale` — a locally
-edited bead is by definition newer than its prod twin, and a pull cannot
-revert deliberate local work; that's measured, not assumed.
-
-### Look at prod without pulling
+### Look at prod's tasks
 
 ```sh
 scripts/fly.sh tasks export                 # every task, as JSONL
-scripts/fly.sh tasks export --label image   # what beads-pull.sh reads
+scripts/fly.sh tasks export --label image   # what the agent filed about the app
 ```
 
-Touches no local state. Use this to spot a bead that *should* carry the
-`image` label and doesn't — that's the only filter `beads-pull.sh` applies,
-so an idea filed without it stays stranded in the deployed ledger forever.
+Touches no local state. The `prod-query` skill reads the same table over
+HTTPS without waking the machine. The `image` label is how the deployed
+agent marks an idea about the app rather than the wiki.
 
-### Rescue a stranded bead
+### Label a prod task as about the app
 
 ```sh
 scripts/fly.sh --write tasks update <id> --add-label image
@@ -103,14 +96,6 @@ bash scripts/mount-kb.sh --kill             # unmount AND stop leftover processe
 Use `--kill`, not a plain `umount` — a bare unmount can leave the process
 still holding a database connection (observed running 12 and 21 hours).
 
-### Cross-prefix `bd dep` edges don't block
-
-`bd dep add kb-x img-y` is accepted and `bd dep tree` renders it as
-`[BLOCKED]`, but `bd ready` offers the "blocked" bead anyway (upstream bug,
-gastownhall/beads#4647 — not fixed by any available pin). State the ordering
-in the bead's description too; the edge visible in `dep tree` enforces
-nothing on its own.
-
 ### Re-authenticate a Google integration
 
 The clock: a consent screen left in "Testing" mode expires refresh tokens
@@ -136,5 +121,5 @@ expired token.
 
 - Full reasoning: CLAUDE.md's "The work ledger" section, and
   `docs/decisions/0009` for why exactly one machine.
-- The companion skill for the other half of this ritual — closing a bead
-  *after* code has shipped — is `/ship`.
+- Closing a prod task after the code that resolves it has shipped is
+  `/ship`: one line in `docs/shipped-beads.jsonl`.
