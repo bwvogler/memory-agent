@@ -812,6 +812,27 @@ strips quotes. `fly.sh tasks export|add|update|note` runs `python -m app.tasks`
 on the machine, where the connection string is; `scripts/beads-pull.sh` goes
 through it rather than repeating either trick.
 
+**Reading production's database needs none of that, and has its own role.**
+`scripts/prod_query.py` (the `prod-query` skill) runs one read-only query from
+a developer session and prints the rows. It goes over HTTPS to the database
+host's `/sql` endpoint, because a cloud session cannot open port 5432 -
+measured, connection refused - and the proxy carries HTTPS. Three layers keep
+it to reading, and only the first is a control: it connects as `dev_readonly`
+(`scripts/dev-readonly-role.sql`: `SELECT` on everything, nothing else, and a
+read-only default transaction), every query is sent as a batch the server is
+told is read-only, and the script refuses what is plainly not one read before
+sending it. The role may read the wiki, conversations and transcripts as well
+as the ledgers; that breadth was chosen, since debugging a turn means reading
+it, and the skill's rules are about not carrying that text anywhere.
+
+The part to preserve: it reads `PROD_READONLY_DATABASE_URL` and **will not
+fall back to `KB_DATABASE_URL`**, which in the cloud environment is the owning
+role. A fallback would make the script work on day one and make the role
+decoration. `tests/test_dev_readonly_role.py` (container tier) runs the grants
+file and shows every write refused twice over - by the read-only default, and
+by the missing grant once a session switches that default off. The one thing a
+session can then do is create a temporary table, which nobody else can see.
+
 **Ideas about the image live in a second ledger, in git.** The agent is the
 only user who sees this product from the inside, and most of what it files is
 about the app rather than the wiki — which it cannot touch: no repo, no git, a
@@ -2211,6 +2232,11 @@ reports a misspelt purpose, because the alternative is one that is silently
 never asked. In `docker-compose.yml` the purposes default is spelled out
 rather than `${JEV_PURPOSES:-}`, which would turn "unset" into "ask nothing",
 and with `-` rather than `:-`, which would turn "empty" into "ask everything".
+
+`PROD_READONLY_DATABASE_URL` is not read by the app at all. It belongs to a
+developer session's environment and is the URL of the `dev_readonly` role,
+for `scripts/prod_query.py`. A person creates the role and sets the variable;
+see `scripts/dev-readonly-role.sql`.
 
 ## Deploying
 
