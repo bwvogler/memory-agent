@@ -2325,10 +2325,14 @@ async def kb_files() -> dict[str, Any]:
     """List markdown files in the KB workspace (single SQL query).
 
     `files` is every one, which is what a link in chat is checked against.
-    `tree` is the ones the file tree draws: all but those under `skills/` and
-    `retired-skills/`, which are read in the Skills view instead (the
-    amendment in docs/decisions/0018). Split here and not in the page so a
-    test can say that nothing else is ever left out.
+    `tree` is what the left pane draws, in two lists: `wiki`, the files under
+    `wiki/`, whose folders are the pane's top level, and `outside`, anything
+    else at the top of the workspace, shown in a muted group below. Left out
+    of both are the files under `skills/` and `retired-skills/`, which are
+    read in the Skills view (the amendment in docs/decisions/0018), and
+    `AGENT_GUIDE.md`, which has its own button. Split here and not in the page
+    so a test can say that every path has exactly one of those four places
+    (`kbview.place`; the amendment in docs/decisions/0016).
     """
     files = await kb.sql_list_files()
     return {"files": files, "tree": kbview.tree_files(files)}

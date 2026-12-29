@@ -1658,8 +1658,10 @@ The second half is client code, so it is one function: `skillsLocOf` in
 open a wiki path without it: a chat link, an agent write followed into the
 pane, a search hit, a `/kb/skills/...` deep link and both chat cards all rely
 on it. `/api/kb/files` still returns every path as `files`, since links are
-checked against that, plus `tree`, the subset the tree draws; the split is on
-the server so pytest can hold it to those two folders.
+checked against that, plus `tree`, what the left pane draws (two lists now,
+`wiki` and `outside`; see **The left pane is the wiki** below); the split is
+on the server so pytest can hold what is left out to those two folders and
+the agent guide.
 
 The built-in `kb-curator` is two parts and its page says so: the image's
 instructions, read-only, under a line saying they change only by a
@@ -1898,6 +1900,22 @@ now renders uploaded documents too, not just agent-written wiki pages — see
 docs/decisions/0016, including the reload-resume bug that first cut of this
 shipped with (`onerror` clearing the same localStorage marker a page reload
 needs intact) and the fix (clear only on an authoritative `done`/`failed`).
+
+**The left pane is the wiki, and every path has exactly one place.** The
+pane is titled "Wiki"; `wiki/`'s children are its top level and the `wiki` row
+is not drawn. The title is a button that opens the wiki's front page
+(`openKbDir('wiki')`) and is highlighted when that is showing; paths are
+unchanged, so links and `expandAncestors` work as before. `kbview.place` puts
+each listed path in one of four places - `wiki`, `outside` (a muted "Outside
+the wiki" group at the bottom, absent when empty), `skills` (the Skills view)
+or `guide` (`AGENT_GUIDE.md`, which has its own button in the pane header) -
+and `outside` is the fallthrough, so nothing is dropped. `GET /api/kb/files`
+returns `tree` as `{wiki, outside}`; `tests/test_wiki_pane.py` holds the
+exactly-one-place rule for awkward names. The match is the whole first path
+component, case-sensitive: `Wiki/` and `wiki.md` are outside. No `wiki/` at
+all reads "The wiki is empty.", never a failure. The tree is built with
+`Map`s, because a folder named `constructor` or `__proto__` lost its row in a
+plain object. See the last amendment in `docs/decisions/0016`.
 
 **The page names its scripts and stylesheet by their contents.** `index()`
 serves `index.html` through `main._stamped_index`, which adds `?v=<hash>` to
