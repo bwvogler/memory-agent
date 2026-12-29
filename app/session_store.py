@@ -113,6 +113,9 @@ ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS session_cost_usd DOUBLE PRECI
 ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS session_model_usage JSONB;
 CREATE INDEX IF NOT EXISTS turn_outcomes_session_idx
     ON turn_outcomes (session_id, recorded_at);
+-- The part of `cache_write_tokens` written to the one-hour cache (2x an input
+-- token; the rest, to the five-minute one, 1.25x). NULL when not reported.
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS cache_write_1h_tokens BIGINT;
 -- The reasoning effort the CLI reported for the turn's own model. NULL for a
 -- turn from before this existed, and for one whose hooks never said.
 ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS effort TEXT;
@@ -584,9 +587,10 @@ class PostgresSessionStore:
                     (turn_id, user_email, outcome, terminal_reason, kind,
                      input_tokens, output_tokens, cache_read_tokens,
                      cache_write_tokens, cost_usd, model_rounds, model_usage,
-                     effort, session_id, session_cost_usd, session_model_usage)
+                     effort, session_id, session_cost_usd, session_model_usage,
+                     cache_write_1h_tokens)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                        $12::jsonb, $13, $14, $15, $16::jsonb)
+                        $12::jsonb, $13, $14, $15, $16::jsonb, $17)
                 ON CONFLICT (turn_id) DO UPDATE
                     SET outcome = EXCLUDED.outcome,
                         terminal_reason = EXCLUDED.terminal_reason,
@@ -601,7 +605,8 @@ class PostgresSessionStore:
                         effort = EXCLUDED.effort,
                         session_id = EXCLUDED.session_id,
                         session_cost_usd = EXCLUDED.session_cost_usd,
-                        session_model_usage = EXCLUDED.session_model_usage
+                        session_model_usage = EXCLUDED.session_model_usage,
+                        cache_write_1h_tokens = EXCLUDED.cache_write_1h_tokens
                 """,
                 turn_id,
                 user_email,
@@ -619,6 +624,7 @@ class PostgresSessionStore:
                 usage.get("session_id"),
                 usage.get("session_cost_usd"),
                 json.dumps(session_models) if session_models else None,
+                usage.get("cache_write_1h_tokens"),
             )
             if skills:
                 await conn.executemany(
@@ -971,6 +977,59 @@ class PostgresSessionStore:
                 """
             )
         return [dict(r) for r in rows]
+
+    @_retry_read
+    async def cost_rows(
+        self, start: datetime | None, end: datetime, limit: int
+    ) -> list[dict]:
+        """One row per recorded turn in [start, end), newest first, with what
+        the Costs view cuts them by (app/costview.py does the arithmetic).
+
+        `prev_ended_at` is when the turn before it in the same conversation
+        ended, and is taken over the conversation's WHOLE history, not the
+        range: the first turn inside a range still resumed whatever came
+        before it. No request text and no reply - ids, times and figures.
+
+        `limit + 1` rows are asked for, so the caller can say the range was
+        cut short rather than show a total that is quietly not the total.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT o.turn_id, o.recorded_at, o.kind, o.outcome, o.effort,
+                       o.cost_usd, o.model_rounds, o.model_usage,
+                       o.input_tokens, o.output_tokens, o.cache_read_tokens,
+                       o.cache_write_tokens, o.cache_write_1h_tokens,
+                       t.conversation_id, t.actor_email AS person,
+                       t.started_at, t.ended_at, t.prev_ended_at, c.title,
+                       ARRAY(SELECT u.skill FROM turn_skill_uses u
+                             WHERE  u.turn_id = o.turn_id ORDER BY 1) AS skills
+                FROM   turn_outcomes o
+                LEFT   JOIN (
+                         SELECT turn_id, conversation_id, actor_email,
+                                started_at, ended_at,
+                                lag(ended_at) OVER (
+                                    PARTITION BY conversation_id
+                                    ORDER BY started_at, turn_id
+                                ) AS prev_ended_at
+                         FROM   conversation_turns
+                       ) t ON t.turn_id = o.turn_id
+                LEFT   JOIN conversations c ON c.id = t.conversation_id
+                WHERE  ($1::timestamptz IS NULL OR o.recorded_at >= $1)
+                AND    o.recorded_at < $2
+                ORDER  BY o.recorded_at DESC, o.turn_id
+                LIMIT  $3 + 1
+                """,
+                start,
+                end,
+                limit,
+            )
+        out = []
+        for r in rows:
+            row = dict(r)
+            row["models"] = _jsonb(row.pop("model_usage"))
+            out.append(row)
+        return out
 
     @_retry_read
     async def cost_by_model(self) -> list[dict]:

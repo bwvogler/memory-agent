@@ -639,7 +639,7 @@ header .open-tasks + .who { margin-left: 0; }
 .tasks-selects { display: flex; flex-wrap: wrap; gap: 8px 12px; }
 .tasks-select { display: flex; flex-direction: column; gap: 2px; min-width: 140px; flex: 1 1 140px; }
 .tasks-select-label { font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant); }
-.tasks-select select {
+.tasks-select select, .tasks-select input[type="date"] {
   height: 40px; padding: 0 12px; cursor: pointer;
   border: 1px solid var(--md-sys-color-outline); border-radius: var(--md-sys-shape-corner-extra-small);
   background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface);
@@ -729,6 +729,101 @@ header .open-tasks + .who { margin-left: 0; }
   background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container);
 }
 
+/* The Costs view (static/costs.js, docs/decisions/0031). */
+/*
+   The one place this sheet holds colours that are not Material roles: a
+   chart's series need eight hues a reader can tell apart, colour-blind
+   included, and the scheme has four. These are a validated categorical set
+   (order matters: neighbours in a stack are the pairs that were checked),
+   each with its own dark step, checked against --md-sys-color-surface in
+   both schemes. Text never wears them.
+*/
+.costs {
+  --costs-1: #257de0; --costs-2: #f47230; --costs-3: #00b894; --costs-4: #f2a600;
+  --costs-5: #ee7fac; --costs-6: #008a17; --costs-7: #6a4ce2; --costs-8: #ec4647;
+}
+@media (prefers-color-scheme: dark) {
+  .costs {
+    --costs-1: #338ced; --costs-2: #e76624; --costs-3: #00a888; --costs-4: #d28e05;
+    --costs-5: #e24d8b; --costs-6: #0aac23; --costs-7: #9887ef; --costs-8: #eb6263;
+  }
+}
+.costs-slot-0 { --costs-fill: var(--md-sys-color-outline); }
+.costs-slot-1 { --costs-fill: var(--costs-1); }
+.costs-slot-2 { --costs-fill: var(--costs-2); }
+.costs-slot-3 { --costs-fill: var(--costs-3); }
+.costs-slot-4 { --costs-fill: var(--costs-4); }
+.costs-slot-5 { --costs-fill: var(--costs-5); }
+.costs-slot-6 { --costs-fill: var(--costs-6); }
+.costs-slot-7 { --costs-fill: var(--costs-7); }
+.costs-slot-8 { --costs-fill: var(--costs-8); }
+
+.backstage-body.is-loading { opacity: .55; transition: opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard); }
+.costs-dates { margin-bottom: 8px; }
+.costs-dates .text-btn { align-self: flex-end; height: 40px; }
+.costs-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin-bottom: 16px; }
+.costs-tile {
+  display: flex; flex-direction: column; gap: 2px; padding: 12px 16px; min-width: 0;
+  background: var(--md-sys-color-surface-container-low); border-radius: var(--md-sys-shape-corner-medium);
+}
+.costs-tile-label { font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant); }
+.costs-tile-value { font: var(--md-sys-typescale-title-large); color: var(--md-sys-color-on-surface); }
+.costs-tile-sub { font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-on-surface-variant); }
+
+.costs-chart { margin: 0 0 24px; }
+.costs-chart-title { font: var(--md-sys-typescale-title-small); margin-bottom: 8px; }
+.costs-plot { position: relative; }
+.costs-svg { display: block; width: 100%; height: auto; overflow: visible; }
+.costs-grid { stroke: var(--md-sys-color-outline-variant); stroke-width: 1; }
+.costs-axis { stroke: var(--md-sys-color-outline); stroke-width: 1; }
+.costs-tick { fill: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-label-medium); font-variant-numeric: tabular-nums; }
+.costs-seg { fill: var(--costs-fill); }
+.costs-hit { fill: transparent; }
+.costs-col { outline: none; cursor: default; }
+.costs-col.is-on .costs-hit, .costs-col:focus-visible .costs-hit { fill: var(--state-hover); }
+.costs-tip {
+  position: absolute; top: 0; z-index: 2; min-width: 150px; max-width: 260px; padding: 8px 12px;
+  transform: translateX(12px); pointer-events: none;
+  background: var(--md-sys-color-inverse-surface); color: var(--md-sys-color-inverse-on-surface);
+  border-radius: var(--md-sys-shape-corner-small); font: var(--md-sys-typescale-body-small);
+}
+.costs-tip.is-right { transform: translateX(calc(-100% - 12px)); }
+.costs-tip-head { font: var(--md-sys-typescale-label-medium); margin-bottom: 4px; }
+.costs-tip-row { display: flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.costs-key { flex: none; width: 10px; height: 2px; background: var(--costs-fill, transparent); }
+.costs-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; }
+.costs-legend-item {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 8px; border: 0;
+  background: transparent; color: var(--md-sys-color-on-surface-variant);
+  font: var(--md-sys-typescale-label-large); border-radius: var(--md-sys-shape-corner-small); overflow-wrap: anywhere;
+}
+.costs-legend-item.is-button { cursor: pointer; }
+.costs-legend-item.is-button:hover { background: var(--state-hover); }
+.costs-swatch { flex: none; width: 12px; height: 12px; border-radius: 3px; background: var(--costs-fill); }
+.prose .costs-note, .costs-note { margin: 4px 0 8px; color: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-body-small); }
+
+.prose .costs-section h2 { margin-top: 1.2em; }
+.costs-scroll { overflow-x: auto; margin-bottom: 8px; }
+.costs-table { font: var(--md-sys-typescale-body-small); }
+.costs-table th, .costs-table td { padding: 8px 12px; white-space: nowrap; }
+.costs-table td { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+.costs-table td:first-child { white-space: normal; overflow-wrap: anywhere; min-width: 120px; }
+.costs-table .costs-num { text-align: right; font-variant-numeric: tabular-nums; }
+.costs-sort {
+  padding: 0; border: 0; cursor: pointer; background: transparent; color: inherit; font: inherit;
+}
+.costs-sort:hover { text-decoration: underline; }
+th[aria-sort="descending"] .costs-sort::after { content: " \2193"; }
+th[aria-sort="ascending"] .costs-sort::after { content: " \2191"; }
+.costs-check {
+  margin: 0 0 8px; padding: 0 16px;
+  border: 1px solid var(--md-sys-color-outline-variant); border-radius: var(--md-sys-shape-corner-medium);
+}
+.costs-check-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; padding: 12px 0; cursor: pointer; }
+.costs-check-title { font: var(--md-sys-typescale-title-small); }
+.costs-check-count { color: var(--md-sys-color-on-surface-variant); font-variant-numeric: tabular-nums; }
+.costs-check.is-clear .costs-check-title { color: var(--md-sys-color-on-surface-variant); }
+
 /* The Schedules view (static/schedules.js): the Tasks view's rows and the
    Skills view's history. */
 .prose .schedules-note, .schedules-note { color: var(--md-sys-color-on-surface-variant); margin: 0 0 16px; }
@@ -789,11 +884,13 @@ header .open-tasks + .who { margin-left: 0; }
 
 @media (max-width: 820px) {
   .backstage-seg { height: 48px; min-width: 0; padding: 0 14px; }
+  .costs-legend-item { min-height: 44px; }
+  .costs-check-head { min-height: 48px; align-items: center; }
   .schedule-actions button { min-height: 48px; }
   .skill-undo { min-height: 48px; }
   .skill-edit { min-height: 48px; }
   .skill-doc { padding: 4px 12px; }
-  .tasks-select select { height: 48px; }
+  .tasks-select select, .tasks-select input[type="date"] { height: 48px; }
   .tasks-toggle { height: 40px; }
   .task-row { min-height: 56px; }
 }
@@ -1244,7 +1341,7 @@ details.subagent .agent-text { word-wrap: break-word; font: var(--md-sys-typesca
 }
 .prose .plan-comment-text::before {
   content: 'Your comment'; display: block; margin-bottom: 2px;
-  font: var(--md-sys-typescale-label-small, var(--md-sys-typescale-label-medium)); opacity: .7;
+  font: var(--md-sys-typescale-label-medium, var(--md-sys-typescale-label-medium)); opacity: .7;
 }
 .plan-card.decided .plan-comment-text { cursor: default; }
 .plan-card.decided .plan-comment-text::before { content: 'Comment'; }

@@ -37,6 +37,7 @@ from fastapi.staticfiles import StaticFiles
 from . import (
     agent,
     chat_search,
+    costview,
     decide,
     evolve,
     icons,
@@ -2103,6 +2104,58 @@ async def cost_summary() -> dict[str, Any]:
     }
 
 
+# The most turns one Costs view reads. Far above a household's year; past it
+# the view says the range was cut short rather than summing part of it.
+COST_VIEW_MAX_ROWS = 20_000
+
+
+@app.get("/api/costs/explore", dependencies=AUTHENTICATED)
+async def cost_explore(request: Request) -> dict[str, Any]:
+    """The Costs view: one range of turns, cut the way the reader asked.
+
+    `/api/costs` above is the fixed weekly table and is left alone - the live
+    tier reads it. This one takes the knobs (`range` or `from`/`to`,
+    `bucket`, `group`, and `kind`/`model`/`person`/`outcome` filters, each
+    repeatable) and returns everything `static/costs.js` draws. The rows are
+    read once and `costview.build` does the arithmetic in Python, where
+    pytest sees it; nothing from the query string reaches SQL except two
+    timestamps, as parameters.
+
+    No store is a 503, never an empty view: "nothing was spent" and "the
+    ledger could not be read" must not look alike.
+    """
+    if not store:
+        raise HTTPException(503, "no session store configured")
+    query = request.query_params
+    raw: dict[str, Any] = {
+        name: query.get(name) for name in ("range", "from", "to", "bucket", "group")
+    }
+    raw.update({name: query.getlist(name) for name in costview.FILTERS})
+    params = costview.normalise(raw, datetime.now(UTC))
+    try:
+        rows = await store.cost_rows(
+            params.previous_start, params.end, COST_VIEW_MAX_ROWS
+        )
+    except Exception as exc:
+        log.warning("cost view: could not read the ledger: %s", exc)
+        raise HTTPException(503, "the cost ledger could not be read") from exc
+    truncated = len(rows) > COST_VIEW_MAX_ROWS
+    view = costview.build(
+        rows[:COST_VIEW_MAX_ROWS],
+        params,
+        name_of=display_name_for,
+        truncated=truncated,
+    )
+    try:
+        view["side_calls"] = await store.side_call_summary()
+        view["decisions"] = await store.decision_summary()
+    except Exception as exc:  # noqa: BLE001 - the extras must not cost the view
+        log.warning("cost view: extras unavailable: %s", exc)
+        view.setdefault("side_calls", None)
+        view.setdefault("decisions", None)
+    return view
+
+
 @app.get("/api/related", dependencies=AUTHENTICATED)
 async def related_summary() -> dict[str, Any]:
     """What the related-pages lookups did: how long they took, how many gave
@@ -2766,6 +2819,7 @@ def _sse_escape(text: str) -> str:
 @app.get("/tasks/{task_id}", dependencies=AUTHENTICATED)
 @app.get("/schedules", dependencies=AUTHENTICATED)
 @app.get("/schedules/{schedule_id}", dependencies=AUTHENTICATED)
+@app.get("/costs", dependencies=AUTHENTICATED)
 @app.get("/skills", dependencies=AUTHENTICATED)
 @app.get("/skills/{skill_name}", dependencies=AUTHENTICATED)
 @app.get("/skills/{skill_name}/{file_path:path}", dependencies=AUTHENTICATED)

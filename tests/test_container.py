@@ -2559,6 +2559,69 @@ async def main():
     assert await costs_of(['b1-' + tag, 'b2-' + tag]) == [0.20, 0.20]
     base = await s.session_baseline('stale-' + tag, 'b3-' + tag)
     assert base['cost_usd'] == 0.50, base
+
+    # --- the Costs view's one query (app/costview.py does the arithmetic) ---
+    from datetime import UTC, datetime, timedelta
+    from app import costview
+    cv = 'cv-' + uuid.uuid4().hex
+    who = 'a@example.test'
+    await s.create_conversation(cv, who, 'Cost view')
+    base = datetime.now(UTC) - timedelta(hours=3)
+    async with s._pool.acquire() as c:
+        # Three turns: the third starts over two hours after the second ended.
+        for n, start in enumerate([0, 15, 150]):
+            await c.execute(
+                "INSERT INTO conversation_turns (turn_id, conversation_id, "
+                "actor_email, state, started_at, ended_at, kind) "
+                "VALUES ($1, $2, $3, 'done', $4, $5, 'chat')",
+                f'{cv}-{n}', cv, who,
+                base + timedelta(minutes=start),
+                base + timedelta(minutes=start + 5),
+            )
+    split = {'m-main': {'cost_usd': 0.02, 'output_tokens': 100}}
+    for n in range(3):
+        await s.record_turn_outcome(
+            f'{cv}-{n}', who, 'ok', None,
+            ['kb-curator', 'ingest'] if n == 1 else [],
+            kind='chat',
+            usage={
+                'input_tokens': 5, 'output_tokens': 100,
+                'cache_read_tokens': 9000 if n else 0,
+                'cache_write_tokens': 400, 'cache_write_1h_tokens': 300,
+                'cost_usd': 0.02, 'model_rounds': 2, 'models': split,
+            },
+        )
+    now = datetime.now(UTC)
+    day = timedelta(days=1)
+    rows = await s.cost_rows(now - day, now + day, 10_000)
+    mine = {r['turn_id']: r for r in rows if r['conversation_id'] == cv}
+    assert len(mine) == 3, mine.keys()
+    first, second, third = (mine[f'{cv}-{n}'] for n in range(3))
+    assert first['prev_ended_at'] is None and first['title'] == 'Cost view'
+    assert second['prev_ended_at'] == first['ended_at'], second
+    assert second['skills'] == ['ingest', 'kb-curator'], second['skills']
+    assert second['person'] == who
+    assert third['models'] == split, third['models']
+    assert third['cache_write_1h_tokens'] == 300
+    stamps = [r['recorded_at'] for r in rows]
+    assert stamps == sorted(stamps, reverse=True)
+    # A turn recorded outside a conversation is a row too, with no clock.
+    assert any(
+        r['conversation_id'] is None and r['started_at'] is None for r in rows
+    )
+    # The range is honoured, and one more row than the limit comes back so
+    # the caller can say the range was cut short.
+    assert await s.cost_rows(now + timedelta(hours=1), now + day, 10) == []
+    assert len(await s.cost_rows(None, now + day, 2)) == 3
+    view = costview.build(
+        rows, costview.normalise({'range': '7d', 'group': 'conversation'}, now)
+    )
+    cold = next(c for c in view['checks'] if c['id'] == 'cold_resumes')
+    assert f'{cv}-2' in [t['turn_id'] for t in cold['turns']], cold
+    assert any(
+        b['key'] == cv and b['label'] == 'Cost view' and b['turns'] == 3
+        for b in view['breakdown']
+    )
     await s.close()
 
 asyncio.run(main())
@@ -2573,6 +2636,27 @@ def test_the_cost_ledger_and_decision_log_work_against_real_postgres(stack):
     assert any(m["model"] == "small-model" for m in costs["models"])
     assert any(e["effort"] == "medium" for e in costs["effort"])
     assert any(c["purpose"] == "title" for c in costs["side_calls"])
+
+    # The Costs view over the same rows, through the real route: the query
+    # string is read, a value the view does not offer falls back, and the
+    # page that draws it is served with its script.
+    view = httpx.get(
+        f"{stack}/api/costs/explore",
+        params={"range": "7d", "group": "nonsense", "kind": "chat"},
+        timeout=10,
+    ).json()
+    assert view["params"]["group"] == "kind"
+    assert view["params"]["filters"] == {"kind": ["chat"]}
+    assert 0 < view["shown"] < view["total"]
+    assert view["summary"]["turns"] == view["shown"]
+    assert [g["key"] for g in view["series"]["groups"]] == ["chat"]
+    assert len(view["series"]["buckets"]) == 7
+    assert len(view["checks"]) == 9
+    assert any(c["purpose"] == "title" for c in view["side_calls"])
+    assert isinstance(view["decisions"], list)
+    page = httpx.get(f"{stack}/costs", timeout=10)
+    assert page.status_code == 200
+    assert "/static/costs.js?v=" in page.text
 
     decisions = httpx.get(f"{stack}/api/decisions", timeout=10).json()
     assert any(row["purpose"] == "reflect" for row in decisions["decisions"])
