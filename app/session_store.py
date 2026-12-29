@@ -632,54 +632,52 @@ class PostgresSessionStore:
         What `turn_id`'s own cost is measured from (app/costing.py). None for
         a session's first recorded turn. `turn_id` itself is left out so that
         recording a turn twice does not measure it from itself.
+
+        One case is answered ahead of the session's own rows. If the latest
+        costed turn before this one in its conversation is a row the startup
+        repair has not reached - the repair failed, or an older image wrote
+        it after a rollback - that row still holds the session's total in
+        `cost_usd`, and it is newer than anything a row naming the session
+        can say. Measuring from it is what stops this turn being charged the
+        whole total, which is the defect the repair exists to undo. A
+        scheduled run is never measured this way: it starts a session of its
+        own, so nothing came before it.
         """
         async with self._conn() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT session_cost_usd, session_model_usage
-                FROM   turn_outcomes
-                WHERE  session_id = $1
-                  AND  turn_id <> $2
-                  AND  (session_cost_usd IS NOT NULL
-                        OR session_model_usage IS NOT NULL)
-                ORDER  BY recorded_at DESC
+                SELECT o.cost_usd AS session_cost_usd,
+                       o.model_usage AS session_model_usage,
+                       (o.session_cost_usd IS NULL
+                        AND o.session_model_usage IS NULL) AS unrepaired
+                FROM   conversation_turns mine
+                JOIN   conversation_turns t
+                       ON  t.conversation_id = mine.conversation_id
+                       AND t.turn_id <> mine.turn_id
+                JOIN   turn_outcomes o ON o.turn_id = t.turn_id
+                WHERE  mine.turn_id = $1
+                  AND  mine.kind IS DISTINCT FROM 'scheduled'
+                  AND  (o.cost_usd IS NOT NULL OR o.model_usage IS NOT NULL
+                        OR o.session_cost_usd IS NOT NULL
+                        OR o.session_model_usage IS NOT NULL)
+                ORDER  BY t.started_at DESC, o.recorded_at DESC
                 LIMIT  1
                 """,
-                session_id,
                 turn_id,
             )
-            if row is None:
-                # No row knows this session. If the startup repair has not
-                # run (it failed, or an older image wrote rows since), the
-                # conversation's earlier turns still hold the session's
-                # totals in `cost_usd` with no session id on them, and
-                # charging this turn the whole total would be the defect the
-                # repair exists to undo. A scheduled run is left out: it
-                # starts a session of its own, so nothing came before it.
+            if row is None or not row["unrepaired"]:
                 row = await conn.fetchrow(
                     """
-                    SELECT o.cost_usd AS session_cost_usd,
-                           o.model_usage AS session_model_usage
-                    FROM   conversation_turns mine
-                    JOIN   conversation_turns t
-                           ON  t.conversation_id = mine.conversation_id
-                           AND t.turn_id <> mine.turn_id
-                    JOIN   turn_outcomes o ON o.turn_id = t.turn_id
-                    WHERE  mine.turn_id = $1
-                      AND  mine.kind IS DISTINCT FROM 'scheduled'
-                      AND  o.session_cost_usd IS NULL
-                      AND  o.session_model_usage IS NULL
-                      AND  (o.cost_usd IS NOT NULL OR o.model_usage IS NOT NULL)
-                      AND  NOT EXISTS (
-                             SELECT 1
-                             FROM   conversation_turns later
-                             JOIN   turn_outcomes lo ON lo.turn_id = later.turn_id
-                             WHERE  later.conversation_id = mine.conversation_id
-                               AND  later.turn_id <> mine.turn_id
-                               AND  later.started_at > t.started_at
-                           )
+                    SELECT session_cost_usd, session_model_usage
+                    FROM   turn_outcomes
+                    WHERE  session_id = $1
+                      AND  turn_id <> $2
+                      AND  (session_cost_usd IS NOT NULL
+                            OR session_model_usage IS NOT NULL)
+                    ORDER  BY recorded_at DESC
                     LIMIT  1
                     """,
+                    session_id,
                     turn_id,
                 )
         if row is None:

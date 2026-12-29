@@ -2503,7 +2503,40 @@ async def main():
     assert base == {'cost_usd': 0.50, 'models': None}, base
     assert await s.session_baseline('unseen-' + tag, 'r3-' + tag) is None
     assert await s.session_baseline('unseen-' + tag, 'nowhere-' + tag) is None
+    # A stopped turn in between left a row with no figures: it is passed over.
+    await s.create_conversation_turn('r4-' + tag, raw, 'dev@localhost')
+    await s._pool.execute(
+        "UPDATE conversation_turns SET started_at = now() + interval '150 seconds' "
+        "WHERE turn_id = $1", 'r4-' + tag)
+    await s.record_turn_outcome('r4-' + tag, 'dev@localhost', 'stopped', None, [])
+    base = await s.session_baseline('unseen-' + tag, 'r2-' + tag)
+    assert base == {'cost_usd': 0.50, 'models': None}, base
     assert await s.repair_session_costs() == 2
+
+    # After a rollback: this image recorded a turn on the session (total
+    # 0.10), an older image then wrote two totals with no session columns,
+    # and the repair has not run. The newest total wins over the row that
+    # names the session, which is stale.
+    back = 'back-' + tag
+    await s.create_conversation(back, 'dev@localhost')
+    await s.set_conversation_session(back, 'stale-' + tag)
+    await s.create_conversation_turn('b0-' + tag, back, 'dev@localhost')
+    await s.record_turn_outcome(
+        'b0-' + tag, 'dev@localhost', 'ok', None, [], kind='chat',
+        usage={'cost_usd': 0.10, 'session_cost_usd': 0.10,
+               'session_id': 'stale-' + tag})
+    await old_rows(back, [('b1-' + tag, 0.30, 'chat'), ('b2-' + tag, 0.50, 'chat')])
+    await s.create_conversation_turn('b3-' + tag, back, 'dev@localhost')
+    await s._pool.execute(
+        "UPDATE conversation_turns SET started_at = now() + interval '200 seconds' "
+        "WHERE turn_id = $1", 'b3-' + tag)
+    base = await s.session_baseline('stale-' + tag, 'b3-' + tag)
+    assert base == {'cost_usd': 0.50, 'models': None}, base
+    # Once repaired, the session's own latest row answers, with the same total.
+    assert await s.repair_session_costs() == 2
+    assert await costs_of(['b1-' + tag, 'b2-' + tag]) == [0.20, 0.20]
+    base = await s.session_baseline('stale-' + tag, 'b3-' + tag)
+    assert base['cost_usd'] == 0.50, base
     await s.close()
 
 asyncio.run(main())
