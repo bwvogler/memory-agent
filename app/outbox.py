@@ -67,6 +67,10 @@ class Pending:
     # The event kind `resolution` is appended as. A question card's answers
     # close the card with `questions_resolved` instead.
     resolution_kind: str = "plan_resolved"
+    # The claimed run this is, if a schedule started it (app/schedule.py). It
+    # never waits in the outbox - a due schedule waits in its table - but it is
+    # launched like a message, so it travels as one.
+    scheduled: dict[str, Any] | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     queued_at: float = field(default_factory=time.time)
 
@@ -87,7 +91,12 @@ class Pending:
             # The other direction of the same rule: an ordinary message does
             # not join a turn that may not write, where it would be silently
             # read-only. It waits for a turn of its own.
-            return not getattr(running, "plan_mode", False)
+            # And never a scheduled run, where nobody can be asked for
+            # permission: the reply to it gets a watched turn of its own.
+            return not (
+                getattr(running, "plan_mode", False)
+                or getattr(running, "scheduled", "")
+            )
         return bool(
             self.plan
             and not self.decoded

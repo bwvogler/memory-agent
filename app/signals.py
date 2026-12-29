@@ -379,7 +379,9 @@ def worth_reviewing(turn: Turn) -> str | None:
     """
     if turn.reflection or not turn.conversation_id or turn.human_label:
         return None
-    if turn.plan_mode:
+    # Nor a scheduled run: it would spend a second turn nobody asked for on
+    # the back of every long unattended one.
+    if turn.plan_mode or turn.scheduled:
         return None
     if turn.state is not TurnState.DONE or _outcome(turn) != OUTCOME_OK:
         return None

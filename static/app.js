@@ -1555,21 +1555,21 @@ const BACKSTAGE_SECTION_KEY = 'memory-agent:backstage-section';
 function lastBackstageSection() {
   let saved = null;
   try { saved = localStorage.getItem(BACKSTAGE_SECTION_KEY); } catch { saved = null; }
-  return saved === 'skills' ? 'skills' : 'tasks';
+  return saved === 'skills' || saved === 'schedules' ? saved : 'tasks';
 }
 
 function backstageRouteFromUrl() {
-  const m = location.pathname.match(/^\/(tasks|skills)(?:\/([^/]+))?\/?$/);
+  const m = location.pathname.match(/^\/(tasks|skills|schedules)(?:\/([^/]+))?\/?$/);
   if (!m) return null;
   if (m[1] === 'tasks') return { section: 'tasks', id: m[2] ? decodeURIComponent(m[2]) : null };
   let name = null;
   // A hand-typed `%` must not stop the page booting.
   try { name = m[2] ? decodeURIComponent(m[2]) : null; } catch { name = null; }
-  return { section: 'skills', id: name };
+  return { section: m[1], id: name };
 }
 
 function backstageUrl(section, id) {
-  return '/' + (section === 'skills' ? 'skills' : 'tasks') + (id ? '/' + encodeURIComponent(id) : '');
+  return '/' + (section === 'skills' || section === 'schedules' ? section : 'tasks') + (id ? '/' + encodeURIComponent(id) : '');
 }
 
 // The switcher and, under it, the node a section paints into. Built once per
@@ -1641,11 +1641,13 @@ async function openBackstage(section, id, opts) {
     tasksReturnTo = currentPane.path;
   }
   const skills = section === 'skills';
+  const schedules = section === 'schedules';
   ++paneSeq; // an article still loading must not land on top of the view
   currentPane = skills
     ? { kind: 'skills', skillName: id || null, filePath: null }
+    : schedules ? { kind: 'schedules', scheduleId: id || null, filePath: null }
     : { kind: 'tasks', taskId: id || null, filePath: null };
-  try { localStorage.setItem(BACKSTAGE_SECTION_KEY, skills ? 'skills' : 'tasks'); } catch { /* private mode */ }
+  try { localStorage.setItem(BACKSTAGE_SECTION_KEY, skills || schedules ? section : 'tasks'); } catch { /* private mode */ }
   updateOneOnOneBar();
   renderViewerContextChip();
   clearPendingSelection();
@@ -1654,6 +1656,7 @@ async function openBackstage(section, id, opts) {
   if (!(opts && opts.push === false)) history.pushState({}, '', backstageUrl(section, id));
   mainPane.scrollTop = 0;
   if (skills) await loadSkills(id || null);
+  else if (schedules) await loadSchedules(id || null);
   else if (id) await loadTaskDetail(id);
   else await refreshTaskList(false);
 }
@@ -1665,7 +1668,7 @@ function openTasks(taskId, opts) {
 function showTasksLoading() {
   // Keep the list while it refreshes - the task list, not the Skills view
   // this may have been switched from.
-  if (content.querySelector('.backstage-body > .tasks:not(.skills)')) return;
+  if (content.querySelector('.backstage-body > .tasks:not(.skills):not(.schedules)')) return;
   backstageLoading('tasks');
 }
 
@@ -1788,6 +1791,68 @@ function refreshSkillsIfOpen() {
   skillsRefreshTimer = setTimeout(() => {
     if (currentPane && currentPane.kind === 'skills') loadSkills(currentPane.skillName, { quiet: true });
   }, 600);
+}
+
+// --- the Schedules section (docs/decisions/0030) --------------------------
+
+function showingSchedules(id) {
+  return !!currentPane && currentPane.kind === 'schedules' && (currentPane.scheduleId || null) === (id || null);
+}
+
+async function scheduleAction(id, method, suffix, body) {
+  let res = null;
+  try {
+    res = await fetch('/api/schedules/' + encodeURIComponent(id) + suffix, {
+      method,
+      ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+    });
+  } catch { /* reported below */ }
+  if (!res) return { ok: false, message: 'Could not reach the server.' };
+  if (!res.ok) return { ok: false, message: await responseDetail(res, 'HTTP ' + res.status) };
+  return { ok: true };
+}
+
+async function afterScheduleAction(id, result) {
+  if (result.ok && showingSchedules(id)) await loadSchedules(id, { quiet: true });
+  return result;
+}
+
+const scheduleHandlers = {
+  icon,
+  onOpen: (id) => openBackstage('schedules', id),
+  onBack: () => openBackstage('schedules', null),
+  onClose: closeTasks,
+  onRetry: () => openBackstage(
+    'schedules', currentPane && currentPane.kind === 'schedules' ? currentPane.scheduleId : null, { push: false }),
+  onEnable: async (id, on) => afterScheduleAction(id, await scheduleAction(id, 'POST', '', { enabled: on })),
+  onRun: async (id) => afterScheduleAction(id, await scheduleAction(id, 'POST', '/run')),
+  onChat: async (conversationId) => {
+    openConversation(conversationId);
+    goToPane('chat');
+    return { ok: false, quiet: true }; // still on this view: the buttons come back
+  },
+  onDelete: async (id, name) => {
+    if (!window.confirm('Delete the schedule "' + name + '"? Its chat stays.')) return { ok: false, quiet: true };
+    const result = await scheduleAction(id, 'DELETE', '');
+    if (result.ok && showingSchedules(id)) await openBackstage('schedules', null);
+    return result;
+  },
+};
+
+async function loadSchedules(id, opts) {
+  const seq = paneSeq;
+  if (!(opts && opts.quiet)) backstageLoading('schedules');
+  let data;
+  try {
+    data = await tasksFetch('/api/schedules' + (id ? '/' + encodeURIComponent(id) : ''));
+  } catch (e) {
+    if (seq !== paneSeq) return;
+    renderSchedulesError(backstageBody('schedules'), e && e.message, scheduleHandlers);
+    return;
+  }
+  if (seq !== paneSeq || !showingSchedules(id)) return;
+  if (id) renderScheduleDetail(data, backstageBody('schedules'), scheduleHandlers);
+  else renderSchedulesView(data, backstageBody('schedules'), scheduleHandlers);
 }
 
 openTasksBtn.addEventListener('click', (e) => {
@@ -3358,6 +3423,8 @@ function wireStreamHandlers(stream) {
       p.textContent = d.text;
       body.appendChild(p);
     }
+    // Nobody typed this one: a schedule sent it (app/schedule.py).
+    if (d.scheduled) body.appendChild(el('div', 'msg-plan-note', 'scheduled run: ' + d.scheduled));
     if (d.plan && !d.plan_ref) body.appendChild(el('div', 'msg-plan-note', 'sent in plan mode'));
     // Images are never persisted server-side (only sent as base64 content
     // blocks), so unlike a file attachment there is nothing to re-render
@@ -3731,6 +3798,12 @@ function wireStreamHandlers(stream) {
   // This turn's savepoint failed, said while it runs: it answers as usual
   // but cannot be reverted. `reason` is plain words from the server, never
   // git's own output.
+  // From the app itself, about the schedule this chat belongs to.
+  stream.addEventListener('schedule_note', (e) => {
+    const d = parse(e); if (!d || !d.text) return;
+    chatLog.appendChild(el('div', 'schedule-note', d.text));
+    scroll();
+  });
   stream.addEventListener('savepoint_failed', (e) => {
     const d = parse(e); if (!d || !d.turn_id) return;
     statusLine(d.turn_id, 'savepoint', 'This turn can’t be reverted: '
@@ -3821,6 +3894,59 @@ function setConversationUrlParam(id) {
   history.replaceState({}, '', url.pathname + url.search + url.hash);
 }
 
+// Chats a scheduled run has left something in. What this device has seen is
+// the server's own `news_at` per chat, not a time read off this device's
+// clock, so a phone that is five minutes fast hides nothing.
+const NEWS_SEEN_KEY = 'memory-agent:news-seen';
+let newsById = new Map();
+
+function newsSeen() {
+  try { return new Map(Object.entries(JSON.parse(localStorage.getItem(NEWS_SEEN_KEY) || '{}'))); } catch { return new Map(); }
+}
+
+function drawNews() {
+  const seen = newsSeen();
+  let any = false;
+  for (const opt of conversationPicker.options) {
+    const label = opt.textContent.replace(/^● /, '');
+    const news = newsById.get(opt.value);
+    const fresh = !!news && seen.get(opt.value) !== news;
+    any = any || fresh;
+    opt.textContent = (fresh ? '● ' : '') + label;
+  }
+  conversationPicker.parentElement.classList.toggle('has-news', any);
+  conversationPicker.title = any ? 'Conversations: a scheduled run has news' : 'Conversations';
+}
+
+function markNewsSeen(id) {
+  const news = newsById.get(id);
+  if (news) {
+    const seen = newsSeen();
+    seen.set(id, news);
+    try { localStorage.setItem(NEWS_SEEN_KEY, JSON.stringify(Object.fromEntries(seen))); } catch { /* private mode */ }
+  }
+  drawNews();
+}
+
+// The list is otherwise read once, at boot, and a run happens while the page
+// is in the background: look again when someone comes back to it.
+async function refreshNews() {
+  let list;
+  try { list = (await (await fetch('/api/conversations')).json()).conversations || []; } catch { return; }
+  newsById = new Map(list.filter((c) => c.news_at).map((c) => [c.id, c.news_at]));
+  for (const c of list) {
+    if (!c.news_at || conversationOption(c.id)) continue;
+    const opt = document.createElement('option');
+    opt.value = c.id;
+    opt.textContent = c.title || 'Untitled';
+    conversationPicker.appendChild(opt);
+  }
+  markNewsSeen(activeConversationId);
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshNews();
+});
+
 async function loadConversations() {
   try {
     const { conversations } = await (await fetch('/api/conversations')).json();
@@ -3835,6 +3961,8 @@ async function loadConversations() {
       opt.textContent = c.title || 'Untitled — ' + new Date(c.updated_at).toLocaleString();
       conversationPicker.appendChild(opt);
     }
+    newsById = new Map(conversations.filter((c) => c.news_at).map((c) => [c.id, c.news_at]));
+    drawNews();
     return conversations;
   } catch {
     return [];
@@ -3856,7 +3984,7 @@ function markConversationUsed(id) {
   opt.textContent = 'This conversation';
 }
 // The only events that can be a conversation's first.
-const FIRST_EVENTS = ['user_message', 'queued', 'kb_edit', 'kb_edit_undone'];
+const FIRST_EVENTS = ['user_message', 'queued', 'kb_edit', 'kb_edit_undone', 'schedule_note'];
 
 function openConversation(id) {
   if (es) { es.close(); es = null; }
@@ -3890,6 +4018,7 @@ function openConversation(id) {
     conversationPicker.prepend(opt);
   }
   conversationPicker.value = id;
+  markNewsSeen(id);
 
   es = new EventSource('/api/conversations/' + id + '/events');
   // Before the handlers, so a replayed `title` has the last word on the label.
@@ -4010,7 +4139,10 @@ async function boot() {
   else openKbPath(initialKbPath || '', { push: false });
 
   const conversationList = await loadConversations();
-  let target = initialConversationIdFromUrl() || (conversationList[0] && conversationList[0].id);
+  // A run lifts its chat to the top like any turn, but the chat to land in is
+  // the last one a person was in; the picker's dot says a run has news.
+  const lastUsed = conversationList.find((c) => !c.unattended);
+  let target = initialConversationIdFromUrl() || (lastUsed && lastUsed.id);
   if (!target) {
     const res = await fetch('/api/conversations', { method: 'POST' });
     if (res.ok) target = (await res.json()).conversation_id;

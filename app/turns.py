@@ -189,6 +189,9 @@ class Turn:
     # The question card this turn carries the answers to, if any. If the
     # turn does not finish, the card is handed back (app/questions.py).
     card_ref: str = ""
+    # The schedule run this turn is, if it is one (app/schedule.py): nobody
+    # typed it, nobody is present, and nobody's message may join it.
+    scheduled: str = ""
     # Some run of this turn ended on an error result or short of
     # "completed". Sticky: a turn with an injected message has several runs,
     # and a clean last one says nothing about the first. Such a turn still
@@ -320,6 +323,8 @@ class Turn:
             return "review"
         if self.reflection:
             return "reflection"
+        if self.scheduled:
+            return "scheduled"
         return "chat" if self.conversation_id else "mcp"
 
     def append(self, kind: str, data: str, *, actor: str | None = None) -> Event:

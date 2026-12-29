@@ -39,7 +39,7 @@ from . import pool_close
 from .config import config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Mapping
 
 log = logging.getLogger(__name__)
 
@@ -1123,6 +1123,48 @@ CREATE TABLE IF NOT EXISTS public.skill_log_imports (
 );
 """
 
+# What runs on a timer (docs/decisions/0030, app/schedule.py), and each run of
+# it. In `public` beside the ledger and granted to nobody, for the ledger's
+# reason: a table the mount role can see is a writable, droppable directory.
+SCHEDULE_TABLES = ("schedules", "schedule_runs")
+_SCHEDULE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS public.schedules (
+    id              text PRIMARY KEY,
+    name            text NOT NULL,
+    prompt          text NOT NULL,
+    spec            jsonb NOT NULL,
+    created_by      text NOT NULL,
+    conversation_id text NOT NULL,
+    enabled         boolean NOT NULL DEFAULT true,
+    -- NULL once a one-time schedule has run: nothing is ever due again.
+    next_run_at     timestamptz,
+    -- Set when a restart cut a run off, so the run that follows says so and
+    -- a second cut is not repeated again.
+    retrying        boolean NOT NULL DEFAULT false,
+    failures        integer NOT NULL DEFAULT 0,
+    paused_reason   text,
+    created_at      timestamptz NOT NULL DEFAULT now()
+);
+-- `schedule_id` outlives its schedule as NULL, so deleting one does not hand
+-- back the runs it has already spent from the daily cap.
+CREATE TABLE IF NOT EXISTS public.schedule_runs (
+    id          text PRIMARY KEY,
+    schedule_id text REFERENCES public.schedules (id) ON DELETE SET NULL,
+    due_at      timestamptz NOT NULL,
+    state       text NOT NULL CHECK (state IN
+        ('started', 'done', 'quiet', 'failed', 'stopped', 'interrupted', 'skipped')),
+    retry       boolean NOT NULL DEFAULT false,
+    turn_id     text,
+    error       text,
+    started_at  timestamptz NOT NULL DEFAULT now(),
+    ended_at    timestamptz
+);
+CREATE INDEX IF NOT EXISTS schedule_runs_schedule_idx
+    ON public.schedule_runs (schedule_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS schedule_runs_started_idx
+    ON public.schedule_runs (started_at);
+"""
+
 # A filing is a write, and writes are never retried (a write that timed out may
 # have run, and a duplicate signal is not harmless). Wider than a read's budget:
 # a hosted database may be waking from its own suspend.
@@ -1582,6 +1624,287 @@ def effective_beads_prefix() -> str:
     if _ledger_prefixes is not None and len(_ledger_prefixes) == 1:
         return _ledger_prefixes[0]
     return config.beads_prefix
+
+
+# --- schedules (docs/decisions/0030) ------------------------------------------
+#
+# Only the SQL: app/schedule.py decides what a schedule may say and when it is
+# due. Every function here raises on a database fault, unlike the ledger's: a
+# caller has to tell "nothing is due" from "could not look".
+
+_SCHEDULE_SELECT = """
+SELECT s.id, s.name, s.prompt, s.spec, s.created_by, s.conversation_id,
+       s.enabled, s.next_run_at, s.failures, s.paused_reason, s.created_at,
+       r.state AS last_state, r.started_at AS last_started_at
+FROM public.schedules s
+LEFT JOIN LATERAL (
+    SELECT state, started_at FROM public.schedule_runs
+    WHERE schedule_id = s.id ORDER BY started_at DESC LIMIT 1
+) r ON true
+"""
+# What `update_schedule` may set; anything else is a programming error.
+_SCHEDULE_COLUMNS = frozenset(
+    {"name", "prompt", "spec", "enabled", "next_run_at", "failures"}
+)
+# Taken while counting against a limit, so two writers cannot both be the last
+# one allowed. Any constant no other lock in this database uses.
+_SCHEDULE_LOCK = 0x5C4ED
+
+
+def _schedule_row(record: Any) -> dict[str, Any]:
+    row = dict(record)
+    if isinstance(row.get("spec"), str):  # asyncpg hands jsonb over as text
+        row["spec"] = json.loads(row["spec"])
+    return row
+
+
+async def ensure_schedules() -> bool:
+    """Create the schedule tables if absent. Idempotent; never raises."""
+    try:
+        async with _ledger_conn() as conn:
+            await conn.execute(_SCHEDULE_SCHEMA, timeout=KB_COMMAND_TIMEOUT_SECONDS)
+    except Exception:  # an app with no scheduler still answers
+        log.exception("could not create the schedule tables")
+        return False
+    return True
+
+
+async def list_schedules() -> list[dict[str, Any]]:
+    rows = await _read("fetch", _SCHEDULE_SELECT + "ORDER BY s.created_at, s.id")
+    return [_schedule_row(r) for r in rows]
+
+
+async def get_schedule(schedule_id: str) -> dict[str, Any] | None:
+    row = await _read("fetchrow", _SCHEDULE_SELECT + "WHERE s.id = $1", schedule_id)
+    return _schedule_row(row) if row else None
+
+
+async def is_schedule_chat(conversation_id: str) -> bool:
+    """Whether a schedule that still exists reports into this chat."""
+    return bool(
+        await _read(
+            "fetchval",
+            "SELECT EXISTS (SELECT 1 FROM public.schedules WHERE conversation_id = $1)",
+            conversation_id,
+        )
+    )
+
+
+async def list_schedule_runs(schedule_id: str, limit: int = 20) -> list[dict[str, Any]]:
+    rows = await _read(
+        "fetch",
+        "SELECT id, due_at, state, retry, turn_id, error, started_at, ended_at "
+        "FROM public.schedule_runs WHERE schedule_id = $1 "
+        "ORDER BY started_at DESC, id LIMIT $2",
+        schedule_id,
+        limit,
+    )
+    return [dict(r) for r in rows]
+
+
+async def schedule_summary() -> dict[str, Any]:
+    """How many there are, when the next is due, and when one last started."""
+    row = await _read(
+        "fetchrow",
+        "SELECT (SELECT count(*) FROM public.schedules) AS count, "
+        "(SELECT min(next_run_at) FROM public.schedules WHERE enabled) "
+        "AS next_run_at, "
+        "(SELECT max(started_at) FROM public.schedule_runs "
+        " WHERE state <> 'skipped') AS last_run",
+    )
+    return dict(row)
+
+
+async def next_due_schedule() -> dict[str, Any] | None:
+    row = await _read(
+        "fetchrow",
+        _SCHEDULE_SELECT + "WHERE s.enabled AND s.next_run_at <= now() "
+        "ORDER BY s.next_run_at, s.id LIMIT 1",
+    )
+    return _schedule_row(row) if row else None
+
+
+async def create_schedule(
+    *,
+    name: str,
+    prompt: str,
+    spec: Mapping[str, Any],
+    next_run_at: datetime,
+    created_by: str,
+    conversation_id: str,
+    limit: int,
+) -> dict[str, Any] | None:
+    """Insert one schedule, or return None if there are `limit` already."""
+    schedule_id = f"sch-{secrets.token_hex(4)}"
+    async with _ledger_conn() as conn:
+        await conn.execute("SELECT pg_advisory_xact_lock($1)", _SCHEDULE_LOCK)
+        if await conn.fetchval("SELECT count(*) FROM public.schedules") >= limit:
+            return None
+        await conn.execute(
+            "INSERT INTO public.schedules (id, name, prompt, spec, next_run_at, "
+            "created_by, conversation_id) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7)",
+            schedule_id,
+            name,
+            prompt,
+            json.dumps(spec),
+            next_run_at,
+            created_by,
+            conversation_id,
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
+    return await get_schedule(schedule_id)
+
+
+async def update_schedule(schedule_id: str, **changes: Any) -> dict[str, Any] | None:
+    """Set the given columns; None if there is no such schedule."""
+    if unknown := set(changes) - _SCHEDULE_COLUMNS:
+        msg = f"not a schedule column: {sorted(unknown)}"
+        raise ValueError(msg)
+    if "spec" in changes:
+        changes["spec"] = json.dumps(changes["spec"])
+    sets = [
+        f"{column} = ${n}" + ("::jsonb" if column == "spec" else "")
+        for n, column in enumerate(changes, start=2)
+    ]
+    if changes.get("enabled"):
+        sets.append("paused_reason = NULL")
+    async with _ledger_conn() as conn:
+        done = await conn.execute(
+            f"UPDATE public.schedules SET {', '.join(sets)} WHERE id = $1",  # noqa: S608 - names from _SCHEDULE_COLUMNS
+            schedule_id,
+            *changes.values(),
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
+    return await get_schedule(schedule_id) if done.endswith(" 1") else None
+
+
+async def delete_schedule(schedule_id: str) -> bool:
+    async with _ledger_conn() as conn:
+        done = await conn.execute(
+            "DELETE FROM public.schedules WHERE id = $1",
+            schedule_id,
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
+    return done.endswith(" 1")
+
+
+async def claim_schedule(
+    schedule_id: str,
+    due_at: datetime,
+    next_run_at: datetime | None,
+    *,
+    run_id: str,
+    turn_id: str,
+    max_per_day: int,
+) -> dict[str, Any] | None:
+    """Move a due schedule on and record the run, or None if someone else did.
+
+    One transaction, conditional on `next_run_at` still being the occurrence
+    the caller saw, which is what makes an occurrence run once. Over the cap
+    the run is recorded as `skipped` and the schedule still moves on.
+    """
+    async with _ledger_conn() as conn:
+        await conn.execute("SELECT pg_advisory_xact_lock($1)", _SCHEDULE_LOCK)
+        # The old `retrying` is wanted and RETURNING gives the new one.
+        held = await conn.fetchrow(
+            "SELECT retrying FROM public.schedules "
+            "WHERE id = $1 AND enabled AND next_run_at = $2 FOR UPDATE",
+            schedule_id,
+            due_at,
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
+        if held is None:
+            return None
+        await conn.execute(
+            "UPDATE public.schedules SET next_run_at = $2, retrying = false "
+            "WHERE id = $1",
+            schedule_id,
+            next_run_at,
+        )
+        spent = await conn.fetchval(
+            "SELECT count(*) FROM public.schedule_runs "
+            "WHERE state <> 'skipped' AND started_at > now() - interval '24 hours'"
+        )
+        state = "started" if spent < max_per_day else "skipped"
+        await conn.execute(
+            "INSERT INTO public.schedule_runs "
+            "(id, schedule_id, due_at, state, retry, turn_id, ended_at) "
+            "VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $4 = 'skipped' THEN now() END)",
+            run_id,
+            schedule_id,
+            due_at,
+            state,
+            held["retrying"],
+            turn_id if state == "started" else None,
+        )
+    return {
+        "run_id": run_id,
+        "state": state,
+        "due_at": due_at,
+        "retry": held["retrying"],
+    }
+
+
+async def finish_schedule_run(
+    run_id: str, state: str, error: str | None, *, max_failures: int
+) -> bool:
+    """Record how a run ended; True if that paused its schedule.
+
+    Only touches a run still `started`, so calling it twice changes nothing.
+    """
+    async with _ledger_conn() as conn:
+        schedule_id = await conn.fetchval(
+            "UPDATE public.schedule_runs SET state = $2, error = $3, ended_at = now() "
+            "WHERE id = $1 AND state = 'started' RETURNING schedule_id",
+            run_id,
+            state,
+            (error or "")[:500] or None,
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
+        if schedule_id is None:
+            return False
+        if state in ("done", "quiet"):
+            await conn.execute(
+                "UPDATE public.schedules SET failures = 0 WHERE id = $1", schedule_id
+            )
+        if state != "failed":
+            return False
+        failures = await conn.fetchval(
+            "UPDATE public.schedules SET failures = failures + 1 "
+            "WHERE id = $1 RETURNING failures",
+            schedule_id,
+        )
+        if failures < max_failures:
+            return False
+        done = await conn.execute(
+            "UPDATE public.schedules SET enabled = false, paused_reason = $2 "
+            "WHERE id = $1 AND enabled",
+            schedule_id,
+            f"{failures} failed runs in a row",
+        )
+        return done.endswith(" 1")
+
+
+async def rearm_interrupted_runs() -> list[str]:
+    """Close runs a restart cut off and make each due again - once.
+
+    Call at startup only, when nothing can be running. A run that was itself
+    the second try is closed and left: something about it may be what ends the
+    process.
+    """
+    async with _ledger_conn() as conn:
+        rows = await conn.fetch(
+            "UPDATE public.schedule_runs SET state = 'interrupted', ended_at = now() "
+            "WHERE state = 'started' RETURNING schedule_id, retry",
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
+        again = [r["schedule_id"] for r in rows if r["schedule_id"] and not r["retry"]]
+        await conn.execute(
+            "UPDATE public.schedules SET next_run_at = now(), retrying = true "
+            "WHERE id = ANY($1::text[]) AND enabled",
+            again,
+        )
+    return [r["schedule_id"] for r in rows if r["schedule_id"]]
 
 
 # --- the skill log (the amendment in docs/decisions/0008) ---------------------

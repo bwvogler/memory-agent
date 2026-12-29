@@ -234,6 +234,15 @@ async def state(conversation_id: str, card_id: str) -> tuple[dict | None, dict |
 _FINISHED = frozenset({None, "completed"})
 
 
+def finished(turn: Turn) -> bool:
+    """Whether a turn that has ended got to the end of its work."""
+    return (
+        turn.state.value == "done"
+        and turn.terminal_reason in _FINISHED
+        and not turn.run_failed
+    )
+
+
 def reopen(turn: Turn) -> None:
     """Hand a card back if the turn carrying its answers did not finish.
 
@@ -246,11 +255,7 @@ def reopen(turn: Turn) -> None:
     """
     if not turn.card_ref or not turn.conversation_id:
         return
-    if (
-        turn.state.value == "done"
-        and turn.terminal_reason in _FINISHED
-        and not turn.run_failed
-    ):
+    if finished(turn):
         return
     card_id, turn.card_ref = turn.card_ref, ""
     conv = conversations.get(turn.conversation_id)

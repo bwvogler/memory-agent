@@ -361,13 +361,13 @@ class ConversationRegistry:
     # even if this bookkeeping row is not.
 
     async def record_turn_start(
-        self, turn_id: str, conversation_id: str, actor_email: str
+        self, turn_id: str, conversation_id: str, actor_email: str, kind: str = "chat"
     ) -> None:
         if self._store is None:
             return
         try:
             await self._store.create_conversation_turn(
-                turn_id, conversation_id, actor_email
+                turn_id, conversation_id, actor_email, kind
             )
         except Exception:
             log.exception("could not record the start of turn %s", turn_id)
@@ -630,6 +630,22 @@ class ConversationRegistry:
         except Exception:
             log.exception("could not set title for conversation %s", conversation_id)
             return False
+
+    async def ensure_row(
+        self, conversation_id: str, created_by: str, title: str
+    ) -> None:
+        """Write a conversation's row before the first event in it, for one the
+        app opens itself. A no-op if it exists. Raises if the store does."""
+        if self._store is not None:
+            await self._store.create_conversation(conversation_id, created_by, title)
+
+    async def mark_news(self, conversation_id: str) -> None:
+        if self._store is None:
+            return
+        try:
+            await self._store.set_conversation_news(conversation_id)
+        except Exception:
+            log.exception("could not mark news in conversation %s", conversation_id)
 
     async def record_session(self, conversation_id: str, session_id: str) -> None:
         """Remember the SDK session to `resume=` next time - see run_turn."""
