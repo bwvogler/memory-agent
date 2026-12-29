@@ -315,6 +315,7 @@ def test_the_plan_guard_is_installed_and_the_tool_is_preapproved(tmp_path, monke
         max_turns=30,
         tool_search="true",
         consultant_model="claude-opus-5-5",
+        agent_effort="medium",
     )
     monkeypatch.setattr(agent, "config", fake)
     monkeypatch.setattr(agent.kb, "scratch_dir_for", lambda slug: tmp_path / slug)

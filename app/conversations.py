@@ -74,6 +74,11 @@ class Conversation:
     # `decided_plans` also holds question cards whose answers are on their
     # way (app/questions.py): the same "a message deciding this exists".
     open_plans: list[str] = field(default_factory=list, repr=False)
+    # The effort level this conversation was raised to (agent._effort_for),
+    # kept so later turns stay there: changing effort between turns can
+    # invalidate the prompt cache, so a raise happens once. In memory only -
+    # a restart returns the conversation to AGENT_EFFORT.
+    effort: str | None = None
     decided_plans: set[str] = field(default_factory=set, repr=False)
     _pending: list[ConvEvent] = field(default_factory=list, repr=False)
     _flush_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)

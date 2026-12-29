@@ -49,7 +49,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from anthropic import AsyncAnthropic
 from anthropic.types import TextBlock as AnthropicTextBlock
@@ -1029,7 +1029,11 @@ def _observer_hooks(turn: Turn | None) -> dict[HookEvent, list[HookMatcher]]:
 
 
 def _options(
-    user_slug: str, resume: str | None, turn: Turn | None = None
+    user_slug: str,
+    resume: str | None,
+    turn: Turn | None = None,
+    *,
+    effort: str | None = None,
 ) -> ClaudeAgentOptions:
     scratch = kb.scratch_dir_for(user_slug)
     config_dir = Path(config.work_dir) / f".claude-{user_slug}"
@@ -1037,6 +1041,10 @@ def _options(
 
     return ClaudeAgentOptions(
         model=config.agent_model,
+        # Explicit, not the CLI's per-model default. `effort` is the level
+        # _effort_for chose for this turn; None for a caller that asked
+        # nothing, which gets the configured one.
+        effort=_effort_level(effort),
         cwd=str(scratch),
         max_turns=config.max_turns,
         resume=resume,
@@ -1262,6 +1270,9 @@ def _reflection_options(
 
     return ClaudeAgentOptions(
         model=config.agent_model,
+        # The configured level, never a raised one: a raise belongs to a
+        # conversation, and a reflection has its own session.
+        effort=_effort_level(None),
         cwd=str(scratch),
         max_turns=evolve.MAX_REFLECTION_TURNS,
         resume=resume,
@@ -2529,6 +2540,9 @@ async def _run_turn(
         # The raw prompt now, the annotated one below: a turn that stalls in
         # setup still files its signal bead quoting what was asked.
         turn.prompt = prompt
+        # What the person typed, before the notes below are put in front of
+        # it: that is what the effort question is asked about.
+        asked = prompt
         # A search the previous turn never followed up on must not be
         # credited with a Read this turn makes for its own reasons.
         search.forget_rerank()
@@ -2581,7 +2595,9 @@ async def _run_turn(
 
             async for message in query(
                 prompt=_input_stream(turn, prompt, images),
-                options=_options(user_slug, resume, turn),
+                options=_options(
+                    user_slug, resume, turn, effort=await _effort_for(turn, asked)
+                ),
             ):
                 # Before _render: this frame is the first thing said after
                 # the message was read, so the marker must precede it.
@@ -2674,6 +2690,9 @@ async def _run_turn(
         # precisely the one worth recording, and the client is no longer
         # waiting on us.
         filed = await signals.record_turn(turn, user_slug)
+        # Detached: in shadow the question may still be in flight, and the
+        # instance must not wait on a third party to be free.
+        spawn(_settle_effort(turn), name=f"settle-effort-{turn.id}")
 
     if filed:
         if turn.conversation_id:
@@ -2681,6 +2700,158 @@ async def _run_turn(
         await reflect_on(turn, user_slug, filed)
     else:
         await review_turn(turn, user_slug)
+
+
+# --- how hard a turn thinks ---------------------------------------------------
+#
+# Every turn starts at AGENT_EFFORT (medium). That is right for most of what a
+# household asks and thin for the few requests that need care: restructuring
+# pages other pages link to, reconciling sources that disagree, a plan across
+# many files. Nothing predicts those from inside the app, so the request is
+# described to Jev (app/decide.py) and one question decides whether the
+# conversation is raised to `high`.
+#
+# Upward only, and once. A wrong raise costs money; a wrong drop costs a
+# skipped search or an unchecked edit, in a turn that still ends `ok` - so Jev
+# is never asked to lower anything. And a raise sticks to the conversation,
+# because changing effort between turns can invalidate the prompt cache and
+# re-bill the whole history: one raise is one such bill, a level that moved
+# every turn would be one per turn.
+
+# TypeSafe's starting point for a yes, like REFLECT_FIXABLE_AT; not fitted.
+EFFORT_RAISE_AT = 0.7
+EFFORT_RAISED = "high"
+# Levels there is something above. At `high` or beyond, nothing is asked.
+_RAISABLE = ("low", "medium")
+# Shorter than the reflection gate's: when enforcing, this is awaited before
+# the first token of a turn someone is watching.
+_EFFORT_TIMEOUT_SECONDS = 3.0
+
+_EFFORT_QUESTIONS = {
+    "needs_depth": decide.noul(
+        "Doing what this request asks well needs careful, multi-step "
+        "reasoning rather than a quick lookup or a single small edit.",
+        true="Reorganising or merging several pages, reconciling sources that "
+        "disagree, planning a change across many files, working through a "
+        "long document, or a judgement call with lasting consequences.",
+        false="A greeting, a simple question the notes answer directly, "
+        "adding or correcting one fact, ticking something off, or a short "
+        "follow-up to what was just said.",
+    ),
+}
+
+
+def _effort_level(chosen: str | None) -> Any:
+    """The level to hand the CLI: the one chosen, else the configured one.
+
+    None when neither names a level, which passes no flag and leaves the
+    choice to the CLI. Typed loosely because config holds a plain string and
+    `config.validate()`, not the type checker, is what bounds it.
+    """
+    return chosen or config.agent_effort or None
+
+
+def effort_verdict(needs_depth: float, base: str) -> str:
+    """The level one probability says this request should run at."""
+    return EFFORT_RAISED if needs_depth >= EFFORT_RAISE_AT else base
+
+
+async def _ask_effort(turn: Turn, asked: str, base: str, *, act: bool) -> str | None:
+    """Put the effort question to Jev and log the answer.
+
+    Returns the level to raise to, or None: not asked to act, no answer, or
+    the answer was "stay". Only the request leaves the process (<= 600
+    characters, the same slice the reflection gate sends), and the logged
+    detail holds the probability, never the text. Never raises.
+    """
+    try:
+        answers = await decide.ask(
+            f"What the assistant was asked:\n{asked[: signals.MAX_PROMPT_CHARS]}",
+            _EFFORT_QUESTIONS,
+            purpose="effort",
+            timeout=_EFFORT_TIMEOUT_SECONDS,
+        )
+        if answers is None:
+            return None
+        needs_depth = answers.noul("needs_depth")
+        if needs_depth is None:
+            return None
+        verdict = effort_verdict(needs_depth, base)
+        acted = act and verdict != base
+        turn.effort_decision = await decide.record(
+            "effort",
+            turn_id=turn.id,
+            answers=answers,
+            baseline=base,
+            verdict=verdict,
+            acted=acted,
+            detail={"needs_depth": needs_depth},
+        )
+    except Exception:  # a broken question must not cost the turn
+        log.exception("effort question failed; running at the configured level")
+        return None
+    return verdict if acted else None
+
+
+async def _effort_for(turn: Turn, asked: str) -> str | None:
+    """The effort level this turn runs at. None leaves it to `_options`.
+
+    A conversation already raised stays raised and nothing is asked. With the
+    purpose off, or no answer, that is the configured level - what ran before
+    this existed. In shadow the question goes out on a detached task and the
+    turn starts at once; only an enforcing purpose is waited for, and only
+    until it has raised the conversation once.
+    """
+    conv = conversations.get(turn.conversation_id) if turn.conversation_id else None
+    if conv is not None and conv.effort:
+        return conv.effort
+    base = config.agent_effort
+    gate = decide.mode("effort")
+    if gate == "off" or base not in _RAISABLE or not asked.strip():
+        return None
+    if gate == "shadow":
+        turn.effort_ask = spawn(
+            _ask_effort(turn, asked, base, act=False), name=f"ask-effort-{turn.id}"
+        )
+        return None
+    raised = await _ask_effort(turn, asked, base, act=True)
+    if raised and conv is not None:
+        conv.effort = raised
+    return raised
+
+
+def effort_outcome(turn: Turn) -> str:
+    """What the turn turned out to be, as the one label decisions group by.
+
+    From facts the turn already holds, so it costs nothing: `long` is the
+    same count `signals.worth_reviewing` uses for a turn where a procedure
+    was worked out. Whether a person later flagged or reverted it is joined
+    from `turn_outcomes` by the decision's turn id, not copied here.
+    """
+    if turn.state is not TurnState.DONE or turn.terminal_reason:
+        return "did_not_finish"
+    return "long" if turn.tool_calls >= signals.REVIEW_MIN_TOOL_CALLS else "short"
+
+
+async def _settle_effort(turn: Turn) -> None:
+    """Attach how the turn went to the effort decision logged for it."""
+    try:
+        if turn.effort_ask is not None:
+            await turn.effort_ask
+        if not turn.effort_decision:
+            return
+        await decide.settle(
+            turn.effort_decision,
+            {
+                "result": effort_outcome(turn),
+                "ran_at": turn.effort,
+                "tool_calls": turn.tool_calls,
+                "model_rounds": turn.usage.get("model_rounds"),
+                "cost_usd": turn.usage.get("cost_usd"),
+            },
+        )
+    except Exception:
+        log.exception("could not settle the effort decision for turn %s", turn.id)
 
 
 async def review_turn(turn: Turn, user_slug: str) -> str | None:

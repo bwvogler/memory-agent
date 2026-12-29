@@ -245,6 +245,11 @@ class Turn:
     # "high", ...), as its hooks report it. Nothing here sets effort, so this
     # is the only way to know which default applied. None until a hook says.
     effort: str | None = None
+    # The question put to Jev about this turn's effort (agent._effort_for):
+    # the task asking it, which in shadow outlives the turn's start, and the
+    # logged decision's id, which the turn's ending settles.
+    effort_ask: asyncio.Task | None = field(default=None, repr=False)
+    effort_decision: str | None = None
     # The one skill this reflection has changed. The evolution guard sets it
     # at the first accepted write and refuses a write to any other skill.
     evolving_skill: str | None = None

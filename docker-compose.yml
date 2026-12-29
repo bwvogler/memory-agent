@@ -54,7 +54,7 @@ services:
       # all three - the opposite of what .env.example says it does. See
       # docs/decisions/0022.
       TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:-}
-      JEV_PURPOSES: ${JEV_PURPOSES-reflect,search,deferral}
+      JEV_PURPOSES: ${JEV_PURPOSES-reflect,search,deferral,effort}
       JEV_ENFORCE: ${JEV_ENFORCE:-}
       # How many turns that went well may be reviewed for something worth
       # keeping, per 24 hours. Each is a whole agent turn; 0 turns it off.
@@ -63,6 +63,8 @@ services:
       # as for JEV_PURPOSES above: `CONSULTANT_MODEL=` in .env must reach
       # the app as empty, which is what turns the consultant off.
       CONSULTANT_MODEL: ${CONSULTANT_MODEL-claude-opus-5-5}
+      # `-`, not `:-`, for the same reason: empty means "let the CLI choose".
+      AGENT_EFFORT: ${AGENT_EFFORT-medium}
     ports: ["8080:8080"]
     cap_add: ["SYS_ADMIN"]
     devices: ["/dev/fuse"]
