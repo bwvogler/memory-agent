@@ -118,17 +118,41 @@ function costTile(label, value, sub) {
   return tile;
 }
 
+// Two dates, for a period the presets do not offer. Sent only when both are
+// set and in order; the server bounds them and falls back to a preset.
+function costDates(p, h) {
+  const row = kbEl('div', 'tasks-selects');
+  const custom = p.range === 'custom';
+  const inputs = [['From', custom ? p.from : ''], ['To', custom ? p.to : '']].map(([label, value]) => {
+    const wrap = kbEl('label', 'tasks-select');
+    wrap.appendChild(kbEl('span', 'tasks-select-label', label));
+    const input = document.createElement('input');
+    input.type = 'date';
+    if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) input.value = value;
+    wrap.appendChild(input);
+    row.appendChild(wrap);
+    return input;
+  });
+  const apply = () => {
+    const [from, to] = inputs.map((input) => input.value);
+    if (from && to && from <= to) h.onChange({ from, to, range: null, bucket: null });
+  };
+  inputs.forEach((input) => input.addEventListener('change', apply));
+  return row;
+}
+
 function costControls(data, h) {
   const p = data.params || {};
   const filters = p.filters || {};
   const tools = kbEl('div', 'tasks-tools');
   const row = kbEl('div', 'tasks-selects');
   const range = p.range === 'custom' ? [['custom', kbFmt(p.from) + ' to ' + kbFmt(p.to)], ...COST_RANGES] : COST_RANGES;
-  row.appendChild(taskSelect('Period', p.range, range, (value) => { if (value !== 'custom') h.onChange({ range: value, bucket: null }); }));
+  row.appendChild(taskSelect('Period', p.range, range, (value) => { if (value !== 'custom') h.onChange({ range: value, bucket: null, from: null, to: null }); }));
   row.appendChild(taskSelect('Bars', p.bucket, COST_BUCKETS, (value) => h.onChange({ bucket: value })));
   row.appendChild(taskSelect('Split by', p.group, COST_GROUPS, (value) => h.onChange({ group: value })));
   row.appendChild(taskSelect('Measure', h.metric, COST_METRICS, (value) => h.onMetric(value)));
   tools.appendChild(row);
+  tools.appendChild(costDates(p, h));
   const narrow = kbEl('div', 'tasks-selects');
   COST_FILTERS.forEach(([name, label]) => {
     const choices = Array.isArray(data.choices && data.choices[name]) ? data.choices[name] : [];
@@ -168,7 +192,13 @@ function costTiles(data) {
   const s = data.summary || {};
   const before = data.previous;
   const tiles = kbEl('div', 'costs-tiles');
-  tiles.appendChild(costTile('Spend', costMoney(s.cost_usd), before ? costChange(s.cost_usd, before.cost_usd) : ''));
+  // A comparison with a period whose turns were not all costed would read a
+  // gap in the ledger as a rise in spend.
+  const beforeUncosted = before ? (before.turns || 0) - (before.costed || 0) : 0;
+  const spendChange = !before ? ''
+    : beforeUncosted > 0 ? 'the period before has ' + (beforeUncosted === 1 ? 'a turn' : costCount(beforeUncosted) + ' turns') + ' with no cost recorded'
+      : costChange(s.cost_usd, before.cost_usd);
+  tiles.appendChild(costTile('Spend', costMoney(s.cost_usd), spendChange));
   const uncosted = (s.turns || 0) - (s.costed || 0);
   tiles.appendChild(costTile('Turns', costCount(s.turns),
     uncosted > 0 ? uncosted + ' with no cost recorded' : (before ? costChange(s.turns, before.turns) : '')));
@@ -297,9 +327,14 @@ function costSpendChart(data, h) {
   const metricName = COST_METRICS.find(([name]) => name === metric)[1];
   const groupName = (COST_GROUPS.find(([name]) => name === p.group) || ['', 'group'])[1].toLowerCase();
   const pick = (points) => (Array.isArray(points) ? points : []).map((point) => (point && typeof point[metric] === 'number' ? point[metric] : 0));
-  if (s.additive === false) {
+  // A turn stands whole under each model it used, so turns and rounds cannot
+  // be stacked by model, though its money and tokens divide exactly.
+  const wholeTurns = (metric === 'turns' || metric === 'model_rounds') && s.additive_counts === false;
+  if (s.additive === false || wholeTurns) {
     const fig = costChart(metricName + ' over time', buckets, p.bucket, [{ label: 'All turns', slot: 1, values: pick(s.total) }], metric, null);
-    fig.appendChild(kbEl('p', 'costs-note', 'A turn that read several skills is counted under each of them, so the bars are not split by skill. The table below has each skill.'));
+    fig.appendChild(kbEl('p', 'costs-note', s.additive === false
+      ? 'A turn that read several skills is counted under each of them, so the bars are not split by skill. The table below has each skill.'
+      : 'A turn that used several models is counted under each of them, so these bars are not split by model. Spend and tokens are.'));
     return fig;
   }
   const groups = Array.isArray(s.groups) ? s.groups : [];

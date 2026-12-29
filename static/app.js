@@ -2474,28 +2474,32 @@ const costHandlers = {
   },
 };
 
+// Two quick knob changes are two requests, and the first may answer last.
+let costLoads = 0;
+
 async function loadCosts(opts) {
   const seq = paneSeq;
+  const load = ++costLoads;
   const quiet = opts && opts.quiet && costData;
   // A refetch keeps the frame: the old figures dim until the new ones land.
   if (quiet) backstageBody('costs').classList.add('is-loading');
   else backstageLoading('costs');
   const params = new URLSearchParams();
-  ['range', 'bucket', 'group', ...COSTS_FILTER_NAMES].forEach((name) => {
+  ['range', 'bucket', 'group', 'from', 'to', ...COSTS_FILTER_NAMES].forEach((name) => {
     if (typeof costKnobs[name] === 'string') params.set(name, costKnobs[name]);
   });
   let data;
   try {
     data = await tasksFetch('/api/costs/explore?' + params.toString());
   } catch (e) {
-    if (seq !== paneSeq || !showingCosts()) return;
+    if (seq !== paneSeq || load !== costLoads || !showingCosts()) return;
     costData = null;
     const body = backstageBody('costs');
     body.classList.remove('is-loading');
     renderCostsError(body, e && e.message, costHandlers);
     return;
   }
-  if (seq !== paneSeq || !showingCosts()) return;
+  if (seq !== paneSeq || load !== costLoads || !showingCosts()) return;
   costData = data;
   const body = backstageBody('costs');
   body.classList.remove('is-loading');

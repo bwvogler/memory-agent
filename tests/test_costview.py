@@ -81,6 +81,12 @@ def test_defaults_are_thirty_days_by_day_and_kind():
         {"group": ["kind"]},
         {"from": "2026-12-20", "to": "2026-12-01"},
         {"from": "yesterday", "to": "2026-12-01"},
+        # Each of these once broke the view: an overflow in the earlier
+        # period's start, a third of a million empty bars, a period that has
+        # not happened.
+        {"from": "1000-01-01", "to": "2026-12-01"},
+        {"from": "1100-01-01", "to": "2026-12-01", "bucket": "day"},
+        {"from": "2026-12-01", "to": "2027-06-01"},
     ],
 )
 def test_a_value_the_view_does_not_offer_becomes_the_default(raw):
@@ -315,6 +321,65 @@ def test_a_warm_resume_that_missed_the_cache_is_flagged_and_a_cold_one_is_not():
     check = _check(costview.build([missed, cold], _params()), "low_cache_hit")
 
     assert [t["turn_id"] for t in check["turns"]] == ["t1"]
+
+
+def test_a_warm_resume_that_read_nothing_from_cache_is_the_worst_case_not_a_pass():
+    """A share of exactly zero is falsy, and `or 1` once made it the one
+    turn the check could not see."""
+    nothing = _row(1, cache_read_tokens=0, cache_write_tokens=9_000)
+    unknown = _row(
+        2, input_tokens=0, cache_read_tokens=0, cache_write_tokens=0, output_tokens=5
+    )
+
+    check = _check(costview.build([nothing, unknown], _params()), "low_cache_hit")
+
+    assert [t["turn_id"] for t in check["turns"]] == ["t1"]
+
+
+def test_a_scheduled_run_resumes_nothing_so_it_is_neither_cold_nor_a_cache_miss():
+    """It starts a session of its own, whatever the gap since the chat's last
+    turn, and writing its prompt to the cache is not writing history again."""
+    weekly = _row(
+        1,
+        kind="scheduled",
+        prev_ended_at=NOW - timedelta(days=7),
+        cache_read_tokens=0,
+        cache_write_tokens=30_000,
+    )
+    soon = _row(
+        2,
+        kind="scheduled",
+        cache_read_tokens=0,
+        cache_write_tokens=30_000,
+    )
+
+    view = costview.build([weekly, soon], _params())
+
+    assert _check(view, "cold_resumes")["count"] == 0
+    assert _check(view, "low_cache_hit")["count"] == 0
+    assert _check(view, "scheduled")["count"] == 2
+
+
+def test_turns_and_rounds_cannot_be_stacked_by_model_though_money_can():
+    """A two-model turn stands whole under each model: five of them are ten
+    under the model split and five in all. The series says so, and the page
+    draws the undivided total for those two measures."""
+    two = {
+        "sonnet": {"cost_usd": 0.06, "input_tokens": 5},
+        "opus": {"cost_usd": 0.04, "input_tokens": 5},
+    }
+    rows = [_row(n, models=two, model_rounds=3) for n in range(1, 6)]
+
+    by_model = costview.build(rows, _params(group="model"))["series"]
+    by_kind = costview.build(rows, _params(group="kind"))["series"]
+
+    assert (by_model["additive"], by_model["additive_counts"]) == (True, False)
+    assert by_kind["additive_counts"] is True
+    stacked = sum(p["turns"] for g in by_model["groups"] for p in g["points"])
+    assert (stacked, sum(p["turns"] for p in by_model["total"])) == (10, 5)
+    assert sum(p["model_rounds"] for p in by_model["total"]) == 15
+    spend = sum(p["cost_usd"] for g in by_model["groups"] for p in g["points"])
+    assert spend == pytest.approx(0.50)
 
 
 def test_paid_for_nothing_is_everything_that_did_not_end_ok():

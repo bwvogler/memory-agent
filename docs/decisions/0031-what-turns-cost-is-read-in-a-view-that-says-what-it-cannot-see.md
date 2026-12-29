@@ -115,3 +115,31 @@ drawn by `static/costs.js` from one endpoint, `GET /api/costs/explore`.
 - Not done: no browser run against a real stack, and the view has never
   drawn production's rows. The palette was validated by the set's own script
   and looked at in both schemes, not tested with colour-blind readers.
+
+### Amendment: what the first review found
+
+Seven things, none of which lost data, fixed before the view merged.
+
+- A warm resume that read *nothing* from cache was the one turn the low
+  cache hit check could not see: a share of zero is falsy and was read as
+  unknown.
+- Split by model, turns and model rounds were stacked and summed, though a
+  two-model turn stands whole under each model. Money and tokens divide
+  exactly and are still stacked; for the other two measures the chart draws
+  the undivided total and says why (`series.additive_counts`).
+- A scheduled run was listed as a cold resume. It resumes nothing (ADR
+  0030), so neither cache check looks at one.
+- Two dates were unbounded: a start in the year 1000 overflowed the earlier
+  period, and one in 1100 built a third of a million bars. They must now fall
+  between 2025 and today and span under five years, or the preset stands.
+- The page had no way to pick the two dates this record said it had. It has
+  two date inputs now; they are not kept between visits.
+- "Up N% on the period before" compared against a period whose uncosted turns
+  counted as nothing. With any such turn the tile says so and gives no
+  percentage.
+- Two quick knob changes could leave the older answer on screen. A load
+  counter drops any response but the latest.
+
+Checked in a headless browser against the real renderer, with rows built by
+`costview.build`: the model split under each measure, both date inputs, and
+the tile. Still not drawn from production's rows.

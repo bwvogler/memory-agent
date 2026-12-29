@@ -44,6 +44,10 @@ GROUPS = ("kind", "model", "effort", "person", "conversation", "skill", "outcome
 # A turn can read several skills, and its cost is shown against each: those
 # rows are not shares of one total and must not be added up.
 OVERLAPPING = frozenset({"skill"})
+# What two dates may span. The ledger began in 2026; five years is more bars
+# than a chart can show, and still a bounded number of them.
+EARLIEST_DAY = date(2025, 1, 1)
+MAX_CUSTOM_DAYS = 1830
 FILTERS = ("kind", "model", "person", "outcome")
 # More series than this in one chart cannot be told apart; the rest are summed.
 MAX_SERIES = 8
@@ -144,7 +148,14 @@ def normalise(raw: Mapping[str, Any], now: datetime) -> Params:
     end = today + timedelta(days=1)
     start_day, end_day = _day(raw.get("from")), _day(raw.get("to"))
     name = _choice(raw, "range", RANGES) or DEFAULT_RANGE
-    if start_day and end_day and start_day <= end_day:
+    # Bounded: a date in the year 1000 overflowed the earlier period's start,
+    # and one in 1100 built a third of a million empty bars.
+    if (
+        start_day
+        and end_day
+        and EARLIEST_DAY <= start_day <= end_day <= today.date()
+        and (end_day - start_day).days < MAX_CUSTOM_DAYS
+    ):
         name = "custom"
         start: datetime | None = _midnight(start_day)
         end = _midnight(end_day) + timedelta(days=1)
@@ -409,6 +420,10 @@ def series(rows: Sequence[Row], params: Params) -> dict[str, Any]:
         "total": [_point(by_bucket.get(b, ())) for b in buckets],
         "tokens": [totals(by_bucket.get(b, ()))["tokens"] for b in buckets],
         "additive": params.group not in OVERLAPPING,
+        # Money and tokens divide exactly between a turn's models; the turn
+        # itself and its rounds do not, and stand whole under each. So those
+        # two measures cannot be stacked by model either.
+        "additive_counts": params.group not in OVERLAPPING | {"model"},
     }
 
 
@@ -541,13 +556,20 @@ def checks(rows: Sequence[Row], name_of: Callable[[str], str]) -> list[dict[str,
     """The places money goes that nobody chose. Every check is always listed,
     with a count of zero when it found nothing: an absent check and a clean
     one must not look the same."""
-    cold = [r for r in rows if (gap_of(r) or timedelta()) > COLD_AFTER]
-    resumed = [r for r in rows if gap_of(r) is not None]
+    # A scheduled run resumes nothing: it starts a session of its own
+    # (ADR 0030), so the gap since the chat's last turn says nothing about it.
+    resumed = [
+        r for r in rows if gap_of(r) is not None and r.get("kind") != "scheduled"
+    ]
+    cold = [r for r in resumed if (gap_of(r) or timedelta()) > COLD_AFTER]
     low = [
         r
         for r in resumed
         if (gap_of(r) or COLD_AFTER) <= COLD_AFTER
-        and (cache_hit_share(tokens_of(r)) or 1) < LOW_CACHE_HIT
+        # `is not None`, not truthiness: a share of exactly zero is the worst
+        # case this check exists for, and an unknown share is not a low one.
+        and (share := cache_hit_share(tokens_of(r))) is not None
+        and share < LOW_CACHE_HIT
     ]
     wasted = [r for r in rows if failed(r)]
     scheduled = [r for r in rows if r.get("kind") == "scheduled"]

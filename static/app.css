@@ -639,7 +639,7 @@ header .open-tasks + .who { margin-left: 0; }
 .tasks-selects { display: flex; flex-wrap: wrap; gap: 8px 12px; }
 .tasks-select { display: flex; flex-direction: column; gap: 2px; min-width: 140px; flex: 1 1 140px; }
 .tasks-select-label { font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant); }
-.tasks-select select {
+.tasks-select select, .tasks-select input[type="date"] {
   height: 40px; padding: 0 12px; cursor: pointer;
   border: 1px solid var(--md-sys-color-outline); border-radius: var(--md-sys-shape-corner-extra-small);
   background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface);
@@ -888,7 +888,7 @@ th[aria-sort="ascending"] .costs-sort::after { content: " \2191"; }
   .skill-undo { min-height: 48px; }
   .skill-edit { min-height: 48px; }
   .skill-doc { padding: 4px 12px; }
-  .tasks-select select { height: 48px; }
+  .tasks-select select, .tasks-select input[type="date"] { height: 48px; }
   .tasks-toggle { height: 40px; }
   .task-row { min-height: 56px; }
 }
