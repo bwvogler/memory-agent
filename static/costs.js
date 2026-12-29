@@ -118,27 +118,47 @@ function costTile(label, value, sub) {
   return tile;
 }
 
-// Two dates, for a period the presets do not offer. Sent only when both are
-// set and in order; the server bounds them and falls back to a preset.
+// Two dates, for a period the presets do not offer. Sent on the button, not
+// on `change`: a browser fires `change` at each keystroke that leaves a whole
+// date, and a refetch then redrew the inputs under the typing. Checked here
+// against the bounds the server keeps (app/costview.py), so a pair it would
+// refuse is said to be refused and not sent.
+const COST_EARLIEST_DAY = '2025-01-01';
+
 function costDates(p, h) {
+  const box = kbEl('div', 'costs-dates');
   const row = kbEl('div', 'tasks-selects');
   const custom = p.range === 'custom';
+  const today = new Date().toISOString().slice(0, 10);
   const inputs = [['From', custom ? p.from : ''], ['To', custom ? p.to : '']].map(([label, value]) => {
     const wrap = kbEl('label', 'tasks-select');
     wrap.appendChild(kbEl('span', 'tasks-select-label', label));
     const input = document.createElement('input');
     input.type = 'date';
+    input.min = COST_EARLIEST_DAY;
+    input.max = today;
     if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) input.value = value;
     wrap.appendChild(input);
     row.appendChild(wrap);
     return input;
   });
+  const problem = kbEl('p', 'task-blocked', '');
+  problem.hidden = true;
+  problem.setAttribute('role', 'status');
   const apply = () => {
     const [from, to] = inputs.map((input) => input.value);
-    if (from && to && from <= to) h.onChange({ from, to, range: null, bucket: null });
+    const ok = from && to && from <= to && from >= COST_EARLIEST_DAY && to <= today;
+    problem.hidden = Boolean(ok);
+    problem.textContent = ok ? '' : 'Pick two dates in order, from 2025 to today. Days are UTC, and today is ' + today + '.';
+    // The preset stays in the knobs: it is what shows if the server refuses.
+    if (ok) h.onChange({ from, to, bucket: null });
   };
-  inputs.forEach((input) => input.addEventListener('change', apply));
-  return row;
+  const go = taskButton('text-btn', 'Show these dates', apply);
+  go.type = 'button';
+  row.appendChild(go);
+  box.appendChild(row);
+  box.appendChild(problem);
+  return box;
 }
 
 function costControls(data, h) {

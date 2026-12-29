@@ -133,7 +133,12 @@ Seven things, none of which lost data, fixed before the view merged.
   period, and one in 1100 built a third of a million bars. They must now fall
   between 2025 and today and span under five years, or the preset stands.
 - The page had no way to pick the two dates this record said it had. It has
-  two date inputs now; they are not kept between visits.
+  two date inputs and a button now; they are not kept between visits. A
+  button, because the second review typed into them: a browser fires `change`
+  at each keystroke that leaves a whole date, and the refetch redrew the
+  inputs under the typing. A pair outside the server's bounds is refused on
+  the page with a line saying so, and one the server still refuses is dropped
+  from the knobs and leaves the preset as it was.
 - "Up N% on the period before" compared against a period whose uncosted turns
   counted as nothing. With any such turn the tile says so and gives no
   percentage.

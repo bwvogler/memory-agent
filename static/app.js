@@ -2500,6 +2500,13 @@ async function loadCosts(opts) {
     return;
   }
   if (seq !== paneSeq || load !== costLoads || !showingCosts()) return;
+  // Dates the server did not take are not kept: sent again with every later
+  // knob, they would switch the period by themselves on the day they became
+  // valid.
+  if ((costKnobs.from || costKnobs.to) && !(data && data.params && data.params.range === 'custom')) {
+    delete costKnobs.from;
+    delete costKnobs.to;
+  }
   costData = data;
   const body = backstageBody('costs');
   body.classList.remove('is-loading');
