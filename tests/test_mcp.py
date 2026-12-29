@@ -323,23 +323,6 @@ def test_streamed_tokens_are_preferred_over_the_fallback():
 # --- the three things mounting breaks silently ------------------------------
 
 
-def test_the_endpoint_is_served_at_the_mount_root():
-    """FastMCP defaults to /mcp INSIDE itself, which under a /mcp mount is /mcp/mcp.
-
-    A 404 at the URL we publish, from a component that imported and mounted
-    perfectly. Pinned as a setting rather than a request so it fails with the
-    reason rather than a bare 404.
-    """
-    assert mcp_server.mcp.settings.streamable_http_path == "/"
-
-
-def test_the_host_header_check_is_off_rather_than_localhost_only():
-    """It auto-enables for localhost and would answer 421 to every real call."""
-    security = mcp_server.mcp.settings.transport_security
-    assert security is not None
-    assert security.enable_dns_rebinding_protection is False
-
-
 def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
     """End to end through the mount, the auth middleware and the session manager.
 
@@ -355,9 +338,28 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
     fails on whichever runs second. That is fine in production - one process, one
     lifespan - and it is why this covers the startup rather than a separate test.
     """
-    # The middleware still runs; this takes its dev-bypass branch so the test is
-    # about routing and startup. Header enforcement is covered on its own below.
-    _config(monkeypatch, mcp_server, dev_bypass_auth=True)
+    _config(
+        monkeypatch,
+        mcp_server,
+        dev_bypass_auth=False,
+        mcp_oauth_emails=["person@example.com"],
+    )
+
+    presented = []
+
+    async def verify(token):
+        presented.append(token)
+        return auth.Identity(email="person@example.com", subject="probe")
+
+    callers = []
+
+    async def run_turn(turn, prompt, user_slug, **kwargs):
+        callers.append(user_slug)
+        turn.append("text", "answered")
+        turn.finish(TurnState.DONE)
+
+    monkeypatch.setattr(mcp_server.agent, "run_turn", run_turn)
+    monkeypatch.setattr(mcp_server.auth, "verify", verify)
 
     async def scenario() -> set[str]:
         transport = httpx.ASGITransport(app=app)
@@ -366,6 +368,12 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
             mcp_server.session_manager(),
             httpx.AsyncClient(transport=transport, base_url="http://probe") as client,
         ):
+            refused = await client.post(
+                "/mcp/", headers={"Cookie": "CF_Authorization=probe-token"}
+            )
+            assert refused.status_code == 403
+            assert not presented
+            headers["Cf-Access-Jwt-Assertion"] = "probe-token"
             opened = await client.post(
                 "/mcp/",
                 headers=headers,
@@ -381,6 +389,7 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
                 },
             )
             assert opened.status_code == 200, opened.text
+            assert presented == ["probe-token"]
             session = opened.headers.get("mcp-session-id")
             assert session, "no session id; the session manager did not start"
             headers["mcp-session-id"] = session
@@ -395,6 +404,19 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
                 json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
             )
             assert listed.status_code == 200, listed.text
+            called = await client.post(
+                "/mcp/",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "query", "arguments": {"question": "tea?"}},
+                },
+            )
+            assert called.status_code == 200, called.text
+            assert callers == ["person_example_com"]
+            assert "answered" in called.text
             for line in listed.text.splitlines():
                 if line.startswith("data: "):
                     payload = json.loads(line[len("data: ") :])
