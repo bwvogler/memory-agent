@@ -110,6 +110,11 @@ while any turn is running, so an external uptime pinger can keep the machine war
 alternatively set `auto_stop_machines = false` and pay the ~$11/mo for always-on.
 Pick one deliberately rather than discovering it from a truncated turn.
 
+`.github/workflows/tick.yml` is that pinger now, for scheduled runs
+(docs/decisions/0030): it wakes the app every 15 minutes and keeps requesting
+`/healthz` while it is busy. A turn that outlives its reader between ticks is
+still exposed until the next one.
+
 ## The turn protocol
 
 Never make one HTTP request span a whole agent turn.

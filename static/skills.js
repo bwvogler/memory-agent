@@ -31,6 +31,7 @@
 const BACKSTAGE_SECTIONS = [
   ['tasks', 'Tasks'],
   ['skills', 'Skills'],
+  ['schedules', 'Schedules'],
 ];
 
 // The switcher above both views: one area, reached from one button in the app

@@ -79,6 +79,7 @@ from . import (
     mcp_catalog,
     plans,
     questions,
+    schedule,
     search,
     signals,
     tasks,
@@ -885,6 +886,20 @@ Its answer is advice: you decide, you make the edits, and you tell the person
 what was decided.
 """
 
+_SCHEDULING = """\
+--- Doing something later, or regularly ---
+
+`mcp__schedule__add` sets up a run that happens by itself, with nobody present:
+"every Sunday evening, prepare the week", "remind me on 3 March". Use it when
+someone asks for something at a time or on a rhythm, and offer it when they
+keep asking for the same thing. The person approves it on a card that shows
+your exact words. `mcp__schedule__list` shows what is already set up; change
+or delete one with `mcp__schedule__update` and `mcp__schedule__remove`.
+
+A task in the ledger waits for someone to pick it up and a schedule does not:
+file work as a task unless it has a time.
+"""
+
 _SHARED_CONVERSATION = """\
 --- This is a shared household conversation ---
 
@@ -984,6 +999,8 @@ def _system_prompt_append(*, shared: bool = False, chats: bool = False) -> str:
         parts.append(_consulting(chats=chats))
     if skills:
         parts.append(skills)
+    if shared and schedule.enabled():
+        parts.append(_SCHEDULING)
     if shared:
         parts.append(_SHARED_CONVERSATION)
     # Only when a service is actually live. Returns "" otherwise rather than a
@@ -1109,6 +1126,10 @@ def _options(
             # chat list, and only on a turn that is itself in a chat - see
             # app/chat_search.py.
             *chat_search.tool_names(turn),
+            # Reading what is scheduled, never changing it: `add`, `update`
+            # and `remove` are left out so that a person approves each on the
+            # permission card. See app/schedule.py.
+            *schedule.READ_TOOLS,
             "TodoWrite",
             "Task",
             *mcp_catalog.auto_approved_tools(),
@@ -1142,6 +1163,7 @@ def _options(
             "wiki": search.search_server(),
             tasks.SERVER: tasks.tasks_server_for(user_slug, turn),
             **({"ask": interact.ask_server_for(turn)} if turn else {}),
+            schedule.SERVER: schedule.server_for(turn),
             **(
                 {"chats": chat_search.server_for(turn)}
                 if turn is not None and chat_search.available_to(turn)
@@ -1180,6 +1202,9 @@ def _options(
                 HookMatcher(hooks=[guards.workspace_guard_for(turn)]),
                 # A plan-mode turn reads and proposes; it does not write.
                 HookMatcher(hooks=[guards.plan_guard_for(turn)]),
+                # A schedule nobody could approve, or that is not one, is
+                # refused in words before a person is shown a card for it.
+                HookMatcher(hooks=[schedule.gate_for(turn)]),
             ],
             # Catches the turn that names future work and then drops it. The
             # instruction below was not enough on its own; see app/guards.py.

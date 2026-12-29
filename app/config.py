@@ -102,6 +102,14 @@ class Config:
     # reviews off and leaves reflection on failures exactly as it was.
     review_max_per_day: int = int(os.environ.get("REVIEW_MAX_PER_DAY", "3"))
 
+    # How many scheduled runs may start per 24 hours, across every schedule
+    # (app/schedule.py). Each is a whole agent turn with nobody watching, so
+    # the cap bounds the spend whatever has been scheduled; 0 turns the
+    # scheduler off.
+    schedule_max_runs_per_day: int = int(
+        os.environ.get("SCHEDULE_MAX_RUNS_PER_DAY", "8")
+    )
+
     # Display names for the household chat, since Cloudflare Access does not
     # reliably carry a name claim. Reviewed config, same shape and same
     # argument as MCP_CLIENT_IDS/MCP_IDENTITY_EMAIL (ADR 0014): a name is

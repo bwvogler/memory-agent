@@ -155,6 +155,10 @@ CREATE TABLE IF NOT EXISTS conversations (
     archived BOOLEAN NOT NULL DEFAULT false
 );
 
+-- When a scheduled run last left something here nobody has been told about
+-- (app/schedule.py). Each device compares it with when it last opened the chat.
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS news_at TIMESTAMPTZ;
+
 CREATE TABLE IF NOT EXISTS conversation_events (
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     seq BIGINT NOT NULL,
@@ -998,7 +1002,7 @@ class PostgresSessionStore:
             rows = await conn.fetch(
                 """
                 SELECT c.id, c.title, c.created_by, c.created_at, c.updated_at,
-                       c.archived,
+                       c.archived, c.news_at,
                        (SELECT t.actor_email FROM conversation_turns t
                         WHERE t.conversation_id = c.id
                         ORDER BY t.started_at DESC LIMIT 1) AS last_actor
@@ -1030,6 +1034,16 @@ class PostgresSessionStore:
                 "WHERE id = $1",
                 conversation_id,
                 session_id,
+            )
+
+    async def set_conversation_news(self, conversation_id: str) -> None:
+        """Mark a chat as holding something new. Brings an archived one back:
+        a schedule still reporting into a chat nobody can see is lost news."""
+        async with self._conn() as conn:
+            await conn.execute(
+                "UPDATE conversations SET news_at = now(), archived = false "
+                "WHERE id = $1",
+                conversation_id,
             )
 
     async def set_conversation_title(self, conversation_id: str, title: str) -> None:

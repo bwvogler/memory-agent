@@ -188,7 +188,10 @@ def _storable(text: str) -> str:
 
 def _message_text(data: str) -> str:
     try:
-        return str(json.loads(data or "{}").get("text") or "")
+        payload = json.loads(data or "{}")
+        # A scheduled run's prompt is a stored request sent again every time,
+        # not something a person said that day. What the run replied is kept.
+        return "" if payload.get("scheduled") else str(payload.get("text") or "")
     except (TypeError, ValueError, AttributeError):
         return ""
 
