@@ -64,6 +64,9 @@ class _Store:
     async def no_skill_totals(self) -> dict:
         return {}
 
+    async def session_baseline(self, *args, **kwargs) -> dict | None:
+        return None
+
     async def record_side_call(self, *args, **kwargs) -> None:
         pass
 

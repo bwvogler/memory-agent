@@ -112,6 +112,9 @@ class _BrokenStore:
     async def record_turn_outcome(self, *args, **kwargs) -> None:
         raise RuntimeError("session store is down")
 
+    async def session_baseline(self, *args, **kwargs) -> dict | None:
+        raise RuntimeError("session store is down")
+
     async def mark_turn_outcome(self, *args, **kwargs) -> None:
         raise RuntimeError("session store is down")
 
@@ -494,6 +497,7 @@ def test_usage_and_cost_are_read_off_the_result():
         "cost_usd": 0.0421,
         "model_rounds": 4,
         "models": None,
+        "session_id": "s1",
     }
 
 
@@ -668,11 +672,17 @@ def test_the_kind_of_turn_is_how_it_started():
 
 
 class _RecordingStore(_BrokenStore):
-    def __init__(self):
+    def __init__(self, baseline: dict | None = None):
         self.rows = []
+        self.baseline = baseline
+        self.asked = []
 
     async def record_turn_outcome(self, *args, **kwargs) -> None:
         self.rows.append((args, kwargs))
+
+    async def session_baseline(self, session_id, turn_id) -> dict | None:
+        self.asked.append((session_id, turn_id))
+        return self.baseline
 
 
 def test_the_ledger_row_carries_the_effort_the_cli_reported(monkeypatch):
@@ -708,9 +718,135 @@ def test_the_ledger_row_carries_the_kind_and_the_cost(monkeypatch):
     ((_, kwargs),) = store.rows
     assert kwargs == {
         "kind": "chat",
-        "usage": {"cost_usd": 0.05, "input_tokens": 7},
+        "usage": {
+            "cost_usd": 0.05,
+            "input_tokens": 7,
+            "models": None,
+            # No session id was reported, so nothing to measure from: the
+            # total is the turn's own, and is kept as the total too.
+            "session_cost_usd": 0.05,
+            "session_models": None,
+        },
         "effort": None,
     }
+    assert store.asked == []
+
+
+# The CLI's cost and per-model split are running totals for the SESSION, and
+# a conversation's later turns resume it. Figures are the second and third of
+# three turns measured on one resumed session (see app/costing.py).
+_SESSION_AFTER_TWO = {
+    "cost_usd": 0.0399783,
+    "models": {
+        "claude-haiku-4-5": {
+            "input_tokens": 20,
+            "output_tokens": 77,
+            "cache_read_tokens": 18696,
+            "cache_write_tokens": 18788,
+            "cost_usd": 0.0398506,
+        },
+        "claude-haiku-5-5": {
+            "input_tokens": 300,
+            "output_tokens": 14,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "cost_usd": 0.0001277,
+        },
+    },
+}
+_SESSION_AFTER_THREE = {
+    "cost_usd": 0.0421761,
+    "session_id": "sess-1",
+    "output_tokens": 31,
+    "models": {
+        "claude-haiku-4-5": {
+            "input_tokens": 30,
+            "output_tokens": 108,
+            "cache_read_tokens": 37484,
+            "cache_write_tokens": 18865,
+            "cost_usd": 0.0420484,
+        },
+        "claude-haiku-5-5": {
+            "input_tokens": 300,
+            "output_tokens": 14,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "cost_usd": 0.0001277,
+        },
+    },
+}
+
+
+def _record(store, usage):
+    signals.attach_store(store)
+    try:
+        turn = _turn(state=TurnState.DONE, conversation_id="c1", usage=dict(usage))
+        asyncio.run(signals.record_turn(turn, "dev_localhost"))
+    finally:
+        signals.attach_store(None)
+    return turn
+
+
+def test_a_resumed_turn_is_charged_its_own_share_of_the_session(monkeypatch):
+    monkeypatch.setattr(signals.kb, "list_beads", _empty_list)
+    store = _RecordingStore(baseline=_SESSION_AFTER_TWO)
+
+    turn = _record(store, _SESSION_AFTER_THREE)
+
+    assert store.asked == [("sess-1", turn.id)]
+    usage = store.rows[0][1]["usage"]
+    assert usage["cost_usd"] == pytest.approx(0.0021978)
+    # The model the session used earlier and this turn did not is gone.
+    assert usage["models"] == {
+        "claude-haiku-4-5": {
+            "input_tokens": 10,
+            "output_tokens": 31,
+            "cache_read_tokens": 18788,
+            "cache_write_tokens": 77,
+            "cost_usd": pytest.approx(0.0021978),
+        }
+    }
+    # The totals are kept as reported: the next turn is measured from them.
+    assert usage["session_cost_usd"] == 0.0421761
+    assert usage["session_models"] == _SESSION_AFTER_THREE["models"]
+    # And the turn itself carries its own figures for whatever reads it next.
+    assert turn.usage["cost_usd"] == usage["cost_usd"]
+
+
+def test_a_sessions_first_turn_is_charged_the_whole_total(monkeypatch):
+    monkeypatch.setattr(signals.kb, "list_beads", _empty_list)
+    store = _RecordingStore(baseline=None)
+
+    _record(store, _SESSION_AFTER_THREE)
+
+    usage = store.rows[0][1]["usage"]
+    assert usage["cost_usd"] == 0.0421761
+    assert set(usage["models"]) == {"claude-haiku-4-5", "claude-haiku-5-5"}
+
+
+def test_a_baseline_that_cannot_be_read_leaves_the_cost_unknown(monkeypatch):
+    """Not the session's total: that would say this turn cost what the whole
+    conversation has, which is the defect this exists to end."""
+    monkeypatch.setattr(signals.kb, "list_beads", _empty_list)
+
+    class _NoBaseline(_RecordingStore):
+        async def session_baseline(self, *args, **kwargs):
+            raise RuntimeError("session store is down")
+
+    store = _NoBaseline()
+    _record(store, _SESSION_AFTER_THREE)
+
+    usage = store.rows[0][1]["usage"]
+    assert usage["cost_usd"] is None and usage["models"] is None
+    assert usage["session_cost_usd"] == 0.0421761
+    assert usage["output_tokens"] == 31  # the turn's own counts are untouched
+
+
+def test_the_share_is_taken_once():
+    once = signals.per_turn(_SESSION_AFTER_THREE, _SESSION_AFTER_TWO)
+    twice = signals.per_turn(once, _SESSION_AFTER_TWO)
+
+    assert twice == once
 
 
 # --- describing a turn to a reader that has to judge it ---------------------

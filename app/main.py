@@ -148,6 +148,25 @@ async def _relabel_search_reads() -> None:
         log.info("set aside %d search read(s) Jev would have trimmed", changed)
 
 
+async def _repair_session_costs() -> None:
+    """Re-measure turn costs that were recorded as session totals.
+
+    Never raises, for the reason above: this corrects a ledger, and a boot
+    must not fail for it. Awaited before the first request, so no turn can be
+    recording a cost while its conversation's earlier rows are rewritten.
+    See PostgresSessionStore.repair_session_costs.
+    """
+    if not store:
+        return
+    try:
+        changed = await store.repair_session_costs()
+    except Exception:
+        log.exception("could not re-measure earlier turn costs")
+        return
+    if changed:
+        log.info("re-measured the cost of %d earlier turn(s)", changed)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     problems = config.validate()
@@ -218,6 +237,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # Never raises: a failure turns chat search off and /healthz says so.
     await chat_search.start(store)
     await _relabel_search_reads()
+    await _repair_session_costs()
     # Before the first request, while no turn can be running.
     if closed := await conversations.close_orphaned_turns():
         log.warning("closed %d turn(s) orphaned by a restart: %s", len(closed), closed)

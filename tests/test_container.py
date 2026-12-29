@@ -2378,6 +2378,71 @@ async def main():
     await s.record_turn_outcome('refl-2', 'reflection@dev', 'ok', None, [],
                                 kind='reflection', usage={})
     assert await s.reflect_skips_since_reflection() == 0
+
+    # --- a turn's own cost, out of its session's running total ------------
+    # The CLI's cost is a total for the session, which later turns resume. A
+    # row holds the difference from the session's row before it, and keeps
+    # the total beside it for the next one.
+    from app import signals
+    tag = uuid.uuid4().hex[:8]
+    sess = 'sess-' + tag
+    async def record(turn_id, total, models):
+        usage = {'cost_usd': total, 'models': models, 'session_id': sess}
+        own = signals.per_turn(usage, await s.session_baseline(sess, turn_id))
+        await s.record_turn_outcome(turn_id, 'dev@localhost', 'ok', None, [],
+                                    kind='chat', usage=own)
+    m = lambda cost, out: {'main': {'input_tokens': 1, 'output_tokens': out,
+        'cache_read_tokens': 0, 'cache_write_tokens': 0, 'cost_usd': cost}}
+    assert await s.session_baseline(sess, 'a-' + tag) is None
+    await record('a-' + tag, 0.10, m(0.10, 10))
+    await record('b-' + tag, 0.25, m(0.25, 30))
+    # Recording a turn again measures it from the turn before, not itself.
+    await record('b-' + tag, 0.25, m(0.25, 30))
+    row = await s._pool.fetchrow(
+        "SELECT cost_usd, session_cost_usd, model_usage::text AS mu "
+        "FROM turn_outcomes WHERE turn_id = $1", 'b-' + tag)
+    assert abs(row['cost_usd'] - 0.15) < 1e-9, dict(row)
+    assert abs(row['session_cost_usd'] - 0.25) < 1e-9, dict(row)
+    assert json.loads(row['mu'])['main']['output_tokens'] == 20, dict(row)
+
+    # Rows from before the session columns hold the TOTAL in cost_usd. The
+    # repair re-measures a conversation's turns from each other, in order,
+    # leaves a turn outside any conversation as it is, and runs once.
+    conv = 'conv-' + tag
+    await s.create_conversation(conv, 'dev@localhost')
+    await s.set_conversation_session(conv, 'live-' + tag)
+    old = [('o1-' + tag, 0.20, 5), ('o2-' + tag, 0.50, 9), ('o3-' + tag, 0.90, 12),
+           # The session started over: a total below the one before it.
+           ('o4-' + tag, 0.30, 4)]
+    for i, (turn_id, total, out) in enumerate(old):
+        await s.create_conversation_turn(turn_id, conv, 'dev@localhost')
+        await s._pool.execute(
+            "UPDATE conversation_turns "
+            "SET started_at = now() + $2 * interval '1 second' "
+            "WHERE turn_id = $1", turn_id, i)
+        await s._pool.execute(
+            "INSERT INTO turn_outcomes (turn_id, user_email, outcome, kind, "
+            "cost_usd, model_usage) VALUES ($1, 'dev@localhost', 'ok', 'chat', "
+            "$2, $3::jsonb)", turn_id, total, json.dumps(m(total, out)))
+    await s._pool.execute(
+        "INSERT INTO turn_outcomes (turn_id, user_email, outcome, kind, cost_usd) "
+        "VALUES ($1, 'reflection@dev', 'ok', 'reflection', 0.40)", 'solo-' + tag)
+    assert await s.repair_session_costs() >= 5
+    fixed = {r['turn_id']: r for r in await s._pool.fetch(
+        "SELECT turn_id, cost_usd, session_cost_usd, session_id, "
+        "model_usage::text AS mu FROM turn_outcomes WHERE turn_id LIKE $1",
+        '%-' + tag)}
+    costs = [round(fixed[t]['cost_usd'], 6) for t, _, _ in old]
+    assert costs == [0.20, 0.30, 0.40, 0.30], costs
+    assert [fixed[t]['session_cost_usd'] for t, _, _ in old] == [0.20, 0.50, 0.90, 0.30]
+    assert json.loads(fixed['o3-' + tag]['mu'])['main']['output_tokens'] == 3
+    assert fixed['o1-' + tag]['session_id'] == 'live-' + tag
+    assert fixed['solo-' + tag]['cost_usd'] == 0.40
+    assert fixed['solo-' + tag]['session_cost_usd'] == 0.40
+    assert await s.repair_session_costs() == 0
+    # The next live turn of that conversation is measured from its last row.
+    base = await s.session_baseline('live-' + tag, 'next-' + tag)
+    assert base['cost_usd'] == 0.30, base
     await s.close()
 
 asyncio.run(main())

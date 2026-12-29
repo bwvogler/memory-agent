@@ -38,7 +38,7 @@ from typing import Any, Protocol
 
 from claude_agent_sdk.types import AssistantMessage, ResultMessage, ToolUseBlock
 
-from . import kb
+from . import costing, kb
 from .turns import Turn, TurnState
 
 log = logging.getLogger(__name__)
@@ -105,6 +105,10 @@ class TurnOutcomeStore(Protocol):
         usage: dict[str, Any] | None = None,
         effort: str | None = None,
     ) -> None: ...
+
+    async def session_baseline(
+        self, session_id: str, turn_id: str
+    ) -> dict[str, Any] | None: ...
 
     async def mark_turn_outcome(self, turn_id: str, outcome: str) -> None: ...
 
@@ -200,6 +204,7 @@ def usage_of(message: ResultMessage) -> dict[str, Any]:
     """
     usage = message.usage if isinstance(message.usage, dict) else {}
     cost = message.total_cost_usd
+    session = getattr(message, "session_id", None)
     return {
         "input_tokens": _count(usage.get("input_tokens")),
         "output_tokens": _count(usage.get("output_tokens")),
@@ -208,6 +213,8 @@ def usage_of(message: ResultMessage) -> dict[str, Any]:
         "cost_usd": float(cost) if isinstance(cost, int | float) else None,
         "model_rounds": _count(message.num_turns),
         "models": _models(message.model_usage),
+        # Which session those two running totals belong to: see per_turn.
+        "session_id": session if isinstance(session, str) and session else None,
     }
 
 
@@ -275,10 +282,67 @@ def add_usage(total: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     for key in _SUMMED:
         counts = [n for n in (total.get(key), result.get(key)) if n is not None]
         merged[key] = sum(counts) if counts else None
-    for key in ("cost_usd", "models"):
+    for key in ("cost_usd", "models", "session_id"):
         latest = result.get(key)
         merged[key] = latest if latest is not None else total.get(key)
     return merged
+
+
+def per_turn(usage: dict[str, Any], baseline: dict[str, Any] | None) -> dict[str, Any]:
+    """A finished turn's figures, with the session's running totals turned
+    into the turn's own.
+
+    `cost_usd` and `models` arrive as the CLI's totals for the whole session,
+    which every later turn of a conversation resumes (see app/costing.py), so
+    what this turn cost is those less `baseline`: the totals the session's
+    previous turn recorded, or None if it has none. The totals themselves are
+    kept beside the result as `session_cost_usd` and `session_models`, since
+    the next turn's baseline is read back from them.
+
+    Applied once. A usage that already carries `session_cost_usd` is returned
+    as it is, or a second call would subtract the baseline from a difference.
+    """
+    if "session_cost_usd" in usage:
+        return usage
+    baseline = baseline or {}
+    cost, models = costing.turn_share(
+        usage.get("cost_usd"),
+        usage.get("models"),
+        baseline.get("cost_usd"),
+        baseline.get("models"),
+    )
+    return {
+        **usage,
+        "cost_usd": cost,
+        "models": models,
+        "session_cost_usd": usage.get("cost_usd"),
+        "session_models": usage.get("models"),
+    }
+
+
+async def _own_usage(turn: Turn) -> dict[str, Any]:
+    """`turn.usage` as this turn's own figures. Never raises.
+
+    If the baseline cannot be read the cost is left unknown, not recorded as
+    the session's total: a NULL says "not known" and a total would say this
+    turn cost what the whole conversation has.
+    """
+    usage = turn.usage
+    if "session_cost_usd" in usage or not _store:
+        return usage
+    session = usage.get("session_id")
+    try:
+        baseline = await _store.session_baseline(session, turn.id) if session else None
+    except Exception:
+        log.exception("could not read the session's earlier cost for %s", turn.id)
+        return {
+            **usage,
+            "cost_usd": None,
+            "models": None,
+            "session_cost_usd": usage.get("cost_usd"),
+            "session_models": usage.get("models"),
+        }
+    return per_turn(usage, baseline)
 
 
 async def record_side_call(purpose: str, model: str, usage: object) -> None:
@@ -543,6 +607,9 @@ async def record_turn(turn: Turn, user_slug: str) -> list[str]:
         # exists to prevent. Found by two container tests failing together and
         # looking like two unrelated flakes.
         if _store:
+            # Before the write, and kept on the turn: what is settled against
+            # the effort decision afterwards reads the same figures.
+            turn.usage = await _own_usage(turn)
             try:
                 await _store.record_turn_outcome(
                     turn.id,
