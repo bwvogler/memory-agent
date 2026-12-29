@@ -101,6 +101,9 @@ ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS model_rounds INTEGER;
 -- cost_usd}}. It is how a subagent's spend is told from the main model's.
 -- NULL for a turn recorded before this existed, like the columns above.
 ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS model_usage JSONB;
+-- The reasoning effort the CLI reported for the turn's own model. NULL for a
+-- turn from before this existed, and for one whose hooks never said.
+ALTER TABLE turn_outcomes ADD COLUMN IF NOT EXISTS effort TEXT;
 
 -- Model calls that are not turns. Today that is one: the conversation title
 -- (agent._maybe_title_conversation). They are kept out of turn_outcomes
@@ -525,6 +528,7 @@ class PostgresSessionStore:
         *,
         kind: str | None = None,
         usage: dict[str, Any] | None = None,
+        effort: str | None = None,
     ) -> None:
         """Record one finished turn, the skills it used and what it cost.
 
@@ -539,9 +543,10 @@ class PostgresSessionStore:
                 INSERT INTO turn_outcomes
                     (turn_id, user_email, outcome, terminal_reason, kind,
                      input_tokens, output_tokens, cache_read_tokens,
-                     cache_write_tokens, cost_usd, model_rounds, model_usage)
+                     cache_write_tokens, cost_usd, model_rounds, model_usage,
+                     effort)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                        $12::jsonb)
+                        $12::jsonb, $13)
                 ON CONFLICT (turn_id) DO UPDATE
                     SET outcome = EXCLUDED.outcome,
                         terminal_reason = EXCLUDED.terminal_reason,
@@ -552,7 +557,8 @@ class PostgresSessionStore:
                         cache_write_tokens = EXCLUDED.cache_write_tokens,
                         cost_usd = EXCLUDED.cost_usd,
                         model_rounds = EXCLUDED.model_rounds,
-                        model_usage = EXCLUDED.model_usage
+                        model_usage = EXCLUDED.model_usage,
+                        effort = EXCLUDED.effort
                 """,
                 turn_id,
                 user_email,
@@ -566,6 +572,7 @@ class PostgresSessionStore:
                 usage.get("cost_usd"),
                 usage.get("model_rounds"),
                 json.dumps(models) if models else None,
+                effort,
             )
             if skills:
                 await conn.executemany(
@@ -699,6 +706,35 @@ class PostgresSessionStore:
                 FROM   turn_outcomes
                 GROUP  BY 1, 2
                 ORDER  BY 1 DESC, 2
+                """
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
+    async def cost_by_effort(self) -> list[dict]:
+        """Spend by week, kind of turn and reasoning effort, newest week first.
+
+        The same money as `cost_summary`, divided by the level the CLI said
+        the turn's own model ran at. `not reported` is a turn from before the
+        column existed or one whose hooks never said, kept as its own row so
+        it is not read as a level.
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT to_char(date_trunc('week', recorded_at), 'YYYY-MM-DD') AS week,
+                       COALESCE(kind, 'unknown')                  AS kind,
+                       COALESCE(effort, 'not reported')           AS effort,
+                       count(*)                                   AS turns,
+                       count(cost_usd)                            AS costed,
+                       COALESCE(sum(cost_usd), 0)::float8         AS cost_usd,
+                       (percentile_cont(0.5) WITHIN GROUP (ORDER BY cost_usd))::float8
+                                                                  AS median_cost_usd,
+                       COALESCE(sum(output_tokens), 0)::bigint    AS output_tokens,
+                       COALESCE(sum(model_rounds), 0)::bigint     AS model_rounds
+                FROM   turn_outcomes
+                GROUP  BY 1, 2, 3
+                ORDER  BY 1 DESC, 2, 3
                 """
             )
         return [dict(r) for r in rows]

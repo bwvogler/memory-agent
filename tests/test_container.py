@@ -2001,6 +2001,17 @@ async def main():
     assert by_model['small-model']['cost_usd'] >= 0.01 - 1e-9, by_model
     assert by_model['main-model']['cache_read_tokens'] >= 100, by_model
 
+    # The effort the CLI reported is a third way to divide the same money, and
+    # a turn that reported none is its own row rather than a level.
+    await s.record_turn_outcome('cost-5', 'dev@localhost', 'ok', None, [],
+                                kind='chat', usage={'cost_usd': 0.02},
+                                effort='medium')
+    by_effort = {r['effort']: r for r in await s.cost_by_effort()
+                 if r['kind'] == 'chat'}
+    assert by_effort['medium']['turns'] >= 1, by_effort
+    assert by_effort['medium']['cost_usd'] >= 0.02 - 1e-9, by_effort
+    assert by_effort['not reported']['turns'] >= 3, by_effort
+
     await s.record_side_call('title', 'title-model', 57, 6)
     await s.record_side_call('title', 'title-model', None, None)
     titles = [r for r in await s.side_call_summary() if r['model'] == 'title-model'][0]
@@ -2086,6 +2097,7 @@ def test_the_cost_ledger_and_decision_log_work_against_real_postgres(stack):
     costs = httpx.get(f"{stack}/api/costs", timeout=10).json()
     assert any(w["kind"] == "chat" and w["costed"] >= 2 for w in costs["weeks"])
     assert any(m["model"] == "small-model" for m in costs["models"])
+    assert any(e["effort"] == "medium" for e in costs["effort"])
     assert any(c["purpose"] == "title" for c in costs["side_calls"])
 
     decisions = httpx.get(f"{stack}/api/decisions", timeout=10).json()

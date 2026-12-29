@@ -103,6 +103,7 @@ class TurnOutcomeStore(Protocol):
         *,
         kind: str | None = None,
         usage: dict[str, Any] | None = None,
+        effort: str | None = None,
     ) -> None: ...
 
     async def mark_turn_outcome(self, turn_id: str, outcome: str) -> None: ...
@@ -551,6 +552,7 @@ async def record_turn(turn: Turn, user_slug: str) -> list[str]:
                     sorted(turn.skills),
                     kind=turn.kind,
                     usage=turn.usage,
+                    effort=turn.effort,
                 )
             except Exception:  # the beads below still matter
                 log.exception(

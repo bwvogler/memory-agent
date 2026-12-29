@@ -902,6 +902,9 @@ async def _launch(turn: Turn, conv: Any, item: Pending) -> None:
         _record_decision(conv, item)
         if item.resolution_kind == questions.RESOLVED_KIND:
             turn.card_ref = item.plan_ref
+        # A plan decision or a card's answers: the message is one line and
+        # the work it starts is in the note (agent._effort_for).
+        turn.decides = bool(item.plan_ref)
         # After the append, bounded by its seq: a queued message is told about
         # edits made while it waited, and nothing it sent is what clears them.
         # Never raises, so it cannot strand the turn.
@@ -1993,14 +1996,15 @@ async def cost_summary() -> dict[str, Any]:
     before the CLI reported a result never will - so a median is over `costed`
     turns, not `turns`.
 
-    `weeks` is the whole of what turns cost. `models` is that same money
-    divided another way and must not be added to it; `side_calls` is extra,
-    and is in tokens because nothing reports its price.
+    `weeks` is the whole of what turns cost. `models` and `effort` are that
+    same money divided two other ways and must not be added to it;
+    `side_calls` is extra, and is in tokens because nothing reports its price.
     """
     if not store:
         return {
             "weeks": [],
             "models": [],
+            "effort": [],
             "side_calls": [],
             "note": "no session store configured",
         }
@@ -2009,6 +2013,9 @@ async def cost_summary() -> dict[str, Any]:
         # The same spend split by model, from the CLI's own per-model figures:
         # a subagent on a different model is a row of its own.
         "models": await store.cost_by_model(),
+        # And by the reasoning effort the CLI reported: AGENT_EFFORT as it
+        # was applied, after any downgrade for the model or a raise.
+        "effort": await store.cost_by_effort(),
         # Model calls that are not turns (conversation titles). Tokens only -
         # a direct API call reports no cost and no price table is kept here.
         "side_calls": await store.side_call_summary(),

@@ -1129,13 +1129,43 @@ the latest is kept. Summing the second pair would charge the first run twice.
 reports it as `models`: the same money as `weeks` divided by model, which is
 what tells a subagent's spend from the main model's.
 
+**Every turn starts at a set effort, and the level it ran at is recorded.**
+`AGENT_EFFORT` (default `medium`) is passed as `ClaudeAgentOptions.effort` on
+every turn and reflection, because the CLI's own default differs by model and
+has moved between versions. Every hook input carries the level in effect, so
+`interact.note_effort` copies it onto `Turn.effort` from each observer hook,
+and a `Stop` observer (`interact.effort_for`) covers a turn that calls no
+tool. It sits in the `Stop` list beside the guard, not in `_observer_hooks`,
+whose keys are spread afterwards and would replace the guard. A hook fired
+inside a subagent is skipped: the row is about the main model.
+`turn_outcomes.effort` holds it and `/api/costs` reports `effort`, the same
+money as `weeks` divided by level, with `not reported` as its own row.
+
+Measured with CLI 2.1.353 against a stub Messages API, no effort set: Sonnet
+4.6 is sent `high`, Sonnet 5.5 and Opus 5.5 `medium`, and the hook reports
+what the request carried. The image installs the SDK by range, so its CLI may
+differ; the ledger is the answer for production.
+
+**Jev may raise a conversation's effort, upward only and once.** The `effort`
+purpose (`agent._effort_for`) puts the first 600 characters of each request
+in a conversation to Jev as one question (never an `/mcp` prompt, which is
+the caller's material, nor a plan or card decision, which is one line); at 0.7 or above the verdict is `high`. In shadow, the
+default, that is logged and settled against how the turn went
+(`agent.effort_outcome`). Enforcing, the raise is kept on the `Conversation`
+and later turns are not asked: a wrong raise costs money, a wrong drop would
+cost a skipped check nothing notices, and a level that moved every turn could
+re-bill the cached history every turn. Held in memory, so a restart returns a
+conversation to `AGENT_EFFORT`. Whether a raise costs a cache miss on Sonnet
+5.5 is not measured. See the last amendment in `docs/decisions/0022`.
+
 **A cheap model may advise; it may not act until the ledger says it was
 right.** `app/decide.py` asks TypeSafe's Jev - a model that returns a
 probability per typed question and writes no text - about three decisions a
 blunter rule already makes: whether a filed signal is worth a reflection turn
 (`agent._reflection_gate`), which search candidates are relevant
 (`search.rank_for_agent`), and whether a `_DEFERRAL` regex hit really deferred
-anything (`guards._false_alarm`). Three rules hold for all of them:
+anything (`guards._false_alarm`). A fourth, `effort`, came later and is
+described above. Three rules hold for all of them:
 
 - **No key, no request.** `decide.mode()` is checked before an
   `httpx.AsyncClient` exists, exactly as `embed.enabled()` is. A test
@@ -1144,7 +1174,7 @@ anything (`guards._false_alarm`). Three rules hold for all of them:
   retries; a timeout, a 429, a partial answer and an unset key are all `None`,
   and every caller treats `None` as yesterday's behaviour.
 - **Asked is not acted.** `JEV_PURPOSES` is what may be *sent* (default: all
-  three); `JEV_ENFORCE` is what may *act* (default: nothing). In shadow the
+  of them); `JEV_ENFORCE` is what may *act* (default: nothing). In shadow the
   question runs on a detached task, so collecting evidence adds no latency.
   That holds for all three now and did not at first: the reflection gate
   awaited its answer between a turn finishing and `Registry.begin`, so a
@@ -1957,7 +1987,8 @@ rather than the index and says so when they differ.
 
 See `app/config.py` for the full list. Required: `ANTHROPIC_API_KEY`,
 `KB_DATABASE_URL`. Notable optional: `KB_MOUNT` (default `/mnt/kb`),
-`WORK_DIR` (default `/work`), `AGENT_MODEL` (default `claude-sonnet-4-6`),
+`WORK_DIR` (default `/work`), `AGENT_MODEL` (default `claude-sonnet-5-5`),
+`AGENT_EFFORT` (default `medium`; empty leaves the level to the CLI),
 `CONSULTANT_MODEL` (default `claude-opus-5-5`; empty declares no consultant),
 `MAX_UPLOAD_BYTES` / `MAX_UPLOAD_TOTAL_BYTES` (10 MB per attachment, 25 MB per
 request — the UI mirrors the first of these, and the server is the authority),
@@ -2002,7 +2033,7 @@ mapped onto `MCP_IDENTITY_EMAIL`. Empty (the default) refuses every real
 identity here exactly as before.
 
 `TYPESAFE_API_KEY` enables `app/decide.py`; unset (the default) means no
-request is ever made. `JEV_PURPOSES` (default `reflect,search,deferral`; set
+request is ever made. `JEV_PURPOSES` (default `reflect,search,deferral,effort`; set
 but empty asks nothing) is what may be sent, `JEV_ENFORCE` (default empty) is
 what may act, and `JEV_MODEL` is pinned to `jev-1.14.0`. `config.validate()`
 reports a misspelt purpose, because the alternative is one that is silently

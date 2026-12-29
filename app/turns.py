@@ -240,9 +240,23 @@ class Turn:
     # A reflection started to look at a turn that went well, rather than by
     # a signal or a person (agent.review_turn).
     review: bool = False
-    # How many tool calls the turn made, subagents' included. Read by
-    # signals.worth_reviewing: a long turn is where a procedure was worked out.
+    # How many tool calls the turn's own model made; a subagent's are left
+    # out. Read by signals.worth_reviewing: a long turn is where a procedure
+    # was worked out.
     tool_calls: int = 0
+    # The reasoning effort the CLI says the turn's own model ran at ("medium",
+    # "high", ...), as its hooks report it: the level applied, after any
+    # downgrade for the model or a raise. None until a hook says.
+    effort: str | None = None
+    # This turn's message is a decision on a plan or a question card's
+    # answers (set in main._launch). Its text is one line that says nothing
+    # of the work it starts, so the effort question is not asked about it.
+    decides: bool = False
+    # The question put to Jev about this turn's effort (agent._effort_for):
+    # the task asking it, which in shadow outlives the turn's start, and the
+    # logged decision's id, which the turn's ending settles.
+    effort_ask: asyncio.Task | None = field(default=None, repr=False)
+    effort_decision: str | None = None
     # The one skill this reflection has changed. The evolution guard sets it
     # at the first accepted write and refuses a write to any other skill.
     evolving_skill: str | None = None
