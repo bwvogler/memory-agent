@@ -2443,6 +2443,67 @@ async def main():
     # The next live turn of that conversation is measured from its last row.
     base = await s.session_baseline('live-' + tag, 'next-' + tag)
     assert base['cost_usd'] == 0.30, base
+
+    async def old_rows(conv_id, rows):
+        # Old-style rows: the session TOTAL in cost_usd, no session columns.
+        for i, (turn_id, total, kind) in enumerate(rows):
+            await s.create_conversation_turn(turn_id, conv_id, 'dev@localhost', kind)
+            await s._pool.execute(
+                "UPDATE conversation_turns "
+                "SET started_at = now() + $2 * interval '1 second' "
+                "WHERE turn_id = $1", turn_id, 100 + i)
+            await s._pool.execute(
+                "INSERT INTO turn_outcomes (turn_id, user_email, outcome, kind, "
+                "cost_usd) VALUES ($1, 'dev@localhost', 'ok', $2, $3)",
+                turn_id, kind, total)
+
+    async def costs_of(ids):
+        got = {r['turn_id']: r['cost_usd'] for r in await s._pool.fetch(
+            "SELECT turn_id, cost_usd FROM turn_outcomes "
+            "WHERE turn_id = ANY($1::text[])", ids)}
+        return [round(got[i], 6) for i in ids]
+
+    # An older image wrote two more totals after the repair (a rollback, then
+    # this image again). They are measured from the repaired row before
+    # them, not as if the session had just begun.
+    late = ['o5-' + tag, 'o6-' + tag]
+    await old_rows(conv, [(late[0], 0.60, 'chat'), (late[1], 0.90, 'chat')])
+    assert await s.repair_session_costs() == 2
+    assert await costs_of(late) == [0.30, 0.30], await costs_of(late)
+
+    # A limit cuts a conversation in two; the second run carries on from the
+    # first, and the answer is the one an unlimited run gives.
+    cut = 'cut-' + tag
+    await s.create_conversation(cut, 'dev@localhost')
+    ids = [f'c{n}-{tag}' for n in range(4)]
+    await old_rows(cut, list(zip(ids, [0.20, 0.50, 0.90, 1.00], ['chat'] * 4)))
+    assert await s.repair_session_costs(limit=3) == 3
+    assert await s.repair_session_costs(limit=3) == 1
+    assert await costs_of(ids) == [0.20, 0.30, 0.40, 0.10], await costs_of(ids)
+
+    # A scheduled run starts a session of its own, and the chat's next turn
+    # resumes that one.
+    sch = 'sch-' + tag
+    await s.create_conversation(sch, 'dev@localhost')
+    ids = [f's{n}-{tag}' for n in range(4)]
+    await old_rows(sch, list(zip(
+        ids, [0.10, 0.15, 0.40, 0.45], ['chat', 'chat', 'scheduled', 'chat'])))
+    assert await s.repair_session_costs() == 4
+    assert await costs_of(ids) == [0.10, 0.05, 0.40, 0.05], await costs_of(ids)
+
+    # The repair has not run (it failed at boot) and a live turn arrives on a
+    # session no row names. It is measured from the conversation's last
+    # unrepaired total, and a scheduled run from nothing.
+    raw = 'raw-' + tag
+    await s.create_conversation(raw, 'dev@localhost')
+    await old_rows(raw, [('r0-' + tag, 0.20, 'chat'), ('r1-' + tag, 0.50, 'chat')])
+    await s.create_conversation_turn('r2-' + tag, raw, 'dev@localhost')
+    await s.create_conversation_turn('r3-' + tag, raw, 'dev@localhost', 'scheduled')
+    base = await s.session_baseline('unseen-' + tag, 'r2-' + tag)
+    assert base == {'cost_usd': 0.50, 'models': None}, base
+    assert await s.session_baseline('unseen-' + tag, 'r3-' + tag) is None
+    assert await s.session_baseline('unseen-' + tag, 'nowhere-' + tag) is None
+    assert await s.repair_session_costs() == 2
     await s.close()
 
 asyncio.run(main())
