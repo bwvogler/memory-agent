@@ -295,6 +295,39 @@ function scroll() {
 
 let knownKbFiles = new Set(); // populated by loadFiles, read by linkifyKbPaths
 let dirNodes = new Map(); // dirPath -> {children, toggle}, populated by loadFiles, read by expandAncestors
+// Directories under skills/ and retired-skills/. They have no tree node, and
+// a link to one must still be recognised as a real path (normaliseKbPath).
+let skillsDirs = new Set();
+
+// --- paths the Skills view owns -------------------------------------------
+//
+// `skills/` and `retired-skills/` at the workspace root are not in the tree
+// or the root index: the Skills view lists every file in them (the amendment
+// in docs/decisions/0018). That is only acceptable if every path under them
+// still OPENS, so this is the one place that says where such a path goes,
+// and openKbPath, openKbFile and openKbDir all ask it first - a chat link,
+// an agent write followed into the pane, a search hit, a /kb/skills/... deep
+// link and a card's link land in the Skills view whichever door they use.
+//
+// A location in that view: {} is the list, {name} a skill's page, {name,
+// tier, file} one file of a skill (`tier` is 'kb', 'retired' or 'image'),
+// {loose} a file that belongs to no skill. Chosen from a Map, never built.
+const SKILLS_FOLDERS = new Map([['skills', 'kb'], ['retired-skills', 'retired']]);
+
+function skillsLocOf(path) {
+  if (typeof path !== 'string') return null;
+  const clean = path.replace(/^\/+|\/+$/g, '');
+  const parts = clean.split('/');
+  const tier = SKILLS_FOLDERS.get(parts[0]);
+  if (!tier) return null;
+  if (parts.length === 1) return {};
+  const name = parts[1];
+  if (parts.length === 2) return /\.[a-z0-9]+$/i.test(name) ? { loose: clean } : { name };
+  const file = parts.slice(2).join('/');
+  // A skill's own SKILL.md is its page; a directory inside one is its page too.
+  if (!/\.[a-z0-9]+$/i.test(file) || (tier === 'kb' && file === 'SKILL.md')) return { name };
+  return { name, tier, file };
+}
 
 // Renders the tree, and *only* the tree. It used to also decide what the
 // centre pane showed, which is why opening one file reloaded the whole
@@ -313,6 +346,7 @@ function failureDetail(reason) {
 async function loadFiles() {
   navFileList.innerHTML = '<div class="empty">Loading…</div>';
   let files;
+  let treeFiles;
   try {
     const ctrl = new AbortController();
     const timeout = setTimeout(() => ctrl.abort(), 8000);
@@ -323,20 +357,34 @@ async function loadFiles() {
       navFileList.appendChild(failureDetail('file list: HTTP ' + res.status));
       return;
     }
-    ({ files } = await res.json());
+    const listing = await res.json();
+    files = listing.files;
+    // What the tree draws: everything but skills/ and retired-skills/, which
+    // are read in the Skills view (the amendment in docs/decisions/0018). The
+    // server makes the split, where a test can hold it to those two folders;
+    // the fallback is for a page newer than the server it is talking to.
+    treeFiles = Array.isArray(listing.tree) ? listing.tree : files.filter((f) => !skillsLocOf(f));
   } catch (e) {
     navFileList.innerHTML = '<div class="empty">Failed to load — <a href="#" onclick="loadFiles();return false">retry</a></div>';
     navFileList.appendChild(failureDetail(
       e && e.name === 'AbortError' ? 'file list: no answer after 8s' : 'file list: ' + (e && e.message || e)));
     return;
   }
+  // Every file, the Skills view's included: a link in chat to a skill file
+  // still has to resolve, and openKbPath sends it to that view.
   knownKbFiles = new Set(files);
   dirNodes = new Map();
+  skillsDirs = new Set();
+  files.forEach((f) => {
+    if (!skillsLocOf(f)) return;
+    const parts = f.split('/');
+    for (let i = 1; i < parts.length; i++) skillsDirs.add(parts.slice(0, i).join('/'));
+  });
   // A replayed conversation can finish its turns before this list arrives,
   // and linkifyKbPaths does nothing without it. Safe to run again: it never
   // relinks a link.
   queueMicrotask(() => linkifyKbPaths(chatLog));
-  if (!files.length) { navFileList.innerHTML = '<div class="empty">Empty.</div>'; return; }
+  if (!treeFiles.length) { navFileList.innerHTML = '<div class="empty">Empty.</div>'; return; }
 
   // Build a recursive tree: { dirs: {name: node}, files: [path] }
   function addToTree(tree, parts, fullPath) {
@@ -351,7 +399,7 @@ async function loadFiles() {
   }
   const tree = { dirs: {}, files: [] };
   const fileSet = knownKbFiles;
-  files.forEach(f => addToTree(tree, f.split('/'), f));
+  treeFiles.forEach(f => addToTree(tree, f.split('/'), f));
 
   // Fix dir paths after tree is built
   function fixPaths(node, prefix) {
@@ -587,6 +635,7 @@ async function runKbSearch(query) {
     const snippetLine = el('span', 'snippet');
     renderSnippetInto(snippetLine, hit.snippet);
     a.appendChild(snippetLine);
+    // openKbFile sends a hit under skills/ to the Skills view itself.
     a.onclick = (e) => { e.preventDefault(); openKbFile(hit.path); goToArticleOnMobile(); };
     kbSearchResults.appendChild(a);
   });
@@ -731,7 +780,10 @@ function wireChecklistCheckboxes(prose, path) {
 // tried only when the path as written names nothing, and the first candidate
 // the tree knows wins - so a real top-level `kb/` directory is never stripped.
 const KB_PREFIXES = [/^\/+/, /^mnt\/kb\//, /^memory\//, /^kb\//];
-function isKnownKbPath(p) { return knownKbFiles.has(p) || dirNodes.has(p.replace(/\/+$/, '')); }
+function isKnownKbPath(p) {
+  const dir = p.replace(/\/+$/, '');
+  return knownKbFiles.has(p) || dirNodes.has(dir) || skillsDirs.has(dir);
+}
 function normaliseKbPath(p) {
   if (!p || isKnownKbPath(p)) return p;
   let candidate = p;
@@ -930,7 +982,27 @@ function editorDirty() {
 }
 
 function updateEditButton() {
-  editBtn.hidden = !!editing || !(currentPane && canEditPath(currentPane.filePath));
+  // The Skills view draws its own Edit beside each file it shows in full: a
+  // built-in skill's page holds one file that can be edited and one that
+  // cannot, and one button above both would not say which it meant.
+  editBtn.hidden = !!editing || !currentPane || currentPane.kind === 'skills'
+    || !canEditPath(currentPane.filePath);
+}
+
+// Where the centre pane is, in a form that can be reopened: a wiki path, or
+// a location in the Skills view. The editor returns to it, and an undo
+// redraws it.
+function paneLocation() {
+  if (!currentPane) return { path: '' };
+  if (currentPane.kind === 'skills') return { skills: currentPane.loc || {} };
+  return { path: currentPane.path || '' };
+}
+function reopenLocation(where, opts) {
+  if (where && where.skills) return openSkills(where.skills, opts);
+  return openKbPath((where && where.path) || '', opts);
+}
+function locationUrl(where) {
+  return where && where.skills ? skillsUrl(where.skills) : pathToKbUrl((where && where.path) || '');
 }
 
 // Called before anything replaces the centre pane. False means "stay": the
@@ -952,10 +1024,12 @@ async function responseDetail(res, fallback) {
   try { return (await res.json()).detail || fallback; } catch { return fallback; }
 }
 
-async function startEdit() {
-  const path = currentPane && currentPane.filePath;
-  if (editing || !canEditPath(path)) return;
-  const returnTo = currentPane.path;
+// `target` is a wiki path when the Skills view asks for one of its files;
+// the app-bar button edits whatever file the pane shows.
+async function startEdit(target) {
+  const path = typeof target === 'string' ? target : (currentPane && currentPane.filePath);
+  if (editing || !currentPane || !canEditPath(path)) return;
+  const returnTo = paneLocation();
   // Takes the pane token, so a render still in flight cannot paint over the
   // editor once it is up.
   const seq = ++paneSeq;
@@ -1008,7 +1082,7 @@ async function startEdit() {
 function cancelEdit() {
   const ed = editing;
   if (!ed || !leaveEditor()) return;
-  openKbPath(ed.returnTo, { push: false });
+  reopenLocation(ed.returnTo, { push: false });
 }
 
 async function saveEdit() {
@@ -1037,10 +1111,10 @@ async function saveEdit() {
   }
   if (editing !== ed) return;
   editing = null;
-  openKbPath(ed.returnTo, { push: false });
+  reopenLocation(ed.returnTo, { push: false });
 }
 
-editBtn.addEventListener('click', startEdit);
+editBtn.addEventListener('click', () => startEdit());
 window.addEventListener('beforeunload', (e) => { if (editorDirty()) e.preventDefault(); });
 
 // --- hand edits in the chat ----------------------------------------------
@@ -1098,7 +1172,9 @@ function buildEditCard(d) {
         markEditUndone(d.edit_id);
         // The page on screen is now stale - but never yank an open editor.
         if (!editing && currentPane && currentPane.filePath === d.path) {
-          openKbPath(currentPane.path, { push: false });
+          reopenLocation(paneLocation(), { push: false });
+        } else if (skillsLocOf(d.path)) {
+          refreshSkillsIfOpen();
         }
         return;
       }
@@ -1179,7 +1255,7 @@ function buildSkillChangeCard(d) {
       if (res && res.ok) {
         markSkillChangeUndone(d.change_id);
         if (!editing && currentPane && files.some((f) => f.path === currentPane.filePath)) {
-          openKbPath(currentPane.path, { push: false });
+          reopenLocation(paneLocation(), { push: false });
         }
         return;
       }
@@ -1299,6 +1375,8 @@ function parentDirOf(path) {
 // thing it changed instead of on the config that changed it.
 function openKbPath(path, opts) {
   if (path === null || path === undefined) return;
+  const inSkills = skillsLocOf(path);
+  if (inSkills) return openSkillsPath(inSkills, opts);
   const base = path.split('/').pop();
   if (base === 'GUIDE.md' || base === 'VIEW.md') {
     return openKbDir(parentDirOf(path), opts);
@@ -1330,6 +1408,11 @@ async function specForDir(dir) {
 
 async function openKbFile(path, opts) {
   if (!path) return;
+  // Not only openKbPath: the tree, a search hit and the directory fallback
+  // call this directly, and a skills path must not open as an article
+  // through any of them.
+  const inSkills = skillsLocOf(path);
+  if (inSkills) return openSkillsPath(inSkills, opts);
   if (!leaveEditor()) return;
   const seq = ++paneSeq;
   currentPane = { kind: 'kb', path, filePath: path };
@@ -1373,6 +1456,8 @@ async function openKbFile(path, opts) {
 }
 
 async function openKbDir(path, opts) {
+  const inSkills = skillsLocOf(path || '');
+  if (inSkills) return openSkillsPath(inSkills, opts);
   if (!leaveEditor()) return;
   const dir = (path || '').replace(/^\/+|\/+$/g, '');
   const seq = ++paneSeq;
@@ -1526,6 +1611,11 @@ function openInPane(target) {
 // switcher above whichever section is showing. `openBackstage(section, id)`
 // is the door to both; the button opens the section used last. /skills and
 // /skills/<name> are addressable the same way, and static/skills.js paints.
+//
+// The Skills section is also where a skill's files are read and edited: the
+// tree no longer shows skills/ or retired-skills/ (the amendment in
+// docs/decisions/0018). `openSkills(loc)` opens the list, a skill, or one
+// file of one; see skillsLocOf for what a location is.
 
 const TASKS_FILTERS_KEY = 'memory-agent:tasks-filters';
 const TASKS_DEFAULTS = { status: 'active', quiet: true, label: null, priority: null, filed_by: null, q: '', sort: 'priority' };
@@ -1559,17 +1649,51 @@ function lastBackstageSection() {
 }
 
 function backstageRouteFromUrl() {
-  const m = location.pathname.match(/^\/(tasks|skills)(?:\/([^/]+))?\/?$/);
-  if (!m) return null;
-  if (m[1] === 'tasks') return { section: 'tasks', id: m[2] ? decodeURIComponent(m[2]) : null };
-  let name = null;
-  // A hand-typed `%` must not stop the page booting.
-  try { name = m[2] ? decodeURIComponent(m[2]) : null; } catch { name = null; }
-  return { section: 'skills', id: name };
+  const m = location.pathname.match(/^\/tasks(?:\/([^/]+))?\/?$/);
+  if (m) return { section: 'tasks', id: m[1] ? decodeURIComponent(m[1]) : null };
+  const loc = skillsLocFromUrl();
+  return loc ? { section: 'skills', id: loc.name || null, loc } : null;
 }
 
-function backstageUrl(section, id) {
-  return '/' + (section === 'skills' ? 'skills' : 'tasks') + (id ? '/' + encodeURIComponent(id) : '');
+// /skills, /skills/<name>, /skills/<name>/<file...> (with ?tier=image or
+// ?tier=retired when the file is not the knowledge base's), and
+// /skills?file=<path> for a file that belongs to no skill.
+const SKILL_FILE_TIERS_IN_URL = new Map([['image', 'image'], ['retired', 'retired'], ['kb', 'kb']]);
+function skillsLocFromUrl() {
+  const m = location.pathname.match(/^\/skills(?:\/([^/]+)(?:\/(.+?))?)?\/?$/);
+  if (!m) return null;
+  let params = null;
+  let name = null;
+  let file = null;
+  // A hand-typed `%` must not stop the page booting.
+  try {
+    params = new URLSearchParams(location.search);
+    name = m[1] ? decodeURIComponent(m[1]) : null;
+    file = m[2] ? m[2].split('/').map(decodeURIComponent).join('/') : null;
+  } catch { return {}; }
+  if (!name) {
+    // Only a path this view owns, and only as this view would route it.
+    const loose = skillsLocOf(params.get('file') || '');
+    return loose || {};
+  }
+  if (!file) return { name };
+  return { name, tier: SKILL_FILE_TIERS_IN_URL.get(params.get('tier')) || 'kb', file };
+}
+
+function skillsUrl(loc) {
+  if (!loc || (!loc.name && !loc.loose)) return '/skills';
+  if (loc.loose) return '/skills?file=' + encodeURIComponent(loc.loose);
+  let url = '/skills/' + encodeURIComponent(loc.name);
+  if (loc.file) {
+    url += '/' + loc.file.split('/').map(encodeURIComponent).join('/');
+    if (loc.tier !== 'kb') url += '?tier=' + encodeURIComponent(loc.tier);
+  }
+  return url;
+}
+
+function backstageUrl(section, id, loc) {
+  if (section === 'skills') return skillsUrl(loc || (id ? { name: id } : {}));
+  return '/tasks' + (id ? '/' + encodeURIComponent(id) : '');
 }
 
 // The switcher and, under it, the node a section paints into. Built once per
@@ -1642,8 +1766,10 @@ async function openBackstage(section, id, opts) {
   }
   const skills = section === 'skills';
   ++paneSeq; // an article still loading must not land on top of the view
+  // `loc` is where in the Skills view: the list, a skill, or one file.
+  const loc = skills ? ((opts && opts.loc) || (id ? { name: id } : {})) : null;
   currentPane = skills
-    ? { kind: 'skills', skillName: id || null, filePath: null }
+    ? { kind: 'skills', skillName: loc.name || null, loc, filePath: null }
     : { kind: 'tasks', taskId: id || null, filePath: null };
   try { localStorage.setItem(BACKSTAGE_SECTION_KEY, skills ? 'skills' : 'tasks'); } catch { /* private mode */ }
   updateOneOnOneBar();
@@ -1651,15 +1777,30 @@ async function openBackstage(section, id, opts) {
   clearPendingSelection();
   setActiveTreeLink(null);
   updateEditButton();
-  if (!(opts && opts.push === false)) history.pushState({}, '', backstageUrl(section, id));
+  if (!(opts && opts.push === false)) history.pushState({}, '', backstageUrl(section, id, loc));
   mainPane.scrollTop = 0;
-  if (skills) await loadSkills(id || null);
+  if (skills) await loadSkills(loc);
   else if (id) await loadTaskDetail(id);
   else await refreshTaskList(false);
 }
 
 function openTasks(taskId, opts) {
   return openBackstage('tasks', taskId, opts);
+}
+
+function openSkills(loc, opts) {
+  const at = loc || {};
+  return openBackstage('skills', at.name || null, { ...(opts || {}), loc: at });
+}
+
+// A wiki path that turned out to be the Skills view's. Arriving without a
+// push (a /kb/skills/... deep link, or Back onto one) leaves the address bar
+// on a wiki URL for a page that is not a wiki page, so it is corrected.
+function openSkillsPath(loc, opts) {
+  if (opts && opts.push === false && location.pathname.startsWith('/kb')) {
+    history.replaceState({}, '', skillsUrl(loc));
+  }
+  return openSkills(loc, opts);
 }
 
 function showTasksLoading() {
@@ -1731,21 +1872,75 @@ async function loadTaskDetail(taskId) {
 
 // --- the Skills section ----------------------------------------------------
 
-function showingSkills(name) {
-  return !!currentPane && currentPane.kind === 'skills' && (currentPane.skillName || null) === (name || null);
+function skillsLocKey(loc) {
+  const at = loc || {};
+  return JSON.stringify([at.name || null, at.file ? at.tier : null, at.file || null, at.loose || null]);
+}
+
+function showingSkills(loc) {
+  return !!currentPane && currentPane.kind === 'skills' && skillsLocKey(currentPane.loc) === skillsLocKey(loc);
+}
+
+// A skill file's markdown, through the same sanitiser every page gets. A
+// knowledge-base file's relative links resolve against its own directory and
+// open like any wiki link (so one to `references/x.md` comes back to this
+// view). A built-in file has no wiki directory: a relative link that names
+// another file of the same skill opens that file here, and any other is left
+// as text that goes nowhere rather than aimed at a wiki page it never meant.
+function renderSkillMarkdown(container, raw, ctx) {
+  const file = (ctx && ctx.file) || {};
+  container.innerHTML = marked.parse(raw);
+  sanitizeRenderedLinks(container);
+  if (file.tier !== 'image') {
+    wireRelativeKbLinks(container, typeof file.kb_path === 'string' ? parentDirOf(file.kb_path) : '');
+    return;
+  }
+  const skill = ctx && ctx.skill;
+  const here = typeof file.file === 'string' ? parentDirOf(file.file) : '';
+  container.querySelectorAll('a').forEach((a) => {
+    const href = a.getAttribute('href');
+    if (!href || HAS_SCHEME.test(href)) return;
+    const target = resolveKbHref(href, here);
+    a.href = '#';
+    a.onclick = (e) => {
+      e.preventDefault();
+      // Checked against the files the server listed for this skill, at
+      // click time: a link is followed only to a file that is there.
+      const listed = currentPane && currentPane.kind === 'skills' && currentPane.imageFiles;
+      if (!skill || !(listed instanceof Set) || !listed.has(target)) return;
+      openSkills(target === 'SKILL.md' ? { name: skill } : { name: skill, tier: 'image', file: target });
+    };
+  });
 }
 
 const skillHandlers = {
   icon,
-  onOpen: (name) => openBackstage('skills', name),
-  onBack: () => openBackstage('skills', null),
+  onOpen: (name) => openSkills({ name }),
+  onBack: () => openSkills({}),
+  onBackToSkill: () => {
+    const name = currentPane && currentPane.kind === 'skills' ? currentPane.skillName : null;
+    openSkills(name ? { name } : {});
+  },
   onClose: closeTasks,
-  onRetry: () => openBackstage(
-    'skills', currentPane && currentPane.kind === 'skills' ? currentPane.skillName : null, { push: false }),
+  onRetry: () => openSkills(currentPane && currentPane.kind === 'skills' ? currentPane.loc : {}, { push: false }),
+  renderMarkdown: renderSkillMarkdown,
+  // `entry` is a file as GET /api/skills listed it. Its tier travels with
+  // it, since one name can hold SKILL.md in the image and in the wiki.
+  onOpenFile: (entry) => {
+    const name = currentPane && currentPane.kind === 'skills' ? currentPane.skillName : null;
+    if (!name || !entry || typeof entry.file !== 'string') return;
+    openSkills({ name, tier: entry.tier === 'image' || entry.tier === 'retired' ? entry.tier : 'kb', file: entry.file });
+  },
+  onOpenLoose: (path) => openKbPath(path),
+  // The page editor, unchanged: base_sha conflict, per-edit undo and the
+  // kb_edit card in chat (docs/decisions/0026). It returns to this view.
+  onEdit: (entry) => {
+    if (entry && entry.tier !== 'image' && typeof entry.kb_path === 'string') startEdit(entry.kb_path);
+  },
   // The same route the chat card's button uses. A refusal - the skill has
   // changed since, most often - comes back as its reason for the row to show.
   onUndo: async (changeId) => {
-    const name = currentPane && currentPane.kind === 'skills' ? currentPane.skillName : null;
+    const loc = currentPane && currentPane.kind === 'skills' ? currentPane.loc : {};
     let res = null;
     try {
       res = await fetch('/api/skills/changes/' + encodeURIComponent(changeId) + '/undo', { method: 'POST' });
@@ -1753,40 +1948,107 @@ const skillHandlers = {
     if (!res) return { ok: false, message: 'Could not reach the server.' };
     if (!res.ok) return { ok: false, message: await responseDetail(res, 'Undo failed (HTTP ' + res.status + ').') };
     markSkillChangeUndone(changeId);
-    loadFiles(); // an undone creation or retirement changes the tree
-    if (showingSkills(name)) await loadSkills(name, { quiet: true });
+    loadFiles(); // an undone creation or retirement changes what a link can name
+    if (showingSkills(loc)) await loadSkills(loc, { quiet: true });
     return { ok: true };
   },
 };
 
+// The body of one skill file: {content} or {error}. A knowledge-base file is
+// read by path like any page; a built-in one has its own read-only route.
+async function fetchSkillDoc(name, entry) {
+  const url = entry.tier === 'image'
+    ? '/api/skills/source?skill=' + encodeURIComponent(name || '') + '&file=' + encodeURIComponent(entry.file)
+    : '/api/kb/file?path=' + encodeURIComponent(entry.kb_path || '');
+  try {
+    const res = await fetch(url, { cache: 'no-store' });
+    if (res.status === 404) return { error: 'There is no such file.' };
+    if (!res.ok) return { error: await responseDetail(res, 'HTTP ' + res.status) };
+    const body = await res.json();
+    return typeof body.content === 'string' ? { content: body.content } : { error: 'The server sent no text.' };
+  } catch (e) {
+    return { error: String((e && e.message) || e) };
+  }
+}
+
 // `quiet` redraws in place, without the Loading placeholder: after an undo,
 // or when the conversation says a skill just changed.
-async function loadSkills(name, opts) {
+async function loadSkills(loc, opts) {
+  const at = loc || {};
   const seq = paneSeq;
   if (!(opts && opts.quiet)) backstageLoading('skills');
   let data;
   try {
-    data = await tasksFetch('/api/skills' + (name ? '?skill=' + encodeURIComponent(name) : ''));
+    data = await tasksFetch('/api/skills' + (at.name ? '?skill=' + encodeURIComponent(at.name) : ''));
   } catch (e) {
     if (seq !== paneSeq) return;
     renderSkillsError(backstageBody('skills'), e && e.message, skillHandlers);
     return;
   }
-  if (seq !== paneSeq || !showingSkills(name)) return;
-  if (name) renderSkillDetail(data, name, backstageBody('skills'), skillHandlers);
-  else renderSkillsView(data, backstageBody('skills'), skillHandlers);
+  if (seq !== paneSeq || !showingSkills(at)) return;
+  if (!at.name && !at.loose) {
+    renderSkillsView(data, backstageBody('skills'), skillHandlers);
+    return;
+  }
+
+  // Which files this page shows in full, then their bodies.
+  const files = Array.isArray(data.files) ? data.files.filter((f) => f && typeof f === 'object') : [];
+  let shown;
+  let listed = true;
+  if (at.loose) {
+    const known = (Array.isArray(data.loose_files) ? data.loose_files : []).find((f) => f && f.path === at.loose);
+    listed = !!known || !Array.isArray(data.loose_files);
+    shown = [{
+      file: at.loose, kind: 'other', tier: SKILLS_FOLDERS.get(at.loose.split('/')[0]) || 'kb',
+      kb_path: at.loose, editable: !!known && known.editable === true,
+    }];
+  } else if (at.file) {
+    const known = files.find((f) => f.tier === at.tier && f.file === at.file);
+    listed = !!known || !Array.isArray(data.files);
+    const folder = at.tier === 'retired' ? 'retired-skills' : 'skills';
+    shown = [known || {
+      file: at.file, kind: 'other', tier: at.tier,
+      kb_path: at.tier === 'image' ? null : folder + '/' + at.name + '/' + at.file, editable: false,
+    }];
+  } else {
+    shown = files.filter((f) => f.inline && typeof f.file === 'string');
+  }
+  currentPane.imageFiles = new Set(files.filter((f) => f.tier === 'image' && typeof f.file === 'string').map((f) => f.file));
+  const docs = new Map();
+  await Promise.all(shown.map(async (entry) => {
+    docs.set(skillDocKey(entry.tier, entry.file), await fetchSkillDoc(at.name, entry));
+  }));
+  if (seq !== paneSeq || !showingSkills(at)) return;
+
+  const body = backstageBody('skills');
+  if (at.loose || at.file) {
+    const entry = shown[0];
+    renderSkillFile(entry, docs.get(skillDocKey(entry.tier, entry.file)), body, skillHandlers, {
+      skill: at.name || null, title: at.loose || at.file, listed,
+    });
+  } else {
+    renderSkillDetail(data, at.name, body, skillHandlers, docs);
+  }
+  // The wiki file whose text is on screen, for the "what you are looking at"
+  // chip: the one that can be edited here, when there are two.
+  const onScreen = shown.find((f) => typeof f.kb_path === 'string' && f.kb_path
+    && docs.get(skillDocKey(f.tier, f.file)) && typeof docs.get(skillDocKey(f.tier, f.file)).content === 'string');
+  currentPane.filePath = onScreen ? onScreen.kb_path : null;
+  renderViewerContextChip();
 }
 
 // A skill changed or a change was undone while the view is open: it is the
 // page that claims to say what the skills are, so it follows.
 // Debounced: a conversation replayed from the start delivers every change
 // it ever announced at once, and that is one refresh, not one each.
+// Never over the editor, which is drawn in this pane while it is still the
+// Skills view's.
 let skillsRefreshTimer = null;
 function refreshSkillsIfOpen() {
   if (!currentPane || currentPane.kind !== 'skills') return;
   clearTimeout(skillsRefreshTimer);
   skillsRefreshTimer = setTimeout(() => {
-    if (currentPane && currentPane.kind === 'skills') loadSkills(currentPane.skillName, { quiet: true });
+    if (!editing && currentPane && currentPane.kind === 'skills') loadSkills(currentPane.loc, { quiet: true });
   }, 600);
 }
 
@@ -1803,12 +2065,12 @@ window.addEventListener('popstate', () => {
     const staying = editing.returnTo;
     if (!leaveEditor()) {
       // Back was refused, but the URL has already moved: put it back.
-      history.pushState({}, '', pathToKbUrl(staying));
+      history.pushState({}, '', locationUrl(staying));
       return;
     }
   }
   const backstageAt = backstageRouteFromUrl();
-  if (backstageAt) { openBackstage(backstageAt.section, backstageAt.id, { push: false }); return; }
+  if (backstageAt) { openBackstage(backstageAt.section, backstageAt.id, { push: false, loc: backstageAt.loc }); return; }
   openKbPath(initialKbPathFromUrl() || '', { push: false });
 });
 
@@ -3677,6 +3939,7 @@ function wireStreamHandlers(stream) {
     setTimeout(() => {
       if (ui !== turnUI || ui.finished) return;
       loadFiles();
+      if (skillsLocOf(d.path)) refreshSkillsIfOpen();
       if (!currentPane || editorDirty()) return;
       const showingDir = currentPane.kind === 'kbdir' && currentPane.path === d.dir;
       const showingPage = currentPane.kind === 'kb' && currentPane.path === d.path;
@@ -3713,6 +3976,8 @@ function wireStreamHandlers(stream) {
     editCards.set(d.edit_id, card);
     if (turnUI && !turnUI.finished && turnUI.msg) insertTop(card);
     else { chatLog.appendChild(card); scroll(); }
+    // Someone edited a skill file by hand: the Skills view shows its text.
+    if (skillsLocOf(d.path)) refreshSkillsIfOpen();
   });
   stream.addEventListener('kb_edit_undone', (e) => {
     const d = parse(e); if (d) markEditUndone(d.edit_id, d.actor);
@@ -4006,7 +4271,7 @@ async function boot() {
   // tree. An empty path is the workspace root, which is a directory view.
   loadFiles();
   const tasksAt = backstageRouteFromUrl();
-  if (tasksAt) openBackstage(tasksAt.section, tasksAt.id, { push: false });
+  if (tasksAt) openBackstage(tasksAt.section, tasksAt.id, { push: false, loc: tasksAt.loc });
   else openKbPath(initialKbPath || '', { push: false });
 
   const conversationList = await loadConversations();

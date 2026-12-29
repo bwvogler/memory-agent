@@ -1781,10 +1781,25 @@ async def skills_overview(skill: str | None = None) -> dict[str, Any]:
     `evolution.md` name no single skill and so are on no skill's page (null
     if they could not be counted). The page says so, because an empty `log`
     for one skill is otherwise read as "never changed".
+
+    The view is also where a skill's files are read, since the file tree
+    leaves `skills/` and `retired-skills/` to it (the amendment in
+    docs/decisions/0018). With `?skill=`, `files` is every markdown file of
+    that skill in the image and in both folders (`evolve.skill_files`);
+    without it, `loose_files` is what lies under the two folders and belongs
+    to no listed skill. Between them they hold every path the tree stopped
+    showing, which is the condition that amendment rests on. Either is
+    **null with `files_error`** when the wiki's listing could not be read.
     """
     wanted = (skill or "").strip()[:MAX_SKILL_NAME_CHARS] or None
     listed = await asyncio.to_thread(agent.skill_inventory)
     retired = await asyncio.to_thread(evolve.retired_skills)
+    kb_paths: list[str] | None
+    try:
+        kb_paths = await kb.sql_list_files()
+    except Exception:
+        log.exception("could not list the wiki's files for the Skills view")
+        kb_paths = None
     usage: dict[str, dict] = {}
     if store:
         try:
@@ -1800,6 +1815,17 @@ async def skills_overview(skill: str | None = None) -> dict[str, Any]:
         "ledger": "ready" if store else "unconfigured",
         "skill": wanted,
     }
+    if wanted:
+        files = evolve.skill_files(wanted, kb_paths)
+        if files is not None:
+            tier = next((e["tier"] for e in out["skills"] if e["name"] == wanted), None)
+            evolve.mark_inline(files, str(tier) if tier else None)
+        out["files"] = files
+    else:
+        names = {str(e["name"]) for e in out["skills"]}
+        out["loose_files"] = evolve.loose_skill_files(kb_paths, names)
+    if kb_paths is None:
+        out["files_error"] = "the wiki's file listing could not be read"
     if history is None:
         return out | {
             "log": None,
@@ -1816,6 +1842,30 @@ async def skills_overview(skill: str | None = None) -> dict[str, Any]:
         }
         | ({"log_unattributed": history.get("unattributed")} if wanted else {})
     )
+
+
+@app.get("/api/skills/source", dependencies=AUTHENTICATED)
+async def skill_source(skill: str = "", file: str = "") -> dict[str, Any]:
+    """The body of one file of a built-in skill, to be read and not edited.
+
+    For the image tier only: `kb-curator`'s instructions and references are
+    on the container's disk, not in the wiki, so no wiki route can show them.
+    A knowledge-base skill's files need no route of their own - they are read
+    and saved by path like any page. `evolve.read_image_skill_file` is the
+    whole of the checking: a name that is not an image skill is a 404 before
+    any path is built, and the file is resolved, then checked for
+    containment, then for being markdown, then for size.
+    """
+    body, why = await asyncio.to_thread(
+        evolve.read_image_skill_file, skill[:MAX_SKILL_NAME_CHARS], file
+    )
+    if body is None:
+        if why == evolve.IMAGE_FILE_REFUSED:
+            raise HTTPException(400, "not a markdown file of this skill")
+        if why == evolve.IMAGE_FILE_TOO_LARGE:
+            raise HTTPException(413, "too large to show")
+        raise HTTPException(404, "not found")
+    return {"skill": skill, "file": file, "content": body}
 
 
 @app.post("/api/skills/changes/{change_id}/undo")
@@ -2040,8 +2090,16 @@ async def kb_log() -> dict[str, Any]:
 
 @app.get("/api/kb/files", dependencies=AUTHENTICATED)
 async def kb_files() -> dict[str, Any]:
-    """List markdown files in the KB workspace (single SQL query)."""
-    return {"files": await kb.sql_list_files()}
+    """List markdown files in the KB workspace (single SQL query).
+
+    `files` is every one, which is what a link in chat is checked against.
+    `tree` is the ones the file tree draws: all but those under `skills/` and
+    `retired-skills/`, which are read in the Skills view instead (the
+    amendment in docs/decisions/0018). Split here and not in the page so a
+    test can say that nothing else is ever left out.
+    """
+    files = await kb.sql_list_files()
+    return {"files": files, "tree": kbview.tree_files(files)}
 
 
 @app.get("/api/kb/file", dependencies=AUTHENTICATED)
@@ -2261,12 +2319,18 @@ async def kb_dir(path: str = "") -> dict[str, Any]:
     # children are folders renders as "Nothing here yet." over a `recipes/`
     # that plainly exists - which is the same lie as a filter, arrived at by
     # omission rather than by design.
-    dirs = [
-        {"path": c["path"], "name": c["filename"]}
-        for c in children
-        if c.get("filetype") == kb.DIRECTORY_FILETYPE
-        and not c["filename"].startswith(".")
-    ]
+    # With one exception, and only at the workspace root: `skills/` and
+    # `retired-skills/` are read in the Skills view, which lists every file
+    # in them (`kbview.listed_dirs`, and the amendment in ADR 0018).
+    dirs = kbview.listed_dirs(
+        dir_path,
+        [
+            {"path": c["path"], "name": c["filename"]}
+            for c in children
+            if c.get("filetype") == kb.DIRECTORY_FILETYPE
+            and not c["filename"].startswith(".")
+        ],
+    )
 
     return {
         "path": dir_path,
@@ -2374,6 +2438,7 @@ def _sse_escape(text: str) -> str:
 @app.get("/tasks/{task_id}", dependencies=AUTHENTICATED)
 @app.get("/skills", dependencies=AUTHENTICATED)
 @app.get("/skills/{skill_name}", dependencies=AUTHENTICATED)
+@app.get("/skills/{skill_name}/{file_path:path}", dependencies=AUTHENTICATED)
 async def index() -> HTMLResponse:
     """The merged tree/renderer/chat page, at every URL that used to be two.
 
@@ -2393,7 +2458,8 @@ async def index() -> HTMLResponse:
     starts the conversation. Opening it sends nothing. `/tasks` and
     `/tasks/{task_id}` open the Tasks view, read-only (docs/decisions/0024),
     and `/skills` and `/skills/{skill_name}` the Skills view beside it (the
-    amendment in docs/decisions/0008).
+    amendment in docs/decisions/0008); `/skills/{skill_name}/{file_path}` is
+    one file of a skill, read in that view.
 
     `Cache-Control: no-cache` forces revalidation on every load rather than
     disabling caching outright - `ETag`/`Last-Modified` still short-circuit to

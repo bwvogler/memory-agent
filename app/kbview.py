@@ -72,6 +72,36 @@ def is_entry(filename: str) -> bool:
     )
 
 
+# The two top-level folders the file tree and the workspace's own index leave
+# to the Skills view. The one exception to "an index never drops an entry that
+# exists", and it holds on a condition a test checks: the Skills view lists
+# every file under both (`evolve.skill_files`, `evolve.loose_skill_files`),
+# and every such path still opens, there. See the amendment in
+# docs/decisions/0018. Root only: `wiki/skills/` is an ordinary folder.
+SKILLS_VIEW_DIRS = ("skills", "retired-skills")
+
+
+def in_skills_view(rel_path: str) -> bool:
+    """Whether a workspace-relative file path is read in the Skills view."""
+    head, sep, _ = rel_path.partition("/")
+    return bool(sep) and head in SKILLS_VIEW_DIRS
+
+
+def tree_files(files: Sequence[str]) -> list[str]:
+    """The files the tree draws: all of them but the Skills view's."""
+    return [f for f in files if not in_skills_view(f)]
+
+
+def listed_dirs(dir_path: str, dirs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A directory's subdirectories as its index lists them.
+
+    Every one, except the Skills view's two at the workspace root.
+    """
+    if dir_path:
+        return list(dirs)
+    return [d for d in dirs if d.get("name") not in SKILLS_VIEW_DIRS]
+
+
 # Cap what one field can contribute to a response. A single frontmatter value
 # is a heading, a date, a name - not a document. Without a bound, one pasted
 # essay in one file's frontmatter is dragged into every render of its

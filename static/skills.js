@@ -11,6 +11,17 @@
 // `h`. The one action, Undo, is `h.onUndo(changeId)`, which resolves to
 // `{ok}` or `{ok: false, message}`.
 //
+// It is also where a skill's files are read: the file tree leaves `skills/`
+// and `retired-skills/` to this view (the amendment in docs/decisions/0018),
+// so a skill's page shows its instructions and lists every other file, and
+// the list page lists what belongs to no skill. The file BODIES are fetched
+// by app.js and handed in as `docs`; markdown is drawn only by
+// `h.renderMarkdown(node, raw, ctx)`, app.js's sanitising renderer - this
+// file never touches innerHTML. Whether a file may be edited is the server's
+// `editable` (evolve.skill_files); a built-in file is never offered Edit
+// here whatever that says. Opening a file is `h.onOpenFile(entry)`, editing
+// one `h.onEdit(entry)`.
+//
 // Nothing is decided here either. Whether a change can still be undone, and
 // whether a Revert rolled it back, is `evolve.annotate_log` in Python, where
 // pytest can see it. This file draws `state` and `undoable`; it never works
@@ -104,9 +115,9 @@ function skillUsageText(usage, ledger, now) {
   return text;
 }
 
-function skillHeader(title, h, back) {
+function skillHeader(title, h, back, backLabel) {
   const bar = kbEl('div', 'tasks-bar');
-  if (back) bar.appendChild(taskButton('text-btn tasks-back', 'All skills', back, h.icon && h.icon('arrow_back')));
+  if (back) bar.appendChild(taskButton('text-btn tasks-back', backLabel || 'All skills', back, h.icon && h.icon('arrow_back')));
   bar.appendChild(kbEl('h1', 'tasks-title', title));
   const close = taskButton('icon-btn tasks-close', '', h.onClose, h.icon && h.icon('close'));
   close.title = 'Close skills';
@@ -259,9 +270,211 @@ function skillOlderNote(count) {
   return 'Older entries that name no single skill are only in ' + full + '; whether there are any could not be checked.';
 }
 
+// --- a skill's files ------------------------------------------------------
+
+// Words for a file's kind and tier, chosen from these tables and never built
+// from the value.
+const SKILL_FILE_KINDS = new Map([
+  ['instructions', 'instructions'],
+  ['lessons', 'lessons'],
+  ['reference', 'reference'],
+  ['other', 'file'],
+]);
+const SKILL_FILE_TIERS = new Map([
+  ['image', 'built in, read-only'],
+  ['kb', 'knowledge base'],
+  ['retired', 'retired copy'],
+]);
+const SKILL_BUILT_IN_NOTE = 'Built in. These instructions ship with the app and are read-only here: '
+  + 'they change only by a change to the app\'s repository and a deploy.';
+const SKILL_LESSONS_NOTE = 'The part of this skill that evolves. It is a file in the knowledge base: '
+  + 'your edits, ordinary turns and the agent\'s reflections all land here, and the history below lists the agent\'s.';
+
+// The key a file's body is handed in under. Tier and file together, since a
+// name can hold the same file in the image and in the knowledge base.
+function skillDocKey(tier, file) {
+  return String(tier) + '\n' + String(file);
+}
+
+function skillFileEntries(data) {
+  return Array.isArray(data.files) ? data.files.filter((f) => f && typeof f === 'object' && typeof f.file === 'string') : null;
+}
+
+// Edit is offered for a knowledge-base file the server calls editable, and
+// for nothing else: never the image, whatever the entry claims.
+function skillFileEditable(entry) {
+  return !!entry && entry.editable === true && entry.tier !== 'image'
+    && typeof entry.kb_path === 'string' && !!entry.kb_path;
+}
+
+function skillEditButton(entry, h) {
+  const btn = taskButton('text-btn skill-edit', 'Edit', () => h.onEdit(entry));
+  btn.title = 'Edit this file by hand';
+  return btn;
+}
+
+// One file's body, or why there is none. `doc` is {content} or {error}; a
+// body that could not be read says so and is never drawn as an empty file.
+function skillDocBody(entry, doc, h, ctx) {
+  const body = kbEl('div', 'skill-doc');
+  if (!doc || typeof doc.content !== 'string') {
+    const box = kbEl('div', 'kbview-warning');
+    box.appendChild(kbEl('strong', '', 'This file could not be read.'));
+    box.appendChild(kbEl('span', '', kbFmt(doc && doc.error) || 'Unknown error.'));
+    body.appendChild(box);
+    return body;
+  }
+  if (!doc.content.trim()) {
+    body.appendChild(kbEl('p', 'kbview-blank', 'This file is empty.'));
+    return body;
+  }
+  if (typeof h.renderMarkdown === 'function') h.renderMarkdown(body, doc.content, ctx);
+  else body.appendChild(kbEl('pre', '', doc.content));
+  return body;
+}
+
+// A titled part of a skill's page showing one file in full.
+function skillInlineSection(title, entry, note, docs, h, name) {
+  const section = kbEl('section', 'skill-part');
+  const bar = kbEl('div', 'skill-part-bar');
+  bar.appendChild(kbEl('h2', '', title));
+  if (skillFileEditable(entry)) bar.appendChild(skillEditButton(entry, h));
+  section.appendChild(bar);
+  if (note) section.appendChild(kbEl('p', 'tasks-sub skill-part-note', note));
+  const doc = docs instanceof Map ? docs.get(skillDocKey(entry.tier, entry.file)) : null;
+  section.appendChild(skillDocBody(entry, doc, h, { skill: name, file: entry }));
+  return section;
+}
+
+function skillFileRow(entry, h) {
+  const row = kbEl('button', 'task-row skill-file-row');
+  row.type = 'button';
+  const main = kbEl('span', 'task-main');
+  const top = kbEl('span', 'skill-row-top');
+  top.appendChild(kbEl('span', 'task-row-title', kbFmt(entry.file) || '(unnamed)'));
+  top.appendChild(kbEl('span', 'kbview-tag', SKILL_FILE_KINDS.get(entry.kind) || 'file'));
+  top.appendChild(kbEl('span', 'kbview-tag', SKILL_FILE_TIERS.get(entry.tier) || kbFmt(entry.tier) || 'unknown'));
+  main.appendChild(top);
+  row.appendChild(main);
+  row.addEventListener('click', () => h.onOpenFile(entry));
+  return row;
+}
+
+// Instructions in full, a built-in skill's lessons in full under them, then
+// every other file as a row. `data.files === null` is "could not be listed".
+function skillFilesParts(data, skill, name, docs, h) {
+  const parts = [];
+  const files = skillFileEntries(data);
+  if (!files) {
+    const box = kbEl('div', 'kbview-warning');
+    box.appendChild(kbEl('strong', '', 'This skill\'s files could not be listed.'));
+    box.appendChild(kbEl('span', '', kbFmt(data.files_error) || 'Unknown error.'));
+    parts.push(box);
+    return parts;
+  }
+  const builtIn = !!skill && skill.tier === 'image';
+  const instructions = files.find((f) => f.inline === 'instructions');
+  if (instructions) {
+    parts.push(skillInlineSection(
+      'Instructions', instructions, instructions.tier === 'image' ? SKILL_BUILT_IN_NOTE : '', docs, h, name));
+  } else if (skill) {
+    const none = kbEl('section', 'skill-part');
+    none.appendChild(kbEl('h2', '', 'Instructions'));
+    none.appendChild(kbEl('p', 'kbview-blank', 'No SKILL.md is listed for this skill.'));
+    parts.push(none);
+  }
+  const lessons = files.find((f) => f.inline === 'lessons');
+  if (lessons) {
+    parts.push(skillInlineSection('What it has learned', lessons, SKILL_LESSONS_NOTE, docs, h, name));
+  } else if (builtIn) {
+    const none = kbEl('section', 'skill-part');
+    none.appendChild(kbEl('h2', '', 'What it has learned'));
+    none.appendChild(kbEl('p', 'kbview-blank', 'No lessons file is listed in the knowledge base for this skill yet.'));
+    parts.push(none);
+  }
+  const others = files.filter((f) => f !== instructions && f !== lessons);
+  const section = kbEl('section', 'skill-files');
+  section.appendChild(kbEl('h2', '', 'Files'));
+  if (others.length) {
+    const list = kbEl('ul', 'tasks-list');
+    others.forEach((entry) => {
+      const item = kbEl('li', 'tasks-item');
+      item.appendChild(skillFileRow(entry, h));
+      list.appendChild(item);
+    });
+    section.appendChild(list);
+  } else {
+    section.appendChild(kbEl('p', 'kbview-blank', 'This skill has no other files.'));
+  }
+  parts.push(section);
+  return parts;
+}
+
+// What lies under skills/ and retired-skills/ and belongs to no skill, on
+// the list page: with the skills' own pages, every file the tree no longer
+// shows. null is "could not be listed", said as that.
+function skillLooseFiles(data, h) {
+  if (!Array.isArray(data.loose_files)) {
+    const box = kbEl('div', 'kbview-warning');
+    box.appendChild(kbEl('strong', '', 'Files outside any skill could not be listed.'));
+    box.appendChild(kbEl('span', '', kbFmt(data.files_error) || 'Unknown error.'));
+    return box;
+  }
+  const loose = data.loose_files.filter((f) => f && typeof f === 'object' && typeof f.path === 'string' && f.path);
+  if (!loose.length) return null;
+  const section = kbEl('section', 'skill-files');
+  section.appendChild(kbEl('h2', '', 'Other files'));
+  section.appendChild(kbEl('p', 'tasks-sub', 'Files under skills/ and retired-skills/ that belong to no skill.'));
+  const list = kbEl('ul', 'tasks-list');
+  loose.forEach((entry) => {
+    const item = kbEl('li', 'tasks-item');
+    const row = kbEl('button', 'task-row skill-file-row');
+    row.type = 'button';
+    const main = kbEl('span', 'task-main');
+    main.appendChild(kbEl('span', 'task-row-title', kbFmt(entry.path)));
+    row.appendChild(main);
+    const path = entry.path;
+    row.addEventListener('click', () => h.onOpenLoose(path));
+    item.appendChild(row);
+    list.appendChild(item);
+  });
+  section.appendChild(list);
+  return section;
+}
+
+// One file, on its own page, with a way back. `entry` is the file as the
+// server listed it ({file, kind, tier, kb_path, editable}); `opts` is
+// {skill: its skill's name or null for a loose file, title, listed: false
+// when the server's list does not hold it}. `doc` is {content} or {error}.
+function renderSkillFile(entry, doc, container, h, opts) {
+  const o = opts || {};
+  const root = kbEl('div', 'tasks skills');
+  const skill = typeof o.skill === 'string' && o.skill ? o.skill : null;
+  root.appendChild(skillHeader(
+    kbFmt(o.title) || kbFmt(entry.file) || '(unnamed)', h,
+    skill ? h.onBackToSkill : h.onBack,
+    skill ? 'Back to ' + (kbFmt(skill).slice(0, 60) || 'the skill') : 'All skills',
+  ));
+  const bar = kbEl('div', 'skill-part-bar');
+  const tags = kbEl('span', 'skill-row-top');
+  if (skill) tags.appendChild(kbEl('span', 'kbview-tag', SKILL_FILE_KINDS.get(entry.kind) || 'file'));
+  tags.appendChild(kbEl('span', 'kbview-tag', SKILL_FILE_TIERS.get(entry.tier) || kbFmt(entry.tier) || 'unknown'));
+  bar.appendChild(tags);
+  if (skillFileEditable(entry)) bar.appendChild(skillEditButton(entry, h));
+  root.appendChild(bar);
+  if (entry.tier === 'image') root.appendChild(kbEl('p', 'tasks-sub skill-part-note', SKILL_BUILT_IN_NOTE));
+  if (o.listed === false) {
+    root.appendChild(kbEl('div', 'kbview-warning', 'This file is not in the list of this skill\'s files.'));
+  }
+  root.appendChild(skillDocBody(entry, doc, h, { skill, file: entry }));
+  container.textContent = '';
+  container.appendChild(root);
+}
+
 // Every skill, then the whole history. `data` is the GET /api/skills
 // response; `h` is {onOpen(name), onClose(), onUndo(changeId), onRetry(),
-// icon(name), now}.
+// onOpenFile(entry), onOpenLoose(path), onEdit(entry), onBackToSkill(),
+// renderMarkdown(node, raw, ctx), icon(name), now}.
 function renderSkillsView(data, container, h) {
   const now = h.now || Date.now();
   const root = kbEl('div', 'tasks skills');
@@ -285,14 +498,19 @@ function renderSkillsView(data, container, h) {
     root.appendChild(kbEl('p', 'kbview-empty', 'No skill is listed.'));
   }
 
+  const loose = skillLooseFiles(data, h);
+  if (loose) root.appendChild(loose);
+
   root.appendChild(skillHistory(data, h, { oneSkill: false }));
   container.textContent = '';
   container.appendChild(root);
 }
 
-// One skill and its own history. `data` is GET /api/skills?skill=<name>;
-// `name` is the skill asked for, which may be one no longer listed.
-function renderSkillDetail(data, name, container, h) {
+// One skill: what it is, its instructions and files, and its own history.
+// `data` is GET /api/skills?skill=<name>; `name` is the skill asked for,
+// which may be one no longer listed. `docs` is a Map from `skillDocKey` to
+// {content} or {error} for the files shown in full.
+function renderSkillDetail(data, name, container, h, docs) {
   const now = h.now || Date.now();
   const skills = Array.isArray(data.skills) ? data.skills : [];
   const skill = skills.find((s) => s && typeof s === 'object' && s.name === name) || null;
@@ -319,6 +537,8 @@ function renderSkillDetail(data, name, container, h) {
       'No skill by this name is offered to the agent now. Anything recorded about it is below.',
     ));
   }
+
+  skillFilesParts(data, skill, name, docs, h).forEach((part) => root.appendChild(part));
 
   root.appendChild(skillHistory(data, h, { oneSkill: true }));
   container.textContent = '';

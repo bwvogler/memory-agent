@@ -114,3 +114,16 @@ pushed the request out of revert beads - were fixed before merge, each with a
 test that fails without the fix.
 
 ## Amendments
+
+### A skill's files are edited from the Skills view
+
+The file tree no longer shows `skills/` or `retired-skills/` (the amendment
+in ADR 0018), so the Edit button above an open page is not how a skill file is
+reached any more. The Skills view draws its own Edit beside each
+knowledge-base file it shows, and it opens this ADR's editor on this ADR's
+routes: same `base_sha` conflict, same per-edit undo, same `kb_edit` card,
+same refusal of `VIEW.md`. The one difference is where the editor returns to
+(`paneLocation` and `reopenLocation` in `static/app.js`): the skill or the
+file it was opened from, not a wiki path. The app-bar button is hidden in that
+view, because a built-in skill's page holds one file that can be edited and
+one that cannot.
