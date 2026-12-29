@@ -406,3 +406,85 @@ Contrast was computed rather than eyeballed, for every `on-`/container pair
 the stylesheet uses, in both schemes: every text pair clears 4.5:1 and the
 lowest value overall is `outline` on `surface` at 4.28:1, against the 3:1 a
 non-text boundary needs.
+
+## Amendment: the left pane is the wiki, and what is outside it is said
+
+Once skills left the tree (the second amendment in ADR 0018), the left pane
+held one collapsible `wiki` row under the title "Files", and nothing beside
+it. Every visit began by opening that row. The pane was the wiki in all but
+name, behind one click that did nothing but confirm it.
+
+**The pane is titled "Wiki", `wiki/`'s children are its top level, and the
+`wiki` row is not drawn.** The title is a button that opens the wiki's own
+front page (`openKbDir('wiki')`: its `GUIDE.md` and its index), which is what
+the row's label opened, and it carries the active highlight when that page is
+showing. Paths do not change: a row is still `wiki/recipes/soup.md`, so deep
+links, chat links, `expandAncestors` and the highlight work as before. The
+agent guide sits beside `wiki/`, not in it, so it has its own icon button in
+the pane's header rather than being the title's target. On a phone the
+navigation bar's first item is "Wiki" with the book icon.
+
+Flattening is exactly the kind of change that breaks ADR 0018's rule quietly:
+a page at the top of the workspace, beside `wiki/`, would have no row and
+nobody would have decided that. So **every listed path has exactly one of four
+places, and the server says which** (`kbview.place`):
+
+1. `wiki` - under `wiki/`, drawn in the tree.
+2. `outside` - anything else, drawn under a muted "Outside the wiki" heading
+   at the bottom of the pane, which is absent when there is nothing to put
+   under it.
+3. `skills` - under the two folders the Skills view owns.
+4. `guide` - `AGENT_GUIDE.md` at the top level, opened by its button.
+
+`outside` is the fallthrough, so a path nothing else claims is drawn there and
+not dropped. The match on `wiki` is the whole first path component, compared
+case-sensitively: `Wiki/`, `wikis/`, `wiki /` and a page called `wiki.md` are
+outside. `GET /api/kb/files` returns `tree` as `{wiki, outside}`; it was one
+list. A page from before this change, meeting that, falls back to deriving
+its tree from `files`, which that page already did for a server older than
+itself, and the new page does the equivalent for a server that still sends a
+list.
+
+Three smaller things the flattening forced.
+
+- **A knowledge base with no `wiki/` says so.** The pane reads "The wiki is
+  empty." above whatever is outside it, and the title's page says the same
+  instead of "Failed to load" - only for `wiki`, and only on the server's
+  404, which means exactly "no such folder". Any other failure is still drawn
+  as a failure with its reason.
+- **Files that describe a folder were hidden as rows because the folder's own
+  row opens them.** At the top of the wiki that row is now the title, which
+  covers `GUIDE.md` and `VIEW.md` (opening either opens the folder). At the
+  top of the outside group no row exists, so a top-level `GUIDE.md`, `VIEW.md`
+  or `SKILL.md` is drawn like any other file. Before this they had no row
+  anywhere, which nobody had noticed.
+- **The tree is built with `Map`s.** It was a plain object keyed by folder
+  name, where a folder called `constructor` found `Object` already there and
+  one called `__proto__` set a prototype instead of a key; both lost their
+  rows. Folder names now come from anywhere in the workspace's top level, so
+  this stopped being theoretical. Un-nesting a skill's `references/` also no
+  longer replaces a sibling folder of the same name.
+
+What this costs. The workspace root's own index (`/kb/`, which is also what
+the centre pane shows on a fresh visit) is no longer reachable from the tree;
+it was not before either, since the old title opened the agent guide as a
+file. And "outside" is decided from the markdown listing, as the tree always
+was: a non-markdown file at the top level is in no list, as before.
+
+### Note on verification
+
+Measured: `tests/test_wiki_pane.py` holds the exactly-one-place rule over a
+listing with awkward top-level names (300 characters, spaces, `%?#`, dots,
+non-ASCII, `__proto__`, near-misses of `wiki`, `skills` and the guide), the
+no-`wiki/` case and the route's shape; ten mutants were each killed (the
+outside list dropped, top-level files dropped, `wiki` matched by prefix, by
+case or after a strip, the guide matched at any depth, the route sending one
+list or a shortened `files`). The page was run in headless Chromium against
+the real `static/` with `/api/kb/*` answered by the real route functions over
+an in-memory wiki, desktop light and dark and a phone profile: every path the
+server put in either list had a row or was one of the folder-describing files
+above, the title, guide button, deep links, chat links and oddly named
+outside folders opened and highlighted, the group was absent with nothing
+outside, and an old server's two shapes drew the same rows. Not measured
+here: the container test's check of the split against the real store's paths
+was written and left to CI.

@@ -11,7 +11,11 @@
 // request.mode === 'navigate' is always passed straight through - this is
 // the one line that matters most, since it guarantees this worker never
 // intercepts the Cloudflare Access login redirect chain.
-const CACHE_NAME = 'memory-agent-shell-v31';
+const CACHE_NAME = 'memory-agent-shell-v33';
+// Not listed, on purpose: /static/vendor/material-symbols.json, the icon set
+// behind folder icons. It is megabytes, it is asked for by a `?v=<hash>` URL
+// the server answers `immutable`, and the browser's own cache keeps it. A
+// fetch for it falls through this worker untouched.
 const SHELL_ASSETS = [
   '/static/app.css',
   '/static/app.js',
@@ -19,6 +23,7 @@ const SHELL_ASSETS = [
   '/static/tasks.js',
   '/static/skills.js',
   '/static/schedules.js',
+  '/static/iconpicker.js',
   '/static/costs.js',
   '/static/vendor/marked.min.js',
   '/static/vendor/roboto-flex-latin.woff2',

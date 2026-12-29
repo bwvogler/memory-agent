@@ -198,6 +198,10 @@ CREATE INDEX IF NOT EXISTS conversation_events_related_idx
     ON conversation_events (created_at) WHERE kind = 'related';
 CREATE INDEX IF NOT EXISTS conversation_events_tool_use_idx
     ON conversation_events (conversation_id, turn_id, seq) WHERE kind = 'tool_use';
+-- One per turn: the CLI session a turn began or resumed. session_baseline
+-- asks whether a scheduled run got as far as beginning one.
+CREATE INDEX IF NOT EXISTS conversation_events_session_idx
+    ON conversation_events (conversation_id, turn_id) WHERE kind = 'session';
 
 CREATE TABLE IF NOT EXISTS conversation_turns (
     turn_id TEXT PRIMARY KEY,
@@ -638,22 +642,66 @@ class PostgresSessionStore:
         What `turn_id`'s own cost is measured from (app/costing.py). None for
         a session's first recorded turn. `turn_id` itself is left out so that
         recording a turn twice does not measure it from itself.
+
+        One case is answered ahead of the session's own rows. If the latest
+        costed turn before this one in its conversation is a row the startup
+        repair has not reached - the repair failed, or an older image wrote
+        it after a rollback - that row still holds the session's total in
+        `cost_usd`, and it is newer than anything a row naming the session
+        can say. Measuring from it is what stops this turn being charged the
+        whole total, which is the defect the repair exists to undo. A
+        scheduled run is never measured this way: it starts a session of its
+        own, so nothing came before it.
         """
         async with self._conn() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT session_cost_usd, session_model_usage
-                FROM   turn_outcomes
-                WHERE  session_id = $1
-                  AND  turn_id <> $2
-                  AND  (session_cost_usd IS NOT NULL
-                        OR session_model_usage IS NOT NULL)
-                ORDER  BY recorded_at DESC
+                SELECT o.cost_usd AS session_cost_usd,
+                       o.model_usage AS session_model_usage,
+                       (o.session_cost_usd IS NULL
+                        AND o.session_model_usage IS NULL
+                        AND (o.cost_usd IS NOT NULL
+                             OR o.model_usage IS NOT NULL)) AS unrepaired
+                FROM   conversation_turns mine
+                JOIN   conversation_turns t
+                       ON  t.conversation_id = mine.conversation_id
+                       AND t.turn_id <> mine.turn_id
+                JOIN   turn_outcomes o ON o.turn_id = t.turn_id
+                WHERE  mine.turn_id = $1
+                  AND  mine.kind IS DISTINCT FROM 'scheduled'
+                  -- A scheduled run that began a session counts with or
+                  -- without figures: nothing before it is this turn's
+                  -- baseline, and the search stops there. Its `session`
+                  -- event is the proof it began one; a run that failed in
+                  -- setup has none, and the old session carries on past it.
+                  AND  ((t.kind = 'scheduled' AND EXISTS (
+                            SELECT 1 FROM conversation_events e
+                            WHERE  e.conversation_id = t.conversation_id
+                              AND  e.turn_id = t.turn_id
+                              AND  e.kind = 'session'))
+                        OR o.cost_usd IS NOT NULL OR o.model_usage IS NOT NULL
+                        OR o.session_cost_usd IS NOT NULL
+                        OR o.session_model_usage IS NOT NULL)
+                ORDER  BY t.started_at DESC, o.recorded_at DESC
                 LIMIT  1
                 """,
-                session_id,
                 turn_id,
             )
+            if row is None or not row["unrepaired"]:
+                row = await conn.fetchrow(
+                    """
+                    SELECT session_cost_usd, session_model_usage
+                    FROM   turn_outcomes
+                    WHERE  session_id = $1
+                      AND  turn_id <> $2
+                      AND  (session_cost_usd IS NOT NULL
+                            OR session_model_usage IS NOT NULL)
+                    ORDER  BY recorded_at DESC
+                    LIMIT  1
+                    """,
+                    session_id,
+                    turn_id,
+                )
         if row is None:
             return None
         return {
@@ -674,21 +722,54 @@ class PostgresSessionStore:
         second run finds nothing. The conversation's current session id is
         written on its rows so the next live turn measures from the last of
         them. Returns how many rows were rewritten.
+
+        A conversation's already-repaired rows are read too, and only read:
+        an unrepaired row is measured from whatever came before it, repaired
+        or not. Without that, rows an older image wrote after a rollback, or
+        the rest of a conversation a `limit` had cut in two, were measured as
+        if their session had just begun and the money counted twice. `limit`
+        bounds the rows rewritten in one run, not the rows read.
+
+        A scheduled run starts a session of its own (`resume` is not passed),
+        and the chat's later turns resume that one, so its row is measured
+        from nothing. A total that does not fall is otherwise indistinguishable
+        from a continued session, and that is the limit of this repair: a
+        fresh session started for any other reason, whose first total
+        happens to be above the old session's last, is under-charged by the
+        old total.
         """
         async with self._conn() as conn, conn.transaction():
             rows = await conn.fetch(
                 """
+                WITH todo AS (
+                    SELECT o.turn_id, t.conversation_id
+                    FROM   turn_outcomes o
+                    LEFT   JOIN conversation_turns t USING (turn_id)
+                    WHERE  o.session_cost_usd IS NULL
+                      AND  o.session_model_usage IS NULL
+                      AND  (o.cost_usd IS NOT NULL OR o.model_usage IS NOT NULL)
+                    ORDER  BY t.conversation_id NULLS LAST,
+                              COALESCE(t.started_at, o.recorded_at), o.recorded_at
+                    LIMIT  $1
+                )
                 SELECT o.turn_id, o.cost_usd, o.model_usage,
-                       t.conversation_id, c.session_id
+                       o.session_cost_usd, o.session_model_usage,
+                       t.conversation_id, t.kind AS turn_kind, c.session_id,
+                       o.turn_id IN (SELECT turn_id FROM todo) AS unrepaired,
+                       (o.session_cost_usd IS NULL
+                        AND o.session_model_usage IS NULL) AS total_in_cost
                 FROM   turn_outcomes o
                 LEFT   JOIN conversation_turns t USING (turn_id)
                 LEFT   JOIN conversations c ON c.id = t.conversation_id
-                WHERE  o.session_cost_usd IS NULL
-                  AND  o.session_model_usage IS NULL
-                  AND  (o.cost_usd IS NOT NULL OR o.model_usage IS NOT NULL)
+                WHERE  (o.cost_usd IS NOT NULL OR o.model_usage IS NOT NULL
+                        OR o.session_cost_usd IS NOT NULL
+                        OR o.session_model_usage IS NOT NULL)
+                  AND  (o.turn_id IN (SELECT turn_id FROM todo)
+                        OR t.conversation_id IN (
+                             SELECT conversation_id FROM todo
+                             WHERE  conversation_id IS NOT NULL))
                 ORDER  BY t.conversation_id NULLS LAST,
                           COALESCE(t.started_at, o.recorded_at), o.recorded_at
-                LIMIT  $1
                 FOR UPDATE OF o
                 """,
                 limit,
@@ -697,8 +778,21 @@ class PostgresSessionStore:
             last: tuple[str | None, float | None, Any] = (None, None, None)
             for row in rows:
                 conversation = row["conversation_id"]
+                if not row["unrepaired"]:
+                    # Read, not rewritten: a repaired row's totals are in its
+                    # session columns; one past the limit still has them in
+                    # `cost_usd` and waits for the next run.
+                    held = ("cost_usd", "model_usage")
+                    if not row["total_in_cost"]:
+                        held = ("session_cost_usd", "session_model_usage")
+                    last = (conversation, row[held[0]], _jsonb(row[held[1]]))
+                    continue
                 total, models = row["cost_usd"], _jsonb(row["model_usage"])
-                same = conversation is not None and conversation == last[0]
+                same = (
+                    conversation is not None
+                    and conversation == last[0]
+                    and row["turn_kind"] != "scheduled"
+                )
                 cost, share = costing.turn_share(
                     total, models, last[1] if same else None, last[2] if same else None
                 )

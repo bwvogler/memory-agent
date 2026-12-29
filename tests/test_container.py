@@ -678,12 +678,18 @@ def test_the_tree_and_root_index_leave_the_skill_folders_to_the_skills_view(stac
     """And everything they leave out is listed there: the same completeness
     the fast tier holds, against the paths the real store returns."""
     listing = httpx.get(f"{stack}/api/kb/files", timeout=10).json()
-    hidden = sorted(set(listing["files"]) - set(listing["tree"]))
+    tree = listing["tree"]["wiki"] + listing["tree"]["outside"]
+    assert len(tree) == len(set(tree))
+    hidden = sorted(set(listing["files"]) - set(tree))
+    assert "AGENT_GUIDE.md" in hidden, "the guide has its own button"
+    hidden.remove("AGENT_GUIDE.md")
     assert hidden, "the seeded skills should be in the listing"
     assert all(p.startswith(("skills/", "retired-skills/")) for p in hidden)
-    assert not any(
-        p.startswith(("skills/", "retired-skills/")) for p in listing["tree"]
-    )
+    assert not any(p.startswith(("skills/", "retired-skills/")) for p in tree)
+    # The seeded wiki is the pane's top level; nothing of it is "outside".
+    assert listing["tree"]["wiki"]
+    assert all(p.startswith("wiki/") for p in listing["tree"]["wiki"])
+    assert not any(p.startswith("wiki/") for p in listing["tree"]["outside"])
 
     root = httpx.get(f"{stack}/api/kb/dir", params={"path": ""}, timeout=10).json()
     names = {d["name"] for d in root["dirs"]}
@@ -2443,6 +2449,117 @@ async def main():
     # The next live turn of that conversation is measured from its last row.
     base = await s.session_baseline('live-' + tag, 'next-' + tag)
     assert base['cost_usd'] == 0.30, base
+
+    async def old_rows(conv_id, rows):
+        # Old-style rows: the session TOTAL in cost_usd, no session columns.
+        for i, (turn_id, total, kind) in enumerate(rows):
+            await s.create_conversation_turn(turn_id, conv_id, 'dev@localhost', kind)
+            await s._pool.execute(
+                "UPDATE conversation_turns "
+                "SET started_at = now() + $2 * interval '1 second' "
+                "WHERE turn_id = $1", turn_id, 100 + i)
+            await s._pool.execute(
+                "INSERT INTO turn_outcomes (turn_id, user_email, outcome, kind, "
+                "cost_usd) VALUES ($1, 'dev@localhost', 'ok', $2, $3)",
+                turn_id, kind, total)
+
+    async def costs_of(ids):
+        got = {r['turn_id']: r['cost_usd'] for r in await s._pool.fetch(
+            "SELECT turn_id, cost_usd FROM turn_outcomes "
+            "WHERE turn_id = ANY($1::text[])", ids)}
+        return [round(got[i], 6) for i in ids]
+
+    # An older image wrote two more totals after the repair (a rollback, then
+    # this image again). They are measured from the repaired row before
+    # them, not as if the session had just begun.
+    late = ['o5-' + tag, 'o6-' + tag]
+    await old_rows(conv, [(late[0], 0.60, 'chat'), (late[1], 0.90, 'chat')])
+    assert await s.repair_session_costs() == 2
+    assert await costs_of(late) == [0.30, 0.30], await costs_of(late)
+
+    # A limit cuts a conversation in two; the second run carries on from the
+    # first, and the answer is the one an unlimited run gives.
+    cut = 'cut-' + tag
+    await s.create_conversation(cut, 'dev@localhost')
+    ids = [f'c{n}-{tag}' for n in range(4)]
+    await old_rows(cut, list(zip(ids, [0.20, 0.50, 0.90, 1.00], ['chat'] * 4)))
+    assert await s.repair_session_costs(limit=3) == 3
+    assert await s.repair_session_costs(limit=3) == 1
+    assert await costs_of(ids) == [0.20, 0.30, 0.40, 0.10], await costs_of(ids)
+
+    # A scheduled run starts a session of its own, and the chat's next turn
+    # resumes that one.
+    sch = 'sch-' + tag
+    await s.create_conversation(sch, 'dev@localhost')
+    ids = [f's{n}-{tag}' for n in range(4)]
+    await old_rows(sch, list(zip(
+        ids, [0.10, 0.15, 0.40, 0.45], ['chat', 'chat', 'scheduled', 'chat'])))
+    assert await s.repair_session_costs() == 4
+    assert await costs_of(ids) == [0.10, 0.05, 0.40, 0.05], await costs_of(ids)
+
+    # The repair has not run (it failed at boot) and a live turn arrives on a
+    # session no row names. It is measured from the conversation's last
+    # unrepaired total, and a scheduled run from nothing.
+    raw = 'raw-' + tag
+    await s.create_conversation(raw, 'dev@localhost')
+    await old_rows(raw, [('r0-' + tag, 0.20, 'chat'), ('r1-' + tag, 0.50, 'chat')])
+    await s.create_conversation_turn('r2-' + tag, raw, 'dev@localhost')
+    await s.create_conversation_turn('r3-' + tag, raw, 'dev@localhost', 'scheduled')
+    base = await s.session_baseline('unseen-' + tag, 'r2-' + tag)
+    assert base == {'cost_usd': 0.50, 'models': None}, base
+    assert await s.session_baseline('unseen-' + tag, 'r3-' + tag) is None
+    assert await s.session_baseline('unseen-' + tag, 'nowhere-' + tag) is None
+    # A stopped turn in between left a row with no figures: it is passed over.
+    await s.create_conversation_turn('r4-' + tag, raw, 'dev@localhost')
+    await s._pool.execute(
+        "UPDATE conversation_turns SET started_at = now() + interval '150 seconds' "
+        "WHERE turn_id = $1", 'r4-' + tag)
+    await s.record_turn_outcome('r4-' + tag, 'dev@localhost', 'stopped', None, [])
+    base = await s.session_baseline('unseen-' + tag, 'r2-' + tag)
+    assert base == {'cost_usd': 0.50, 'models': None}, base
+    # A scheduled run that left no figures (stopped, cut off) still began a
+    # new session: the chat turn after it is not measured from the old one.
+    await s.create_conversation_turn('r5-' + tag, raw, 'dev@localhost', 'scheduled')
+    await s._pool.execute(
+        "UPDATE conversation_turns SET started_at = now() + interval '160 seconds' "
+        "WHERE turn_id = $1", 'r5-' + tag)
+    await s.record_turn_outcome(
+        'r5-' + tag, 'dev@localhost', 'stopped', None, [], kind='scheduled')
+    # It failed in setup and began no session: the old one carries on.
+    base = await s.session_baseline('unseen-' + tag, 'r2-' + tag)
+    assert base == {'cost_usd': 0.50, 'models': None}, base
+    # It got as far as a session of its own: nothing before it counts.
+    await s._pool.execute(
+        "INSERT INTO conversation_events (conversation_id, seq, turn_id, kind, data) "
+        "VALUES ($1, 900001, $2, 'session', 'fresh')", raw, 'r5-' + tag)
+    assert await s.session_baseline('unseen-' + tag, 'r2-' + tag) is None
+    assert await s.repair_session_costs() == 2
+
+    # After a rollback: this image recorded a turn on the session (total
+    # 0.10), an older image then wrote two totals with no session columns,
+    # and the repair has not run. The newest total wins over the row that
+    # names the session, which is stale.
+    back = 'back-' + tag
+    await s.create_conversation(back, 'dev@localhost')
+    await s.set_conversation_session(back, 'stale-' + tag)
+    await s.create_conversation_turn('b0-' + tag, back, 'dev@localhost')
+    await s.record_turn_outcome(
+        'b0-' + tag, 'dev@localhost', 'ok', None, [], kind='chat',
+        usage={'cost_usd': 0.10, 'session_cost_usd': 0.10,
+               'session_id': 'stale-' + tag})
+    await old_rows(back, [('b1-' + tag, 0.30, 'chat'), ('b2-' + tag, 0.50, 'chat')])
+    await s.create_conversation_turn('b3-' + tag, back, 'dev@localhost')
+    await s._pool.execute(
+        "UPDATE conversation_turns SET started_at = now() + interval '200 seconds' "
+        "WHERE turn_id = $1", 'b3-' + tag)
+    base = await s.session_baseline('stale-' + tag, 'b3-' + tag)
+    assert base == {'cost_usd': 0.50, 'models': None}, base
+    # Once repaired, the session's own latest row answers, with the same total.
+    assert await s.repair_session_costs() == 2
+    assert await costs_of(['b1-' + tag, 'b2-' + tag]) == [0.20, 0.20]
+    base = await s.session_baseline('stale-' + tag, 'b3-' + tag)
+    assert base['cost_usd'] == 0.50, base
+
     # --- the Costs view's one query (app/costview.py does the arithmetic) ---
     from datetime import UTC, datetime, timedelta
     from app import costview
