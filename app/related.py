@@ -415,6 +415,11 @@ async def _find(
     seen = offered_before(
         await conversations.events_of_kinds(conversation_id, (EVENT,), mentioning="")
     )
+    # Notes this turn has sent and the agent has not read yet are in no
+    # event (`hold`), and a second message sent before the first is read
+    # would be offered the same pages. Read after the await above, so a note
+    # held while the log was being read is counted too.
+    seen |= offered_before((EVENT, held.event) for held in turn.related_unread.values())
     if open_path:
         seen |= {open_path.lstrip("/")}
     offer = select(

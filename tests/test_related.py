@@ -768,6 +768,36 @@ def test_an_injected_message_never_read_spends_no_page(searched, monkeypatch):
     assert "wiki/projects/patio.md" in found.note
 
 
+def test_two_messages_sent_before_either_is_read_share_no_page(searched, monkeypatch):
+    """The first one's event is still held, so the log does not know its
+    pages. Offered again, one path has two notes and two events, and one
+    Read of it counts twice in the summary."""
+    from claude_agent_sdk import UserMessage  # noqa: PLC0415
+
+    monkeypatch.setattr(agent, "conversations", conversations)
+    turn = _turn()
+
+    async def go() -> list[str]:
+        turn.inbox = asyncio.Queue()
+        for uuid in ("u-1", "u-2"):
+            turn.inbox.put_nowait((MESSAGE, None, "b@e.com", None, 0, uuid))
+            turn.awaiting_read.append(uuid)
+        stream = agent._input_stream(turn, "first")
+        await anext(stream)
+        sent = [await anext(stream), await anext(stream)]
+        await stream.aclose()
+        return [m["message"]["content"][-1]["text"] for m in sent]
+
+    first, second = asyncio.run(go())
+    assert "wiki/projects/patio.md" in first
+    assert "wiki/projects/patio.md" not in second
+
+    agent._mark_read(turn, UserMessage(content=[], uuid="u-1"))
+    agent._mark_read(turn, UserMessage(content=[], uuid="u-2"))
+    offered = [p["path"] for e in _events() for p in e["pages"]]
+    assert offered.count("wiki/projects/patio.md") == 1
+
+
 def test_a_note_with_no_read_marker_to_wait_for_is_recorded_at_the_send():
     """Held for a marker that never comes, the event would never be written
     and the same pages would be offered on every later message."""

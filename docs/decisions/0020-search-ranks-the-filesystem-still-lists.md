@@ -583,3 +583,8 @@ more. That is the cheaper mistake. What was reasoned and not measured is
 unchanged from the review: no CLI was run to see that a message it was
 holding when stopped is absent from the transcript a later `resume=` reads.
 The split reply was reproduced with hand-built events, not a streamed one.
+
+Holding the event opened one gap, found by the next review: a second message
+sent into the turn before the first was read was looked up against a log
+that did not yet know the first one's pages, and was offered them again. The
+lookup now counts the notes still held on the turn as offered.
