@@ -144,6 +144,21 @@ def test_an_event_from_outside_the_turn_does_not_split_a_word():
     assert passages[-1].content == "The boiler."
 
 
+def test_the_related_pages_event_does_not_split_a_word():
+    """It carries the turn's id, and is the app's doing and not the turn's."""
+    log = Log()
+    log.says("hello", "t1")
+    log.streams("The boi", turn="t1")
+    log.injects("and the valve?", "t1", "u-1")
+    log.add("related", "", "t1")
+    log.streams("ler needs a new valve.", turn="t1")
+    log.done("t1")
+
+    passages, _ = build_passages(log.events)
+
+    assert "The boiler needs a new valve." in [p.content for p in passages]
+
+
 def test_a_message_sent_into_a_running_turn_ends_the_stretch_before_it():
     """Read back in order, the chat still alternates the way it happened."""
     log = Log()

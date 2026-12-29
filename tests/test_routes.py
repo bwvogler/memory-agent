@@ -73,6 +73,11 @@ def test_hand_edit_routes_require_auth():
     )
 
 
+def test_the_related_pages_summary_requires_auth():
+    """It reports page paths' distances and how the household's lookups went."""
+    assert current_identity in _dependency_callables("/api/related", "GET")
+
+
 def test_the_page_names_each_script_and_stylesheet_by_its_contents(
     tmp_path, monkeypatch
 ):

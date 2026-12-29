@@ -17,6 +17,16 @@ primary_region = "iad"
   WORK_DIR = "/work"
   PORT = "8080"
 
+  # The cosine distance within which a wiki page is offered in front of a
+  # message on meaning alone (app/related.py) - a paraphrase that shares no
+  # word with the page. Here and not a default in the code because it is a
+  # number about one embedding model, voyage-4-lite: measured on invented
+  # pages, the right page for a paraphrase sat at 0.40-0.58 and the nearest
+  # page to chit-chat never under 0.68. Not yet fitted on a real wiki; the
+  # `related` events record the distances to do that from. Remove the line
+  # to offer pages only when the wording agrees too.
+  RELATED_MAX_DISTANCE = "0.6"
+
   # There was a BD_IGNORE_SCHEMA_SKEW = "1" here, and it is gone on purpose: the
   # volume's ledger has had its Dolt schema cursor rolled back to v53, so the
   # pinned bd opens it with no flag. Do not add it back to make an error go away.
