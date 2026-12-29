@@ -34,6 +34,9 @@ the TigerFS workspace.
 - `app/plans.py` — plan mode: the `propose_plan` tool, and turning a person's
   decision on a plan into the conversation's next message
   (`docs/decisions/0027`)
+- `app/related.py` — pages the wiki already holds about a message, put in
+  front of it as a model-only note and logged as a `related` event (last
+  amendment to `docs/decisions/0020`)
 - `app/questions.py` — the question card: several short questions shown at
   once for the weekly 1:1, answered by the conversation's next message
   (`docs/decisions/0028`)
@@ -275,6 +278,115 @@ a failed one. State is reported at `/healthz` as `search.state`
 (`hybrid`/`lexical`/`unavailable`), deliberately not folded into `ok` - an
 unset key is a correct, supported deployment. Glob and Grep are untouched and
 remain the only way to answer "what is there" (ADR 0018, ADR 0020).
+
+**The app searches for what a person says, so the agent does not have to
+remember to.** The prompt tells the agent to search before it writes. Someone
+thinking aloud about an idea is not asking it to write, so it answers without
+the pages the wiki already has on the subject. `app/related.py` runs that
+search on the words of each message and puts a `[Related pages]` note in
+front of it: paths and headings of a few pages, and the `GUIDE.md` nearest
+above each. It costs no model round. The note travels with the hand-edit note
+(`agent.with_edit_note`): in front of the request for the model, behind it in
+`turn.prompt`. `_launch` asks for it for every message except a plan
+decision, whose text is "approved" and not a subject (a question card's
+answers are sent the same way and get none either) and a scheduled run, which
+nobody typed and which starts without `resume`, so its first run would use
+the pages up for every later one; an injected message
+gets its own in `agent._input_stream`; reflection and `/mcp` turns get none.
+
+Four things to keep. **Pointers, never passages** - a path and a heading,
+bounded and stripped of bidi controls, because this is wiki text arriving
+unasked on every message. **Once per conversation**: the note stays in the
+transcript across `resume=`, so a path already offered is never repeated, and
+that is read back from the conversation's own `related` events rather than
+held in memory - counted from the chat's last scheduled run, whose fresh
+session replaces the one the earlier notes were in. **It says it is a ranking**, as every search result does.
+And **any failure is no note**: no search state, a 2s timeout, an exception -
+the turn runs as it did before, and only cancellation is let through. That
+timeout can land inside a conversation flush the lookup started, which is
+why `Conversation.flush` puts its batch back on a cancel and not only on an
+error: before that, the events were in neither the pending list nor Postgres.
+
+It has its own query, `search.candidates`, because a message is not a query.
+`websearch_to_tsquery` ANDs every word, so a sentence matches only a chunk
+holding all of its words - measured in the container tier, where a sentence
+containing a unique marker finds nothing through `search.search` and finds
+the page through `candidates`. That statement ORs the message's lexemes and
+ranks by how many distinct ones a chunk holds. The lexemes are joined into a
+tsquery by string, so only alphanumeric ones are kept. It registers nothing
+with the reranker, so `search.observe_message` never labels it. Files that
+are never offered (skills, root files, `VIEW.md`) are left out *before*
+either half is ranked: `related.NEVER_OFFERED` is one regular expression,
+matched by Postgres there and by Python in `select`, so keep it to syntax
+both read alike. For the dense half "before" means an exact scan
+(`dense_all`, MATERIALIZED): a `WHERE` beside an HNSW scan filters the 40
+rows the index already returned, so never-offered chunks still used the
+slots up. That statement gives up the vector index on purpose. And the embedding call has its own one-second bound inside
+`candidates`, because Voyage's retry waits five and a rate-limited key would
+otherwise mean no candidates where no key would have found the lexical ones.
+
+The rule (`related.select`, pure) is agreement, and the reason is that the
+fused score cannot gate anything: it is built from ranks, so the best hit for
+"thanks, go ahead" scores what the best hit for a real question does. A chunk
+is offered when both halves put it in their own top ten and it shares two
+words with the message (`AGREE_WORDS`). The words are part of the rule: the
+lexical half is an OR, so two top tens overlapping is only another rank test.
+With no embedding key there is one half and nothing to agree with, so the bar
+is half the message's words, between two and four. One shared word is never
+enough in either mode, so a message with one word left after stop words gets
+nothing on wording. Half the message was the bar with a key too until it was
+run on real embeddings, where it passed over a page both halves ranked first.
+
+**A page near in meaning that shares no word is offered under
+`RELATED_MAX_DISTANCE`, which is unset in the code and set to 0.6 in
+`fly.toml`.** There and not a default, because it is a number about one
+embedding model: with voyage-4-lite on invented pages, the right page for a
+paraphrase sat at 0.40-0.58 and the nearest page to chit-chat never under
+0.68. It is not fitted on a real wiki: `scripts/related_fit.py` takes that
+measurement on one, read-only, from a laptop that can reach the database.
+Every message with candidates appends
+a `related` event, including one that offered nothing, and the candidates
+passed over are in it with their ranks and distances: that is the data to fit it
+from. The event is appended when the message is handed to the model
+(`related.record`, called from `agent._input_stream`), not when the pages
+were found (`related.find`), because the event is what uses a page up: a
+turn stopped or failed in between showed nobody the note. For a message sent
+into a running turn, handed over is not read: the CLI holds it until its step
+ends, so that event waits (`related.hold`) and `agent._mark_read` appends it
+straight after `user_message_read`. One still held when the turn ends is
+dropped. The wait is also what keeps it out of the middle of a streamed
+reply, where the chat index would have broken a word in two;
+`chat_search.build_passages` ignores the kind as well.
+
+**`GET /api/related` is how you tell whether the timings or the distance are
+a problem, and it reads the events, not a ledger of its own.** Each event
+carries `ms`, how long the lookup took, and `fallback`, set when embeddings
+are on and the lookup got no dense half. A lookup that times out or raises
+now leaves an event too (`status` `timeout` or `error`, no pages, so it uses
+none up): before that the only trace was a warning in the host's logs, gone
+within days. `related.summarise` is pure and answers three things from the
+latest `SUMMARY_LOOKUPS` events: timings over lookups that finished, with
+the ones that did not counted beside them; the distances of pages offered
+on meaning alone against those of candidates in the dense top ten that were
+turned down, which is what moving the ceiling would add; and how many
+offered pages the same turn went on to `Read`. That last is matched through
+`interact.describe_tool_input`, the function that wrote the `tool_use`
+line, and not a second copy of its trimming. Two things it cannot say: a
+message with no candidates leaves no event, so it counts lookups and not
+messages; and a page read in a later turn, where the note still is, is not
+counted. The query has two partial indexes of its own in
+`session_store.SCHEMA`, and the second is not optional: "later in the same
+turn" otherwise walks the primary key to the end of the conversation once
+per lookup, which on one 600,000-event conversation ran past the pool's ten
+seconds and with the index took 20 ms. Both are built at the first startup
+after the deploy, inside the schema statement's 120 seconds.
+
+Two costs. With `VOYAGE_API_KEY` set, the text of every message of four
+words or more is sent to Voyage to be embedded, where before only page text
+and the agent's own queries were. And nothing draws the event yet: it is in
+the durable log for a chip row under the message, which is not built. No real
+agent turn has read one of these notes, so `/api/related` has summarised
+only events a test wrote.
 
 **What was said in chat is searched too, as whole messages.**
 `mcp__chats__search` and `mcp__chats__read` (`app/chat_search.py`) answer
@@ -2041,6 +2153,10 @@ request — the UI mirrors the first of these, and the server is the authority),
 waits for a person, and they resolve in opposite directions).
 `LOCATE_TIMEOUT_SECONDS` (60) is how long `locate_user` waits for a device.
 `MAX_EDIT_BYTES` (1 MB) caps the body a hand edit may save.
+`RELATED_MAX_PAGES` (5) is how many wiki pages may be offered in front of a
+message (`app/related.py`); 0 turns that off. `RELATED_MAX_DISTANCE` (unset
+in the code, 0.6 in `fly.toml`) is the cosine distance within which a page is
+offered on meaning alone.
 `REVIEW_MAX_PER_DAY` (3) is how many turns that went well may be reviewed for
 a skill worth keeping per 24 hours; each is a whole agent turn, and 0 turns
 reviews off without touching reflection on failures.
