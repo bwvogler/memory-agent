@@ -40,17 +40,23 @@ from urllib.parse import unquote, urlsplit
 import httpx
 
 ENV = "PROD_READONLY_DATABASE_URL"
-# Asked ahead of every query, in the same read-only batch: does the role this
-# connected as own a table? The read-only role owns nothing; the app's role
-# owns everything. It is how a copied owner URL is caught whatever its
-# spelling - comparing connection strings missed a dropped `?sslmode`, a
-# `postgres://` scheme and a pooler host name.
+# Asked before every query, as a request of its own: can the role this
+# connected as change any table or view in the app's schemas? The read-only
+# role can change none. The app's role, the mount role, a member of either
+# and a role granted ALL can - which is how a copied URL is caught whatever
+# its spelling, where comparing connection strings missed a dropped
+# `?sslmode`, a `postgres://` scheme and a pooler host name. Its own request,
+# and first, so that a role that fails it never has its query run: not for
+# rows, and not for an error message quoting a cell.
 GUARD = """
     SELECT EXISTS (
         SELECT 1 FROM pg_catalog.pg_class c
-        JOIN   pg_catalog.pg_roles r ON r.oid = c.relowner
-        WHERE  r.rolname = current_user AND c.relkind IN ('r', 'p')
-    ) AS owns_tables
+        JOIN   pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE  n.nspname IN ('public', 'tigerfs')
+          AND  c.relkind IN ('r', 'p', 'v', 'm')
+          AND  pg_catalog.has_table_privilege(
+                   c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
+    ) AS can_write
 """
 DEFAULT_LIMIT = 200
 MAX_CELL = 80
@@ -193,6 +199,34 @@ def database_url(environ: dict[str, str]) -> str:
     return url
 
 
+def _post(client: httpx.Client, url: str, query: str) -> dict[str, Any]:
+    """One statement, in a transaction the server is told is read-only."""
+    try:
+        response = client.post(
+            endpoint(url),
+            headers={
+                "Neon-Connection-String": url,
+                # The server's own read-only transaction, whatever the role's
+                # default is. A batch is how it is asked for.
+                "Neon-Batch-Read-Only": "true",
+            },
+            json={"queries": [{"query": query, "params": []}]},
+        )
+    except httpx.HTTPError as exc:
+        raise Refused(redact(f"could not reach the database: {exc}", url)) from None
+    if response.status_code != httpx.codes.OK:
+        try:
+            message = response.json().get("message") or response.text
+        except ValueError:
+            message = response.text
+        # Redacted before it is cut: a cut through the middle of the password
+        # would leave half of it that no longer matches.
+        refusal = redact(f"the database refused it: {message}", url)
+        raise Refused(refusal[:600])
+    (result,) = response.json()["results"]
+    return result
+
+
 def run(
     sql: str,
     url: str,
@@ -205,42 +239,18 @@ def run(
     own = client is None
     client = client or httpx.Client(timeout=TIMEOUT_SECONDS)
     try:
-        response = client.post(
-            endpoint(url),
-            headers={
-                "Neon-Connection-String": url,
-                # The server's own read-only transaction, whatever the role's
-                # default is. A batch is how it is asked for.
-                "Neon-Batch-Read-Only": "true",
-            },
-            json={
-                "queries": [
-                    {"query": GUARD, "params": []},
-                    {"query": limited(statement, first, limit), "params": []},
-                ]
-            },
-        )
-    except httpx.HTTPError as exc:
-        raise Refused(redact(f"could not reach the database: {exc}", url)) from None
+        guard = _post(client, url, GUARD)
+        if (guard.get("rows") or [{}])[0].get("can_write") is not False:
+            raise Refused(
+                f"the role in {ENV} can change tables in this database. This "
+                "script reads as a role that can change none "
+                "(scripts/dev-readonly-role.sql) or not at all; the query "
+                "was not run."
+            )
+        result = _post(client, url, limited(statement, first, limit))
     finally:
         if own:
             client.close()
-    if response.status_code != httpx.codes.OK:
-        try:
-            message = response.json().get("message") or response.text
-        except ValueError:
-            message = response.text
-        # Redacted before it is cut: a cut through the middle of the password
-        # would leave half of it that no longer matches.
-        refusal = redact(f"the database refused it: {message}", url)
-        raise Refused(refusal[:600])
-    guard, result = response.json()["results"]
-    if (guard.get("rows") or [{}])[0].get("owns_tables") is not False:
-        raise Refused(
-            f"the role in {ENV} owns tables in this database, so it could "
-            "change them. This script reads as a role that owns nothing "
-            "(scripts/dev-readonly-role.sql) or not at all; nothing is shown."
-        )
     rows = result.get("rows") or []
     wrapped = limit > 0 and first in WRAPPED
     more = wrapped and len(rows) > limit

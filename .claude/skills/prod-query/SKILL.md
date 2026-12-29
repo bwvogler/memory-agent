@@ -91,8 +91,8 @@ Two things that trip a first query:
   one inside a string literal; use `chr(59)` if you need the character.
 - A syntax error on a query that looks right: `--` or `/*` inside a string
   literal is cut as a comment. Build the literal another way (`'-' || '-'`).
-- `owns tables in this database`: the variable holds the app's own role, not
-  the read-only one. Tell the person; do not work around it.
+- `can change tables in this database`: the variable holds one of the app's
+  own roles, not the read-only one. Tell the person; do not work around it.
 - A table in the map is `permission denied` or missing: the wiki and the
   session tables may be separate databases, or made by different roles. The
   role file says what to run where.

@@ -29,12 +29,16 @@ URL = "postgresql://dev_readonly:s3cret-pw@db.example.test/neondb?sslmode=requir
 
 def _client(rows=None, *, status=200, body=None, seen=None, owns=False):
     def handler(request: httpx.Request) -> httpx.Response:
+        (query,) = json.loads(request.content)["queries"]
+        if "can_write" in query["query"]:
+            # The guard, always answered: it is a request of its own.
+            guard = {"rows": [{"can_write": owns}]}
+            return httpx.Response(200, json={"results": [guard]})
         if seen is not None:
             seen.append(request)
         if body is not None:
             return httpx.Response(status, json=body)
-        guard = {"rows": [{"owns_tables": owns}]}
-        return httpx.Response(status, json={"results": [guard, {"rows": rows or []}]})
+        return httpx.Response(status, json={"results": [{"rows": rows or []}]})
 
     return httpx.Client(transport=httpx.MockTransport(handler))
 
@@ -118,8 +122,7 @@ def test_a_read_asks_the_server_for_a_read_only_transaction():
     assert str(request.url) == "https://db.example.test/sql"
     assert request.headers["Neon-Batch-Read-Only"] == "true"
     assert request.headers["Neon-Connection-String"] == URL
-    guard, query = json.loads(request.content)["queries"]
-    assert "owns_tables" in guard["query"]
+    (query,) = json.loads(request.content)["queries"]
     # Wrapped, one row past the limit, and without the trailing semicolon.
     assert query["query"] == (
         "SELECT * FROM (\nSELECT kind FROM turn_outcomes\n) AS prod_query_rows "  # noqa: S608
@@ -141,7 +144,7 @@ def test_a_limit_of_zero_sends_the_query_as_written():
 
     pq.run("SELECT n FROM t", URL, limit=0, client=_client([], seen=seen))
 
-    assert json.loads(seen[0].content)["queries"][1]["query"] == "SELECT n FROM t"
+    assert json.loads(seen[0].content)["queries"][0]["query"] == "SELECT n FROM t"
 
 
 @pytest.mark.parametrize("sql", ["EXPLAIN SELECT 1", "SHOW statement_timeout"])
@@ -150,7 +153,7 @@ def test_what_cannot_be_a_subquery_is_not_wrapped(sql):
 
     pq.run(sql, URL, client=_client([], seen=seen))
 
-    assert json.loads(seen[0].content)["queries"][1]["query"] == sql
+    assert json.loads(seen[0].content)["queries"][0]["query"] == sql
 
 
 def test_every_stock_query_is_one_read():
@@ -203,16 +206,36 @@ def test_a_percent_encoded_password_is_redacted_in_both_spellings():
 
 
 @pytest.mark.parametrize("owns", [True, None, "f"])
-def test_a_role_that_owns_tables_is_refused_and_shown_nothing(owns):
-    """The owner's URL under the read-only name, however it is spelled: the
-    database is asked who it connected as. Anything but a plain `false` is a
-    refusal, so a guard that could not answer does not pass."""
-    client = _client([{"secret": "row"}], owns=owns)
+def test_a_role_that_can_write_never_has_its_query_run(owns):
+    """The owner's URL, or the mount role's, under the read-only name: the
+    database is asked what the role can change before anything else is sent.
+    Anything but a plain `false` is a refusal, so a guard that could not
+    answer does not pass - and the query is not sent, so neither its rows nor
+    an error quoting a cell can come back."""
+    seen: list[httpx.Request] = []
+    client = _client([{"secret": "row"}], owns=owns, seen=seen)
 
-    with pytest.raises(pq.Refused, match="owns tables") as refusal:
+    with pytest.raises(pq.Refused, match="can change tables"):
         pq.run("SELECT 1", URL, client=client)
 
-    assert "row" not in str(refusal.value).replace("role", "")
+    assert seen == []
+
+
+def test_the_guard_is_asked_first_and_read_only():
+    order: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        (query,) = json.loads(request.content)["queries"]
+        guard = "can_write" in query["query"]
+        order.append("guard" if guard else "query")
+        assert request.headers["Neon-Batch-Read-Only"] == "true"
+        row = {"can_write": False} if guard else {"n": 1}
+        return httpx.Response(200, json={"results": [{"rows": [row]}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    assert pq.run("SELECT 1 AS n", URL, client=client) == ([{"n": 1}], False)
+    assert order == ["guard", "query"]
 
 
 def test_an_advisory_lock_is_never_sent():

@@ -836,9 +836,10 @@ any function PUBLIC may execute. And an advisory lock is taken even with the
 default on, which matters because `kb.claim_schedule` uses one. The script's
 every query runs in a transaction the server is told is read-only, which
 closes all of those but the lock, so it refuses any query naming
-`pg_advisory`. It also asks the database, ahead of each query, whether the
-role it connected as owns a table, and shows nothing if so: that is how the
-owner's URL under the read-only name is caught, however it is spelled.
+`pg_advisory`. It also asks the database, before each query and as a request
+of its own, whether the role it connected as can change any table, and does
+not send the query if so: that is how the owner's URL, or the mount role's,
+under the read-only name is caught, however it is spelled.
 
 **Ideas about the image live in a second ledger, in git.** The agent is the
 only user who sees this product from the inside, and most of what it files is
