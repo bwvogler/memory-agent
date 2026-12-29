@@ -2519,6 +2519,13 @@ async def main():
         "WHERE turn_id = $1", 'r5-' + tag)
     await s.record_turn_outcome(
         'r5-' + tag, 'dev@localhost', 'stopped', None, [], kind='scheduled')
+    # It failed in setup and began no session: the old one carries on.
+    base = await s.session_baseline('unseen-' + tag, 'r2-' + tag)
+    assert base == {'cost_usd': 0.50, 'models': None}, base
+    # It got as far as a session of its own: nothing before it counts.
+    await s._pool.execute(
+        "INSERT INTO conversation_events (conversation_id, seq, turn_id, kind, data) "
+        "VALUES ($1, 900001, $2, 'session', 'fresh')", raw, 'r5-' + tag)
     assert await s.session_baseline('unseen-' + tag, 'r2-' + tag) is None
     assert await s.repair_session_costs() == 2
 

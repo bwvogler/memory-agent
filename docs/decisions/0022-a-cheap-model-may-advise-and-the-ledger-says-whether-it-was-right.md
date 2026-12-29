@@ -550,7 +550,9 @@ session, where a scheduled run starts its own; that row is now measured from
 nothing. A live turn in a conversation the repair has not reached is
 measured from the conversation's newest unrepaired total, ahead of any row
 that names its session (after a rollback those are stale), unless a
-scheduled run came between, with or without figures of its own. What stays: a fresh session started for any other reason, whose first
+scheduled run that began a session came between, with or without figures of
+its own. Its `session` event is what says it began one: a run that failed in
+setup has none, and the chat's old session carries on past it. What stays: a fresh session started for any other reason, whose first
 total is not below the old session's last, cannot be told from a continued
 one and is under-charged by the old total. The reviewer also measured, with
 the CLI against a stub API, that a session's totals carry on per session id

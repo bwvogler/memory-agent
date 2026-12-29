@@ -195,6 +195,10 @@ CREATE INDEX IF NOT EXISTS conversation_events_related_idx
     ON conversation_events (created_at) WHERE kind = 'related';
 CREATE INDEX IF NOT EXISTS conversation_events_tool_use_idx
     ON conversation_events (conversation_id, turn_id, seq) WHERE kind = 'tool_use';
+-- One per turn: the CLI session a turn began or resumed. session_baseline
+-- asks whether a scheduled run got as far as beginning one.
+CREATE INDEX IF NOT EXISTS conversation_events_session_idx
+    ON conversation_events (conversation_id, turn_id) WHERE kind = 'session';
 
 CREATE TABLE IF NOT EXISTS conversation_turns (
     turn_id TEXT PRIMARY KEY,
@@ -659,10 +663,16 @@ class PostgresSessionStore:
                 JOIN   turn_outcomes o ON o.turn_id = t.turn_id
                 WHERE  mine.turn_id = $1
                   AND  mine.kind IS DISTINCT FROM 'scheduled'
-                  -- A scheduled run counts with or without figures: it
-                  -- began a new session, so nothing before it is this
-                  -- turn's baseline, and the search stops there.
-                  AND  (t.kind = 'scheduled'
+                  -- A scheduled run that began a session counts with or
+                  -- without figures: nothing before it is this turn's
+                  -- baseline, and the search stops there. Its `session`
+                  -- event is the proof it began one; a run that failed in
+                  -- setup has none, and the old session carries on past it.
+                  AND  ((t.kind = 'scheduled' AND EXISTS (
+                            SELECT 1 FROM conversation_events e
+                            WHERE  e.conversation_id = t.conversation_id
+                              AND  e.turn_id = t.turn_id
+                              AND  e.kind = 'session'))
                         OR o.cost_usd IS NOT NULL OR o.model_usage IS NOT NULL
                         OR o.session_cost_usd IS NOT NULL
                         OR o.session_model_usage IS NOT NULL)
