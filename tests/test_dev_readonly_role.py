@@ -40,6 +40,10 @@ GUARD = re.search(
     ).read_text(),
     re.S,
 ).group(1)
+WRITERS = {
+    "dev_role_writes_public": "public.dev_role_probe",
+    "dev_role_writes_wiki": "tigerfs.memory",
+}
 WRITES = {
     "insert": "INSERT INTO dev_role_probe (n) VALUES (2)",
     "update": "UPDATE dev_role_probe SET n = 3",
@@ -127,6 +131,14 @@ async def main():
             await role.close()
         async with owner.transaction(readonly=True):
             out["guard_as_owner"] = await owner.fetchval(GUARD)
+        # One role per schema the guard names, able to write one table there
+        # and nothing else: each half of the guard's schema list on its own.
+        for name, table in WRITERS.items():
+            await owner.execute(f"CREATE ROLE {name}")
+            await owner.execute(f"GRANT INSERT ON {table} TO {name}")
+            async with owner.transaction(readonly=True):
+                await owner.execute(f"SET LOCAL ROLE {name}")
+                out["guard_as_" + name] = await owner.fetchval(GUARD)
         out["probe_row_survived"] = await owner.fetchval(
             "SELECT n FROM dev_role_probe"
         )
@@ -134,6 +146,10 @@ async def main():
             "SELECT to_regclass('public.dev_role_made') IS NOT NULL"
         )
     finally:
+        for name in WRITERS:
+            if await owner.fetchval("SELECT 1 FROM pg_roles WHERE rolname = $1", name):
+                await owner.execute(f"DROP OWNED BY {name}")
+            await owner.execute(f"DROP ROLE IF EXISTS {name}")
         for leftover in ("dev_role_probe", "dev_role_later", "dev_role_made"):
             await owner.execute(f"DROP TABLE IF EXISTS {leftover}")
         await owner.close()
@@ -198,6 +214,10 @@ def test_the_query_tools_guard_tells_the_two_roles_apart(dev_role):
     would otherwise pass the owner with every test green."""
     assert dev_role["guard_as_role"] is False
     assert dev_role["guard_as_owner"] is True
+    # The owner can write in both schemas, so it would pass with either name
+    # misspelt. These two can each write in exactly one.
+    assert dev_role["guard_as_dev_role_writes_public"] is True
+    assert dev_role["guard_as_dev_role_writes_wiki"] is True
 
 
 def test_nothing_was_changed(dev_role):
