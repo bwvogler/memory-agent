@@ -16,6 +16,10 @@ Nothing here is undoable through a savepoint — the volume that holds the bead
 ledger, `kb.git`, and per-user scratch is unreplicated (ADR 0009). Every rule
 below exists because a version of it already went wrong once.
 
+To only *read* production's database - costs, decisions, a turn, a
+conversation - use the `prod-query` skill instead. It needs no ssh, wakes no
+machine and cannot write.
+
 ## Non-Negotiable Rules
 
 1. **`scripts/fly.sh` is read-only by default.** `tasks add|update|note` and
