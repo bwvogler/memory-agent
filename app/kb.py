@@ -1679,6 +1679,17 @@ async def get_schedule(schedule_id: str) -> dict[str, Any] | None:
     return _schedule_row(row) if row else None
 
 
+async def is_schedule_chat(conversation_id: str) -> bool:
+    """Whether a schedule that still exists reports into this chat."""
+    return bool(
+        await _read(
+            "fetchval",
+            "SELECT EXISTS (SELECT 1 FROM public.schedules WHERE conversation_id = $1)",
+            conversation_id,
+        )
+    )
+
+
 async def list_schedule_runs(schedule_id: str, limit: int = 20) -> list[dict[str, Any]]:
     rows = await _read(
         "fetch",

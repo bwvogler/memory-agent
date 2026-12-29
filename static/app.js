@@ -4139,7 +4139,10 @@ async function boot() {
   else openKbPath(initialKbPath || '', { push: false });
 
   const conversationList = await loadConversations();
-  let target = initialConversationIdFromUrl() || (conversationList[0] && conversationList[0].id);
+  // A run lifts its chat to the top like any turn, but the chat to land in is
+  // the last one a person was in; the picker's dot says a run has news.
+  const lastUsed = conversationList.find((c) => !c.unattended);
+  let target = initialConversationIdFromUrl() || (lastUsed && lastUsed.id);
   if (!target) {
     const res = await fetch('/api/conversations', { method: 'POST' });
     if (res.ok) target = (await res.json()).conversation_id;

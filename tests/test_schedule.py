@@ -155,6 +155,15 @@ def test_a_partial_change_keeps_the_rest():
             ],
             False,
         ),
+        # close_question has no target; its event is the only trace.
+        (
+            [
+                ("tool_use", '{"name": "mcp__ask__close_question"}'),
+                ("kb_removed", '{"path": "wiki/questions/a.md"}'),
+                ("text_delta", "NOTHING TO REPORT"),
+            ],
+            False,
+        ),
         ([("text_delta", "NOTHING TO REPORT except the boiler")], False),
         ([], False),
     ],
@@ -366,6 +375,8 @@ def table(monkeypatch):
     monkeypatch.setattr(schedule, "_next_due", None)
     monkeypatch.setattr(schedule, "_check_at", 0.0)
     monkeypatch.setattr(schedule, "_closing", False)
+    monkeypatch.setattr(schedule, "_misses", 0)
+    monkeypatch.setattr(schedule, "_retry_at", 0.0)
     monkeypatch.setattr(schedule, "_FINISH_DELAYS", (0.0, 0.0))
     return store
 
@@ -500,14 +511,97 @@ def test_over_the_cap_it_says_so_and_frees_the_instance(reg, table, ran, news):
 def test_a_claim_that_fails_frees_the_instance_and_backs_off(
     reg, table, ran, news, monkeypatch
 ):
+    tries = []
+
     async def boom(*_a, **_k):
+        tries.append(1)
         raise OSError
 
     monkeypatch.setattr(kb, "claim_schedule", boom)
     asyncio.run(_dispatch())
     assert ran == []
     assert reg.running() is None
+    # Still busy, so the timer holds the machine for the retry - which is not
+    # made on the next poll.
+    assert schedule.due_now()
+    asyncio.run(_dispatch())
+    assert len(tries) == 1
+
+    # A database that stays down does not hold it for ever, and is still tried.
+    for _ in range(schedule.HOLD_MISSES):
+        monkeypatch.setattr(schedule, "_retry_at", 0.0)
+        asyncio.run(_dispatch())
     assert not schedule.due_now()
+    assert len(tries) == 1 + schedule.HOLD_MISSES
+
+    monkeypatch.setattr(schedule, "_retry_at", 0.0)
+    monkeypatch.setattr(kb, "claim_schedule", table.claim)
+    asyncio.run(_dispatch())
+    assert len(ran) == 1
+    assert schedule._misses == 0
+
+
+def test_a_write_the_buffer_has_dropped_is_still_news(table, news, monkeypatch):
+    """The in-memory tail keeps the newest events; the store has them all."""
+    monkeypatch.setattr(conversations, "_conversations", {})
+    stored = [
+        {"kind": "tool_use", "data": '{"name": "Write", "target": {"path": "a.md"}}'},
+        {"kind": "text_delta", "data": schedule.QUIET},
+    ]
+
+    async def turn_events(_conv, _turn):
+        return stored
+
+    monkeypatch.setattr(conversations, "turn_events", turn_events)
+    run = {**table.row, "run_id": "r"}
+
+    async def go():
+        conv = await conversations.get_or_load(CONV)
+        conv.append("text_delta", schedule.QUIET, turn_id="t")
+        await schedule.finish(run, _ended())
+        stored.clear()  # no store, or a fault: the tail answers
+        await schedule.finish(run, _ended())
+
+    asyncio.run(go())
+    assert [f[1] for f in table.finished] == ["done", "quiet"]
+    assert news == [CONV]
+
+
+@pytest.mark.parametrize("ours", [True, False, None])
+def test_a_skill_change_marks_only_a_schedules_chat(news, monkeypatch, ours):
+    async def is_schedule_chat(_conv):
+        if ours is None:
+            raise OSError
+        return ours
+
+    monkeypatch.setattr(kb, "is_schedule_chat", is_schedule_chat)
+    asyncio.run(schedule.mark_skill_change(CONV))
+    assert news == ([] if ours is False else [CONV])
+
+
+def test_a_one_time_schedule_that_was_missed_cannot_be_resumed(monkeypatch):
+    spec = schedule.parse_spec(
+        {"every": "once", "at": "09:00", "date": "2020-01-01", **ZURICH}
+    )
+
+    async def get_schedule(_id):
+        return {"id": "sch-1", "spec": spec, "next_run_at": None}
+
+    async def update_schedule(*_a, **_k):
+        raise AssertionError
+
+    monkeypatch.setattr(kb, "get_schedule", get_schedule)
+    monkeypatch.setattr(kb, "update_schedule", update_schedule)
+    who = auth.Identity(email="b@e.com", subject="b")
+
+    class Req:
+        async def json(self):
+            return {"enabled": True}
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(main.schedule_change("sch-1", cast("Any", Req()), who))
+    assert refused.value.status_code == 409
+    assert "already passed" in refused.value.detail
 
 
 def test_a_shutdown_leaves_the_run_for_the_next_process(table, news, monkeypatch):

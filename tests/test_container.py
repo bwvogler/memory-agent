@@ -2312,6 +2312,21 @@ async def main_():
     left = {k for k, conv in ids.items() if await s.get_conversation(conv)}
     assert left == {'event', 'turn', 'session', 'title'}, left
     assert await s.delete_empty_conversations() == 0
+
+    # Which chats the page may open by itself: not one a run spoke in last.
+    async def unattended(conv):
+        rows = await s.list_conversations()
+        return next(r['unattended'] for r in rows if r['id'] == conv)
+
+    conv = ids['title']
+    seen = [await unattended(conv)]
+    await s.set_conversation_news(conv)  # a note about a skipped run, no turn
+    seen.append(await unattended(conv))
+    await s.create_conversation_turn('r-' + conv, conv, 'dev@localhost', 'scheduled')
+    seen.append(await unattended(conv))
+    await s.create_conversation_turn('p-' + conv, conv, 'dev@localhost', 'chat')
+    seen.append(await unattended(conv))
+    assert seen == [False, True, True, False], seen
     await s.close()
 
 asyncio.run(main_())
@@ -2802,6 +2817,7 @@ async def main():
     again = await kb.get_schedule(row["id"])
     out["due_again"] = again["next_run_at"] <= datetime.now(UTC)
     retry = await claim(row, again["next_run_at"])
+    out["chats"] = [await kb.is_schedule_chat(c) for c in ("f" * 32, "e" * 32)]
     out["is_retry"] = retry["retry"]
     await kb.rearm_interrupted_runs()
     out["not_twice"] = await due_later(row)
@@ -2867,6 +2883,7 @@ def test_a_schedule_is_claimed_once_and_paused_on_the_real_tables(stack):
     assert out["rearmed"]
     assert out["due_again"]
     assert out["is_retry"]
+    assert out["chats"] == [True, False]
     assert out["not_twice"]
     assert out["late_finish"] is False
     assert out["paused"] == [False, False, False, False, False, True]
@@ -2915,6 +2932,7 @@ def test_a_due_schedule_runs_through_the_app_and_marks_its_chat(stack):
         (chat,) = [c for c in listed if c["id"] == conversation_id]
         assert chat["title"] == "Scheduled: Smoke run"
         assert chat["news_at"]
+        assert chat["unattended"]
 
         paused = httpx.post(
             f"{stack}/api/schedules/{schedule_id}", json={"enabled": False}

@@ -179,6 +179,8 @@ CREATE TABLE IF NOT EXISTS conversation_turns (
     started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     ended_at TIMESTAMPTZ
 );
+-- `Turn.kind`: `chat` or `scheduled`. Null for turns from before the column.
+ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS kind TEXT;
 
 CREATE INDEX IF NOT EXISTS conversation_turns_conv_idx
     ON conversation_turns (conversation_id);
@@ -997,7 +999,12 @@ class PostgresSessionStore:
 
     @_retry_read
     async def list_conversations(self, *, limit: int = 100) -> list[dict]:
-        """Newest first. `last_actor` is whoever started the most recent turn."""
+        """Newest first. `last_actor` is whoever started the most recent turn.
+
+        `unattended` is a chat a scheduled run spoke in last, with nobody in
+        it since: the page does not open one by itself. A chat with news and
+        no turn at all holds only a note that a run was skipped.
+        """
         async with self._conn() as conn:
             rows = await conn.fetch(
                 """
@@ -1005,7 +1012,13 @@ class PostgresSessionStore:
                        c.archived, c.news_at,
                        (SELECT t.actor_email FROM conversation_turns t
                         WHERE t.conversation_id = c.id
-                        ORDER BY t.started_at DESC LIMIT 1) AS last_actor
+                        ORDER BY t.started_at DESC LIMIT 1) AS last_actor,
+                       coalesce(
+                           (SELECT coalesce(t.kind, 'chat') = 'scheduled'
+                            FROM conversation_turns t
+                            WHERE t.conversation_id = c.id
+                            ORDER BY t.started_at DESC LIMIT 1),
+                           c.news_at IS NOT NULL) AS unattended
                 FROM conversations c
                 WHERE NOT c.archived
                 ORDER BY c.updated_at DESC
@@ -1187,17 +1200,18 @@ class PostgresSessionStore:
         return [dict(r) for r in rows]
 
     async def create_conversation_turn(
-        self, turn_id: str, conversation_id: str, actor_email: str
+        self, turn_id: str, conversation_id: str, actor_email: str, kind: str = "chat"
     ) -> None:
         async with self._conn() as conn:
             await conn.execute(
                 "INSERT INTO conversation_turns "
-                "(turn_id, conversation_id, actor_email, state) "
-                "VALUES ($1, $2, $3, 'running') "
+                "(turn_id, conversation_id, actor_email, kind, state) "
+                "VALUES ($1, $2, $3, $4, 'running') "
                 "ON CONFLICT (turn_id) DO NOTHING",
                 turn_id,
                 conversation_id,
                 actor_email,
+                kind,
             )
 
     @_retry_read

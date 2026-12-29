@@ -361,13 +361,13 @@ class ConversationRegistry:
     # even if this bookkeeping row is not.
 
     async def record_turn_start(
-        self, turn_id: str, conversation_id: str, actor_email: str
+        self, turn_id: str, conversation_id: str, actor_email: str, kind: str = "chat"
     ) -> None:
         if self._store is None:
             return
         try:
             await self._store.create_conversation_turn(
-                turn_id, conversation_id, actor_email
+                turn_id, conversation_id, actor_email, kind
             )
         except Exception:
             log.exception("could not record the start of turn %s", turn_id)

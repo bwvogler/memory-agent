@@ -1648,7 +1648,15 @@ is left out of chat search, being the same text every time.
 
 `NOTHING TO REPORT` with no page changed leaves the chat unmarked; anything
 else sets `conversations.news_at`, which each device compares with what it last
-opened. A failure always marks it and the third in a row pauses the schedule. A
+opened. "Changed" is read from the store's copy of the turn, since the in-memory
+tail drops a long run's early write, and counts `kb_removed`. A failure always
+marks it and the third in a row pauses the schedule. A skill change a run's
+reflection made marks it too (`schedule.mark_skill_change`), because the wide
+remit rests on someone being shown it. A run lifts its chat in the list, so
+`list_conversations` returns `unattended` (from `conversation_turns.kind`) and
+the page lands in the newest chat without it. A start that fails keeps `busy`
+true for `HOLD_MISSES` tries a minute apart, or the retry would run with nothing
+holding the machine. A
 run left `started` is one a restart cut off: it is made due once more, which is
 why `schedule.finish` does nothing once `schedule.stop()` has been called - the
 cancel a shutdown sends looks like someone pressing Stop. Times are "around",

@@ -28,7 +28,8 @@ ordinary conversation turn that nobody typed.** `app/schedule.py` owns both.
 - **The timer is `.github/workflows/tick.yml`,** every 15 minutes. It requests
   `/healthz`, which wakes the machine, and keeps requesting it while `busy` is
   true, which is what holds the machine up until the run ends. `busy` therefore
-  includes "a schedule is due". It holds no secret: `/healthz` is
+  includes "a schedule is due", also through the first few failed attempts to
+  start one. It holds no secret: `/healthz` is
   unauthenticated, and all a stranger can cause by calling it is what was
   already due.
 - **The database is the queue.** A due schedule stays due until the instance is
@@ -54,7 +55,12 @@ ordinary conversation turn that nobody typed.** `app/schedule.py` owns both.
   joins a run, where no permission could be asked.
 - **Quiet is a result.** A run that ends with exactly `NOTHING TO REPORT` and
   changed no page leaves the chat unmarked. Anything else marks it, a failure
-  always does, and the third failure in a row pauses the schedule.
+  always does, and the third failure in a row pauses the schedule. A skill
+  changed by the reflection a run started marks it too: ADR 0008 allows that
+  change because someone is shown it, and in a quiet run's chat nobody was.
+- **Opening the app does not land in a schedule's chat.** A run moves its chat
+  up the list like any turn, so the page opens the newest chat a person spoke
+  in last, and the mark on the picker says the other has news.
 - **`SCHEDULE_MAX_RUNS_PER_DAY` (8) caps the spend,** counted from the runs
   table, whose rows outlive a deleted schedule. A run over the cap is recorded
   as skipped and said in the chat. 0 turns the scheduler off.

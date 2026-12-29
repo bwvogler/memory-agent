@@ -1523,6 +1523,8 @@ async def run_reflection(
                     turn_id=origin[1],
                     **evolve.announcement(record),
                 )
+            if turn.skill_changes:
+                await schedule.mark_skill_change(origin[0])
 
 
 SALVAGE_SECONDS = 30.0
@@ -2555,7 +2557,7 @@ async def _run_turn(
             # row saying it started.
             if turn.conversation_id and turn.actor_email:
                 await conversations.record_turn_start(
-                    turn.id, turn.conversation_id, turn.actor_email
+                    turn.id, turn.conversation_id, turn.actor_email, turn.kind
                 )
 
             # Before the savepoint, so reverting this turn does not undo it.

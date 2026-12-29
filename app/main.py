@@ -2109,7 +2109,10 @@ async def schedule_change(
     if not isinstance(on, bool):
         raise HTTPException(400, "enabled must be true or false")
     with _schedules_reachable():
-        row = await schedule.set_enabled(schedule_id, on=on)
+        try:
+            row = await schedule.set_enabled(schedule_id, on=on)
+        except schedule.ScheduleError as exc:
+            raise HTTPException(409, str(exc)) from exc
     if row is None:
         raise HTTPException(404, "no such schedule")
     log.info("%s set schedule %s enabled=%s", identity.email, schedule_id, on)

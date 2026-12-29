@@ -289,6 +289,8 @@ def is_quiet(events: Iterable[tuple[str, str]]) -> bool:
             deltas.append(data)
         elif kind == "text":
             whole.append(data)
+        elif kind == "kb_removed":  # close_question, which carries no target
+            return False
         elif kind == "tool_use":
             deltas, whole = [], []
             try:
@@ -309,6 +311,12 @@ _state: dict[str, Any] = {"state": "unknown"}
 _next_due: float | None = None
 _check_at = 0.0
 _closing = False
+# Tries in a row that could not start what is due, and when to try again.
+_misses = 0
+_retry_at = 0.0
+# How many of those `busy` is still reported for: a wake-up whose first write
+# failed is worth holding the machine for, a database that is down is not.
+HOLD_MISSES = 3
 
 
 def enabled() -> bool:
@@ -320,12 +328,14 @@ def due_now() -> bool:
 
     Part of `/healthz`'s `busy`: the timer that woke the machine keeps polling
     while it is true, which is what holds the machine up until the run starts.
+    So a start that failed still counts, for the first few: letting go then
+    would leave the retry to run with nothing keeping the host awake.
     """
-    return (
-        _state["state"] == "ready"
-        and _next_due is not None
-        and _next_due <= time.time()
-    )
+    return _is_due() and _misses < HOLD_MISSES
+
+
+def _is_due() -> bool:
+    return enabled() and _next_due is not None and _next_due <= time.time()
 
 
 def status() -> dict[str, Any]:
@@ -364,11 +374,12 @@ async def refresh() -> None:
 
 
 def back_off() -> None:
-    """A due schedule could not be started. Look again in a minute rather than
-    every few seconds, and stop reporting `busy` for it in between."""
-    global _check_at  # noqa: PLW0603
+    """A due schedule could not be started. Try again in a minute rather than
+    every few seconds."""
+    global _misses, _retry_at  # noqa: PLW0603
     _state["state"] = "unavailable"
-    _check_at = time.time() + REFRESH_SECONDS
+    _misses += 1
+    _retry_at = time.time() + REFRESH_SECONDS
 
 
 async def start() -> None:
@@ -398,19 +409,19 @@ async def due() -> dict[str, Any] | None:
     Cheap when nothing is due: the cached time answers, and the table is read
     at most once a minute.
     """
-    if not enabled():
+    if not enabled() or time.time() < _retry_at:
         return None
-    if not due_now():
+    if not _is_due():
         if time.time() < _check_at:
             return None
         await refresh()
-        if not due_now():
+        if not _is_due():
             return None
     try:
         row = await kb.next_due_schedule()
     except Exception:
         log.exception("could not read the due schedule")
-        _state["state"] = "unavailable"
+        back_off()
         return None
     if row is None:  # paused or deleted since the cached time was read
         await refresh()
@@ -424,6 +435,7 @@ async def claim(row: Mapping[str, Any], turn_id: str) -> dict[str, Any] | None:
     not left due: a schedule waiting for the cap would hold `busy` true all day.
     Raises on a database fault; the caller ends the turn it had begun.
     """
+    global _misses  # noqa: PLW0603
     run = await kb.claim_schedule(
         row["id"],
         row["next_run_at"],
@@ -432,6 +444,7 @@ async def claim(row: Mapping[str, Any], turn_id: str) -> dict[str, Any] | None:
         turn_id=turn_id,
         max_per_day=config.schedule_max_runs_per_day,
     )
+    _misses = 0
     if run is None:
         return None
     if run["state"] == "skipped":
@@ -469,9 +482,14 @@ async def finish(run: Mapping[str, Any], turn: Turn) -> None:
     if _closing:
         return
     conv = await conversations.get_or_load(run["conversation_id"])
-    state = outcome(
-        turn, [(e.kind, e.data) for e in conv.events if e.turn_id == turn.id]
-    )
+    tail = [(e.kind, e.data) for e in conv.events if e.turn_id == turn.id]
+    state = outcome(turn, tail)
+    if state == "quiet":
+        # The tail is the newest few thousand events, so a long run's early
+        # write may have fallen out of it. The store has the whole turn.
+        whole = await conversations.turn_events(run["conversation_id"], turn.id)
+        if whole:
+            state = outcome(turn, [(e["kind"], e["data"]) for e in whole])
     paused = False
     for delay in _FINISH_DELAYS:
         await asyncio.sleep(delay)
@@ -507,6 +525,23 @@ async def tell(row: Mapping[str, Any], text: str) -> None:
         log.exception("could not tell %s's chat: %s", row["id"], text)
 
 
+async def mark_skill_change(conversation_id: str) -> None:
+    """A reflection put a skill change's card in this chat: mark it if the chat
+    is a schedule's. Never raises.
+
+    The wide remit rests on the change being shown to someone. In a chat a
+    person was talking in, it is; in a schedule's, the run may have been quiet
+    and nobody was there.
+    """
+    try:
+        ours = await kb.is_schedule_chat(conversation_id)
+    except Exception:
+        log.exception("could not tell whether %s is a schedule's", conversation_id)
+        ours = True  # a needless mark costs a glance, a missing one the notice
+    if ours:
+        await conversations.mark_news(conversation_id)
+
+
 def chat_title(name: str) -> str:
     return f"Scheduled: {name}"
 
@@ -539,11 +574,16 @@ async def create(created_by: str, args: Mapping[str, Any]) -> dict[str, Any]:
 
 
 async def set_enabled(schedule_id: str, *, on: bool) -> dict[str, Any] | None:
-    """Pause or resume. Resuming counts from now: nothing missed is made up."""
+    """Pause or resume. Resuming counts from now: nothing missed is made up,
+    so a one-time schedule whose moment passed while paused is refused rather
+    than switched on to never run."""
     row = await kb.get_schedule(schedule_id)
     if row is None:
         return None
     due = next_run(row["spec"], datetime.now(UTC)) if on else row["next_run_at"]
+    if on and due is None:
+        msg = "That time has already passed. Ask the agent to give it a new one."
+        raise ScheduleError(msg)
     row = await kb.update_schedule(
         schedule_id, enabled=on, next_run_at=due, **({"failures": 0} if on else {})
     )
