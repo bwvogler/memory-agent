@@ -313,10 +313,14 @@ _check_at = 0.0
 _closing = False
 # Tries in a row that could not start what is due, and when to try again.
 _misses = 0
+_missed_at = 0.0
 _retry_at = 0.0
 # How many of those `busy` is still reported for: a wake-up whose first write
 # failed is worth holding the machine for, a database that is down is not.
 HOLD_MISSES = 3
+# A count older than this belongs to an earlier outage, usually from before the
+# machine was suspended, and must not cost the next wake-up its hold.
+MISS_EXPIRY_SECONDS = 300
 
 
 def enabled() -> bool:
@@ -331,7 +335,11 @@ def due_now() -> bool:
     So a start that failed still counts, for the first few: letting go then
     would leave the retry to run with nothing keeping the host awake.
     """
-    return _is_due() and _misses < HOLD_MISSES
+    return _is_due() and _recent_misses() < HOLD_MISSES
+
+
+def _recent_misses() -> int:
+    return _misses if time.time() - _missed_at < MISS_EXPIRY_SECONDS else 0
 
 
 def _is_due() -> bool:
@@ -376,10 +384,11 @@ async def refresh() -> None:
 def back_off() -> None:
     """A due schedule could not be started. Try again in a minute rather than
     every few seconds."""
-    global _misses, _retry_at  # noqa: PLW0603
+    global _misses, _missed_at, _retry_at  # noqa: PLW0603
     _state["state"] = "unavailable"
-    _misses += 1
-    _retry_at = time.time() + REFRESH_SECONDS
+    _misses = _recent_misses() + 1
+    _missed_at = time.time()
+    _retry_at = _missed_at + REFRESH_SECONDS
 
 
 async def start() -> None:
@@ -409,6 +418,7 @@ async def due() -> dict[str, Any] | None:
     Cheap when nothing is due: the cached time answers, and the table is read
     at most once a minute.
     """
+    global _misses  # noqa: PLW0603
     if not enabled() or time.time() < _retry_at:
         return None
     if not _is_due():
@@ -424,6 +434,7 @@ async def due() -> dict[str, Any] | None:
         back_off()
         return None
     if row is None:  # paused or deleted since the cached time was read
+        _misses = 0
         await refresh()
     return row
 

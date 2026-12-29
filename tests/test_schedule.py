@@ -8,10 +8,12 @@ permission card, and that a run goes through the one door every turn does.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import subprocess
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -187,6 +189,15 @@ def test_how_a_run_ended():
     assert schedule.outcome(_ended(TurnState.ERROR, "error"), quiet) == "failed"
     stopped = _ended(reason=signals.OUTCOME_STOPPED)
     assert schedule.outcome(stopped, quiet) == "stopped"
+
+
+@pytest.fixture(autouse=True)
+def scratch(monkeypatch, tmp_path):
+    """Building a turn's options makes its scratch directory, and the default
+    /work is writable here only for root."""
+    for module in (agent, kb):
+        here = dataclasses.replace(module.config, work_dir=str(tmp_path / "work"))
+        monkeypatch.setattr(module, "config", here)
 
 
 # --- who may set one up -------------------------------------------------------------
@@ -376,6 +387,7 @@ def table(monkeypatch):
     monkeypatch.setattr(schedule, "_check_at", 0.0)
     monkeypatch.setattr(schedule, "_closing", False)
     monkeypatch.setattr(schedule, "_misses", 0)
+    monkeypatch.setattr(schedule, "_missed_at", 0.0)
     monkeypatch.setattr(schedule, "_retry_at", 0.0)
     monkeypatch.setattr(schedule, "_FINISH_DELAYS", (0.0, 0.0))
     return store
@@ -539,6 +551,35 @@ def test_a_claim_that_fails_frees_the_instance_and_backs_off(
     asyncio.run(_dispatch())
     assert len(ran) == 1
     assert schedule._misses == 0
+
+
+def test_an_old_outage_does_not_cost_the_next_wake_its_hold(table, monkeypatch):
+    asyncio.run(schedule.refresh())
+    for _ in range(schedule.HOLD_MISSES):
+        schedule.back_off()
+    assert not schedule.due_now()
+
+    # Suspended since; the tick that wakes it must be told to stay.
+    now = time.time()
+    later = now + schedule.MISS_EXPIRY_SECONDS + 1
+    monkeypatch.setattr(schedule.time, "time", lambda: later)
+    assert schedule.due_now()
+    schedule.back_off()
+    assert schedule.due_now()  # and it counts from the start again
+
+
+def test_misses_end_with_the_schedule_they_were_about(table, monkeypatch):
+    asyncio.run(schedule.refresh())
+    for _ in range(schedule.HOLD_MISSES):
+        schedule.back_off()
+    monkeypatch.setattr(schedule, "_retry_at", 0.0)
+
+    async def gone():
+        return None
+
+    monkeypatch.setattr(kb, "next_due_schedule", gone)
+    assert asyncio.run(schedule.due()) is None
+    assert schedule.due_now()  # whatever falls due next is held for
 
 
 def test_a_write_the_buffer_has_dropped_is_still_news(table, news, monkeypatch):
