@@ -27,14 +27,42 @@ from app import agent
 BUNDLED_CLI = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
 
 
-def _reply(model: str) -> bytes:
-    """One finished assistant message, as the API streams it."""
+# Far above the few seconds a turn takes, and far below a CI job's limit.
+TURN_TIMEOUT_SECONDS = 60
+
+
+def _signature(request: dict) -> str:
+    """What the stub signs thinking with: the system prompt it came from."""
+    # Only the marker, since the CLI's own part of the prompt is not ours.
+    return "new" if "NEW-GUIDE-TEXT" in json.dumps(request["system"]) else "old"
+
+
+def _misplaced_thinking(request: dict) -> str | None:
+    """The API's complaint about thinking produced under another prompt."""
+    for i, message in enumerate(request["messages"]):
+        blocks = message["content"] if isinstance(message["content"], list) else []
+        for j, block in enumerate(blocks):
+            if block["type"] == "thinking" and (
+                block["signature"] != _signature(request)
+            ):
+                return (
+                    f"messages.{i}.content.{j}: Invalid `signature` in `thinking` "
+                    "block. The block is bound to a different conversation. "
+                    "Remove the block, or set "
+                    "`thinking.block_binding.prefix_mismatch_behavior` to "
+                    '"drop_block".'
+                )
+    return None
+
+
+def _reply(request: dict) -> bytes:
+    """One finished assistant message, thinking first, as the API streams it."""
     usage = {"input_tokens": 1, "output_tokens": 1}
     message = {
         "id": "msg_stub",
         "type": "message",
         "role": "assistant",
-        "model": model,
+        "model": request["model"],
         "content": [],
         "stop_reason": None,
         "stop_sequence": None,
@@ -45,14 +73,25 @@ def _reply(model: str) -> bytes:
         {
             "type": "content_block_start",
             "index": 0,
-            "content_block": {"type": "text", "text": ""},
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""},
         },
         {
             "type": "content_block_delta",
             "index": 0,
-            "delta": {"type": "text_delta", "text": "ok"},
+            "delta": {"type": "signature_delta", "signature": _signature(request)},
         },
         {"type": "content_block_stop", "index": 0},
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {"type": "text", "text": ""},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "text_delta", "text": "ok"},
+        },
+        {"type": "content_block_stop", "index": 1},
         {
             "type": "message_delta",
             "delta": {"stop_reason": "end_turn", "stop_sequence": None},
@@ -67,20 +106,32 @@ def _reply(model: str) -> bytes:
 
 @pytest.fixture
 def requests_sent(monkeypatch):
-    """Every Messages request the CLI makes, answered by a stub."""
+    """Every Messages request the CLI makes, answered by a stub.
+
+    One carrying thinking from under another system prompt is refused, as the
+    API may, and gets `"refused": True`.
+    """
     seen: list[dict] = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("content-length") or 0))
+            status = 200
             payload = b"{}"
             kind = "application/json"
             if self.path.split("?")[0] == "/v1/messages":
                 request = json.loads(body)
                 seen.append(request)
-                payload = _reply(request["model"])
-                kind = "text/event-stream"
-            self.send_response(200)
+                complaint = _misplaced_thinking(request)
+                request["refused"] = complaint is not None
+                if complaint:
+                    status = 400
+                    error = {"type": "invalid_request_error", "message": complaint}
+                    payload = json.dumps({"type": "error", "error": error}).encode()
+                else:
+                    payload = _reply(request)
+                    kind = "text/event-stream"
+            self.send_response(status)
             self.send_header("content-type", kind)
             self.send_header("content-length", str(len(payload)))
             self.end_headers()
@@ -131,12 +182,18 @@ async def _turn(text: str, resume: str | None) -> str:
             "parent_tool_use_id": None,
         }
 
-    session = None
-    async for message in claude_agent_sdk.query(
-        prompt=prompt(), options=agent._options("alice", resume)
-    ):
-        session = getattr(message, "session_id", None) or session
+    session = result = None
+    async with asyncio.timeout(TURN_TIMEOUT_SECONDS):
+        async for message in claude_agent_sdk.query(
+            prompt=prompt(), options=agent._options("alice", resume)
+        ):
+            session = getattr(message, "session_id", None) or session
+            if isinstance(message, claude_agent_sdk.ResultMessage):
+                result = message
     assert session, "the CLI reported no session to resume"
+    assert result, "the turn ended with no result"
+    assert not result.is_error, result.result
+    assert result.result == "ok"
     return session
 
 
@@ -171,8 +228,40 @@ def test_a_continued_chat_is_sent_the_edited_guide(guide, requests_sent):
     assert second == first
     assert "NEW-GUIDE-TEXT" in third
     assert "OLD-GUIDE-TEXT" not in third
+    # The edit made the earlier thinking unusable, and the turn survived it:
+    # `_turn` asserts it succeeded, this that it was refused first.
+    assert [r["refused"] for r in requests_sent if r.get("tools")] == [
+        False,
+        False,
+        True,
+        False,
+    ]
     # And it really was one continued chat, not three new ones.
     assert any(
         "message-one" in sent and "message-three" in sent
         for sent in (json.dumps(r["messages"]) for r in requests_sent)
     )
+
+
+def test_a_failed_read_keeps_the_last_guide(guide, monkeypatch):
+    """One bad read must not strip an existing chat of its conventions."""
+    guide.write_text("# Guide\n\nHOUSE-RULE\n")
+    assert "HOUSE-RULE" in agent._read_guide()
+
+    def broken(*args, **kwargs):
+        raise OSError("Input/output error")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", broken)
+        assert "HOUSE-RULE" in agent._read_guide()
+
+    guide.unlink()
+    monkeypatch.setattr(agent.kb, "is_mounted", lambda: False)
+    assert "HOUSE-RULE" in agent._read_guide(), "the mount went away"
+
+    # Deleted from a live mount is an edit, and is not undone from memory -
+    # nor brought back by a later failure.
+    monkeypatch.setattr(agent.kb, "is_mounted", lambda: True)
+    assert agent._read_guide() == ""
+    monkeypatch.setattr(agent.kb, "is_mounted", lambda: False)
+    assert agent._read_guide() == ""

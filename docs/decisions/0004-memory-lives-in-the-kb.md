@@ -123,6 +123,17 @@ because the model can lose its earlier thinking when the prompt changes. It is
 accepted here because the guide is the agent's memory. What it asks in return
 is that `_system_prompt_append` stays byte-identical while its files do.
 
+**Losing the earlier thinking is a rejected request, and the CLI recovers.** A
+thinking block is bound to the system prompt it was produced under. The CLI
+replays old blocks beside the changed prompt and does not say what to do about
+a mismatch, so the API may answer 400. Measured on the same versions with a
+stub that rejects them: the CLI strips the thinking, retries, and the turn
+succeeds. If a release stopped doing that, one edit to the guide would break
+every chat with thinking in its history, so the test covers it.
+
+A failed read of the guide now reaches existing chats too, which the recorded
+prompt used to hide. `_read_guide` falls back to the last copy it read.
+
 A paused reflection still resumes with its recorded prompt; it is a short
 continuation of one piece of work, told separately what changed. `tests/
 test_resumed_prompt.py` drives the bundled CLI, so an SDK release that changes

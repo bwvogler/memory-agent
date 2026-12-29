@@ -219,17 +219,36 @@ def _read_skills() -> str:
     )
 
 
+# The last guide read from each path, for a turn whose own read fails.
+_last_guide: dict[Path, str] = {}
+
+
 def _read_guide() -> str:
     """Load the per-instance workspace guide from the knowledge base.
 
-    Returns an empty string if unavailable - but logs a warning, because this
-    is the only per-wiki context a turn gets, and an agent quietly running
-    without it is the most confusing failure this architecture has.
+    If the read fails, the last copy this process read is used: every turn of
+    every chat is sent this text afresh (`snapshot` in _options), so one bad
+    read would otherwise strip a long chat of its conventions and memory. Not
+    if the guide is simply gone from a live mount, which is someone's edit.
+
+    Returns an empty string if there is no copy either - but logs a warning,
+    because this is the only per-wiki context a turn gets, and an agent quietly
+    running without it is the most confusing failure this architecture has.
     """
     path = kb.workspace_root() / GUIDE_RELATIVE_PATH
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
+        deleted = isinstance(exc, FileNotFoundError) and kb.is_mounted()
+        if not deleted and path in _last_guide:
+            log.warning(
+                "workspace guide %s unreadable (%s) - using the copy read "
+                "earlier. Check that the KB mount is live.",
+                path,
+                exc,
+            )
+            return _last_guide[path]
+        _last_guide.pop(path, None)
         log.warning(
             "workspace guide %s unreadable (%s) - the agent will run WITHOUT its "
             "guide and notes. Check that the KB mount is live.",
@@ -238,6 +257,7 @@ def _read_guide() -> str:
         )
         return ""
     log.info("loaded %d bytes of workspace guide from %s", len(text), path)
+    _last_guide[path] = text
     return text
 
 
