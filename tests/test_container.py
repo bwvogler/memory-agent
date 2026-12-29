@@ -2511,6 +2511,15 @@ async def main():
     await s.record_turn_outcome('r4-' + tag, 'dev@localhost', 'stopped', None, [])
     base = await s.session_baseline('unseen-' + tag, 'r2-' + tag)
     assert base == {'cost_usd': 0.50, 'models': None}, base
+    # A scheduled run that left no figures (stopped, cut off) still began a
+    # new session: the chat turn after it is not measured from the old one.
+    await s.create_conversation_turn('r5-' + tag, raw, 'dev@localhost', 'scheduled')
+    await s._pool.execute(
+        "UPDATE conversation_turns SET started_at = now() + interval '160 seconds' "
+        "WHERE turn_id = $1", 'r5-' + tag)
+    await s.record_turn_outcome(
+        'r5-' + tag, 'dev@localhost', 'stopped', None, [], kind='scheduled')
+    assert await s.session_baseline('unseen-' + tag, 'r2-' + tag) is None
     assert await s.repair_session_costs() == 2
 
     # After a rollback: this image recorded a turn on the session (total

@@ -649,7 +649,9 @@ class PostgresSessionStore:
                 SELECT o.cost_usd AS session_cost_usd,
                        o.model_usage AS session_model_usage,
                        (o.session_cost_usd IS NULL
-                        AND o.session_model_usage IS NULL) AS unrepaired
+                        AND o.session_model_usage IS NULL
+                        AND (o.cost_usd IS NOT NULL
+                             OR o.model_usage IS NOT NULL)) AS unrepaired
                 FROM   conversation_turns mine
                 JOIN   conversation_turns t
                        ON  t.conversation_id = mine.conversation_id
@@ -657,7 +659,11 @@ class PostgresSessionStore:
                 JOIN   turn_outcomes o ON o.turn_id = t.turn_id
                 WHERE  mine.turn_id = $1
                   AND  mine.kind IS DISTINCT FROM 'scheduled'
-                  AND  (o.cost_usd IS NOT NULL OR o.model_usage IS NOT NULL
+                  -- A scheduled run counts with or without figures: it
+                  -- began a new session, so nothing before it is this
+                  -- turn's baseline, and the search stops there.
+                  AND  (t.kind = 'scheduled'
+                        OR o.cost_usd IS NOT NULL OR o.model_usage IS NOT NULL
                         OR o.session_cost_usd IS NOT NULL
                         OR o.session_model_usage IS NOT NULL)
                 ORDER  BY t.started_at DESC, o.recorded_at DESC
