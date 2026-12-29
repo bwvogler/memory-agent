@@ -367,3 +367,105 @@ profile: each of the doors in rule 2 was used and landed in the Skills view,
 with the address bar corrected from `/kb/skills/...`. Not measured here: the
 container test that checks the same completeness against the paths the real
 store returns was written and left to CI.
+
+## Amendment: a folder's icon is a name in a shipped set, and the picker writes one key in SQL
+
+A folder may now say which icon it is drawn with: `view.icon` in its
+`VIEW.md`, the name of a Material Symbols icon. The tree draws it on the
+folder's row, the folder's page draws it before its name, and either one is a
+button that opens a picker over the whole set.
+
+**It is still a fixed set.** This ADR's rule is that a spec picks from what
+the renderer knows and supplies nothing the renderer executes. 3,949 names is
+a longer list than three layouts, and the same kind of thing: `icons.clean`
+accepts a value only if it has the shape `[a-z0-9_]{1,64}` and is a key of
+`static/vendor/material-symbols.json`, a file the image ships. The page looks
+the name up in a `Map` and draws that file's path data with `createElementNS`.
+No name becomes markup, a class, an id or a URL, and no path data comes from
+the wiki. A value that is not a name is the plain folder and a warning on the
+folder's page, and the rest of the spec is kept.
+
+The set is generated, not hand-copied: `scripts/build_material_symbols.py`
+packs a pinned `@material-symbols/svg-400`, checks npm's integrity hash,
+checks each SVG is one path on the expected view box, and writes the names and
+paths with the Apache 2.0 text beside them. Rounded, weight 400, because that
+is what the page's own icons already were.
+
+**The file is too large to be part of the page.** 2,816,171 bytes, 807,766
+gzipped. So it is not in `index.html`, not in the service worker's shell
+cache, and not requested until a folder that has an icon is drawn or the
+picker is opened. The page names it by content hash, as it does its scripts,
+and a route ahead of the `/static` mount answers exactly that URL with
+`Cache-Control: public, max-age=31536000, immutable` and gzip. Any other `v`
+gets `no-cache`, so an old page cannot pin new bytes under an old name. If it
+does not arrive, every folder is the plain folder and the picker says the
+icons could not be loaded, with a way to ask again. The picker is a modal
+`<dialog>` holding a listbox that draws only the rows on screen.
+
+**The picker's write is SQL.** `PUT /api/kb/icon` cannot rewrite `VIEW.md`
+through the mount: `headers` is full-replace, the app has no YAML writer, and
+a read-modify-write would race the agent. So `kb.set_dir_icon` runs one
+statement against `tigerfs.memory`: `jsonb_set` on `{view,icon}`, `#-` to
+clear, or an `INSERT` of a `VIEW.md` whose whole frontmatter is the icon when
+the folder has none. No other key is read or sent. It is the first write this
+app makes to the wiki's table other than through the mount, and it is outside
+the turn system, as a ticked checkbox is: no savepoint of its own, no
+conversation event, allowed while a turn runs. The path is resolved and
+checked for containment first; the root and the two folders the Skills view
+owns are refused.
+
+What it costs. An icon pick is not logged anywhere a person can see and has
+no undo but picking again; reverting an earlier turn undoes it without the
+Revert prompt naming it. A `VIEW.md` whose `view:` is not a mapping is refused
+(409) rather than repaired. And a spec can now be changed by something other
+than a turn, so "the agent wrote this `VIEW.md`" is no longer the whole
+history of one.
+
+**The mount flattens nested frontmatter, and a revert stores the flattened
+form.** Found while measuring the write. The mount renders a nested list or
+mapping as quoted JSON text (`fields: '["serves","time"]'`), `false` as `f`,
+and the string `"123"` as the number `123`. Reading a file through the mount
+and writing it back stores exactly that, and `git reset --hard` does it to
+every file a revert touches. Before this change a reverted `VIEW.md` was read
+as one column named `["serves","time"]`. `kbview._unstringified` and `_flag`
+now read a spec the same in either form, and a whole number is read as an
+icon's digits. This is tolerance in the reader, for specs only. A page's own
+list field (`holder: [a, b]`) restored by a revert is still a string, and
+that is not fixed here.
+
+### Note on verification
+
+Measured, against TigerFS 0.7.0 (the pinned version) on a local Postgres 16,
+with the app running against that mount and the container test's own
+measurement driven over HTTP:
+
+- A `jsonb_set` on `headers` is read back by the mount immediately, with every
+  other `view:` and `page:` key and the body intact; `modified_at` moves by
+  the table's trigger.
+- A row inserted by SQL is served by the mount as an ordinary `VIEW.md`.
+- A savepoint captures both - but the mount's `stat` trails an SQL write by
+  about two seconds, so a savepoint taken sooner does not see the change and
+  the next one does. Setting the file's time through the mount did not close
+  the gap. The test polls rather than sleeps.
+- `view:` with no value, `view: null` and `view: ~` are each stored as
+  `{"view": null}`, a present key of type `null`, not a dropped one; the set
+  statement treats that like an absent key, since the page reads it as the
+  default view and it holds nothing to lose.
+- `jsonb_set` returns its target unchanged, without error, when `view` is
+  absent and when `view` is not an object. `ON CONFLICT` is refused on this
+  table ("does not support deferrable unique constraints").
+- The flattening above, and that a view reads identically after a revert.
+
+Four mutants of the statements and the reader were run against that stack and
+each failed the measurement (the write replacing the `view` block, a
+non-mapping `view` not refused, clear dropping the block, flattened values not
+parsed). The fast tier holds name validation, containment, the refusals and
+how the file is served; 19 mutants there were killed and two were equivalent.
+The page was run in headless Chromium against the real `static/` with the API
+stubbed, desktop light and dark and a phone profile.
+
+Not measured: the same test in the Docker stack is CI's to run
+(`tests/test_folder_icon_store.py`); the local Postgres needed a `uuidv7()`
+shim the image's database does not. No real browser cache was observed
+honouring `immutable`, and no screen reader was used - the roles and names
+were read from the DOM.

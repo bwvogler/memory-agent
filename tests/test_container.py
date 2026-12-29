@@ -678,12 +678,18 @@ def test_the_tree_and_root_index_leave_the_skill_folders_to_the_skills_view(stac
     """And everything they leave out is listed there: the same completeness
     the fast tier holds, against the paths the real store returns."""
     listing = httpx.get(f"{stack}/api/kb/files", timeout=10).json()
-    hidden = sorted(set(listing["files"]) - set(listing["tree"]))
+    tree = listing["tree"]["wiki"] + listing["tree"]["outside"]
+    assert len(tree) == len(set(tree))
+    hidden = sorted(set(listing["files"]) - set(tree))
+    assert "AGENT_GUIDE.md" in hidden, "the guide has its own button"
+    hidden.remove("AGENT_GUIDE.md")
     assert hidden, "the seeded skills should be in the listing"
     assert all(p.startswith(("skills/", "retired-skills/")) for p in hidden)
-    assert not any(
-        p.startswith(("skills/", "retired-skills/")) for p in listing["tree"]
-    )
+    assert not any(p.startswith(("skills/", "retired-skills/")) for p in tree)
+    # The seeded wiki is the pane's top level; nothing of it is "outside".
+    assert listing["tree"]["wiki"]
+    assert all(p.startswith("wiki/") for p in listing["tree"]["wiki"])
+    assert not any(p.startswith("wiki/") for p in listing["tree"]["outside"])
 
     root = httpx.get(f"{stack}/api/kb/dir", params={"path": ""}, timeout=10).json()
     names = {d["name"] for d in root["dirs"]}

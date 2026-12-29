@@ -66,6 +66,7 @@ Everything is optional. An absent `VIEW.md` gives a plain alphabetical list.
 | `empty_labels` | `{field: "Undealt"}` — what a *missing* value means. |
 | `value_labels` | `{field: {value: "Label"}}` — prettify particular values, e.g. `{msc_agreed: {false: "not yet agreed"}}`. |
 | `empty` | the message shown when the directory has no pages yet. |
+| `icon` | the folder's icon in the tree and before its name on its page: the **name** of a Material Symbols icon, lowercase with underscores (`restaurant`, `lightbulb`, `pets`, `home`, `school`). Only a name from the set the app ships is drawn; anything else shows the plain folder and a warning on the folder's page. A person can also pick one by clicking the folder's icon, which changes this key and no other. |
 
 ### `page:` — each page at this level
 
@@ -83,6 +84,12 @@ its own page, that is a subdirectory, not a filter.
 **No layout takes HTML, a template, or an expression.** The renderer builds
 fixed layouts out of the field names you list. This is a security boundary, not
 a missing feature — see `docs/decisions/0016`.
+
+**An icon is a name, never a drawing.** `icon` takes no SVG, path data, URL,
+emoji or colour. If no icon in the set fits, leave the key out; do not guess a
+name - an unknown one is drawn as the plain folder. If you rewrite a `VIEW.md`
+that already has an `icon`, keep it: the whole file is the spec, and a key you
+leave out is deleted.
 
 **A field never becomes a link.** Every field renders as text. The only link in
 an index is the entry's own title, pointing at its page.

@@ -16,7 +16,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="memory-agent">
 </head>
-<body>
+<body data-icon-set="/static/vendor/material-symbols.json">
 <header>
   <span class="brand">
     <span class="icon-slot" data-icon="auto_stories"></span>
@@ -33,8 +33,14 @@
 <div class="layout" id="layout">
   <nav id="nav">
     <div class="nav-header">
-      <span class="nav-title" data-path="AGENT_GUIDE.md" onclick="openAgentGuide()">Files</span>
-      <button class="refresh icon-btn" onclick="loadFiles()" title="Refresh" aria-label="Refresh the file tree" type="button"><span class="icon-slot" data-icon="refresh"></span></button>
+      <!-- The pane is the wiki: the title opens its front page (its guide and
+           index), standing in for the `wiki` row the tree no longer draws.
+           The agent guide lives beside the wiki, so it has its own button. -->
+      <button class="nav-title" type="button" data-path="wiki" onclick="openWikiHome()" title="The wiki's front page">Wiki</button>
+      <span class="nav-actions">
+        <button class="nav-guide icon-btn" id="open-agent-guide" data-path="AGENT_GUIDE.md" onclick="openAgentGuide()" title="Agent guide" aria-label="Agent guide" type="button"><span class="icon-slot" data-icon="smart_toy"></span></button>
+        <button class="refresh icon-btn" onclick="loadFiles()" title="Refresh" aria-label="Refresh the wiki" type="button"><span class="icon-slot" data-icon="refresh"></span></button>
+      </span>
     </div>
     <div class="nav-search">
       <span class="icon-slot" data-icon="search"></span>
@@ -43,7 +49,7 @@
     <div id="kb-search-results" hidden></div>
     <div id="file-list"><div class="empty">Loading…</div></div>
   </nav>
-  <div class="gutter" id="gutter-tree" role="separator" aria-orientation="vertical" aria-label="Resize or collapse the file tree" tabindex="0"></div>
+  <div class="gutter" id="gutter-tree" role="separator" aria-orientation="vertical" aria-label="Resize or collapse the wiki pane" tabindex="0"></div>
 
   <main><div class="one-on-one-bar" id="one-on-one-bar" hidden><span id="one-on-one-note">Here is what I would like to ask you this week.</span><button class="filled-btn" id="start-one-on-one" type="button">Start this week's 1:1</button></div><button class="text-btn edit-page" id="edit-page" type="button" hidden>Edit</button><div class="prose" id="content"><div class="empty">Select a file.</div></div></main>
   <div class="gutter" id="gutter-chat" role="separator" aria-orientation="vertical" aria-label="Resize or collapse the chat panel" tabindex="0"></div>
@@ -75,19 +81,42 @@
 </div>
 
 <!-- A Material navigation bar, shown only under app.css's 820px breakpoint.
-     A div, not a second <nav>: app.css styles the file tree by the bare `nav`
+     A div, not a second <nav>: app.css styles the wiki tree by the bare `nav`
      element selector. -->
 <div class="pane-tabs" role="navigation" aria-label="Panes">
-  <button data-pane="nav" type="button"><span class="pane-icon"><span class="icon-slot" data-icon="folder"></span></span><span class="pane-label">Files</span></button>
+  <button data-pane="nav" type="button"><span class="pane-icon"><span class="icon-slot" data-icon="auto_stories"></span></span><span class="pane-label">Wiki</span></button>
   <button data-pane="main" type="button"><span class="pane-icon"><span class="icon-slot" data-icon="article"></span></span><span class="pane-label">Article</span></button>
   <button data-pane="chat" type="button"><span class="pane-icon"><span class="icon-slot" data-icon="chat"></span></span><span class="pane-label">Chat</span></button>
 </div>
+
+<!-- The folder-icon picker (static/iconpicker.js). A modal <dialog>: the
+     browser traps focus in it, closes it on Escape and gives focus back. The
+     grid is a listbox whose options are drawn only for the rows on screen. -->
+<dialog class="icon-picker" id="icon-picker" aria-labelledby="icon-picker-title">
+  <div class="icon-picker-head">
+    <h2 id="icon-picker-title">Choose an icon</h2>
+    <button class="icon-btn" id="icon-picker-close" type="button" title="Close" aria-label="Close"><span class="icon-slot" data-icon="close"></span></button>
+  </div>
+  <div class="nav-search icon-picker-search">
+    <span class="icon-slot" data-icon="search"></span>
+    <input type="search" id="icon-picker-input" placeholder="Search icons…" aria-label="Search icons" aria-controls="icon-picker-grid" autocomplete="off">
+  </div>
+  <div class="icon-picker-status" id="icon-picker-status" role="status" aria-live="polite"></div>
+  <div class="icon-picker-grid" id="icon-picker-grid" role="listbox" aria-label="Icons" tabindex="0">
+    <div class="icon-picker-rows" id="icon-picker-rows" role="presentation"></div>
+  </div>
+  <div class="icon-picker-actions">
+    <button class="text-btn" id="icon-picker-clear" type="button">No icon</button>
+    <button class="text-btn" id="icon-picker-cancel" type="button">Cancel</button>
+  </div>
+</dialog>
 
 <script src="/static/vendor/marked.min.js"></script>
 <script src="/static/view.js"></script>
 <script src="/static/tasks.js"></script>
 <script src="/static/skills.js"></script>
 <script src="/static/schedules.js"></script>
+<script src="/static/iconpicker.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

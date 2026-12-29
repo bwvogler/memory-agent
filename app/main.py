@@ -10,6 +10,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import gzip
 import hashlib
 import json
 import logging
@@ -38,6 +39,7 @@ from . import (
     chat_search,
     decide,
     evolve,
+    icons,
     interact,
     kb,
     kbview,
@@ -2325,13 +2327,87 @@ async def kb_files() -> dict[str, Any]:
     """List markdown files in the KB workspace (single SQL query).
 
     `files` is every one, which is what a link in chat is checked against.
-    `tree` is the ones the file tree draws: all but those under `skills/` and
-    `retired-skills/`, which are read in the Skills view instead (the
-    amendment in docs/decisions/0018). Split here and not in the page so a
-    test can say that nothing else is ever left out.
+    `tree` is what the left pane draws, in two lists: `wiki`, the files under
+    `wiki/`, whose folders are the pane's top level, and `outside`, anything
+    else at the top of the workspace, shown in a muted group below. Left out
+    of both are the files under `skills/` and `retired-skills/`, which are
+    read in the Skills view (the amendment in docs/decisions/0018), and
+    `AGENT_GUIDE.md`, which has its own button. Split here and not in the page
+    so a test can say that every path has exactly one of those four places
+    (`kbview.place`; the amendment in docs/decisions/0016).
     """
     files = await kb.sql_list_files()
-    return {"files": files, "tree": kbview.tree_files(files)}
+    return {
+        "files": files,
+        "tree": kbview.tree_files(files),
+        "icons": await _dir_icons(),
+    }
+
+
+async def _dir_icons() -> dict[str, str] | None:
+    """Each folder's icon name, or None when the specs could not be read.
+
+    An icon is decoration: a listing that arrived must not be thrown away
+    because the second query did not. None rather than `{}` so the two are
+    not the same answer; the page draws plain folders for either.
+    """
+    try:
+        return kbview.dir_icons(await kb.sql_list_view_specs())
+    except Exception:
+        log.exception("could not read the folders' icons")
+        return None
+
+
+_ICON_ERRORS = {
+    kb.ICON_REFUSED: 400,
+    kb.ICON_NO_FOLDER: 404,
+    kb.ICON_UNREADABLE: 409,
+    kb.ICON_RACED: 409,
+    kb.ICON_UNAVAILABLE: 503,
+}
+_ICON_DETAILS = {
+    kb.ICON_NO_FOLDER: "no such folder",
+    kb.ICON_UNREADABLE: (
+        "this folder's VIEW.md has a view the app cannot read, so there is "
+        "nowhere safe to put an icon - ask the agent to repair it"
+    ),
+    kb.ICON_RACED: "the folder's view changed just now - try again",
+    kb.ICON_UNAVAILABLE: "the wiki could not be reached",
+}
+
+
+@app.put("/api/kb/icon", dependencies=AUTHENTICATED)
+async def kb_icon(request: Request) -> dict[str, Any]:
+    """Set or clear one folder's icon, picked from the page.
+
+    `{path, icon}`: `icon` is a name in the vendored set (`app/icons.py`) or
+    null to clear. Outside the turn system like a ticked checkbox - no
+    savepoint, works while the agent is working - and it changes one key of
+    the folder's `VIEW.md` in place, so no other key can be lost
+    (`kb.set_dir_icon`). The name is checked here against the set; the path
+    is resolved and checked for containment there.
+    """
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "expected an object")
+    path = body.get("path")
+    if not isinstance(path, str):
+        raise HTTPException(400, "path must be text")
+    raw = body.get("icon")
+    icon: str | None = None
+    if raw is not None:
+        # A name only: `clean` also reads a number as its digits, which is
+        # for a spec the store rewrote, not for a request.
+        icon = icons.clean(raw) if isinstance(raw, str) else None
+        if icon is None:
+            raise HTTPException(400, "not the name of an icon")
+    result = await kb.set_dir_icon(path, icon)
+    if result.status != kb.ICON_OK:
+        raise HTTPException(
+            _ICON_ERRORS[result.status],
+            result.reason or _ICON_DETAILS[result.status],
+        )
+    return {"path": result.path, "icon": icon}
 
 
 @app.get("/api/kb/file", dependencies=AUTHENTICATED)
@@ -2704,7 +2780,13 @@ async def index() -> HTMLResponse:
     return HTMLResponse(_stamped_index(), headers={"Cache-Control": "no-cache"})
 
 
-_STAMPED = re.compile(r'(href|src)="(/static/[^"?]+\.(?:css|js))"')
+# `data-icon-set` names the icon file the page fetches when a folder has an
+# icon or the picker opens (the icons amendment in docs/decisions/0018). It is
+# stamped like a script so that URL can be kept by the browser for good.
+_STAMPED = re.compile(
+    r'(href|src)="(/static/[^"?]+\.(?:css|js))"'
+    r'|(data-icon-set)="(/static/[^"?]+\.json)"'
+)
 _stamp_cache: dict[str, tuple[tuple[int, int], str]] = {}
 
 
@@ -2736,7 +2818,8 @@ def _stamped_index() -> str:
     """
 
     def stamp(match: re.Match[str]) -> str:
-        attr, url_path = match.group(1), match.group(2)
+        attr = match.group(1) or match.group(3)
+        url_path = match.group(2) or match.group(4)
         version = _asset_stamp(url_path)
         return f'{attr}="{url_path}?v={version}"' if version else match.group(0)
 
@@ -2758,6 +2841,54 @@ async def service_worker() -> FileResponse:
     response.headers["Cache-Control"] = "no-cache"
     response.headers["Content-Type"] = "application/javascript"
     return response
+
+
+# One year, and never revalidated: only ever sent for a URL that names the
+# bytes it returns.
+_KEEP_FOR_GOOD = "public, max-age=31536000, immutable"
+_icon_set_gzip: tuple[str, bytes] | None = None
+
+
+def _icon_set_gzipped(stamp: str, raw: bytes) -> bytes:
+    global _icon_set_gzip  # noqa: PLW0603 - one compressed copy per process
+    if _icon_set_gzip is None or _icon_set_gzip[0] != stamp:
+        _icon_set_gzip = (stamp, gzip.compress(raw, compresslevel=6))
+    return _icon_set_gzip[1]
+
+
+@app.get(icons.ICON_SET_URL)
+async def icon_set(request: Request, v: str = "") -> Response:
+    """The vendored icon set, which is the one static file a browser may keep.
+
+    It is 2.8 MB and never changes between releases of the set, so the two
+    things `/static` does for every other file are wrong for it. Revalidating
+    on every load is a round trip for nothing, and the service worker's shell
+    cache is no place for it. The page asks for it by `?v=<hash of the file>`
+    (`_stamped_index`); a request whose `v` is that hash is answered
+    `immutable`, because that URL can never mean other bytes. Any other
+    request - no `v`, or the `v` of an older file - gets `no-cache` like the
+    rest of `/static`, so a stale page cannot pin today's file under
+    yesterday's name. Compressed here because nothing in this app otherwise
+    compresses, and the file shrinks to under a third.
+
+    Declared before the `/static` mount so it answers first. Unauthenticated,
+    as that mount is: it is a public icon set.
+    """
+    stamp = _asset_stamp(icons.ICON_SET_URL)
+    if not stamp:
+        raise HTTPException(404, "not found")
+    headers = {
+        "Cache-Control": _KEEP_FOR_GOOD if v == stamp else "no-cache",
+        "ETag": f'"{stamp}"',
+        "Vary": "Accept-Encoding",
+    }
+    if request.headers.get("if-none-match") == headers["ETag"]:
+        return Response(status_code=304, headers=headers)
+    raw = await asyncio.to_thread(icons.ICON_SET_PATH.read_bytes)
+    if "gzip" in request.headers.get("accept-encoding", "").lower():
+        raw = await asyncio.to_thread(_icon_set_gzipped, stamp, raw)
+        headers["Content-Encoding"] = "gzip"
+    return Response(raw, media_type="application/json", headers=headers)
 
 
 class _RevalidatingStaticFiles(StaticFiles):
