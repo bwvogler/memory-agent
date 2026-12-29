@@ -86,16 +86,133 @@ const ICONS = {
 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-function icon(name) {
+function iconFromPath(d) {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 -960 960 960');
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('focusable', 'false');
   svg.classList.add('icon');
   const path = document.createElementNS(SVG_NS, 'path');
-  path.setAttribute('d', ICONS[name] || '');
+  path.setAttribute('d', typeof d === 'string' ? d : '');
   svg.appendChild(path);
   return svg;
+}
+
+function icon(name) {
+  return iconFromPath(ICONS[name]);
+}
+
+// --- folder icons (the icons amendment in docs/decisions/0018) -------------
+//
+// A folder may carry an icon: `view.icon` in its VIEW.md, a NAME in the
+// vendored Material Symbols set. The name is only ever a key into that set -
+// looked up in a Map, and if it is not there the plain folder is drawn. No
+// name becomes markup, a class, an id or a URL, and the path data drawn comes
+// from the set's own file, which ships in the image, never from the wiki.
+//
+// The set is one 2.8 MB file (about 800 KB on the wire), so it is not part of
+// the page and not in the service worker's cache: it is fetched the first
+// time a folder with an icon is drawn or the picker is opened, by a
+// `?v=<hash>` URL the server answers `immutable`, and the browser keeps it.
+// Until it arrives, and if it never does, every folder is the plain folder.
+const ICON_SET_URL = document.body.dataset.iconSet || '';
+let iconSet = null;        // Map: icon name -> path data, once loaded
+let iconSetLoading = null; // the fetch in flight, shared by everyone waiting
+let dirIcons = new Map();  // folder path -> icon name, as the server gave it
+// Every folder-icon button on screen, so one can be redrawn when its folder's
+// icon changes or the set arrives. Kept here rather than found by a selector:
+// a selector would have to be built from a path.
+let folderIconSlots = [];
+
+function loadIconSet() {
+  if (iconSet) return Promise.resolve(iconSet);
+  if (!iconSetLoading) {
+    iconSetLoading = (async () => {
+      if (!ICON_SET_URL) throw new Error('no icon set');
+      // The default cache mode, unlike every /api call here: this is the one
+      // response the browser is meant to keep.
+      const res = await fetch(ICON_SET_URL);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      const loaded = new Map();
+      Object.entries((data && data.icons) || {}).forEach(([name, d]) => {
+        if (typeof d === 'string') loaded.set(name, d);
+      });
+      if (!loaded.size) throw new Error('empty icon set');
+      iconSet = loaded;
+      // Whoever asked - a folder being drawn, or the picker after a first
+      // failure - every folder on screen can now show its icon.
+      repaintFolderIcons();
+      return loaded;
+    })();
+    // A failure is not remembered: the next folder drawn, or the picker's
+    // "Try again", asks afresh.
+    iconSetLoading.catch(() => { iconSetLoading = null; });
+  }
+  return iconSetLoading;
+}
+
+function folderIconSvg(path) {
+  const name = dirIcons.get(path);
+  const d = iconSet && typeof name === 'string' ? iconSet.get(name) : undefined;
+  return typeof d === 'string' ? iconFromPath(d) : icon('folder');
+}
+
+function repaintFolderIcons() {
+  folderIconSlots = folderIconSlots.filter((slot) => slot.btn.isConnected);
+  folderIconSlots.forEach((slot) => slot.btn.replaceChildren(folderIconSvg(slot.path)));
+}
+
+// Fetch the set if some folder needs it (it redraws them). Quiet on failure: the
+// folders stay plain, and the picker is where a failure is said.
+function wantIconSet() {
+  if (iconSet || !dirIcons.size) return;
+  loadIconSet().catch(() => {});
+}
+
+// The icon of one folder, as a button that opens the picker. `scope` is
+// 'tree' or 'page', so a rebuilt tree can drop its own buttons.
+function folderIconButton(path, name, scope) {
+  const btn = el('button', 'folder-icon');
+  btn.type = 'button';
+  btn.title = 'Change icon';
+  btn.setAttribute('aria-label', 'Change the icon of ' + (kbFmt(name) || 'this folder'));
+  btn.setAttribute('aria-haspopup', 'dialog');
+  btn.appendChild(folderIconSvg(path));
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openFolderIconPicker(path, name);
+  });
+  folderIconSlots.push({ path, btn, scope });
+  return btn;
+}
+
+async function saveFolderIcon(path, name) {
+  let res = null;
+  try {
+    res = await fetch('/api/kb/icon', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, icon: name }),
+    });
+  } catch { /* reported below */ }
+  if (!res) return { ok: false, message: 'Could not reach the server.' };
+  if (!res.ok) return { ok: false, message: await responseDetail(res, 'HTTP ' + res.status) };
+  if (name) dirIcons.set(path, name);
+  else dirIcons.delete(path);
+  repaintFolderIcons();
+  return { ok: true };
+}
+
+function openFolderIconPicker(path, name) {
+  iconPicker.open({
+    title: 'Icon for ' + (kbFmt(name) || 'this folder'),
+    current: dirIcons.get(path) || null,
+    loadSet: loadIconSet,
+    draw: iconFromPath,
+    onChoose: (chosen) => saveFolderIcon(path, chosen),
+  });
 }
 
 document.querySelectorAll('[data-icon]').forEach((slot) => slot.appendChild(icon(slot.dataset.icon)));
@@ -402,6 +519,10 @@ async function loadFiles() {
     const listing = await res.json();
     files = listing.files;
     split = splitTreeFiles(listing);
+    // Folder path -> icon name. Null when the server could not read them, and
+    // absent from a server older than this page: plain folders either way.
+    const sent = listing.icons && typeof listing.icons === 'object' ? listing.icons : {};
+    dirIcons = new Map(Object.entries(sent).filter(([, name]) => typeof name === 'string'));
   } catch (e) {
     navFileList.innerHTML = '<div class="empty">Failed to load — <a href="#" onclick="loadFiles();return false">retry</a></div>';
     navFileList.appendChild(failureDetail(
@@ -532,7 +653,7 @@ async function loadFiles() {
         label.className = 'label';
         label.textContent = entry.name;
         header.appendChild(toggle);
-        header.appendChild(icon('folder'));
+        header.appendChild(folderIconButton(dirPath, entry.name, 'tree'));
         header.appendChild(label);
         // Always set, including for a directory with no guide of its own. It
         // used to be set only when there was a file to open, which left exactly
@@ -588,6 +709,7 @@ async function loadFiles() {
   }
 
   navFileList.innerHTML = '';
+  folderIconSlots = folderIconSlots.filter((slot) => slot.scope !== 'tree');
   // The wiki's own children are the top level; the `wiki` row is not drawn,
   // and the pane's title stands in for it. An empty wiki is said, including
   // when there are files outside it below: "nothing drawn here" must not be
@@ -620,6 +742,10 @@ async function loadFiles() {
   if (currentPane && (currentPane.kind === 'kb' || currentPane.kind === 'kbdir')) {
     setActiveTreeLink(currentPane.path);
   }
+  // The listing is the newest word on every folder's icon, the open page's
+  // included.
+  repaintFolderIcons();
+  wantIconSet();
 }
 
 function expandAncestors(path) {
@@ -1609,20 +1735,52 @@ async function openKbDir(path, opts) {
   renderViewerContextChip();
 
   content.innerHTML = '';
+  folderIconSlots = folderIconSlots.filter((slot) => slot.scope !== 'page');
+  // This answer is newer than the tree's listing: take the folder's icon
+  // from it, so the page and its tree row cannot disagree.
+  if (dir) {
+    if (data.view && typeof data.view.icon === 'string') dirIcons.set(dir, data.view.icon);
+    else dirIcons.delete(dir);
+    repaintFolderIcons();
+    wantIconSet();
+  }
   const openEntry = (p) => { openKbPath(p); goToArticleOnMobile(); };
   // Arriving for the 1:1, the questions are what the link promised: the
   // index goes above the folder's guide, which is otherwise several screens
   // of rules on a phone before the first question.
   const indexFirst = oneOnOneLanding && dir === ONE_ON_ONE_PATH;
   if (indexFirst) renderDirView(data, content, openEntry);
+  let guideProse = null;
   if (data.guide && data.guide.content) {
-    const prose = el('div', 'prose');
-    prose.innerHTML = marked.parse(data.guide.content);
-    sanitizeRenderedLinks(prose);
-    wireRelativeKbLinks(prose, dir);
-    content.appendChild(prose);
+    guideProse = el('div', 'prose');
+    guideProse.innerHTML = marked.parse(data.guide.content);
+    sanitizeRenderedLinks(guideProse);
+    wireRelativeKbLinks(guideProse, dir);
+    content.appendChild(guideProse);
   }
   if (!indexFirst) renderDirView(data, content, openEntry);
+  if (dir) renderDirTitle(dir, guideProse);
+}
+
+// The folder's icon, before its name at the top of its page, and the second
+// door to the picker. A guide that opens with a heading is already the
+// folder's name on the page, so the icon goes in front of that; a folder with
+// no guide, or one that starts with prose, gets a heading that is its name.
+function renderDirTitle(dir, guideProse) {
+  const name = dir.split('/').pop();
+  const btn = folderIconButton(dir, name, 'page');
+  const first = guideProse && guideProse.firstElementChild;
+  if (first && first.tagName === 'H1') {
+    first.classList.add('kbdir-title');
+    first.prepend(btn);
+    return;
+  }
+  const heading = el('h1', 'kbdir-title');
+  heading.appendChild(btn);
+  heading.appendChild(document.createTextNode(kbFmt(name)));
+  const prose = el('div', 'prose');
+  prose.appendChild(heading);
+  content.prepend(prose);
 }
 
 const UPLOAD_IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);

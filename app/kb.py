@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
-from . import pool_close
+from . import kbview, pool_close
 from .config import config
 
 if TYPE_CHECKING:
@@ -2570,6 +2570,19 @@ WHERE  paths.filetype = 'file' AND paths.path = $1
 """
 )
 
+# Every `VIEW.md` in the workspace with its frontmatter, for the tree's folder
+# icons: one scan, so the tree needs no request per folder.
+_VIEW_SPECS_SQL = (
+    _PATHS_CTE
+    + """
+SELECT paths.path, m.headers
+FROM   paths
+JOIN   tigerfs.memory m ON m.id = paths.id
+WHERE  paths.filetype = 'file' AND m.filename = 'VIEW.md'
+ORDER  BY paths.path
+"""
+)
+
 # The value `filetype` carries for a directory row. Measured, not read: the
 # TigerFS reference documents it as 'dir' and the live table says 'directory',
 # and a query filtering on the documented value matches nothing at all - which
@@ -2614,6 +2627,69 @@ _DIR_EXISTS_SQL = (
 SELECT 1
 FROM   paths
 WHERE  filetype = '{DIRECTORY_FILETYPE}' AND path = $1
+"""  # noqa: S608 - DIRECTORY_FILETYPE is a module constant, not caller input
+)
+
+# --- a folder's icon: the one SQL write to the wiki's own table -------------
+#
+# `view.icon` lives in a directory's `VIEW.md`, whose frontmatter is the
+# `headers` JSONB column - full-replace through the mount, and the app has no
+# YAML writer. So the picker's write does not go through the mount at all:
+# each statement below changes one key of one row, in place, and the database
+# keeps every other key because nothing else is ever sent. Measured against
+# the pinned TigerFS (the amendment in docs/decisions/0018): the mount reads
+# the change back at once, `modified_at` moves by the table's own trigger, and
+# a savepoint captures it.
+#
+# Three things `jsonb_set` does not do for us, each measured as a silent
+# no-op before it was written around: it returns the target unchanged when
+# `view` is missing (hence the `||`), and when `view` is not an object (hence
+# the WHERE, and `ICON_UNREADABLE`); and `ON CONFLICT` cannot be used on this
+# table at all, because its unique constraint is deferrable.
+_ICON_SET_SQL = (
+    _PATHS_CTE
+    + """
+UPDATE tigerfs.memory m
+SET    headers = jsonb_set(
+           CASE WHEN m.headers ? 'view' THEN m.headers
+                ELSE coalesce(m.headers, '{}'::jsonb) || '{"view": {}}'::jsonb
+           END,
+           '{view,icon}', to_jsonb($2::text), true)
+FROM   paths
+WHERE  m.id = paths.id AND paths.filetype = 'file' AND paths.path = $1
+  AND  (m.headers IS NULL OR jsonb_typeof(m.headers) = 'object')
+  AND  (m.headers IS NULL OR NOT m.headers ? 'view'
+        OR jsonb_typeof(m.headers -> 'view') = 'object')
+RETURNING m.headers
+"""
+)
+
+_ICON_CLEAR_SQL = (
+    _PATHS_CTE
+    + """
+UPDATE tigerfs.memory m
+SET    headers = m.headers #- '{view,icon}'
+FROM   paths
+WHERE  m.id = paths.id AND paths.filetype = 'file' AND paths.path = $1
+  AND  jsonb_typeof(m.headers) = 'object'
+  AND  jsonb_typeof(m.headers -> 'view') = 'object'
+  AND  m.headers -> 'view' ? 'icon'
+RETURNING m.headers
+"""
+)
+
+# A folder with no `VIEW.md` gets one holding only the icon. The row is the
+# shape the mount itself writes for an all-frontmatter file: an empty body,
+# every other column left to its default.
+_ICON_CREATE_SQL = (
+    _PATHS_CTE
+    + f"""
+INSERT INTO tigerfs.memory (parent_id, filename, filetype, headers, body)
+SELECT paths.id, 'VIEW.md', 'file',
+       jsonb_build_object('view', jsonb_build_object('icon', $2::text)), ''
+FROM   paths
+WHERE  paths.filetype = '{DIRECTORY_FILETYPE}' AND paths.path = $1
+RETURNING headers
 """  # noqa: S608 - DIRECTORY_FILETYPE is a module constant, not caller input
 )
 
@@ -2743,7 +2819,8 @@ async def pool() -> asyncpg.Pool:
     deliberately narrow: app/search.py writes to `kb_chunks`, a table of its
     own in this same database, and nothing outside this file writes to
     `tigerfs.memory` - that invariant is what keeps the SQL section above
-    readable, and this export does not touch it.
+    readable, and this export does not touch it. (Inside this file exactly
+    one thing does: `set_dir_icon`, one key of one row.)
     """
     return await _pool()
 
@@ -2825,6 +2902,97 @@ async def sql_read_headers(path: str) -> dict | None:
         return None
     headers = row["headers"]
     return headers if isinstance(headers, dict) else {}
+
+
+async def sql_list_view_specs() -> list[tuple[str, object]]:
+    """`(path, headers)` for every `VIEW.md` in the workspace (one query)."""
+    rows = await _read("fetch", _VIEW_SPECS_SQL)
+    return [(r["path"], r["headers"]) for r in rows]
+
+
+ICON_OK = "ok"
+ICON_REFUSED = "refused"
+ICON_NO_FOLDER = "no_folder"
+ICON_UNREADABLE = "unreadable"
+ICON_RACED = "raced"
+ICON_UNAVAILABLE = "unavailable"
+ICON_WRITE_TIMEOUT_SECONDS = 10.0
+
+
+@dataclass(frozen=True)
+class IconResult:
+    """What setting a folder's icon came to. `path` is the folder as stored."""
+
+    status: str
+    path: str = ""
+    reason: str = ""
+
+
+def icon_dir(rel_path: str) -> tuple[str | None, str]:
+    """The folder a client asked to give an icon, or why not.
+
+    Returns `(workspace-relative path, "")` or `(None, reason)`. Resolved,
+    then checked for containment (`resolve_kb_path`), and the path used from
+    here on is the resolved one, never the string that was sent: `a/../b`
+    names `b`. The workspace root has no row to hold an icon, and the two
+    folders the Skills view owns are not drawn in the tree at all.
+    """
+    resolved = resolve_kb_path(rel_path)
+    if resolved is None:
+        return None, "not a path inside the wiki"
+    rel = resolved.relative_to(workspace_root().resolve()).as_posix()
+    if rel in ("", "."):
+        return None, "the top of the knowledge base has no icon"
+    if rel.split("/", 1)[0] in kbview.SKILLS_VIEW_DIRS:
+        return None, "skill folders are shown in the Skills view and have no icon"
+    return rel, ""
+
+
+async def set_dir_icon(rel_path: str, icon: str | None) -> IconResult:
+    """Set (`icon` a name) or clear (None) one folder's `view.icon`.
+
+    Outside the turn system, like `toggle_checkbox` and `write_kb_body`: no
+    savepoint, no event, allowed while a turn runs. Unlike both it is SQL, not
+    a file write - see the note above `_ICON_SET_SQL` - so no other key of the
+    folder's `VIEW.md` is ever read, sent or rewritten, and a write racing an
+    agent's cannot drop one. The caller has already checked `icon` against the
+    set (`icons.clean`); this checks only where it is going.
+
+    A `VIEW.md` whose frontmatter or `view:` is not a mapping is left alone
+    (`ICON_UNREADABLE`): there is nowhere in it to put a key without replacing
+    what someone wrote. Clearing an icon that is not set changes nothing and
+    does not touch the row.
+    """
+    dir_path, reason = icon_dir(rel_path)
+    if dir_path is None:
+        return IconResult(ICON_REFUSED, reason=reason)
+    spec = f"{dir_path}/{kbview.SPEC_FILE}"
+    timeout = ICON_WRITE_TIMEOUT_SECONDS
+    try:
+        async with _ledger_conn() as conn:
+            if icon is None:
+                await conn.fetchrow(_ICON_CLEAR_SQL, spec, timeout=timeout)
+                exists = await conn.fetchrow(_DIR_EXISTS_SQL, dir_path, timeout=timeout)
+                return IconResult(
+                    ICON_OK if exists is not None else ICON_NO_FOLDER, dir_path
+                )
+            updated = await conn.fetchrow(_ICON_SET_SQL, spec, icon, timeout=timeout)
+            if updated is not None:
+                return IconResult(ICON_OK, dir_path)
+            if await conn.fetchrow(_HEADERS_SQL, spec, timeout=timeout) is not None:
+                return IconResult(ICON_UNREADABLE, dir_path)
+            created = await conn.fetchrow(
+                _ICON_CREATE_SQL, dir_path, icon, timeout=timeout
+            )
+            return IconResult(
+                ICON_OK if created is not None else ICON_NO_FOLDER, dir_path
+            )
+    except asyncpg.UniqueViolationError:
+        # Someone created the VIEW.md between the update and the insert.
+        return IconResult(ICON_RACED, dir_path)
+    except (*_CONNECTION_FAULTS, asyncpg.PostgresError):
+        log.exception("could not set the icon of %s", dir_path)
+        return IconResult(ICON_UNAVAILABLE, dir_path)
 
 
 async def sql_list_children(dir_path: str) -> list[dict]:
