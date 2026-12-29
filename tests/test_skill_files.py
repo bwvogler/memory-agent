@@ -165,13 +165,18 @@ def test_the_tree_and_the_root_index_omit_the_two_folders_and_nothing_else(world
     _, workspace = world
     files = _md_under(workspace)
 
-    tree = kbview.tree_files(files)
+    split = kbview.tree_files(files)
+    tree = split["wiki"] + split["outside"]
+    # The agent guide is the other file the tree does not draw: it has its own
+    # button in the pane's header (tests/test_wiki_pane.py).
     assert sorted(set(files) - set(tree)) == sorted(
-        f for f in files if f.startswith(("skills/", "retired-skills/"))
+        f
+        for f in files
+        if f.startswith(("skills/", "retired-skills/")) or f == "AGENT_GUIDE.md"
     )
     # A folder merely named `skills` further down is an ordinary folder.
-    assert "wiki/skills/knots.md" in tree
-    assert "AGENT_GUIDE.md" in tree
+    assert "wiki/skills/knots.md" in split["wiki"]
+    assert "AGENT_GUIDE.md" in files
 
     dirs = [{"name": n, "path": n} for n in ("retired-skills", "skills", "wiki", "x")]
     assert [d["name"] for d in kbview.listed_dirs("", dirs)] == ["wiki", "x"]
@@ -187,7 +192,8 @@ def test_the_files_route_keeps_every_path_for_links_and_splits_out_the_tree(worl
     assert body["files"] == _md_under(workspace)
     assert body["tree"] == kbview.tree_files(body["files"])
     assert "skills/views/SKILL.md" in body["files"]
-    assert not any(kbview.in_skills_view(p) for p in body["tree"])
+    drawn = body["tree"]["wiki"] + body["tree"]["outside"]
+    assert not any(kbview.in_skills_view(p) for p in drawn)
 
 
 def test_the_two_modules_name_the_same_two_folders():

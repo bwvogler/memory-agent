@@ -87,9 +87,53 @@ def in_skills_view(rel_path: str) -> bool:
     return bool(sep) and head in SKILLS_VIEW_DIRS
 
 
-def tree_files(files: Sequence[str]) -> list[str]:
-    """The files the tree draws: all of them but the Skills view's."""
-    return [f for f in files if not in_skills_view(f)]
+# Where the left pane puts a workspace-relative file path. The pane is the
+# wiki: `wiki/`'s children are its top level and the `wiki` row is not drawn,
+# so everything else needs a stated home or it would simply stop being shown.
+# There are exactly four, and `place` is total over them - a path it cannot
+# put anywhere else is `outside`, never nowhere. See the amendment in
+# docs/decisions/0016.
+WIKI_DIR = "wiki"
+AGENT_GUIDE_FILE = "AGENT_GUIDE.md"
+PLACE_WIKI = "wiki"
+PLACE_OUTSIDE = "outside"
+PLACE_SKILLS = "skills"
+PLACE_GUIDE = "guide"
+
+
+def place(rel_path: str) -> str:
+    """Which of the pane's four places a workspace-relative file path is in.
+
+    `wiki`: under the `wiki/` folder, drawn in the tree. `skills`: read in the
+    Skills view. `guide`: the agent guide, opened by its own button.
+    `outside`: anything else, drawn in the "Outside the wiki" group.
+
+    Decided on the first path component and nothing else, compared whole and
+    case-sensitively, so a file named `wiki.md`, a folder named `wikis` or
+    `Wiki`, and a top-level file called `wiki` are all outside.
+    """
+    if in_skills_view(rel_path):
+        return PLACE_SKILLS
+    if rel_path == AGENT_GUIDE_FILE:
+        return PLACE_GUIDE
+    head, sep, rest = rel_path.partition("/")
+    if sep and rest and head == WIKI_DIR:
+        return PLACE_WIKI
+    return PLACE_OUTSIDE
+
+
+def tree_files(files: Sequence[str]) -> dict[str, list[str]]:
+    """The files the left pane draws, split into the wiki and what is outside it.
+
+    Everything in `files` but the Skills view's and the agent guide, each in
+    exactly one list and in the order given.
+    """
+    tree: dict[str, list[str]] = {PLACE_WIKI: [], PLACE_OUTSIDE: []}
+    for f in files:
+        where = place(f)
+        if where in tree:
+            tree[where].append(f)
+    return tree
 
 
 def listed_dirs(dir_path: str, dirs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:

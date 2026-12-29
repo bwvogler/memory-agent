@@ -81,6 +81,7 @@ const ICONS = {
   image: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h600q24 0 42 18t18 42v600q0 24-18 42t-42 18H180Zm0-60h600v-600H180v600Zm0 0v-600 600Zm86-97h429q8.5 0 12.75-8t-.75-16L590-457q-5-6-12-6t-12 6L446-302l-81-111q-5-6-12-6t-12 6l-86 112q-6 8-1.75 16t12.75 8Z',
   refresh: 'M480-160q-133 0-226.5-93.5T160-480q0-133 93.5-226.5T480-800q85 0 149 34.5T740-671v-99q0-13 8.5-21.5T770-800q13 0 21.5 8.5T800-770v194q0 13-8.5 21.5T770-546H576q-13 0-21.5-8.5T546-576q0-13 8.5-21.5T576-606h138q-38-60-97-97t-137-37q-109 0-184.5 75.5T220-480q0 109 75.5 184.5T480-220q75 0 140-39.5T717-366q5-11 16.5-16.5t22.5-.5q12 5 16 16.5t-1 23.5q-39 84-117.5 133.5T480-160Z',
   search: 'M378-329q-108.16 0-183.08-75Q120-479 120-585t75-181q75-75 181.5-75t181 75Q632-691 632-584.85 632-542 618-502q-14 40-42 75l242 240q9 8.56 9 21.78T818-143q-9 9-22.22 9-13.22 0-21.78-9L533-384q-30 26-69.96 40.5Q423.08-329 378-329Zm-1-60q81.25 0 138.13-57.5Q572-504 572-585t-56.87-138.5Q458.25-781 377-781q-82.08 0-139.54 57.5Q180-666 180-585t57.46 138.5Q294.92-389 377-389Z',
+  smart_toy: 'M147-376q-45 0-76-31.21T40-483q0-44.58 31.21-75.79Q102.42-590 147-590v-123q0-24 18-42t42-18h166q0-45 31-76t76-31q45 0 76 31.21T587-773h166q24 0 42 18t18 42v123q45 0 76 31.21T920-483q0 44.58-31.21 75.79Q857.58-376 813-376v196q0 24-18 42t-42 18H207q-24 0-42-18t-18-42v-196Zm224.5-111.74q11.5-11.73 11.5-28.5 0-16.76-11.74-28.26-11.73-11.5-28.5-11.5-16.76 0-28.26 11.74-11.5 11.73-11.5 28.5 0 16.76 11.74 28.26 11.73 11.5 28.5 11.5 16.76 0 28.26-11.74Zm274 0q11.5-11.73 11.5-28.5 0-16.76-11.74-28.26-11.73-11.5-28.5-11.5-16.76 0-28.26 11.74-11.5 11.73-11.5 28.5 0 16.76 11.74 28.26 11.73 11.5 28.5 11.5 16.76 0 28.26-11.74ZM312-285h336v-60H312v60ZM207-180h546v-533H207v533Zm273-267Z',
   stop: 'M240-300v-360q0-24.75 17.63-42.38Q275.25-720 300-720h360q24.75 0 42.38 17.62Q720-684.75 720-660v360q0 24.75-17.62 42.37Q684.75-240 660-240H300q-24.75 0-42.37-17.63Q240-275.25 240-300Zm60 0h360v-360H300v360Zm180-180Z',
 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -154,7 +155,7 @@ function applyPaneToggles() {
   layout.classList.toggle('no-chat', hideChat);
   gutterTree.classList.toggle('collapsed', hideTree);
   gutterTree.setAttribute('aria-expanded', String(!hideTree));
-  gutterTree.title = hideTree ? 'Show file tree' : 'Hide file tree';
+  gutterTree.title = hideTree ? 'Show the wiki pane' : 'Hide the wiki pane';
   gutterChat.classList.toggle('collapsed', hideChat);
   gutterChat.setAttribute('aria-expanded', String(!hideChat));
   gutterChat.title = hideChat ? 'Show chat' : 'Hide chat';
@@ -298,6 +299,10 @@ let dirNodes = new Map(); // dirPath -> {children, toggle}, populated by loadFil
 // Directories under skills/ and retired-skills/. They have no tree node, and
 // a link to one must still be recognised as a real path (normaliseKbPath).
 let skillsDirs = new Set();
+// Every directory the pane's files sit in, `wiki` itself included: it has no
+// row any more (the pane's title stands in for it), and a link to it or to
+// `memory/wiki` must still be recognised as a real path (normaliseKbPath).
+let knownKbDirs = new Set();
 
 // --- paths the Skills view owns -------------------------------------------
 //
@@ -345,10 +350,45 @@ function failureDetail(reason) {
   return el('div', 'empty fail-detail', String(reason).slice(0, 200));
 }
 
+// The agent guide is the one file with its own button: it sits beside
+// `wiki/`, not in it, and shapes every turn. Compared, never built.
+const AGENT_GUIDE_PATH = 'AGENT_GUIDE.md';
+const WIKI_DIR = 'wiki';
+const navGuideBtn = document.getElementById('open-agent-guide');
+
+// What the pane draws, as two lists: the files under `wiki/`, whose folders
+// are the pane's top level, and everything else, which goes in the "Outside
+// the wiki" group. The server makes the split (kbview.tree_files), where a
+// test holds that every path has exactly one place; the fallback is for a
+// page newer than the server it is talking to, and says the same thing.
+function splitTreeFiles(listing) {
+  const t = listing.tree;
+  if (t && !Array.isArray(t) && Array.isArray(t.wiki) && Array.isArray(t.outside)) {
+    return { wiki: t.wiki, outside: t.outside };
+  }
+  const drawn = Array.isArray(t) ? t : listing.files.filter((f) => !skillsLocOf(f));
+  const wiki = [];
+  const outside = [];
+  drawn.forEach((f) => {
+    if (f === AGENT_GUIDE_PATH) return;
+    (f.startsWith(WIKI_DIR + '/') && f.length > WIKI_DIR.length + 1 ? wiki : outside).push(f);
+  });
+  return { wiki, outside };
+}
+
+// Files that describe a directory rather than sit in it: reached through the
+// directory's own row, so not drawn as its children. At the top of the wiki
+// that row is the pane's title, which opens the wiki's guide and index; a
+// SKILL.md there has no row to be reached through, so it is drawn. At the
+// top of the outside group nothing has a row, so nothing is left out.
+const DESCRIBES_ITS_DIR = new Set(['GUIDE.md', 'SKILL.md', 'VIEW.md']);
+const WIKI_TOP_UNDRAWN = new Set(['GUIDE.md', 'VIEW.md']);
+const NONE_UNDRAWN = new Set();
+
 async function loadFiles() {
   navFileList.innerHTML = '<div class="empty">Loading…</div>';
   let files;
-  let treeFiles;
+  let split;
   try {
     const ctrl = new AbortController();
     const timeout = setTimeout(() => ctrl.abort(), 8000);
@@ -361,11 +401,7 @@ async function loadFiles() {
     }
     const listing = await res.json();
     files = listing.files;
-    // What the tree draws: everything but skills/ and retired-skills/, which
-    // are read in the Skills view (the amendment in docs/decisions/0018). The
-    // server makes the split, where a test can hold it to those two folders;
-    // the fallback is for a page newer than the server it is talking to.
-    treeFiles = Array.isArray(listing.tree) ? listing.tree : files.filter((f) => !skillsLocOf(f));
+    split = splitTreeFiles(listing);
   } catch (e) {
     navFileList.innerHTML = '<div class="empty">Failed to load — <a href="#" onclick="loadFiles();return false">retry</a></div>';
     navFileList.appendChild(failureDetail(
@@ -377,55 +413,73 @@ async function loadFiles() {
   knownKbFiles = new Set(files);
   dirNodes = new Map();
   skillsDirs = new Set();
+  knownKbDirs = new Set();
   files.forEach((f) => {
-    if (!skillsLocOf(f)) return;
     const parts = f.split('/');
-    for (let i = 1; i < parts.length; i++) skillsDirs.add(parts.slice(0, i).join('/'));
+    const dirs = skillsLocOf(f) ? skillsDirs : knownKbDirs;
+    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'));
   });
+  if (navGuideBtn) {
+    const has = knownKbFiles.has(AGENT_GUIDE_PATH);
+    navGuideBtn.disabled = !has;
+    navGuideBtn.title = has ? 'Agent guide' : 'No agent guide yet';
+  }
   // A replayed conversation can finish its turns before this list arrives,
   // and linkifyKbPaths does nothing without it. Safe to run again: it never
   // relinks a link.
   queueMicrotask(() => linkifyKbPaths(chatLog));
-  if (!treeFiles.length) { navFileList.innerHTML = '<div class="empty">Empty.</div>'; return; }
 
-  // Build a recursive tree: { dirs: {name: node}, files: [path] }
-  function addToTree(tree, parts, fullPath) {
-    if (parts.length === 1) {
-      tree.files.push(fullPath);
-    } else {
-      const name = parts[0];
-      if (!tree.dirs[name]) tree.dirs[name] = { dirs: {}, files: [], path: '' };
-      tree.dirs[name].path = tree.dirs[name].path || name;
-      addToTree(tree.dirs[name], parts.slice(1), fullPath);
+  // A recursive tree: { dirs: Map(name -> node), files: [path], path }. A
+  // Map, because a folder's name comes from the store and `constructor` or
+  // `__proto__` as a key of a plain object is a folder that never appears.
+  const newNode = (path) => ({ dirs: new Map(), files: [], path });
+  // `skip` leading components are the root's own path and get no node: the
+  // wiki's root is `wiki`, so `wiki/recipes/x.md` lands in a top-level
+  // `recipes` whose path is still `wiki/recipes`.
+  function addToTree(root, fullPath, skip) {
+    const parts = fullPath.split('/');
+    let node = root;
+    for (let i = skip; i < parts.length - 1; i++) {
+      let child = node.dirs.get(parts[i]);
+      if (!child) {
+        child = newNode(parts.slice(0, i + 1).join('/'));
+        node.dirs.set(parts[i], child);
+      }
+      node = child;
     }
+    node.files.push(fullPath);
   }
-  const tree = { dirs: {}, files: [] };
   const fileSet = knownKbFiles;
-  treeFiles.forEach(f => addToTree(tree, f.split('/'), f));
-
-  // Fix dir paths after tree is built
-  function fixPaths(node, prefix) {
-    Object.keys(node.dirs).forEach(name => {
-      const child = node.dirs[name];
-      child.path = prefix ? prefix + '/' + name : name;
-      fixPaths(child, child.path);
-    });
-  }
-  fixPaths(tree, '');
+  const wikiRoot = newNode(WIKI_DIR);
+  const outsideRoot = newNode('');
+  split.wiki.forEach((f) => {
+    // Never dropped for being in the wrong list: a path the server called
+    // wiki that is not under `wiki/` is drawn outside it.
+    if (f.startsWith(WIKI_DIR + '/')) addToTree(wikiRoot, f, 1);
+    else addToTree(outsideRoot, f, 0);
+  });
+  split.outside.forEach((f) => addToTree(outsideRoot, f, 0));
 
   // Un-nest a skill's references/ child into the skill folder itself: the
   // tree still reflects the real filesystem shape underneath, this just
-  // changes how a skill directory's node is rendered.
+  // changes how a skill directory's node is rendered. A folder inside
+  // references/ whose name the skill folder already uses stays where it is,
+  // rather than replacing its namesake and taking that one's files with it.
   function hoistReferences(node) {
-    Object.values(node.dirs).forEach(hoistReferences);
-    if (fileSet.has(node.path + '/SKILL.md') && node.dirs.references) {
-      const ref = node.dirs.references;
-      node.files.push(...ref.files);
-      Object.keys(ref.dirs).forEach(name => { node.dirs[name] = ref.dirs[name]; });
-      delete node.dirs.references;
-    }
+    node.dirs.forEach(hoistReferences);
+    const ref = node.dirs.get('references');
+    if (!ref || !fileSet.has(node.path + '/SKILL.md')) return;
+    node.files.push(...ref.files);
+    ref.files = [];
+    [...ref.dirs.keys()].forEach((name) => {
+      if (node.dirs.has(name)) return;
+      node.dirs.set(name, ref.dirs.get(name));
+      ref.dirs.delete(name);
+    });
+    if (!ref.dirs.size) node.dirs.delete('references');
   }
-  hoistReferences(tree);
+  wikiRoot.dirs.forEach(hoistReferences);
+  outsideRoot.dirs.forEach(hoistReferences);
 
   // One guide span per ancestor level, before the toggle/label of every row -
   // a folder that has more siblings below it (guides entry `true`) draws a
@@ -440,17 +494,13 @@ async function loadFiles() {
     });
   }
 
-  function renderNode(node, container, depth, guides) {
-    const dirEntries = Object.keys(node.dirs).sort().map(name => ({ name, dir: node.dirs[name] }));
-    const fileEntries = node.files.sort().filter(f => {
-      const base = f.split('/').pop();
-      // Files that describe the directory rather than sit in it. Each is
-      // reachable through its directory's header; none is a sibling of the
-      // pages it governs.
-      if (base === 'GUIDE.md' || base === 'SKILL.md' || base === 'VIEW.md') return false;
-      if (depth === 0 && base === 'AGENT_GUIDE.md') return false;
-      return true;
-    }).map(f => ({ file: f }));
+  // `topClass` is the class of a folder row at depth 0: a wiki folder reads
+  // as a section, one outside the wiki as an ordinary muted folder.
+  function renderNode(node, container, depth, guides, undrawn, topClass) {
+    const dirEntries = [...node.dirs.keys()].sort().map(name => ({ name, dir: node.dirs.get(name) }));
+    const fileEntries = node.files.slice().sort()
+      .filter(f => !undrawn.has(f.split('/').pop()))
+      .map(f => ({ file: f }));
     // One combined, ordered list: "is this the last row in this container"
     // has to account for files coming after dirs, not just siblings within
     // one or the other, since that's what decides whether this row's guide
@@ -470,11 +520,11 @@ async function loadFiles() {
         // behaviour it has always had. Everything else opens a directory view.
         const isSkillDir = fileSet.has(skillPath);
 
-        // Every directory, top-level sections included, is a collapsible
-        // header that starts collapsed - expandAncestors() opens the path to
-        // whichever file ends up active instead.
+        // Every directory is a collapsible header that starts collapsed -
+        // expandAncestors() opens the path to whichever file ends up active
+        // instead.
         const header = document.createElement('div');
-        header.className = depth === 0 ? 'section-header' : 'dir-header';
+        header.className = depth === 0 ? topClass : 'dir-header';
         renderRowGuides(header, guides);
         const toggle = document.createElement('span');
         toggle.className = 'dir-toggle collapsed';
@@ -509,7 +559,7 @@ async function loadFiles() {
         dirNodes.set(dirPath, { children, toggle });
 
         container.appendChild(header);
-        renderNode(child, children, depth + 1, guides.concat(!isLast));
+        renderNode(child, children, depth + 1, guides.concat(!isLast), DESCRIBES_ITS_DIR, topClass);
         container.appendChild(children);
       } else {
         const f = entry.file;
@@ -538,7 +588,30 @@ async function loadFiles() {
   }
 
   navFileList.innerHTML = '';
-  renderNode(tree, navFileList, 0, []);
+  // The wiki's own children are the top level; the `wiki` row is not drawn,
+  // and the pane's title stands in for it. An empty wiki is said, including
+  // when there are files outside it below: "nothing drawn here" must not be
+  // the only sign.
+  if (split.wiki.length) {
+    renderNode(wikiRoot, navFileList, 0, [], WIKI_TOP_UNDRAWN, 'section-header');
+    // Only the two files the title opens: the wiki exists, and has no row.
+    if (!navFileList.childElementCount) {
+      navFileList.appendChild(el('div', 'empty', 'No pages yet.'));
+    }
+  } else {
+    navFileList.appendChild(el('div', 'empty', 'The wiki is empty.'));
+  }
+  if (outsideRoot.dirs.size || outsideRoot.files.length) {
+    const group = el('div', 'tree-outside');
+    group.setAttribute('role', 'group');
+    const heading = el('div', 'tree-group-label', 'Outside the wiki');
+    heading.id = 'tree-outside-label';
+    heading.title = 'Files at the top of the knowledge base, beside the wiki folder';
+    group.setAttribute('aria-labelledby', heading.id);
+    group.appendChild(heading);
+    renderNode(outsideRoot, group, 0, [], NONE_UNDRAWN, 'dir-header');
+    navFileList.appendChild(group);
+  }
 
   // The tree was just rebuilt, so whatever is on screen lost its highlight.
   // Specs are cached per directory and an agent write may have changed one,
@@ -563,14 +636,24 @@ function expandAncestors(path) {
   }
 }
 
+// The pane's title carries `wiki` and the guide button `AGENT_GUIDE.md`, so
+// each lights up when its target is what the centre pane shows - the title
+// standing in for the `wiki` row that is no longer drawn.
 function setActiveTreeLink(path) {
   expandAncestors(path);
-  document.querySelectorAll('nav a, nav .dir-header, nav .section-header, .nav-title').forEach(el =>
+  document.querySelectorAll('nav a, nav .dir-header, nav .section-header, .nav-title, .nav-guide').forEach(el =>
     el.classList.toggle('active', el.dataset.path === path));
 }
 
+function openWikiHome() {
+  openKbDir(WIKI_DIR);
+  goToArticleOnMobile();
+}
+
 function openAgentGuide() {
-  if (knownKbFiles.has('AGENT_GUIDE.md')) openKbFile('AGENT_GUIDE.md');
+  if (!knownKbFiles.has(AGENT_GUIDE_PATH)) return;
+  openKbFile(AGENT_GUIDE_PATH);
+  goToArticleOnMobile();
 }
 
 // --- wiki search (app/search.py) -----------------------------------------
@@ -786,7 +869,7 @@ function wireChecklistCheckboxes(prose, path) {
 const KB_PREFIXES = [/^\/+/, /^mnt\/kb\//, /^memory\//, /^kb\//];
 function isKnownKbPath(p) {
   const dir = p.replace(/\/+$/, '');
-  return knownKbFiles.has(p) || dirNodes.has(dir) || skillsDirs.has(dir);
+  return knownKbFiles.has(p) || knownKbDirs.has(dir) || skillsDirs.has(dir);
 }
 function normaliseKbPath(p) {
   if (!p || isKnownKbPath(p)) return p;
@@ -1488,8 +1571,10 @@ async function openKbDir(path, opts) {
   content.innerHTML = '<div class="prose"><div class="empty">Loading…</div></div>';
 
   let data;
+  let missing = false;
   try {
     const res = await fetch('/api/kb/dir?path=' + encodeURIComponent(dir), { cache: 'no-store' });
+    missing = res.status === 404;
     if (!res.ok) throw new Error('HTTP ' + res.status);
     data = await res.json();
   } catch (err) {
@@ -1499,6 +1584,16 @@ async function openKbDir(path, opts) {
     // guide keeps the pane useful instead of blaming the reader for it.
     const guide = dir ? dir + '/GUIDE.md' : 'AGENT_GUIDE.md';
     if (knownKbFiles.has(guide)) return openKbFile(guide, { push: false });
+    // The pane's title opens `wiki` whether or not there is one yet, and the
+    // server's 404 means exactly "no such folder": said as that, not as a
+    // failure. Any other answer is still a failure and still says why.
+    if (missing && dir === WIKI_DIR) {
+      content.innerHTML = '';
+      const prose = el('div', 'prose');
+      prose.appendChild(el('div', 'empty', 'The wiki is empty. Ask for something to be written down and it will appear here.'));
+      content.appendChild(prose);
+      return;
+    }
     content.innerHTML = '<div class="prose"><div class="empty">Failed to load.</div></div>';
     content.firstChild.appendChild(failureDetail('directory: ' + (err && err.message || err)));
     return;

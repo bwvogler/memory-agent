@@ -249,11 +249,17 @@ nav {
   display: flex; align-items: center; justify-content: space-between;
   padding: 0 4px 0 16px; min-height: 40px;
 }
+/* The title is a button: it opens the wiki's front page, and is the active
+   row when that page is what the centre pane shows. */
 .nav-header .nav-title {
   font: var(--md-sys-typescale-title-small); color: var(--md-sys-color-on-surface-variant);
-  cursor: pointer;
+  cursor: pointer; border: 0; background: none; padding: 4px 0; text-align: left;
 }
 .nav-title:hover, .nav-title.active { color: var(--md-sys-color-primary); }
+.nav-title:focus-visible { outline: 2px solid var(--md-sys-color-primary); outline-offset: 2px; border-radius: var(--md-sys-shape-corner-extra-small); }
+.nav-actions { display: flex; align-items: center; }
+.nav-guide.active { color: var(--md-sys-color-primary); }
+.nav-guide:disabled { opacity: .38; cursor: default; background: none; }
 /* An M3 search bar: a full-round tonal container with a leading icon. */
 .nav-search {
   display: flex; align-items: center; gap: 8px;
@@ -357,6 +363,18 @@ nav .tree-guide {
 }
 nav .tree-guide::before { content: ""; width: 1px; align-self: stretch; background: var(--md-sys-color-outline-variant); }
 nav .tree-guide.tree-guide-empty::before { background: transparent; }
+/* What sits at the top of the knowledge base beside `wiki/`. Drawn so that
+   nothing that exists goes unshown, and muted because it is not the wiki:
+   a label and a rule above ordinary folder rows, absent when there is
+   nothing to put under it. */
+nav .tree-outside {
+  margin-top: 12px; padding-top: 8px;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+nav .tree-group-label {
+  padding: 4px 16px 4px 24px;
+  font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
+}
 nav .label {
   flex: 1; min-width: 0; align-self: center;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
