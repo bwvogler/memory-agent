@@ -6,10 +6,11 @@ docs/decisions/0018 for why it is its own file rather than a key in `GUIDE.md`
 with prose is one careless rewrite away from being silently deleted).
 
 Everything here is pure: dicts in, dataclasses out, no database and no
-filesystem. That is deliberate. `pytest.ini` defines three tiers and all three
-are Python, while no tier executes the served JavaScript - so every decision
-that can live on this side of the wire is a decision that gets tested by
-default. The client is left with painting.
+filesystem (one constant aside: the set of icon names, which `app/icons.py`
+reads once from a file the image ships). That is deliberate. `pytest.ini`
+defines three tiers and all three are Python, while no tier executes the
+served JavaScript - so every decision that can live on this side of the wire
+is a decision that gets tested by default. The client is left with painting.
 
 Two invariants are enforced rather than documented:
 
@@ -27,11 +28,14 @@ who did not write it.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+from . import icons
 
 log = logging.getLogger(__name__)
 
@@ -168,6 +172,7 @@ _VIEW_KEYS = frozenset(
         "empty_labels",
         "value_labels",
         "empty",
+        "icon",
     }
 )
 _PAGE_KEYS = frozenset({"header"})
@@ -195,6 +200,10 @@ class View:
     empty_labels: Mapping[str, str] = field(default_factory=dict)
     value_labels: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     empty: str = DEFAULT_EMPTY
+    # The folder's icon: a name in the vendored Material Symbols set
+    # (app/icons.py), or None for the plain folder. Never anything but a
+    # lookup key into that set.
+    icon: str | None = None
 
 
 @dataclass(frozen=True)
@@ -291,17 +300,56 @@ def _normalise_view(raw: object, warnings: list[str]) -> View:
         fields=_string_list(raw.get("fields"), "view.fields", warnings),
         labels=_string_map(raw.get("labels"), "view.labels", warnings),
         title_field=_string(raw.get("title_field"), "view.title_field", warnings),
-        excerpt=bool(raw.get("excerpt", False)),
+        excerpt=_flag(raw.get("excerpt", False)),
         sort=_string_list(raw.get("sort"), "view.sort", warnings),
         group_by=group_by,
         group_order=_string_list(raw.get("group_order"), "view.group_order", warnings),
-        counts=bool(raw.get("counts", False)),
+        counts=_flag(raw.get("counts", False)),
         empty_labels=_string_map(
             raw.get("empty_labels"), "view.empty_labels", warnings
         ),
         value_labels=_value_labels(raw.get("value_labels"), warnings),
         empty=_string(raw.get("empty"), "view.empty", warnings) or DEFAULT_EMPTY,
+        icon=_icon(raw.get("icon"), warnings),
     )
+
+
+def _icon(value: object, warnings: list[str]) -> str | None:
+    """`view.icon` if it names an icon in the set; otherwise none, and say so.
+
+    The one place a spec's value is checked against a list rather than a
+    shape, and the list is fixed by the image: about 3,900 names instead of
+    three layouts, and still nothing a wiki can extend.
+    """
+    if value is None:
+        return None
+    name = icons.clean(value)
+    if name is None:
+        warnings.append(
+            f"`view.icon` {_truncate(_scalar_text(value), 80)!r} is not the name "
+            f"of an icon; showing the plain folder"
+        )
+    return name
+
+
+def dir_icons(specs: Sequence[tuple[str, object]]) -> dict[str, str]:
+    """`{directory path: icon name}` from every `VIEW.md` in the workspace.
+
+    `specs` is `(path of a VIEW.md, its headers)`. Only a valid name is kept,
+    and a spec that is not a mapping simply has no icon: the warnings belong
+    to the directory's own page, not to a tree drawing forty folders. The
+    Skills view's folders are left out, since the tree never draws them.
+    """
+    out: dict[str, str] = {}
+    for path, headers in specs:
+        dir_path, sep, filename = path.rpartition("/")
+        if not sep or filename != SPEC_FILE or in_skills_view(path):
+            continue
+        view = headers.get("view") if isinstance(headers, Mapping) else None
+        name = icons.clean(view.get("icon")) if isinstance(view, Mapping) else None
+        if name:
+            out[dir_path] = name
+    return out
 
 
 def _normalise_page(raw: object, warnings: list[str]) -> Page:
@@ -318,6 +366,38 @@ def _normalise_page(raw: object, warnings: list[str]) -> Page:
     return Page(header=_string_list(raw.get("header"), "page.header", warnings))
 
 
+def _unstringified(value: object) -> object:
+    """A list or mapping the store flattened into JSON text, parsed back.
+
+    Measured on the pinned TigerFS: the mount renders a nested frontmatter
+    value as a quoted JSON string (`fields: '["serves","time"]'`), so a
+    `VIEW.md` that is read through the mount and written back - which is what
+    `git reset --hard` does when a turn is reverted - comes back with every
+    list and mapping as a string. Read as written, `fields` would then be one
+    column named `["serves","time"]`. Only text that parses as a JSON list or
+    object is touched; anything else is returned as it came.
+    """
+    if not isinstance(value, str) or value[:1] not in ("[", "{"):
+        return value
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return value
+    return parsed if isinstance(parsed, (list, dict)) else value
+
+
+def _flag(value: object) -> bool:
+    """A yes/no key, read the way it was written.
+
+    The same flattening as `_unstringified`: the mount renders `counts: false`
+    as `counts: f`, and a file written back from that holds the text `"f"`,
+    which is truthy. So the store's own two spellings of no are no.
+    """
+    if isinstance(value, str):
+        return value.strip().lower() not in ("f", "false", "")
+    return bool(value)
+
+
 def _string(value: object, where: str, warnings: list[str]) -> str | None:
     if value is None:
         return None
@@ -328,6 +408,7 @@ def _string(value: object, where: str, warnings: list[str]) -> str | None:
 
 
 def _string_list(value: object, where: str, warnings: list[str]) -> tuple[str, ...]:
+    value = _unstringified(value)
     if value is None:
         return ()
     if isinstance(value, str):
@@ -349,6 +430,7 @@ def _string_list(value: object, where: str, warnings: list[str]) -> tuple[str, .
 
 
 def _string_map(value: object, where: str, warnings: list[str]) -> dict[str, str]:
+    value = _unstringified(value)
     if value is None:
         return {}
     if not isinstance(value, Mapping):
@@ -364,6 +446,7 @@ def _value_labels(value: object, warnings: list[str]) -> dict[str, dict[str, str
     - which is also what `_group_key` produces for a boolean. Stringifying both
     sides is what makes `msc_agreed: false` findable as `"false"`.
     """
+    value = _unstringified(value)
     if value is None:
         return {}
     if not isinstance(value, Mapping):
@@ -371,7 +454,8 @@ def _value_labels(value: object, warnings: list[str]) -> dict[str, dict[str, str
         return {}
 
     out: dict[str, dict[str, str]] = {}
-    for fieldname, mapping in value.items():
+    for fieldname, raw_mapping in value.items():
+        mapping = _unstringified(raw_mapping)
         if not isinstance(mapping, Mapping):
             warnings.append(
                 f"`view.value_labels.{fieldname}` should be a mapping; ignoring it"
