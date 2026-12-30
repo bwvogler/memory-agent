@@ -146,6 +146,20 @@ def test_a_listing_that_fails_creates_nothing(fly, noun):
     assert [c for c in fly.calls() if c.split(" ", 1)[1].startswith(created)] == []
 
 
+@pytest.mark.parametrize("noun", ["apps", "volumes", "certs"])
+def test_a_listing_that_is_not_a_json_list_creates_nothing(fly, noun):
+    # A table printed where JSON was asked for, or a jq that is not there,
+    # is not "nothing exists".
+    fly.has("apps", {"Name": "app-smiths"})
+    fly.has("volumes", {"name": "memory_agent_work"})
+    fly.has("certs", {"Hostname": "smiths.example.org"})
+    (fly.state / f"{noun}.json").write_text("NAME  STATE\nsomething  ok\n")
+    result = fly.run()
+    assert result.returncode != 0
+    created = ("apps create", "volumes create", "certs add", "tokens create")
+    assert [c for c in fly.calls() if c.split(" ", 1)[1].startswith(created)] == []
+
+
 def test_what_already_exists_is_left_alone(fly):
     fly.has("apps", {"Name": "app-smiths"})
     fly.has("volumes", {"name": "memory_agent_work"})
@@ -398,6 +412,23 @@ def test_a_run_that_made_the_role_and_staged_nothing_is_finished_by_the_next(mou
     assert name == "KB_MOUNT_DATABASE_URL"
     assert _psql(url, "SELECT current_user").stdout.strip() == "kb_mount"
     assert "the-retry's-own" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "listing", ["NAME  DIGEST\nKB_MOUNT_DATABASE_URL  abc\n", "{}"]
+)
+def test_a_secrets_listing_that_cannot_be_read_changes_no_password(mount, listing):
+    # Read as "the app holds nothing", it changed the password of a role
+    # the running app was mounted with, and exited 0.
+    mount.start_the_app()
+    assert mount.run().returncode == 0
+    _, _, url = mount.staged().partition("=")
+    (mount.state / "staged").unlink()
+    (mount.state / "secrets.json").write_text(listing)
+    result = mount.run(MOUNT_ROLE_PASSWORD="a-different-one")  # noqa: S106
+    assert result.returncode != 0
+    assert mount.staged() == ""
+    assert _psql(url, "SELECT current_user").stdout.strip() == "kb_mount"
 
 
 def test_secrets_that_cannot_be_listed_touch_no_role(mount):

@@ -85,6 +85,9 @@ REQUIRED_CHECKS = (
     "deploy checks",
 )
 
+# Conclusions that say nothing about the code (see `_check_runs`).
+SAYS_NOTHING = ("cancelled", "skipped")
+
 EVENTS = ("dispatch", "schedule")
 
 # What the Dockerfile COPYs or `fly deploy` reads.
@@ -249,14 +252,19 @@ def deployed(
 
 
 def _check_runs(repo: str, sha: str) -> dict[str, str]:
-    """The conclusion of each check name on a commit: `success` only if every
-    run of that name succeeded.
+    """The conclusion of each check name on a commit: `success` only if a run
+    of that name succeeded and none failed or is still going.
 
-    A commit that heads a pull request has two check suites, one for the push
-    and one for the pull request, so each job appears twice. Which is "the"
-    run is not something the response's order says, so a name passes only
-    when all of its runs did; otherwise it carries the first conclusion that
-    is not success ('' for a run still going).
+    A commit can carry a job more than once: a pull request's head has a push
+    suite and a pull request suite, and a branch pushed while it points at
+    main's head adds its own run to main's commit. Which is "the" run is not
+    something the response's order says, so a name carries the first
+    conclusion that is not success ('' for a run still going).
+
+    A cancelled or skipped run is left out of that, because it says nothing
+    about the code: CI cancels a branch's run when the branch is pushed
+    again, and counted, that would veto main's own green run of the same
+    commit for good. A name with nothing but such runs is not a pass.
     """
     headers = {"Accept": "application/vnd.github+json"}
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
@@ -268,11 +276,18 @@ def _check_runs(repo: str, sha: str) -> dict[str, str]:
     if not isinstance(runs, list):
         msg = f"could not read check runs for {sha}: {str(data)[:200]}"
         raise OSError(msg)
-    seen: dict[str, str] = {}
+    by_name: dict[str, list[str]] = {}
     for r in runs:
-        name, conclusion = str(r.get("name")), str(r.get("conclusion") or "")
-        if seen.get(name, "success") == "success":
-            seen[name] = conclusion
+        by_name.setdefault(str(r.get("name")), []).append(
+            str(r.get("conclusion") or "")
+        )
+    seen: dict[str, str] = {}
+    for name, conclusions in by_name.items():
+        counted = [c for c in conclusions if c not in SAYS_NOTHING]
+        if counted:
+            seen[name] = next((c for c in counted if c != "success"), "success")
+        else:
+            seen[name] = conclusions[0]
     return seen
 
 

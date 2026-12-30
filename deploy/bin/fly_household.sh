@@ -28,16 +28,23 @@ VOLUME="memory_agent_work"   # the name fly.toml's [mounts] expects
 VOLUME_GB="${VOLUME_GB:-5}"
 
 # flyctl's JSON has spelled these keys both ways between releases.
-has() {  # has <key> <value>, reading a JSON list on stdin
-  jq -e --arg k "$1" --arg v "$2" \
-    'any(.[]?; (.[$k] // .[$k | ascii_downcase] // .[$k | ascii_upcase]) == $v)' >/dev/null
+#
+# Prints true or false, and fails for anything that is not a JSON list. It
+# is called in an assignment and not in an `if`, where a failure - no jq, a
+# listing in some other shape - would read as "not there" and go on to create.
+present() {  # present <key> <value>, reading a JSON list on stdin
+  jq --arg k "$1" --arg v "$2" \
+    'if type == "array"
+     then any(.[]; (.[$k] // .[$k | ascii_downcase] // .[$k | ascii_upcase]) == $v)
+     else error("not a list") end'
 }
 
 # Each listing is read whole before it is searched. Piped straight into the
 # test, a listing that FAILED reads as one without the item, and for the
 # volume the create that follows succeeds: a second volume, and exit 0.
 listing=$(flyctl apps list --org "$FLY_ORG" --json)
-if has Name "$FLY_APP" <<<"$listing"; then
+found=$(present Name "$FLY_APP" <<<"$listing")
+if [ "$found" = "true" ]; then
   echo "App $FLY_APP exists."
 else
   flyctl apps create "$FLY_APP" --org "$FLY_ORG"
@@ -46,7 +53,8 @@ fi
 # The volume holds kb.git, scratch and the CLI's sessions. One, never more:
 # a second would be a second machine's (docs/decisions/0009).
 listing=$(flyctl volumes list -a "$FLY_APP" --json)
-if has Name "$VOLUME" <<<"$listing"; then
+found=$(present Name "$VOLUME" <<<"$listing")
+if [ "$found" = "true" ]; then
   echo "Volume $VOLUME exists."
 else
   flyctl volumes create "$VOLUME" --size "$VOLUME_GB" --region "$FLY_REGION" --yes -a "$FLY_APP"
@@ -54,7 +62,8 @@ fi
 
 if [ -n "${APP_HOSTNAME:-}" ]; then
   listing=$(flyctl certs list -a "$FLY_APP" --json)
-  if has Hostname "$APP_HOSTNAME" <<<"$listing"; then
+  found=$(present Hostname "$APP_HOSTNAME" <<<"$listing")
+  if [ "$found" = "true" ]; then
     echo "Certificate for $APP_HOSTNAME exists."
   else
     flyctl certs add "$APP_HOSTNAME" -a "$FLY_APP"

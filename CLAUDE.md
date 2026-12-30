@@ -1938,9 +1938,13 @@ every hour. **A deploy token is a repository secret named for its household**
 no environments in a private repository. **CI's verdict is read, not waited
 on**: with no `needs:` edge the planner asks for the commit's check runs by
 name (`REQUIRED_CHECKS`, held to `ci.yml`'s job names by a test) and deploys
-nothing it cannot confirm passed. A commit that heads a pull request has two
-check suites and so each job twice; a name passes only when every run of it
-did.
+nothing it cannot confirm passed. A commit can carry a job more than once (a
+pull request's head has two check suites, and a branch pushed while it points
+at main's head adds its run to main's commit), so a name passes when a run of
+it succeeded and none failed or is still going. A cancelled or skipped run is
+left out of that: CI cancels a branch's run when the branch is pushed again,
+and counted, it vetoed main's own green run on three of main's last forty
+commits.
 
 `deploy/bin/deploy_household.sh` is the idle wait, the secret staging,
 `flyctl deploy` and the `/healthz` check, moved out of `ci.yml` so every
@@ -1967,8 +1971,10 @@ until its next deploy. It asks Fly which case it is in, because the password
 is made fresh each run and kept nowhere: a role the app holds nothing for is
 one an earlier run failed to hand over, and that one gets a new password.
 Every listing either script reads from Fly or GitHub is read whole before it
-is searched, since a listing that failed otherwise reads as "not there" and
-the create that follows makes a second volume or a second token. Nothing is
+is searched, and the search's answer is read into a variable before it is
+tested: inside an `if`, a listing that failed, a `jq` that is missing or
+output that is not the list expected all read as "not there", and what
+follows is a second volume, a second token or a changed password. Nothing is
 destroyed by an apply (`prevent_destroy` on the project and the Access
 application), so removing a registry entry fails the plan. And a provisioned
 household's Fly region travels to the deploy (`deploy_plan.region_of`,

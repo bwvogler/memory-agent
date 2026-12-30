@@ -477,6 +477,32 @@ def test_a_name_passes_only_if_every_run_of_it_passed(monkeypatch, order):
     assert dp._check_runs("o/r", "abc") == {"ruff": "success", "ty": "failure"}
 
 
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("silent", ["cancelled", "skipped"])
+def test_a_cancelled_run_of_another_branch_does_not_veto_a_green_one(
+    monkeypatch, order, silent
+):
+    # CI cancels a branch's run when the branch is pushed again. A branch
+    # pushed while it points at main's head leaves that run on main's
+    # commit, where counted it would say main's own run never passed.
+    runs = [("ty", "success"), ("ty", silent)][::order]
+    monkeypatch.setattr(dp, "_get", _runs(*runs))
+    assert dp._check_runs("o/r", "abc") == {"ty": "success"}
+
+
+def test_a_cancelled_run_hides_neither_a_failure_nor_a_run_still_going(monkeypatch):
+    monkeypatch.setattr(dp, "_get", _runs(("ty", "cancelled"), ("ty", "failure")))
+    assert dp._check_runs("o/r", "abc") == {"ty": "failure"}
+    monkeypatch.setattr(dp, "_get", _runs(("ty", "cancelled"), ("ty", None)))
+    assert dp._check_runs("o/r", "abc") == {"ty": ""}
+
+
+def test_a_name_with_only_cancelled_runs_did_not_pass(monkeypatch):
+    monkeypatch.setattr(dp, "_get", _runs(("ty", "cancelled")))
+    assert dp.ci_green("o/r", "abc")[0] is False
+    assert dp._check_runs("o/r", "abc") == {"ty": "cancelled"}
+
+
 def test_a_run_still_going_is_not_a_pass(monkeypatch):
     monkeypatch.setattr(dp, "_get", _runs(("ty", "success"), ("ty", None)))
     assert dp._check_runs("o/r", "abc") == {"ty": ""}

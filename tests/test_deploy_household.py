@@ -214,6 +214,22 @@ def test_a_run_planned_from_the_current_config_deploys(stage):
     assert "gh api repos/someone/deploy/commits/main --jq .sha" in stage.called()
 
 
+def test_the_operator_template_switches_the_moved_pin_check_on():
+    # The check runs only when CONFIG_REPO is set, since this repository's
+    # own deploy job has no such repository. So half of it is these lines of
+    # the template, where dropping one loses it with every other test green.
+    template = REPO / "deploy" / "operator-template" / ".github" / "workflows"
+    workflow = (template / "deploy.yml").read_text()
+    for line in (
+        "CONFIG_REPO: ${{ github.repository }}",
+        "CONFIG_REF: ${{ github.ref_name }}",
+        "CONFIG_SHA: ${{ github.sha }}",
+        "GH_TOKEN: ${{ github.token }}",
+        "run: deploy/bin/deploy_household.sh",
+    ):
+        assert line in workflow
+
+
 def test_no_token_fails_before_anything_is_asked_of_fly(stage):
     # The hint is the name of a secret, and the empty token is the test.
     result = stage.run(FLY_API_TOKEN="", TOKEN_HINT="FLY_API_TOKEN_SMITHS")  # noqa: S106

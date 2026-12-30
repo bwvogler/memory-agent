@@ -364,9 +364,13 @@ free.**
    `needs:` on the test jobs. A private repository has no such edge, so the
    planner reads the commit's check runs by name
    (`deploy_plan.REQUIRED_CHECKS`, held to `ci.yml`'s job names by a test)
-   and deploys nothing it cannot confirm passed. A commit that heads a pull
-   request has each job twice, once per check suite, so a name passes only
-   when every run of it did.
+   and deploys nothing it cannot confirm passed. A commit can carry a job
+   more than once: a pull request's head has two check suites, and a branch
+   pushed while it points at main's head adds its own run to main's commit.
+   So a name passes when a run of it succeeded and none failed or is still
+   going. A cancelled or skipped run is left out, because CI cancels a
+   branch's run when the branch is pushed again; counted, it vetoed main's
+   own green run on three of main's last forty commits.
 
 **The trigger is a poke plus an hourly check.** CI here will start the
 owner's private workflow after a merge passes, with a token that can only
@@ -395,6 +399,8 @@ adds what is missing. Four choices in it:
   start. It asks Fly which case it is in. A role the app holds nothing for
   is one an earlier run made and then failed to hand over; the password is
   made fresh each run and kept nowhere, so that role is given a new one.
+  Not being able to tell, from a listing that failed or is not the list
+  expected, is a stop and never a "holds nothing".
 - **Nothing is destroyed by an apply.** The Neon project and the Access
   application carry `prevent_destroy`, so removing a registry entry fails
   the plan. Taking a household down is done by hand.

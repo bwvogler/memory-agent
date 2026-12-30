@@ -84,12 +84,12 @@ fi
 # Whether the app already holds a connection string for the role decides
 # what may be done to the role's password, so it is read first, and read
 # whole: a listing that fails must stop here and not read as "no secret".
-held=$(flyctl secrets list -a "$FLY_APP" --json)
-if jq -e 'any(.[]?; (.Name // .name) == "KB_MOUNT_DATABASE_URL")' <<<"$held" >/dev/null; then
-  held=1
-else
-  held=""
-fi
+# The answer is read into a variable too, so that a jq that is missing, or a
+# listing that is not the JSON list expected, is also a stop. Tested in an
+# `if`, either would read as "holds nothing" and change a password in use.
+listing=$(flyctl secrets list -a "$FLY_APP" --json)
+held=$(jq 'if type == "array" then any(.[]; (.Name // .name) == "KB_MOUNT_DATABASE_URL") else error("not a list") end' <<<"$listing")
+if [ "$held" = "true" ]; then held=1; else held=""; fi
 
 # Plain SQL, so the role inherits nothing. The password reaches the server
 # as a quoted literal built by format(), read from the environment.
