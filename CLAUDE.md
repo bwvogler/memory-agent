@@ -900,7 +900,16 @@ of its own, whether the role it connected as can change any table, and does
 not send the query if so: that is how the owner's URL, or the mount role's,
 under the read-only name is caught, however it is spelled.
 
-**Ideas about the image live in a second ledger, in git.** The agent is the
+**Ideas about the image used to be pulled into a second ledger in git, and
+no longer are.** That ledger (`.beads/`) is retired: see **The work ledger**
+below. An `image` task now stays in prod's task ledger, where the Tasks view,
+`scripts/fly.sh tasks export --label image` and the `prod-query` skill read
+it. What follows is how the pull worked, kept because `kb-` ids, the
+`docs/shipped-beads.jsonl` manifest and ADR 0010 only make sense with it. The
+manifest itself is still live: it closes a task in **prod's** ledger at the
+next deploy and has nothing to do with `bd`.
+
+The agent is the
 only user who sees this product from the inside, and most of what it files is
 about the app rather than the wiki — which it cannot touch: no repo, no git, a
 read-only image. Those tasks are labelled `image` and created `deferred`, out of
@@ -993,7 +1002,8 @@ comes back rather than being nagged about.
 The deferred-work guard is scoped to sessions with a live mount, since this is
 also where the app is developed, and it offers two ledgers: wiki content to
 prod's task ledger (`scripts/fly.sh --write tasks add`) where the household
-agent can act on it, app work to this repo's committed `.beads/`.
+agent can act on it, app work to a GitHub issue on this repository, and a
+command that creates one counts as filing (`filed_an_issue`).
 
 What stays lost is stated rather than patched: no signal bead, no conversation
 event, no `AGENT_GUIDE.md` in the prompt, no Revert button. The `kb-direct`
@@ -1475,7 +1485,7 @@ were taken from TypeSafe's OpenAPI document and then checked against the
 service: `tests/test_live_decide.py` (needs `--live` and a key) passes, and
 the amendment in ADR 0022 records the first measured answers and latencies.
 That proves the wire format and that a passage inside a question is read; it
-fits no threshold, so `img-u33` still gates enforcing anything. `conftest.py`
+fits no threshold, so `img-u33` (issue #90) still gates enforcing anything. `conftest.py`
 blanks the key for every fast-tier
 test and for the container stack in both tiers, for the reason it blanks
 Voyage's. See `docs/decisions/0022`, including what each purpose sends.
@@ -2516,12 +2526,57 @@ overwritten.
 
 ## The work ledger
 
-This section is about **this repository's** ledger, which stays on `bd`; the
-deployed one is a table (ADR 0024, above). `bd ready` is the source of truth for
-what is open here. This file deliberately keeps
-no snapshot of the backlog — a list here would be wrong within a week. The
+**This repository's bead ledger is retired.** Do not file, close, pull or
+export a bead: no `bd create`, `bd close`, `scripts/beads-pull.sh` or
+`bd export`, and no `.beads/issues.jsonl` in a commit.
+
+**Work on the app or this repository is tracked as GitHub issues on this
+repository.** Something found and not done is filed as an issue, in the same
+session that found it, and named in the pull request's description; saying it
+in chat is not filing it. The pull request that does the work closes the issue
+(`Fixes #N`). A decision worth keeping still goes in an ADR. From a cloud
+session:
+
+```sh
+gh api repos/bwvogler/memory-agent/issues -f title="Short, specific title" \
+  -F body=@issue.md -f 'labels[]=bug'     # or enhancement
+```
+
+and `gh issue create` does the same from a laptop. Write the body for someone
+with no memory of the session: what needs doing, where, and why.
+
+Two limits. **This repository is public, so an issue is public**: it never
+quotes wiki content, chat text, a production row or anything else about the
+household, and a defect found by reading production is described, not pasted.
+And an issue is for the app. Work on the wiki's *content* (a page to write, a
+folder to restructure) goes to production's task ledger, where the household
+agent can act on it: `scripts/fly.sh --write tasks add`, with the person's
+say-so.
+
+`.beads/issues.jsonl` stays in the repository as the frozen record of the old
+ledger. The beads that were open on the day it stopped and still worth doing
+are issues now, labelled `from-beads`; `.beads/MOVED.md` maps each bead id to
+its issue, and says which were already done. An `img-` or `kb-` id in this
+file, an ADR or a commit message still names a line in `issues.jsonl`, and
+that table says where it went.
+
+Three things are not retired, and are easy to take for part of it:
+
+- **The deployed task ledger** (ADR 0024) is a table and is in use. The
+  `prod-ops` skill reaches it.
+- **`docs/shipped-beads.jsonl`** still closes a task in prod's ledger at the
+  next deploy. Append a line when a change resolves a task that exists there.
+- **`.beads/hooks`** is where git's hooks live (`core.hooksPath`), so the
+  ruff and ty commit check runs from there. Leave the directory alone.
+
+The rest of this section is the history of the `bd` ledger: what went wrong
+with it and why. It describes nothing a session should do now.
+
+This section was about **this repository's** ledger, which stayed on `bd`; the
+deployed one is a table (ADR 0024, above). `bd ready` was the source of truth for
+what was open here. The
 `prod-ops` skill has the commands for reaching the deployed ledger, and `ship`
-has the ritual for closing a bead after its code lands.
+has what is left of the ritual for a change that resolves a prod task.
 
 **With one exception, and it is upstream's: a blocking edge between the two
 prefixes does not block.** `bd dep add kb-x img-y` is accepted, stored, and

@@ -63,9 +63,10 @@ Merging *is* shipping, so a batch that lands is live minutes later.
    the freshly-updated `main`, never from a branch that still contains a
    different batch's now-merged changes.
 5. **The commit message itself follows the `commit` skill's rules exactly —
-   don't restate them here, invoke that skill's steps.** That includes its
-   bead-export rule: if `.beads/` changed this session, `bd export -o
-   .beads/issues.jsonl` and stage it before committing.
+   don't restate them here, invoke that skill's steps.** Work the batch
+   leaves undone is filed as a GitHub issue on this repo before the pull
+   request is opened, and named in its description; the pull request says
+   `Fixes #N` for each issue it resolves (CLAUDE.md, "The work ledger").
 6. **The PR body is not the commit body copy-pasted.** Measured from PRs
    #13 and #14 in this repo: a PR body is `## Summary` / `## Test plan`,
    and — unlike a commit message, which never carries this line — ends with

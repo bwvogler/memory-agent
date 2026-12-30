@@ -152,6 +152,45 @@ Both tests pinning the reconciler fix fail against the single-pass
 implementation, which is the only reason to believe they test anything: every
 other test in the file passes against it.
 
+## Amendment — the pull is retired, and app work is a GitHub issue
+
+The second ledger this ADR created is no longer written. `scripts/beads-pull.sh`
+is not run, nothing is filed with `bd` in this repository, and
+`.beads/issues.jsonl` is a frozen record. Work on the app is tracked as GitHub
+issues on this repository, closed by the pull request that does it.
+
+Two things wore the ledger out. Sharing a bead meant a commit to `main`, and
+`main` takes changes only through a pull request, so filing one line needed a
+merge. And every `kb-` id lived twice, here and in production's task ledger,
+with a manifest line as the only way to close the second copy. An issue has
+neither cost: it exists the moment it is filed, from a laptop or a cloud
+session, and it has one copy.
+
+The beads that were open on the day and still worth doing were moved, text
+unchanged, to issues #90 to #108, labelled `from-beads`. `.beads/MOVED.md` maps
+each id and records the three that turned out to be done already. None of them
+belonged in the deployment: each was about the app.
+
+What the change gives up is privacy by default. The old ledger was a file in a
+public repository too, but an issue is easier to write carelessly, and a
+defect found by reading production is tempting to paste. The rule is in
+`CLAUDE.md` and in the `kb-direct` and `prod-ops` skills: describe the defect,
+never quote the wiki, a chat or a production row. That is an instruction, not
+a guard.
+
+Three parts of the original decision stand. An `image` task the deployed agent
+files still stays in production's ledger, where the Tasks view shows it; it is
+read there, and becomes an issue only when a developer session writes one
+fresh. `docs/shipped-beads.jsonl` still closes a task in production's ledger
+at the next deploy. And ADR 0025, the deployed agent filing issues itself, is
+still proposed and not built; this amendment is about developer sessions.
+
+The laptop guard follows: `scripts/kb_guard_hook.py` names `gh issue create`
+for app work and accepts a command that creates an issue as filing, checked
+within the turn so an issue filed for an earlier request excuses nothing.
+Not removed here: `bd` in the image, `scripts/beads-pull.sh`, and the `bd`
+forms in `guards._FILED`.
+
 ## Note on verification
 
 The five reconstructed beads (`kb-3sv`, `kb-56n`, `kb-5uu`, `kb-wk2`, `kb-3cl`)

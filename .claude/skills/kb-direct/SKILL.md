@@ -71,8 +71,10 @@ this work.
 
 6. **File deferred work by subject.** Wiki content goes to prod's task
    ledger (`scripts/fly.sh --write tasks add --title ... --description ...`),
-   where the household agent can act on it. App or image work goes to this repo's `.beads/` with
-   `--labels image`. The `Stop` hook will stop you if you forget, but only
+   where the household agent can act on it. App or image work is a GitHub
+   issue on this repo (`gh issue create`, or `gh api
+   repos/bwvogler/memory-agent/issues`). The repo is public: describe the
+   defect, never quote the wiki. The `Stop` hook will stop you if you forget, but only
    while a mount is live.
 
 ## Steps
