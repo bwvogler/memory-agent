@@ -475,3 +475,53 @@ GitHub's secrets API. No household has been made this way, the poke has
 never been sent, and whether Neon's ephemeral connection string resource
 behaves as its schema says is known only from the schema. Production has
 still never booted on a restricted mount (ADR 0024).
+
+
+## Amendment: this repository pokes, and no longer deploys
+
+The third amendment left this repository's deploy jobs, its registry and
+its hourly timer in place until the owner's private repository had run by
+hand against production. It has: started by hand, with production already
+running main's head, its plan read this repository's check runs, asked the
+app which commit it runs, answered "already deployed" and skipped the
+deploy job.
+
+**So the deploy jobs are gone from `ci.yml`, and with them
+`deploy/households.json` and `tick.yml`.** What is left is one job,
+`notify deploy`, which needs all five checks and starts the private
+repository's `deploy` workflow. The registry, the deploy tokens and the
+hourly timer are in that repository only. `scripts/deploy_plan.py` has no
+default registry and `scripts/tick.sh` no default urls, since neither has
+anything here to default to.
+
+What this changes for someone reading a merge:
+
+- **A green run on main means the poke was sent.** Whether the deploy
+  passed is a run in a repository the reader may not be able to see. That
+  is the price of the logs being private, which was the point.
+- **A red `notify deploy` is not a failed deploy.** The merge still deploys
+  on the private repository's next hourly run, because the plan's base is
+  what the app reports and not what was poked.
+- **This repository holds no Fly token.** Its `production` environment and
+  the `FLY_API_TOKEN` on it are unused and can be removed. What it holds
+  instead can only start a workflow.
+- **The hourly timer moved to a private repository.** GitHub documents the
+  60-day switch-off of scheduled workflows for public repositories; whether
+  it applies to a private one was not checked.
+
+The poke names the private repository's branch, not this commit. The
+workflow it starts resolves the commit to deploy from its own
+`operator.json`, so a poke cannot be used to deploy a commit of someone's
+choosing, only to ask "is there anything to do" sooner than the timer
+would.
+
+### Note on verification
+
+Measured: the hand run described above, read from its page by the owner;
+the fast tier, including a test that `ci.yml` no longer names `flyctl` or a
+Fly token; actionlint and shellcheck on what changed.
+
+Not measured when this was written: the poke itself. No `notify deploy` job
+has run, so that the token can start the workflow, and that a poked run
+finds the commit's checks already passed, are first tested by the merge
+that carries this amendment.

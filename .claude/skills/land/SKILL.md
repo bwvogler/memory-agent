@@ -33,8 +33,9 @@ that split deliberate instead of accidental.
 It no longer deploys: CI does. "Landed" (merged to `main`) and "live" used
 to be two separate manual steps, with the gap between them a place a merged
 fix could sit unnoticed for days. This skill closed that gap for a while by
-asking to `fly deploy` after the last batch merged; the `deploy` job in
-`.github/workflows/ci.yml` now closes it for every merge, whoever makes it.
+asking to `fly deploy` after the last batch merged; the `notify deploy` job in
+`.github/workflows/ci.yml` now closes it for every merge, whoever makes it,
+by starting the deploy workflow in the operator's private repository.
 Merging *is* shipping, so a batch that lands is live minutes later.
 
 ## Non-Negotiable Rules
@@ -89,8 +90,8 @@ Merging *is* shipping, so a batch that lands is live minutes later.
    unmerged work, and if the first batch's PR is later revised, the second
    batch's diff would silently carry those changes too.
 10. **Merging is deploying - treat the merge as the production decision.**
-    A push to `main` that touches the image runs `fly deploy` from CI once
-    every check passes, with no further question (see "Deploying" below).
+    A push to `main` that touches the image is deployed once every check
+    passes, with no further question (see "Deploying" below).
     Invoking `/land` was always authorization to merge (rule 1); it is now
     authorization to ship that merge too, so do not merge a batch you would
     not deploy. Never run `fly deploy` by hand from here as well - the
@@ -154,28 +155,32 @@ doing anything else:
 
 ## Deploying
 
-CI does this, for every push to `main` - see the `deploy` job in
-`.github/workflows/ci.yml`. This skill's part is to watch it, not to run it.
+CI starts this, for every push to `main` - see the `notify deploy` job in
+`.github/workflows/ci.yml`. The deploy itself runs in the operator's private
+repository (`deploy/operator-template/`), which this session usually cannot
+read. This skill's part is to watch what it can, not to run a deploy.
 
-1. `plan deploy` skips when nothing image-relevant changed since the last
-   commit actually deployed (not since the previous merge): `app/`,
-   `static/`, `skills/`, `bootstrap/`, `entrypoint.sh`, `scripts/`,
-   `docs/shipped-beads.jsonl`, `requirements.txt`, `Dockerfile` or
-   `fly.toml` - the exact set the Dockerfile `COPY`s or that `fly deploy`
-   reads. A batch confined to `.claude/`, `tests/`, `docs/decisions/` or
-   `.github/` produces a byte-identical image, so it gets no outage. It also
-   skips when main has already moved past the run's commit, since the newer
-   run ships it.
+1. The private repository's plan skips a household already running the
+   commit, and one where nothing image-relevant changed since the commit it
+   runs: `app/`, `static/`, `skills/`, `bootstrap/`, `entrypoint.sh`,
+   `scripts/`, `docs/shipped-beads.jsonl`, `requirements.txt`, `Dockerfile`
+   or `fly.toml` - the exact set the Dockerfile `COPY`s or that `fly deploy`
+   reads. A batch confined to `.claude/`, `tests/`, `docs/decisions/`,
+   `deploy/` or `.github/` produces a byte-identical image, so it gets no
+   outage.
 2. Otherwise it waits for `/healthz` to stop reporting `busy` (up to 30
    minutes, then deploys anyway, since a turn past its own 15-minute timeout
    is wedged), runs `flyctl deploy --remote-only`, and then requires
-   `kb_mounted` and `transcripts: ready` from `/healthz` before it passes.
+   `kb_mounted`, `transcripts: ready` and the commit it sent from `/healthz`
+   before it passes.
 3. After the last batch merges, find the `main` CI run for the merge commit
    (`gh api "repos/{owner}/{repo}/actions/runs?branch=main&head_sha=<sha>"`)
-   and report the `plan deploy` and `fly deploy` jobs' conclusions alongside the landing
-   summary from step 9 above - deployed, skipped (and why), or failed. A
-   failed deploy is a production problem to raise, not a check to re-run
-   blindly.
+   and report the `notify deploy` job's conclusion alongside the landing
+   summary from step 9 above. Say what it does and does not show: success
+   means the deploy workflow was started, not that the deploy passed, and
+   failure means the merge will deploy on the private repository's hourly
+   run. The deploy's own result is a run in that repository; if this session
+   can read it, report it, and if not, say that the person has to look.
 
 ## Notes
 

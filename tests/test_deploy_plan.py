@@ -55,10 +55,23 @@ def _write(tmp_path: Path, households: list) -> Path:
 # --- the registry ----------------------------------------------------------
 
 
-def test_the_committed_registry_is_valid():
-    households = dp.load()
-    assert households
-    assert any(h.get("environment") == "production" for h in households)
+def test_this_repository_holds_no_registry():
+    # The registry names households, and this repository and its logs are
+    # public. It lives in each operator's private repository.
+    assert not (ROOT / "deploy" / "households.json").exists()
+    with pytest.raises(SystemExit):
+        dp.main(["--check"])
+
+
+def test_main_deploys_only_by_poking_the_operators_repository():
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    assert "flyctl" not in workflow
+    assert "FLY_API_TOKEN" not in workflow
+    job = workflow[workflow.index("  notify-deploy:\n") :]
+    for name in ("lint", "types", "test", "container", "deploy-checks"):
+        assert name in job[job.index("needs:") : job.index("\n", job.index("needs:"))]
+    assert "environment: deploy-notify" in job
+    assert "actions/workflows/deploy.yml/dispatches" in job
 
 
 def test_the_templates_registry_is_valid():

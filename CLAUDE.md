@@ -1900,9 +1900,10 @@ The reason is isolation: in one process two wikis are two directories in one
 filesystem namespace, kept apart only by permissions and hooks.
 
 Its two prerequisites have landed (the amendment in ADR 0023), and no second
-household exists yet. `deploy/households.json` is the registry, one entry per
-deployment with its app, GitHub environment, URL, host and bead prefix.
-`scripts/deploy_plan.py` replaces the inline `plan deploy` step and diffs each
+household exists yet. `households.json` is the registry, one entry per
+deployment with its app, URL, host and bead prefix, and it lives in the
+operator's private repository, not here (below).
+`scripts/deploy_plan.py` diffs each
 household against the commit *that household's app* reports running; `fly deploy`
 is a matrix over the households it selects. `BEADS_PREFIX` (default `kb`) is
 validated by `config.validate()` against the same rule the registry uses,
@@ -2003,12 +2004,13 @@ closes ids in every deployment running the image, so another operator's
 household named `kb` would have its tasks closed by this repository's
 shipped work.
 
-Not done yet, in order: the owner's private repository running by hand
-against production and answering "already deployed"; then this repository's
-deploy jobs give way to one that pokes it, and `deploy/households.json` and
-`tick.yml` leave; then the module is proven on a throwaway household; the
-existing household is imported last, only when its plan shows no changes.
-Nothing here has run against Fly, Neon, Cloudflare or HCP Terraform.
+Done: the owner's private repository ran by hand against production and
+answered "already deployed", and this repository's deploy jobs, its
+`deploy/households.json` and `tick.yml` are gone (the fourth amendment in
+ADR 0023). Not done yet, in order: the module is proven on a throwaway
+household; the existing household is imported last, only when its plan shows
+no changes. The module and the provisioning scripts have not run against
+Fly, Neon, Cloudflare or HCP Terraform.
 
 **The work ledger is a table** (ADR 0024, accepted); see **Task state lives
 in a table** above. The KB database rather than the session one, because the
@@ -2048,8 +2050,9 @@ root - so `[]` is how you know it worked.
 
 **The agent runs on a timer, and the clock is outside the app.** A schedule is
 a stored request a person approved; a run is an ordinary conversation turn
-nobody typed (`app/schedule.py`). `.github/workflows/tick.yml` requests
-`/healthz` every hour, which wakes the suspended machine, and keeps
+nobody typed (`app/schedule.py`). The deploy workflow in the operator's
+private repository runs `scripts/tick.sh` every hour, which requests
+`/healthz`, which wakes the suspended machine, and keeps
 requesting it while `busy` is true - the host counts proxy requests, so that
 polling is what stops an unattended run being frozen halfway. `busy` therefore
 includes a due schedule (`schedule.due_now`, cached, never a query).
@@ -2370,8 +2373,8 @@ a third place, because it reads the pins out of `requirements-dev.txt`.
 CI runs five jobs on every push: ruff, ty, the fast pytest tier,
 `pytest --container`, and `deploy checks` (shellcheck, actionlint, and
 `terraform fmt` and `validate` over `deploy/`, none of which the Python jobs
-read). A push to `main` adds `plan deploy` and `fly deploy`,
-which need all five (see **Deploying**). The commit hook deliberately runs only the static checks —
+read). A push to `main` adds `notify deploy`,
+which needs all five (see **Deploying**). The commit hook deliberately runs only the static checks —
 a commit hook that stands up Docker and Postgres gets bypassed with
 `--no-verify` until it may as well not be installed. `dev-checks` has the
 `scripts/install-hooks.sh` and blame-ignore setup commands.
@@ -2466,50 +2469,50 @@ see `scripts/dev-readonly-role.sql`.
 
 ## Deploying
 
-**Merging to `main` deploys.** Two jobs at the end of `.github/workflows/ci.yml`
-do it once lint, types, both test tiers and the deploy checks pass, with no
-approval step - the merge is the decision. `plan deploy` decides whether there
-is anything to ship; `fly deploy` runs `deploy/bin/deploy_household.sh`, which
+**Merging to `main` deploys, and the deploy runs in the operator's private
+repository.** `notify deploy`, the last job in `.github/workflows/ci.yml`,
+runs once lint, types, both test tiers and the deploy checks pass, with no
+approval step - the merge is the decision. It deploys nothing itself: it
+starts the `deploy` workflow in the private repository named by the
+`DEPLOY_REPO` variable (`deploy/operator-template/` is what that repository
+holds). That workflow reads this commit's check runs, runs
+`scripts/deploy_plan.py` against its own `households.json`, and for each
+household that is behind runs `deploy/bin/deploy_household.sh`, which
 waits for `/healthz` to stop reporting `busy` so a running turn is not cut off
 (30 minutes at most, since a turn past its own 15-minute timeout is wedged and
 a restart is the cure), runs `flyctl deploy --remote-only`, and fails unless
 `/healthz` then reports `kb_mounted`, `transcripts: ready` and the commit it
-was sent.
+was sent. **A green run here therefore says the poke was sent, not that the
+deploy passed**: the deploy's result is a run in the private repository.
 
-The part to preserve is what `plan deploy` diffs against: **the commit each
-household's app reports running** (`/healthz` `commit`, for every entry in
-`deploy/households.json`; today one household), never the previous push. An
-app that reports none, as production does until its first deploy from this
-version, is deployed once. Main's runs are not cancelled once started,
-but GitHub keeps only one *pending* run per concurrency group and a newer one
-replaces it - so an app change whose run was replaced, or whose run failed,
-would otherwise be merged, skipped by the next docs-only merge with a green
-job, and never deployed. The base used to be the environment's deployment
-history, which only held because a run that skipped recorded no deployment;
-asking the app cannot drift that way. A
-run whose commit main has already moved past skips too, and `fly deploy`
-re-checks that its commit is still main's head - failing, not passing, if not
-- because "Re-run failed jobs" reuses the plan's old answer. Re-running an old
-main run is therefore harmless rather than a rollback.
+The part to preserve is what the plan diffs against: **the commit each
+household's app reports running** (`/healthz` `commit`), never the previous
+push. That is what makes everything around it safe to lose. GitHub keeps
+only one *pending* run per concurrency group and a newer one replaces it, a
+poke can fail to arrive, and a deploy can fail; in each case the app still
+reports the old commit, so the next run, poked or hourly, deploys it. The
+same workflow runs every hour, which is the backstop for a lost poke and the
+clock behind scheduled runs. A hand deploy passes no `APP_COMMIT`, so the
+app then reports no commit and the next run deploys it again; do not run one
+while a pipeline deploy is in flight, since two deploys restart the one
+machine twice.
 
-The token lives on the household's environment (`production` for today's
-one) rather than the repo, so no other job can read it. It is a deploy token
-scoped to that one app:
+Two tokens, in two places. The poke's is `DEPLOY_DISPATCH_TOKEN` on this
+repository's `deploy-notify` environment, which only `main` may use: a
+fine-grained token with Actions: write on the private repository and nothing
+else. It expires, a year at most; `notify deploy` then goes red and deploys
+arrive on the hourly run until it is replaced. Each household's deploy token
+is a repository secret in the private repository, `FLY_API_TOKEN_<NAME>`:
 
 ```sh
 fly tokens create deploy -a memory-agent-proud-island-3747
 ```
 
-stored as `FLY_API_TOKEN` (the whole output, `FlyV1 ` prefix included) on that
-environment. Without it a merge that changes the image fails the job loudly
-rather than skipping it. `fly deploy` by hand still
-works for an emergency, but do not run it while a pipeline deploy is in
-flight - two deploys restart the one machine twice. A hand deploy passes no
-`APP_COMMIT`, so the app then reports no commit and the next pipeline run
-deploys it again.
+stored whole, `FlyV1 ` prefix included. This repository holds no Fly token.
 
 One app secret travels through the pipeline instead of `fly secrets set`:
-`TYPESAFE_API_KEY`, if set on the `production` environment, is staged on Fly
+`TYPESAFE_API_KEY_<NAME>`, if set as a secret in the private repository, is staged on Fly
+as `TYPESAFE_API_KEY`
 (`flyctl secrets import --stage`, value on stdin) just before `flyctl deploy`,
 which applies it without a second restart. Unset is skipped; set-but-unstageable
 fails the job, because a deploy that silently dropped the key would look like

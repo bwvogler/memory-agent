@@ -6,12 +6,11 @@ on:
   pull_request:
 
 # A second push to the same branch makes the first one's answer irrelevant -
-# except on main, where a run may be partway through `fly deploy`, and
-# cancelling it would leave the one machine on whichever image the cancel
-# caught. So main's runs are never cancelled once started. They do not all
-# run, though: GitHub keeps one pending run per group and a newer one replaces
-# it. That is safe only because the deploy job diffs against what is actually
-# deployed, not against the previous push - see its "plan" step.
+# except on main, whose run ends by starting the deploy, so main's runs are
+# never cancelled once started. They do not all run, though: GitHub keeps one
+# pending run per group and a newer one replaces it. That is safe only because
+# the deploy diffs against the commit each app reports running, not against
+# the previous push (scripts/deploy_plan.py).
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -120,95 +119,46 @@ jobs:
           terraform init -backend=false -input=false
           terraform validate
 
-  deploy-plan:
-    name: plan deploy
+  notify-deploy:
+    name: notify deploy
+    # Merging to main is shipping, and this job is how the merge says so. It
+    # deploys nothing itself: it starts the deploy workflow in the operator's
+    # private repository (deploy/operator-template/, docs/decisions/0023),
+    # which reads this commit's check runs, asks each household's app which
+    # commit it is running, and deploys the ones that are behind.
+    #
+    # It needs all five jobs, so the checks that workflow reads have passed
+    # by the time it looks. A poke that never arrives costs an hour at most:
+    # that workflow also runs on a timer.
     needs: [lint, types, test, container, deploy-checks]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    # No environment here, so no secret: this job only reads git and asks each
-    # household's app which commit it is running.
-    permissions:
-      contents: read
-    outputs:
-      deploy: ${{ steps.plan.outputs.deploy }}
-      any: ${{ steps.plan.outputs.any }}
+    # The token lives on this environment, which only main may use, so a
+    # workflow on another branch cannot read it. It is a fine-grained token
+    # with Actions: write on the private repository and nothing else: all it
+    # can do is start a workflow there.
+    environment: deploy-notify
+    permissions: {}
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      # A deploy is a real outage for the household, so a merge that cannot
-      # change the image does not get one. The list is the set the Dockerfile
-      # COPYs or `fly deploy` reads, in scripts/deploy_plan.py.
-      #
-      # The base of the diff is the commit that is actually running, per
-      # household: what its /healthz reports as `commit`, which the deploy
-      # below passed in. One shared base would let one household's deploy
-      # move it past a commit another never got. Diffing against the previous
-      # push instead is wrong twice over - a pending run replaced by a newer
-      # one (see `concurrency` above) or a run that failed would leave its app
-      # change merged and never deployed, and the next docs-only merge would
-      # skip it with a green job.
-      #
-      # --own-prefix kb: docs/shipped-beads.jsonl closes kb- ids, and they
-      # are this registry's household's own.
-      - name: Decide whether there is anything to deploy
-        id: plan
-        run: |
-          git fetch -q origin main
-          python3 scripts/deploy_plan.py \
-            --sha "$GITHUB_SHA" \
-            --main-head "$(git rev-parse origin/main)" \
-            --own-prefix kb
-
-  deploy:
-    name: fly deploy
-    # Merging to main is shipping. No approval step: the merge is the decision.
-    needs: [deploy-plan]
-    if: needs.deploy-plan.outputs.any == 'true'
-    # One job per household that has something to ship
-    # (deploy/households.json, docs/decisions/0023). fail-fast off: one
-    # household's failed deploy must not cancel another's.
-    strategy:
-      fail-fast: false
-      matrix:
-        household: ${{ fromJSON(needs.deploy-plan.outputs.deploy) }}
-    runs-on: ubuntu-latest
-    # FLY_API_TOKEN lives on this environment, not on the repo, so no other job
-    # in this file can read it. The environment has no required reviewers on
-    # purpose: see the "Deploying" section of CLAUDE.md.
-    environment: ${{ matrix.household.environment }}
-    permissions:
-      contents: read
-    # One machine, updated in place (docs/decisions/0009). Redundant with the
-    # workflow-level group today; kept so changing that one cannot race two
-    # deploys.
-    concurrency:
-      group: deploy-${{ matrix.household.fly_app }}
-      cancel-in-progress: false
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      # Pinned, like ruff and ty above: flyctl ships often and an edge release
-      # changing deploy behaviour should not arrive unannounced in a merge.
-      - uses: superfly/flyctl-actions/setup-flyctl@1.5
-        with:
-          version: 0.5.31
-
-      # Every step of a deploy is in this script, with the reason beside each:
-      # is this still main's head, wait for the agent to be idle, stage
-      # optional secrets, deploy, check /healthz. It is a script so that an
-      # operator's private repository (deploy/operator-template/) runs the
-      # same steps this job does.
-      - name: Deploy and verify
+      - name: Start the deploy workflow in the operator's repository
         env:
-          FLY_APP: ${{ matrix.household.fly_app }}
-          APP_URL: ${{ matrix.household.url }}
-          BEADS_PREFIX: ${{ matrix.household.bead_prefix }}
-          APP_COMMIT: ${{ github.sha }}
-          HEAD_REF: main
-          TOKEN_HINT: FLY_API_TOKEN on the '${{ matrix.household.environment }}' environment
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-          TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
-        run: deploy/bin/deploy_household.sh
+          GH_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
+          DEPLOY_REPO: ${{ vars.DEPLOY_REPO }}
+        run: |
+          if [ -z "$DEPLOY_REPO" ]; then
+            echo "::error::Set the variable DEPLOY_REPO (owner/name) on the 'deploy-notify' environment."
+            exit 1
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Set the secret DEPLOY_DISPATCH_TOKEN on the 'deploy-notify' environment. Until then this merge deploys on $DEPLOY_REPO's hourly run."
+            exit 1
+          fi
+          # The ref is the private repository's branch, not this commit: that
+          # workflow resolves which commit of this repository to deploy from
+          # its own operator.json.
+          if ! gh api -X POST "repos/$DEPLOY_REPO/actions/workflows/deploy.yml/dispatches" -f ref=main; then
+            echo "::error::Could not start the deploy workflow in $DEPLOY_REPO. A token that expired or was revoked is the usual reason; this merge deploys on that repository's hourly run."
+            exit 1
+          fi
+          echo "::notice::Started the deploy workflow in $DEPLOY_REPO for $GITHUB_SHA."

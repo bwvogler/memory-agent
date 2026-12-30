@@ -39,7 +39,6 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-REGISTRY = ROOT / "deploy" / "households.json"
 MANIFEST = Path("docs") / "shipped-beads.jsonl"
 
 # The same rule as app/config.py's BEADS_PREFIX_PATTERN and REPO_BEADS_PREFIX;
@@ -101,7 +100,7 @@ class RegistryError(ValueError):
     pass
 
 
-def load(path: Path = REGISTRY) -> list[dict[str, Any]]:
+def load(path: Path) -> list[dict[str, Any]]:
     """The registry's households, refused whole if any entry is wrong."""
     try:
         data = json.loads(path.read_text())
@@ -413,7 +412,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
     parser.add_argument("--repo", help="owner/name of the app's repository")
     parser.add_argument("--sha")
     parser.add_argument("--main-head")
-    parser.add_argument("--registry", type=Path, default=REGISTRY)
+    parser.add_argument(
+        "--registry",
+        type=Path,
+        required=True,
+        help="households.json; it lives in the operator's repository, not here",
+    )
     parser.add_argument(
         "--app-dir",
         type=Path,

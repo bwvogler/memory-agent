@@ -25,8 +25,8 @@ Four things hold this together:
   does, and the third in a row pauses the schedule.
 
 The clock is somewhere else: the host suspends when idle, so a GitHub Actions
-timer wakes it (`.github/workflows/tick.yml`) and the dispatcher's own loop
-notices what is due within seconds of waking.
+timer wakes it (the operator's deploy workflow, `scripts/tick.sh`) and the
+dispatcher's own loop notices what is due within seconds of waking.
 """
 
 from __future__ import annotations

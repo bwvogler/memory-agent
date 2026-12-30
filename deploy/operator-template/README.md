@@ -145,6 +145,14 @@ does not expose and is switched on in the dashboard.
   behind `app_ref`, and whose commit passed the app repository's CI, is
   deployed. The same run wakes each app so its scheduled runs can start, and
   waits while one works.
+- **When the app repository is yours**, its CI can start `deploy` the moment
+  a merge passes, so a merge ships in minutes and not within the hour. Make
+  a fine-grained GitHub token for this repository only, with Actions: read
+  and write, and store it in the app repository as the secret
+  `DEPLOY_DISPATCH_TOKEN` on an environment named `deploy-notify`, beside a
+  variable `DEPLOY_REPO` holding this repository's `owner/name`. The token
+  can start a workflow here and nothing else. It expires; the hourly run
+  carries on without it.
 - **A deploy that fails** is tried again the next hour, for as long as the
   app is up and behind. An app that does not answer at all is not deployed by
   the timer; the run goes red, and a deploy by hand is the retry.
