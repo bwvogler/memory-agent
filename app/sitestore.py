@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
-from . import kb, sitesql, tablestore
+from . import kb, sitesql, tablesql, tablestore
 from .config import config
 from .sitesql import SiteError
 from .tablesql import TableError
@@ -69,6 +69,7 @@ SITE_TABLES = (
     "site_events",
     "site_previews",
     "site_publications",
+    "site_proposals",
 )
 
 _SCHEMA = """
@@ -83,6 +84,9 @@ CREATE TABLE IF NOT EXISTS public.sites (
     state             text NOT NULL DEFAULT 'draft'
                       CHECK (state IN ('draft', 'published', 'unpublished')),
     published_version integer,
+    published_at      timestamptz,
+    -- A word someone chose can be guessed; a random one cannot.
+    slug_chosen       boolean NOT NULL DEFAULT false,
     created_by        text NOT NULL DEFAULT '',
     created_at        timestamptz NOT NULL DEFAULT now(),
     updated_at        timestamptz NOT NULL DEFAULT now()
@@ -118,6 +122,9 @@ CREATE TABLE IF NOT EXISTS public.site_events (
     at         timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE public.site_events ADD COLUMN IF NOT EXISTS changed integer;
+ALTER TABLE public.sites ADD COLUMN IF NOT EXISTS published_at timestamptz;
+ALTER TABLE public.sites
+    ADD COLUMN IF NOT EXISTS slug_chosen boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS site_events_site_at
     ON public.site_events (site_id, at DESC);
 CREATE INDEX IF NOT EXISTS site_events_writes
@@ -136,6 +143,26 @@ CREATE TABLE IF NOT EXISTS public.site_publications (
     audience   text NOT NULL,
     by         text NOT NULL DEFAULT '',
     at         timestamptz NOT NULL DEFAULT now()
+);
+-- What the agent asked a person to publish. The card in chat names one of
+-- these by id and the route reads it from here, so what is published is what
+-- this row says and never what a later message claims.
+CREATE TABLE IF NOT EXISTS public.site_proposals (
+    publish_id          text PRIMARY KEY,
+    site_id             bigint NOT NULL REFERENCES public.sites(id) ON DELETE CASCADE,
+    version             integer NOT NULL,
+    audience            text NOT NULL,
+    emails              text[] NOT NULL DEFAULT '{}',
+    restructure         text NOT NULL DEFAULT '',
+    restructure_summary text NOT NULL DEFAULT '',
+    proposed_by         text NOT NULL DEFAULT '',
+    turn_id             text,
+    conversation_id     text,
+    created_at          timestamptz NOT NULL DEFAULT now(),
+    decision            text
+                        CHECK (decision IN ('published', 'rejected', 'superseded')),
+    decided_by          text,
+    decided_at          timestamptz
 );
 """
 
@@ -661,18 +688,24 @@ async def _published() -> list[tuple[dict[str, Any], dict[str, Any]]]:
 # --- checking statements against the database --------------------------------------
 
 
-async def check(compiled: Mapping[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+async def check(
+    compiled: Mapping[str, dict[str, Any]], *, after: str = ""
+) -> dict[str, dict[str, Any]]:
     """Dry-run each statement and record what it reads and writes.
 
     As the tables role, and never executed: a statement that names anything
     outside the household's tables fails here, before a person is shown it.
     Returns what is stored: `{kind, source, sql, params, visitor, reads,
     writes}` per name. Raises SiteError naming the statement.
+
+    `after` is a table change not yet made, for statements that only work
+    once it has been: they are planned against the tables as it would leave
+    them, and it is rolled back.
     """
     out: dict[str, dict[str, Any]] = {}
     for name, statement in compiled.items():
         try:
-            plan = await tablestore.explain(statement["check_sql"])
+            plan = await tablestore.explain(statement["check_sql"], after=after)
         except TableError as exc:
             msg = f"Statement `{name}` does not work: {exc}"
             raise SiteError(msg) from exc
@@ -713,8 +746,17 @@ def _recompile(statements: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
 async def _still_work(conn: asyncpg.Connection, _shape: Mapping[str, Any]) -> None:
     """Inside a table change, before it commits: does every published
     statement still work against the tables as they are about to be?"""
-    proposed = _proposed.get() or {}
-    for site, statements in await _published():
+    proposed = dict(_proposed.get() or {})
+    live = await _published()
+    # A site being published for the first time with this change is not in
+    # `live` yet, and its statements have to work after it all the same.
+    seen = {site["id"] for site, _ in live}
+    first = [
+        ({"id": site_id, "name": "the site being published"}, statements)
+        for site_id, statements in proposed.items()
+        if site_id not in seen
+    ]
+    for site, statements in [*live, *first]:
         current = proposed.get(site["id"], statements)
         for name, compiled in _recompile(current).items():
             try:
@@ -752,12 +794,14 @@ async def create(
     try:
         async with kb.ledger_conn() as conn:
             await conn.execute(
-                "INSERT INTO public.sites (name, slug, title, created_by) "
-                "VALUES ($1, $2, $3, $4)",
+                "INSERT INTO public.sites "
+                "(name, slug, title, created_by, slug_chosen) "
+                "VALUES ($1, $2, $3, $4, $5)",
                 name,
                 chosen,
                 (title or name)[:200],
                 by,
+                bool(slug),
             )
     except asyncpg.UniqueViolationError as exc:
         taken = "address" if "slug" in str(exc) else "name"
@@ -821,6 +865,14 @@ async def save_version(
             await conn.execute(
                 "UPDATE public.sites SET updated_at = now() WHERE id = $1", site["id"]
             )
+        # A request to publish was about the draft as it then was. With a
+        # newer one the preview no longer shows what approving would publish,
+        # so the request lapses and the agent asks again.
+        await conn.execute(
+            "UPDATE public.site_proposals SET decision = 'superseded', "
+            "decided_at = now() WHERE site_id = $1 AND decision IS NULL",
+            site["id"],
+        )
         # Old drafts go; the published version never does.
         await conn.execute(
             "DELETE FROM public.site_versions v USING public.sites s "
@@ -910,7 +962,8 @@ async def publish(
         if first is not None:
             await conn.execute(
                 "UPDATE public.sites SET state = 'published', published_version = $2, "
-                "audience = $3, allowed_emails = $4, updated_at = now() WHERE id = $1",
+                "audience = $3, allowed_emails = $4, updated_at = now(), "
+                "published_at = now() WHERE id = $1",
                 site["id"],
                 n,
                 audience,
@@ -938,3 +991,219 @@ def proposing(site_id: int, statements: Mapping[str, Any]) -> contextvars.Token[
 
 def done_proposing(token: contextvars.Token[Any]) -> None:
     _proposed.reset(token)
+
+
+# --- proposals: what a person is asked to publish ----------------------------------
+
+_PROPOSAL = """
+SELECT p.*, s.name AS site, s.slug, s.title FROM public.site_proposals p
+JOIN public.sites s ON s.id = p.site_id WHERE p.publish_id = $1
+"""
+
+
+async def propose(
+    name: str,
+    n: int,
+    *,
+    audience: str = "link",
+    emails: list[str] | None = None,
+    restructure: str = "",
+    restructure_summary: str = "",
+    by: str = "",
+    turn_id: str | None = None,
+    conversation_id: str | None = None,
+) -> dict[str, Any]:
+    """Record a request to publish version `n`. Publishes nothing.
+
+    With no restructure the statements must work against the tables as they
+    are. With one they cannot be tried until it has run, which happens only
+    on approval, in `approve`. An older undecided proposal for the same site
+    is superseded: one site, one question.
+    """
+    if audience not in sitesql.AUDIENCES:
+        msg = f"Audience is one of {', '.join(sitesql.AUDIENCES)}."
+        raise SiteError(msg)
+    allowed = sitesql.clean_emails(emails or [])
+    if audience == "emails" and not allowed:
+        msg = "Name at least one email address, or use the `link` audience."
+        raise SiteError(msg)
+    target = await version(name, n)
+    if target is None:
+        msg = f"`{name}` has no version {n}."
+        raise tablestore.NotFoundError(msg)
+    if not target["html"].strip():
+        msg = "That version has no page to show."
+        raise SiteError(msg)
+    restructure = restructure.strip()
+    if restructure:
+        tablesql.check_run(restructure)
+        if not restructure_summary.strip():
+            msg = "Say in `restructure_summary` what the table change does."
+            raise SiteError(msg)
+    # With a table change attached, against the tables as it would leave them.
+    await check(_recompile(target["statements"]), after=restructure)
+    site = await get(name)
+    publish_id = secrets.token_hex(16)
+    async with kb.ledger_conn() as conn:
+        await conn.execute(
+            "UPDATE public.site_proposals SET decision = 'superseded', "
+            "decided_at = now() WHERE site_id = $1 AND decision IS NULL",
+            site["id"],
+        )
+        await conn.execute(
+            "INSERT INTO public.site_proposals (publish_id, site_id, version, "
+            "audience, emails, restructure, restructure_summary, proposed_by, "
+            "turn_id, conversation_id) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            publish_id,
+            site["id"],
+            n,
+            audience,
+            allowed,
+            restructure,
+            " ".join(restructure_summary.split())[:200],
+            by,
+            turn_id,
+            conversation_id,
+        )
+    return await proposal(publish_id)
+
+
+async def proposal(publish_id: str) -> dict[str, Any]:
+    """One proposal with everything a person needs to judge it.
+
+    The statements are read from the version it names, here, at the time of
+    asking: the card shows what would be published, not what a message said.
+    """
+    async with kb.ledger_conn() as conn:
+        row = await conn.fetchrow(_PROPOSAL, publish_id)
+    if row is None:
+        msg = "There is no such publish request."
+        raise tablestore.NotFoundError(msg)
+    out = dict(row)
+    out["emails"] = list(out["emails"] or [])
+    out["address"] = address(out["slug"])
+    target = await version(out["site"], out["version"])
+    out["statements"] = [
+        {
+            "name": statement,
+            "kind": spec.get("kind"),
+            "sql": spec.get("source"),
+            "params": spec.get("params") or {},
+            "visitor": bool(spec.get("visitor")),
+            "reads": spec.get("reads") or [],
+            "writes": spec.get("writes") or [],
+        }
+        for statement, spec in sorted((target or {}).get("statements", {}).items())
+    ]
+    out["html"] = (target or {}).get("html", "")
+    return out
+
+
+async def pending(name: str) -> str | None:
+    """The id of a site's undecided request to publish, if it has one."""
+    site = await get(name)
+    async with kb.ledger_conn() as conn:
+        return await conn.fetchval(
+            "SELECT publish_id FROM public.site_proposals "
+            "WHERE site_id = $1 AND decision IS NULL ORDER BY created_at DESC LIMIT 1",
+            site["id"],
+        )
+
+
+async def _claim(publish_id: str, decision: str, by: str) -> dict[str, Any]:
+    """Mark a proposal decided, once. Raises ConflictError if it already is."""
+    async with kb.ledger_conn() as conn:
+        claimed = await conn.fetchval(
+            "UPDATE public.site_proposals SET decision = $2, decided_by = $3, "
+            "decided_at = now() WHERE publish_id = $1 AND decision IS NULL "
+            "RETURNING publish_id",
+            publish_id,
+            decision,
+            by,
+        )
+    found = await proposal(publish_id)
+    if claimed is None:
+        said = {
+            "published": "already been published",
+            "rejected": "already been turned down",
+            "superseded": "been replaced by a newer one",
+        }.get(str(found.get("decision")), "already been decided")
+        msg = f"That request has {said}."
+        raise tablestore.ConflictError(msg)
+    return found
+
+
+async def _release(publish_id: str) -> None:
+    async with kb.ledger_conn() as conn:
+        await conn.execute(
+            "UPDATE public.site_proposals SET decision = NULL, decided_by = NULL, "
+            "decided_at = NULL WHERE publish_id = $1 AND decision = 'published'",
+            publish_id,
+        )
+
+
+async def reject(publish_id: str, *, by: str = "") -> dict[str, Any]:
+    return await _claim(publish_id, "rejected", by)
+
+
+async def approve(publish_id: str, *, by: str = "") -> dict[str, Any]:
+    """Do what a proposal asks: its table change if it has one, then publish.
+
+    Called by the route a person's click reaches. Claimed first, so a second
+    click finds it decided. The table change and the publish are two
+    transactions as two roles; the change is checked against the statements
+    being published before it commits, and if the publish then fails it is
+    undone. Returns `{site, change}`; `change` is None without a restructure.
+    """
+    asked = await _claim(publish_id, "published", by)
+    change: dict[str, Any] | None = None
+    try:
+        if asked["restructure"]:
+            target = await version(asked["site"], asked["version"])
+            token = proposing(asked["site_id"], (target or {}).get("statements", {}))
+            try:
+                change = await tablestore.run(
+                    asked["restructure"],
+                    summary=asked["restructure_summary"],
+                    actor=by,
+                    conversation_id=asked.get("conversation_id"),
+                )
+            finally:
+                done_proposing(token)
+        try:
+            site = await publish(
+                publish_id,
+                asked["site"],
+                asked["version"],
+                audience=asked["audience"],
+                emails=asked["emails"],
+                by=by,
+            )
+        except Exception:
+            if change is not None:
+                try:
+                    await tablestore.undo(change["id"], by=by)
+                except Exception:
+                    log.exception("could not undo table change %s", change["id"])
+            raise
+    except BaseException:
+        await _release(publish_id)
+        raise
+    return {"site": site, "change": change}
+
+
+async def broken_statements(name: str) -> dict[str, str]:
+    """A site's published statements that would not run now, with why."""
+    site = await get(name)
+    if site["published_version"] is None:
+        return {}
+    target = await version(name, site["published_version"])
+    out: dict[str, str] = {}
+    statements = (target or {}).get("statements", {})
+    for statement, compiled in _recompile(statements).items():
+        try:
+            await tablestore.explain(compiled["check_sql"])
+        except TableError as exc:
+            out[statement] = str(exc)
+    return out

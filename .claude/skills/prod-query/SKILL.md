@@ -67,7 +67,7 @@ is the owning role and can write to and drop production tables.
 | Scheduled runs | `schedules`, `schedule_runs` |
 | The task ledger | `tasks`, `task_notes`, `task_blocks` |
 | Changes to household tables (who, when, the SQL, whether undone) | `table_changes` |
-| Public sites: designs and approved SQL, who published, who visited | `sites`, `site_versions`, `site_publications`, `site_visitors`, `site_events` |
+| Public sites: designs and approved SQL, who asked to publish and who decided, who visited | `sites`, `site_versions`, `site_proposals`, `site_publications`, `site_visitors`, `site_events` |
 | The wiki itself | `tigerfs.memory` (one row per file; `filetype = 'directory'` for a directory) |
 | Search chunks | `kb_chunks` |
 | CLI transcripts | `agent_sessions`, `agent_session_lines` |

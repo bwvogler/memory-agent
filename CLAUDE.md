@@ -60,6 +60,13 @@ the TigerFS workspace.
   `app/tables.py` the `mcp__tables__*` tools and their two hooks;
   `app/tablecheck.py` the checks, pure; `app/tableview.py` the Tables view's
   sorting, sums and undo rules, pure. `static/tables.js` paints it
+- `app/sitestore.py` — public sites in the database: designs and their
+  approved statements as versions, requests to publish, the functions in
+  `site_api` that are the public app's whole reach (`docs/decisions/0032`).
+  `app/sitesql.py` is the rules on a statement, pure; `app/sites.py` the
+  `mcp__sites__*` tools, none of which can publish, and what the Sites view
+  is given; `app/sitecheck.py` the checks, pure. `static/sites.js` paints
+  it. `publicsite/` is the public app, a second program
 - `app/conversations.py` — the durable, household-shared event log a
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
@@ -71,7 +78,7 @@ the TigerFS workspace.
   a key (`docs/decisions/0022`)
 - `app/config.py` — all config read from environment variables
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
-- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one) plus example wiki folders; editable in the KB
+- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one, sites) plus example wiki folders; editable in the KB
 - `static/` — web UI (chat at `/`, wiki view at `/kb`); `view.js` is the
   directory-index renderer, kept pure so a browser check can call it directly
 
@@ -545,7 +552,7 @@ this whole mechanism exists to end, so `tests/test_skill_listing.py` asserts
 every shipped skill actually offers one.
 
 **Bootstrap skills.** `bootstrap/skills/` contains example skills (ingest, lint,
-reflect, views, ideas, one-on-one) seeded into `memory/skills/` at startup. They live in the KB so
+reflect, views, ideas, one-on-one, sites) seeded into `memory/skills/` at startup. They live in the KB so
 the human can edit and improve them over time. `app/mcp_server.py` and the
 `kb-lint` subagent also name them by path directly, which is the same mechanism
 applied to one caller rather than to the prompt.
@@ -2199,9 +2206,69 @@ builds the real image in the container tier and takes a visitor's click
 through to a row. No real Google sign-in has run, and the app has never been
 deployed.
 
-**Not built yet: the agent's tools.** The `mcp__sites__*` tools, the publish
-card and the Sites view. Until they exist nothing calls `sitestore` but its
-tests. See `docs/decisions/0032`.
+**The agent designs a site and cannot publish one.** `app/sites.py` is
+eight tools: `list`, `read`, `check`, `create`, `write` (the whole
+document), `edit` (exact replacements, each matching once), `set_statements`
+and `propose_publish`. All eight are allowlisted, and that is safe for one
+reason: none of them changes what the public can see. `sites.py` never calls
+`sitestore.approve`, `publish` or `unpublish`, and a test reads its source to
+hold that. Every draft tool saves a new version, returns what the site
+checks found, and is refused in plan mode; a reflection gets none of it, by
+`strict_mcp_config`. Drafts live in `site_versions`, never in a wiki file.
+
+`propose_publish` writes a row in `public.site_proposals` and appends
+`site_publish_proposed`. The card in chat carries no SQL and decides
+nothing: its button opens the site's page (`/sites/<name>`). The review
+there is fetched from the server for that request (`sites.proposal_view`):
+who can use the site, every statement under a line worded from the tables
+the *database* said it touches (`sites.plain`), its SQL, a carried table
+change, and what the checks found. `POST /api/site-proposals/{id}` does the
+publish itself. Four rules to keep:
+
+- **A request is claimed once** (`UPDATE ... WHERE decision IS NULL`), so two
+  clicks are one publication and the second is a 409.
+- **A newer draft lapses a pending request** (`save_version` marks it
+  `superseded`). Approving publishes the version the request names, so
+  otherwise the preview beside the button would be showing something else.
+- **A turn with nobody present cannot ask.** A person can ask from the
+  site's page instead (`POST /api/sites/{name}/proposals`), and gets the
+  same review, so there is one way to publish and it always shows the SQL.
+- **A publish can carry a table change**, because a restructure that would
+  break a published statement is rolled back. `set_statements` takes
+  `after_sql` and dry-runs the statements as if that change had been made
+  (`tablestore.explain(sql, after=...)`, inside the transaction it rolls
+  back); `propose_publish` takes `restructure_sql`; `sitestore.approve` runs
+  the change, publishes, undoes the change if the publish fails, and
+  releases the claim on any failure.
+
+**The preview is a frame onto the public app, and it follows the chat.** The
+wiki mints a token (`POST /api/sites/{name}/preview`) and frames
+`<SITE_PUBLIC_URL>/preview/<handle>/<token>`, sandboxed again here. That is
+the one place this page frames another origin, and nothing the agent
+designed is drawn on the wiki's own. It only works if the public app lists
+the wiki's origin in `PREVIEW_ANCESTORS`; "New tab" is the way round when it
+does not. `interact.describe_tool_target` gives a successful draft call a
+`{kind: "site", name}` target, and `followSiteDraft` in `static/app.js`
+opens or refreshes that site's page, 400 ms later and only while the turn is
+still running, as a new plan does. So a replayed chat leaves the pane alone,
+and a page loaded anywhere while such a turn runs is taken to the site.
+
+`static/sites.js` is pure like `tables.js` and reuses its helpers:
+`textContent` only, no href built from a value (an address opens through a
+callback that checks it is `http(s)`), and a test reads the file for
+`innerHTML` and `.href`. The nine checks (`app/sitecheck.py`) are listed on
+a site's page with "none", returned by the draft tools, shown on the review,
+and run by `mcp__sites__check` for the lint skill, `kb-lint` and `/mcp`
+`lint`. What a code means is in `skills/kb-curator/references/checks.md`,
+held by a test; the `window.site` reference the agent writes pages from is
+`skills/kb-curator/references/sites.md`, and the procedure is the seeded
+`sites` skill.
+
+Driven in a headless browser with both apps running locally and the tools'
+handlers called by a script: draft, preview, edit, request, review, two
+Publish clicks at once (one publication), a visitor's write showing in the
+household's table, Unpublish. **No model has called a site tool or designed
+a page**, and nothing is deployed. See `docs/decisions/0032`.
 
 **Proposed, not built: image ideas filed as GitHub issues.** ADR 0025 would
 replace the pull for new image ideas with one single-purpose in-process tool,
@@ -2561,6 +2628,15 @@ of the `household_agent` role from `scripts/household-roles.sql`. Unset (the
 default) means no tables and no table tools. It must not be the owning
 role's URL; the app checks and stays off, and `/healthz` reports `tables`
 (`off`/`ready`/`refused`/`unavailable`), not folded into `ok`.
+
+`SITE_PUBLIC_URL` and `SITE_HANDLE` together turn public sites on: the
+public app's address and this household's handle there. They need tables.
+Unset (the default) means no site tool and no Sites group; `/healthz`
+reports `sites`. The public app's own variables are in `publicsite/config.py`
+and are not read here: `SITE_DATABASES` (handle to the `site_public`
+connection string), `PUBLIC_URL`, `SESSION_SECRET`, `GOOGLE_CLIENT_ID`,
+`GOOGLE_CLIENT_SECRET`, and `PREVIEW_ANCESTORS`, the wiki origins allowed to
+frame a preview.
 
 `TYPESAFE_API_KEY` enables `app/decide.py`; unset (the default) means no
 request is ever made. `JEV_PURPOSES` (default `reflect,search,deferral,effort`; set

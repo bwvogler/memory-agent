@@ -706,16 +706,23 @@ def _is_fault(exc: BaseException) -> bool:
 # --- the agent's SQL ------------------------------------------------------------
 
 
-async def explain(sql: str) -> Any:
+async def explain(sql: str, *, after: str = "") -> Any:
     """The database's plan for one statement, as the tables role. Nothing runs.
 
     Raises TableError with the database's own message when the statement
     would not: a column that is not there, a table this role cannot reach.
+
+    `after` is a table change that has not been made: it is run first, inside
+    the transaction that is then rolled back, so the plan is for the tables
+    as they would be. Nothing of it is kept.
     """
+    ahead = tablesql.check_run(after) if after.strip() else []
     async with _conn() as conn:
         tx = conn.transaction()
         await tx.start()
         try:
+            for statement in ahead:
+                await conn.execute(statement)
             plan = await conn.fetchval("EXPLAIN (VERBOSE, FORMAT JSON) " + sql)
         except asyncpg.PostgresError as exc:
             if _is_fault(exc):

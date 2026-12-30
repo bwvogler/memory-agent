@@ -82,3 +82,92 @@ cheap. Changes still work and are still undoable; they get slower.
 Fix: ask whether old rows can move out, for instance to a dated archive page
 in the wiki. If the household wants them kept, say so in the task and leave
 the table alone.
+
+# Site checks
+
+`mcp__sites__check` returns findings in the same shape, about public sites.
+The tools that change a draft return the same findings for that draft, the
+card a person publishes from shows them, and a site's page in the Sites view
+lists every check.
+
+None of these is what keeps a site safe: the database decides what a visitor
+can reach and the browser confines the page. They catch a page that will not
+work, and two patterns that make a published site less safe than it looks.
+
+Fixing a site means a new draft and a new request to publish. You cannot
+publish; say that the fix is waiting for a person.
+
+## site-statement-broken
+
+A published statement no longer runs against the tables as they are. Every
+visitor's call to it fails. This should not happen through `mcp__tables__run`,
+which refuses a change that would cause it; a hand edit or an undo can.
+
+Fix: change the statement to match the tables with
+`mcp__sites__set_statements` and propose a publish, or undo the table change.
+
+## site-unknown-statement
+
+The page calls `site.query` or `site.run` with a name that is not one of the
+site's statements. That call fails for everyone.
+
+Fix: add the statement, or change the page to call one that exists.
+
+## site-unused-statement
+
+A statement is in the list and the page never names it. It is access nobody
+needs, and a person approving the site is asked to read it for nothing.
+
+Fix: remove it with `mcp__sites__set_statements`, or use it.
+
+## site-open-write
+
+A write statement does not use `:visitor`. For an `UPDATE` or `DELETE` that
+means any visitor can change any row the statement can match, including other
+people's. For an `INSERT` it means nothing records who added the row.
+
+Fix: add a condition such as `AND claimed_by = :visitor`, and store
+`:visitor` when a row is added. If any visitor really should be able to
+change any row (a shared tally), say so to the person before proposing, and
+leave the finding standing.
+
+## site-unsafe-html
+
+The page uses `innerHTML`, `outerHTML`, `insertAdjacentHTML` or
+`document.write`. If text from a row goes through one of them, a visitor's
+text runs as script in the next visitor's browser and can act as them.
+
+Fix: build elements with `createElement` and set `textContent`. The check
+cannot tell whether the text came from a row, so it flags every use.
+
+## site-outside-address
+
+The page loads a file from another address, calls a server directly, has an
+ordinary link to another site, or submits a form. The sandbox blocks all
+four, so that part of the page does not work.
+
+Fix: put styles, scripts and images in the page; read and write only through
+`site.query` and `site.run`; open another site with `site.open(url)`.
+
+## site-guessable-address
+
+The site's address ends in a word someone chose, and its audience is anyone
+with the link. A stranger who guesses the word can sign in and use it.
+
+Fix: ask whether to limit it to named email addresses. That is chosen when
+publishing, so it means a new request to publish.
+
+## site-stale-draft
+
+A newer design has been waiting weeks without being published. Visitors
+still see the older one, and the household may think the change is live.
+
+Fix: ask whether to publish it. If it was an experiment, restore the
+published version as the draft from the site's page.
+
+## site-unopened
+
+The site has been public for two weeks and nobody has opened it.
+
+Fix: ask whether the link was ever sent. If the site is not wanted, a person
+can unpublish it from its page.

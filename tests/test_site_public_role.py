@@ -50,9 +50,10 @@ from app.sitesql import SiteError
 from app.tablesql import TableError
 
 ROLES = ("site_public", "household_agent", "household_site")
+HTML = "<h1>Library</h1>"
 TABLES = (
-    "site_publications", "site_previews", "site_events", "site_visitors",
-    "site_versions", "sites",
+    "site_proposals", "site_publications", "site_previews", "site_events",
+    "site_visitors", "site_versions", "sites",
 )
 REACHES = {
     "read_wiki": "SELECT count(*) FROM tigerfs.memory",
@@ -334,6 +335,90 @@ async def main():
             out["others_unaffected"] = (
                 await run(public, slug, ann, "borrow", {"id": 1}))["ok"]
 
+            # --- a request to publish, and the click that answers it -----------
+            # A table change that would break the published site was refused
+            # above. Carried by a request, with statements to match, it goes
+            # through, and only when a person approves.
+            rename = "ALTER TABLE things RENAME COLUMN name TO label"
+            renamed = [
+                {**s, "sql": s["sql"].replace("t.name", "t.label")} for s in STATEMENTS
+            ]
+            out["new_statements_now"] = await refused(
+                sitestore.check(sitesql.compile_all(renamed)))
+            ahead = await sitestore.check(sitesql.compile_all(renamed), after=rename)
+            out["dry_run_changed_nothing"] = await owner.fetchval(
+                "SELECT count(*) FROM information_schema.columns WHERE "
+                "table_schema = 'household' AND table_name = 'things' "
+                "AND column_name = 'name'")
+            v2 = await sitestore.save_version(
+                "library", html=HTML.replace("Library", "Lending"), statements=ahead)
+            out["mismatched_request"] = await refused(sitestore.propose(
+                "library", v2["n"], restructure="ALTER TABLE things ADD COLUMN x int",
+                restructure_summary="not the change the statements need"))
+            asked = await sitestore.propose(
+                "library", v2["n"], restructure=rename,
+                restructure_summary="Call the name column label", by="agent")
+            out["pending"] = await sitestore.pending("library") == asked["publish_id"]
+            out["asked"] = {
+                "version": asked["version"], "decision": asked["decision"],
+                "statements": [s["name"] for s in asked["statements"]],
+                "touches": asked["statements"][1]["writes"],
+            }
+            out["still_old_for_visitors"] = (
+                await call(public, "page", slug, ann)).get("version")
+            # A newer draft: the request was about the one before it.
+            v3 = await sitestore.save_version("library", html=HTML + "<!-- 3 -->")
+            out["lapsed"] = (await sitestore.proposal(asked["publish_id"]))["decision"]
+            out["approve_lapsed"] = await refused(
+                sitestore.approve(asked["publish_id"], by="laura"))
+            again = await sitestore.propose(
+                "library", v3["n"], restructure=rename,
+                restructure_summary="Call the name column label", by="agent")
+            # Two people click at once.
+            results = await asyncio.gather(
+                sitestore.approve(again["publish_id"], by="laura"),
+                sitestore.approve(again["publish_id"], by="brian"),
+                return_exceptions=True)
+            out["approved_once"] = sorted(
+                "ok" if isinstance(r, dict) else type(r).__name__ for r in results)
+            done = next(r for r in results if isinstance(r, dict))
+            out["approved"] = {
+                "published_version": done["site"]["published_version"] == v3["n"],
+                "change": ts.describe(done["change"]["diff"]),
+            }
+            out["column_renamed"] = await owner.fetchval(
+                "SELECT count(*) FROM information_schema.columns WHERE "
+                "table_schema = 'household' AND table_name = 'things' "
+                "AND column_name = 'label'")
+            out["works_after"] = (await run(public, slug, ann, "items")).get("ok")
+            out["decided"] = dict(await owner.fetchrow(
+                "SELECT decision, decided_by FROM public.site_proposals "
+                "WHERE publish_id = $1", again["publish_id"]))
+            # Turned down: nothing changes, and it cannot then be approved.
+            v4 = await sitestore.save_version("library", html=HTML + "<!-- 4 -->")
+            no = await sitestore.propose("library", v4["n"], by="agent")
+            await sitestore.reject(no["publish_id"], by="laura")
+            out["approve_rejected"] = await refused(
+                sitestore.approve(no["publish_id"], by="brian"))
+            out["version_after_reject"] = (
+                await sitestore.get("library"))["published_version"] == v3["n"]
+            # A table change that fails leaves the request open and the site
+            # as it was.
+            v5 = await sitestore.save_version("library", html=HTML + "<!-- 5 -->")
+            bad = await owner.fetchval(
+                "INSERT INTO public.site_proposals (publish_id, site_id, version, "
+                "audience, restructure, restructure_summary) VALUES "
+                "('bad-change', $1, $2, 'link', "
+                "'ALTER TABLE things DROP COLUMN label', 'drop it') "
+                "RETURNING publish_id", site["id"], v5["n"])
+            out["failed_change"] = await refused(sitestore.approve(bad, by="laura"))
+            out["failed_change_left_open"] = await owner.fetchval(
+                "SELECT decision IS NULL FROM public.site_proposals "
+                "WHERE publish_id = 'bad-change'")
+            out["version_after_failed"] = (
+                await sitestore.get("library"))["published_version"] == v3["n"]
+            out["broken_now"] = await sitestore.broken_statements("library")
+
             await sitestore.unpublish("library")
             out["after_unpublish"] = (await run(public, slug, ann, "items"))["error"]
 
@@ -517,3 +602,56 @@ def test_opens_and_writes_are_recorded(site):
     # 120 attempts the cap test logged.
     assert site["activity"]["no_change"] >= 3
     assert site["activity"]["refused"] >= 1
+
+
+def test_statements_for_a_change_not_yet_made_are_tried_as_if_it_had_been(site):
+    assert site["new_statements_now"].startswith("SiteError")
+    assert "label" in site["new_statements_now"]
+    # Tried against the renamed column, and the column was not renamed.
+    assert site["dry_run_changed_nothing"] == 1
+    # A request whose table change is not the one its statements need is
+    # refused when it is made, not when someone clicks.
+    assert site["mismatched_request"].startswith("SiteError")
+
+
+def test_a_request_publishes_nothing_until_it_is_approved(site):
+    assert site["pending"] is True
+    assert site["asked"] == {
+        "version": 2,
+        "decision": None,
+        "statements": ["borrow", "give_back", "items"],
+        "touches": ["loans"],
+    }
+    assert site["still_old_for_visitors"] == 1
+
+
+def test_a_newer_draft_lapses_the_request_before_it(site):
+    """What the preview shows is then not what approving would publish."""
+    assert site["lapsed"] == "superseded"
+    assert site["approve_lapsed"].startswith("ConflictError")
+    assert "newer" in site["approve_lapsed"]
+
+
+def test_two_approvals_publish_and_restructure_once(site):
+    assert site["approved_once"] == ["ConflictError", "ok"]
+    assert site["approved"] == {
+        "published_version": True,
+        "change": "things: added label; removed name.",
+    }
+    assert site["column_renamed"] == 1
+    assert site["works_after"] is True
+    assert site["decided"]["decision"] == "published"
+    assert site["decided"]["decided_by"] in ("laura", "brian")
+
+
+def test_a_request_turned_down_cannot_then_be_approved(site):
+    assert site["approve_rejected"].startswith("ConflictError")
+    assert "turned down" in site["approve_rejected"]
+    assert site["version_after_reject"] is True
+
+
+def test_a_table_change_that_fails_publishes_nothing_and_leaves_the_request(site):
+    assert "would break" in site["failed_change"] or "label" in site["failed_change"]
+    assert site["failed_change_left_open"] is True
+    assert site["version_after_failed"] is True
+    assert site["broken_now"] == {}

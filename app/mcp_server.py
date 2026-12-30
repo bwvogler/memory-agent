@@ -76,7 +76,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 
-from . import agent, auth, kb, tables
+from . import agent, auth, kb, sites, tables
 from .auth import Identity
 from .config import config
 from .turns import BUSY, TurnInProgressError, TurnState, registry
@@ -228,6 +228,10 @@ async def lint(scope: str = "") -> dict[str, Any]:
         if tables.enabled()
         else ""
     )
+    if sites.enabled():
+        tables_too += (
+            "\n\nIf you have the `mcp__sites__check` tool, do the same with it."
+        )
     return await _run(
         _skill_prompt(
             "lint",

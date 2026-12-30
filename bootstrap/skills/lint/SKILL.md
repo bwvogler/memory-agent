@@ -88,6 +88,13 @@ A finding marked `problem` about a wiki link to a row that is gone is a
 broken link like any other: fix it in this pass if the right target is
 obvious, and close its task.
 
+## Sites
+
+If you have the `mcp__sites__check` tool, the household has public sites.
+Call it once per lint pass and file one task per finding, the same way: the
+bracketed title first. Do not fix a site in a lint pass. A fix is a new draft
+that a person has to publish, so the task is what tells them.
+
 ## Filing findings
 
 One bead per finding, not one per category. The description must stand alone

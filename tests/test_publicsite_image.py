@@ -50,7 +50,7 @@ os.environ["SITE_HANDLE"] = "probe"
 from app import kb, sitesql, sitestore, tablestore as ts
 
 async def reset(owner):
-    for table in ("site_publications", "site_previews", "site_events",
+    for table in ("site_proposals", "site_publications", "site_previews", "site_events",
                   "site_visitors", "site_versions", "sites"):
         await owner.execute(f"DROP TABLE IF EXISTS public.{table} CASCADE")
     for schema in ("site_api", "household", "household_undo"):

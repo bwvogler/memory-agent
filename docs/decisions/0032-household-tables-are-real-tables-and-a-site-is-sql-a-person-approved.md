@@ -1,9 +1,14 @@
 # 0032 — Household tables are real tables, and a public site's whole access is SQL a person approved
 
-**Status:** proposed
+**Status:** accepted
 
-Stage 1 (tables, private) is built and described under **Note on
-verification**. Stages 2 to 4 (sites) are decided here and not built.
+All four stages are built: tables, the public surface in the database, the
+public app, and the agent's tools with the Sites view. None of it is live.
+**Note on verification** says what was run and what was not, and one
+decision here rests on an answer that never arrived: the owner asked whether
+a generic row store could be shown as real tables, was answered, and the
+reply to the question that followed did not reach the session. Real tables
+is the recommendation the approved plan carried, with that said at its top.
 
 ## Context
 
@@ -128,45 +133,76 @@ copy cheaply.
 - **In the view:** a table's page lists every check, and one that found
   nothing says "none" (ADR 0031's rule).
 
-### Sites (not built)
+### Sites
 
 - **A separate small app in this repository** (`publicsite/`), with no agent,
-  no volume and no Gmail token, deployed as its own Fly app. It imports
-  nothing from `app/`.
+  no volume and no Gmail token, deployed as its own Fly app by its own job.
+  It imports nothing from `app/`.
 - **A site's whole access is a short list of named SQL statements**, stored
-  with the design as one version. Publishing version *n* approves exactly
-  both. A read is any single `SELECT`, joins included. A write is a single
-  `INSERT`, `UPDATE` or `DELETE`. `:visitor` is filled by the server, never
-  by the page.
+  with the design as one version (`public.site_versions`). Publishing
+  version *n* approves exactly both. A read is any single `SELECT`, joins
+  included. A write is a single `INSERT`, `UPDATE` or `DELETE` on one table.
+  Parameters are named and compiled to typed lookups in one JSON argument,
+  so nothing a page sends is concatenated into SQL. `:visitor`,
+  `:visitor_name` and `:visitor_email` are filled by the server, never by
+  the page.
 - **Two more roles.** `household_site` (no login) owns the one function that
   runs an approved statement, so that statement has row access to `household`
   and no more. `site_public` (login) is what the public app connects as, and
   it may execute the functions in `site_api` and nothing else. A statement
-  that names the wiki fails when the agent saves it, before any card.
+  that names the wiki fails when the agent saves it, before any card: it is
+  dry-run with `EXPLAIN` on the tables connection, and the plan is also
+  where the list of tables it reads and writes comes from.
 - **The agent's page may contain scripts, and the browser confines them.** It
   is served with a `sandbox` policy, so it belongs to no origin: it cannot
   read the visitor's cookie, call a server, or load anything. Our wrapper
   page frames it, and its only door is `window.site`, which messages the
   wrapper. This flips ADR 0016's "raw HTML is not wanted" for one surface, on
   another origin, and for nothing rendered on the wiki's own.
-- **Publishing is a card and a route.** `propose_publish` shows each
-  statement's SQL beside the tables the database says it reads or writes, and
-  the route that handles the click does the publish itself, never a later
-  model turn.
+- **The agent cannot publish.** Its eight tools (`app/sites.py`) are all
+  pre-approved because none of them changes what the public sees.
+  `propose_publish` writes a row in `public.site_proposals` and a card in
+  the chat; the card carries no SQL and decides nothing, and its button
+  opens the site's page. There the review is drawn from what the server
+  holds for that request: who can use the site, every statement with what
+  the database says it touches, the SQL, and what the checks found.
+  `POST /api/site-proposals/{id}` does the publish itself, never a later
+  model turn, and a request is claimed once, so two clicks are one
+  publication. A person can ask from the site's page too, and gets the same
+  review.
+- **A newer draft lapses a pending request.** What approving publishes is
+  the version the request names, so without this the preview beside the
+  button would show something else. The agent asks again.
+- **A publish can carry a table change.** A restructure that would break a
+  published statement is rolled back naming the site, so the way through is
+  one click that does both: the agent saves statements dry-run as if the
+  change had been made (`after_sql`), proposes with the change attached, and
+  approving runs the change, then publishes, and undoes the change if the
+  publish fails.
+- **The preview is the public app's.** The wiki mints a token and frames
+  `<public>/preview/<handle>/<token>`; a preview runs the draft's reads on
+  real rows and never writes. A successful draft tool call carries a `site`
+  target, and the client follows it into the pane, so a change asked for in
+  chat is seen as it lands.
 - **The address is `/<household handle>/<slug>`.** The public app's
   configuration maps a handle to a connection, so there is no central
   registry and two households cannot collide. A slug is random or chosen.
   Slugs are never committed: this repository is public.
-- **A restructure cannot silently break a published site.** Before a `run`
-  commits, each published statement is prepared against the new shape; a
-  failure rolls the change back and names the site.
-  `tablestore.commit_checks` is the hook left for that.
+- **Nine site checks** (`app/sitecheck.py`), to the rules the table checks
+  follow: returned by the draft tools, shown on the review, listed on the
+  site's page with "none", and run by `mcp__sites__check` for lint.
+
+Two things differ from the plan this was built from. The click's route is
+`/api/site-proposals/{id}` and not `/api/sites/publish/{id}`, which a site
+named `publish` would have made ambiguous. And a proposal is a table row,
+not only a conversation event, because a person can ask from the site's page
+with no conversation at all.
 
 ## Consequences
 
 **Good.** The household gets tables it can sort, sum and reshape, with an
-Undo per change. The public boundary, when it comes, is something a database
-enforces and a person can read.
+Undo per change. The public boundary is something a database enforces and a
+person can read.
 
 **Costs and risks, stated and not solved.**
 
@@ -179,15 +215,26 @@ enforces and a person can read.
   ADR 0024). `guards.workspace_guard_for` stands in front of it lexically.
   The fix is the restricted mount role, which production does not use yet.
   That is a prerequisite for turning tables on there.
-- **The approval card will show SQL.** The table list beside it comes from
-  the database, but someone who cannot read SQL is trusting the statement.
-- **A neighbour's text will reach the agent.** Quoted, and kept out of
+- **The review shows SQL.** The line above each statement comes from the
+  database, but someone who cannot read SQL is trusting the statement. A
+  bad one can reach any household table, never the wiki.
+- **A neighbour's text reaches the agent.** Quoted, and kept out of
   search. A prompt.
-- **ADR 0023 loses something.** One public process will hold every
+- **ADR 0023 loses something.** One public process holds every
   household's narrow credential. It is narrow: execute on a few functions.
 - **Script from one visitor's row can run in another visitor's frame** if the
   agent's page uses `innerHTML`. The sandbox bounds it to that visitor's
-  approved statements; a check will flag the pattern.
+  approved statements, and `site-unsafe-html` flags the pattern.
+- **`RTCPeerConnection` still works inside the frame.** Measured: the
+  policy's `webrtc 'block'` is not enforced by Chromium, so a script could
+  signal out through a STUN address. What it can carry is what the page's
+  approved reads return to that visitor.
+- **The wiki page frames another origin**, which it never did. The frame is
+  the public app's wrapper, sandboxed again by the wiki, and the public app
+  allows it only from the origins in `PREVIEW_ANCESTORS`.
+- **A running turn that changes a draft takes the centre pane**, as a new
+  plan does, including on a page loaded at another address while that turn
+  runs.
 
 ## Note on verification
 
@@ -217,8 +264,46 @@ Stage 1, in a cloud session with no Docker:
 - **Nothing exists in production**: no role, no variable. The restricted
   mount role is not live there either.
 
-Not verified, and to be checked as each stage opens: that a `sandbox` frame
-cannot navigate itself elsewhere under the wrapper's policy; how much column
-detail a statement's plan gives reliably; whether a Fly deploy token for a
-second app needs anything new; Google's consent-screen requirements for a
-public sign-in.
+Stages 2 to 4, in the same kind of session:
+
+- **The fast tier passes** (2,382 tests), with ruff and ty clean over `app`,
+  `publicsite` and `tests`.
+- **The acceptance probe in `tests/test_site_public_role.py` passes against
+  that Postgres 16**, with both grants files as shipped. Controls first; then
+  as `site_public` no table is readable and no role assumable, an
+  unpublished site and an unlisted statement are refused, the visitor is
+  always the signed-in one, and a statement naming the wiki cannot be
+  saved. For publishing: a request publishes nothing until approved, a
+  newer draft lapses it, two approvals at once give one publication and one
+  refusal, a rejected request cannot be approved, and a carried table
+  change that would break the site leaves both the tables and the request
+  as they were. **Not run in its own tier**, for the reason above.
+- **The public app was driven in headless Chromium** against a real
+  Postgres with a stubbed sign-in. From inside the agent's frame: origin
+  `null`; cookies and storage throw; `fetch`, XHR, WebSocket, beacon, image,
+  script, stylesheet and prefetch are blocked to this server and to another;
+  a popup, top navigation, a form post, `eval` and `alert` do nothing; and
+  navigating the frame elsewhere ends on the browser's error page with no
+  request reaching the other site. WebRTC is the exception, above.
+- **The whole flow was driven in a headless browser** with both apps running
+  locally: the Sites list and a draft's page with its preview framed from
+  the public app; a write in the preview refused; an edit made through the
+  real `mcp__sites__edit` handler showing in the preview; a request made
+  from the page and its review; a click on a lapsed request refused and the
+  page correcting itself; a request made through the real `propose_publish`
+  handler inside an unfinished turn, whose card appeared and whose site
+  took the pane; Publish clicked in two tabs at once, giving one row in
+  `site_publications`; a visitor in a separate browser borrowing a row,
+  which then showed in the household's table and under "Who has opened it";
+  Unpublish, after which the address answered 404; a replay of the finished
+  turn, which left the pane alone; and a phone profile. Hostile text in
+  every field the painter reads produced no element but text.
+- **The agent's part was a stand-in.** The tools' handlers were called by a
+  script. No model has called a site tool, read the skill, or designed a
+  page.
+- **Not run at all:** a real Google sign-in; a deploy of `publicsite`; the
+  first Docker build of its image and both site tests on the stack's
+  Postgres 18, which are CI's to run; any role or variable in production.
+
+Still unknown: whether a Fly deploy token for a second app needs anything
+new, and Google's consent-screen requirements for a public sign-in.

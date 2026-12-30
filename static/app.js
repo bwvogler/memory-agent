@@ -79,6 +79,7 @@ const ICONS = {
   edit_square: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h333q15 0 22.5 9.32t7.5 20.5q0 11.18-7.68 20.68-7.69 9.5-22.32 9.5H180v600h600v-336q0-15 9.32-22.5t20.5-7.5q11.18 0 20.68 7.5T840-516v336q0 24-18 42t-42 18H180Zm300-360Zm-120 90v-115q0-12.44 5-23.72T378-548l364-364q9-9 20-13t22-4q11 0 22.32 4.5Q817.63-920 827-911l83 84q8.61 8.96 13.3 19.78 4.7 10.83 4.7 22.02 0 11.2-4.5 22.7T910-742L548-378q-8 8-19.28 13-11.28 5-23.72 5H390q-12.75 0-21.37-8.63Q360-377.25 360-390Zm508-395-84-84 84 84ZM420-420h85l253-253-43-42-43-42-252 251v86Zm295-295-43-42 43 42 43 42-43-42Z',
   folder: 'M140-160q-24 0-42-18.5T80-220v-520q0-23 18-41.5t42-18.5h256q12.44 0 23.72 5t19.37 13.09L481-740h339q23 0 41.5 18.5T880-680v460q0 23-18.5 41.5T820-160H140Zm0-60h680v-460H456l-60-60H140v520Zm0 0v-520 520Z',
   image: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h600q24 0 42 18t18 42v600q0 24-18 42t-42 18H180Zm0-60h600v-600H180v600Zm0 0v-600 600Zm86-97h429q8.5 0 12.75-8t-.75-16L590-457q-5-6-12-6t-12 6L446-302l-81-111q-5-6-12-6t-12 6l-86 112q-6 8-1.75 16t12.75 8Z',
+  public: 'M324-111.5Q251-143 197-197t-85.5-127Q80-397 80-480t31.5-156Q143-709 197-763t127-85.5Q397-880 480-880t156 31.5Q709-817 763-763t85.5 127Q880-563 880-480t-31.5 156Q817-251 763-197t-127 85.5Q563-80 480-80t-156-31.5ZM437-141v-82q-35 0-59-26t-24-61v-44L149-559q-5 20-7 39.5t-2 39.5q0 130 84.5 227T437-141Zm294-108q44-48 66.5-107.5T820-480q0-106-58-192.5T607-799v18q0 35-24 61t-59 26h-87v87q0 17-13.5 28T393-568h-83v88h258q17 0 28 13t11 30v127h43q29 0 51 17t30 44Z',
   open_in_new: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h249q12.75 0 21.38 8.68 8.62 8.67 8.62 21.5 0 12.82-8.62 21.32-8.63 8.5-21.38 8.5H180v600h600v-249q0-12.75 8.68-21.38 8.67-8.62 21.5-8.62 12.82 0 21.32 8.62 8.5 8.63 8.5 21.38v249q0 24-18 42t-42 18H180Zm600-617L403-360q-9 9-21 8.5t-21-9.5q-9-9-9-21t9-21l377-377H549q-12.75 0-21.37-8.68-8.63-8.67-8.63-21.5 0-12.82 8.63-21.32 8.62-8.5 21.37-8.5h261q12.75 0 21.38 8.62Q840-822.75 840-810v261q0 12.75-8.68 21.37-8.67 8.63-21.5 8.63-12.82 0-21.32-8.63-8.5-8.62-8.5-21.37v-188Z',
   refresh: 'M480-160q-133 0-226.5-93.5T160-480q0-133 93.5-226.5T480-800q85 0 149 34.5T740-671v-99q0-13 8.5-21.5T770-800q13 0 21.5 8.5T800-770v194q0 13-8.5 21.5T770-546H576q-13 0-21.5-8.5T546-576q0-13 8.5-21.5T576-606h138q-38-60-97-97t-137-37q-109 0-184.5 75.5T220-480q0 109 75.5 184.5T480-220q75 0 140-39.5T717-366q5-11 16.5-16.5t22.5-.5q12 5 16 16.5t-1 23.5q-39 84-117.5 133.5T480-160Z',
   search: 'M378-329q-108.16 0-183.08-75Q120-479 120-585t75-181q75-75 181.5-75t181 75Q632-691 632-584.85 632-542 618-502q-14 40-42 75l242 240q9 8.56 9 21.78T818-143q-9 9-22.22 9-13.22 0-21.78-9L533-384q-30 26-69.96 40.5Q423.08-329 378-329Zm-1-60q81.25 0 138.13-57.5Q572-504 572-585t-56.87-138.5Q458.25-781 377-781q-82.08 0-139.54 57.5Q180-666 180-585t57.46 138.5Q294.92-389 377-389Z',
@@ -1027,6 +1028,15 @@ function tableLinkOf(href) {
   return { name: m[1] || null, row };
 }
 
+// A public site's own page here: /sites and /sites/<name>. Opened in place,
+// like a table.
+const SITE_LINK = /^\/sites(?:\/([a-z][a-z0-9-]{1,39}))?\/?$/;
+
+function siteLinkOf(href) {
+  const m = href && String(href).match(SITE_LINK);
+  return m ? { name: m[1] || null } : null;
+}
+
 function wireRelativeKbLinks(container, baseDir) {
   container.querySelectorAll('a').forEach(a => {
     const href = a.getAttribute('href');
@@ -1047,6 +1057,16 @@ function wireRelativeKbLinks(container, baseDir) {
       a.onclick = (e) => {
         e.preventDefault();
         openTables(table.name, table.row);
+        goToArticleOnMobile();
+      };
+      return;
+    }
+    const site = siteLinkOf(href);
+    if (site) {
+      a.href = sitesUrl(site.name);
+      a.onclick = (e) => {
+        e.preventDefault();
+        openSites(site.name);
         goToArticleOnMobile();
       };
       return;
@@ -1246,15 +1266,18 @@ function paneLocation() {
   if (!currentPane) return { path: '' };
   if (currentPane.kind === 'skills') return { skills: currentPane.loc || {} };
   if (currentPane.kind === 'tables') return { tables: { name: currentPane.tableName, row: currentPane.rowId } };
+  if (currentPane.kind === 'sites') return { sites: { name: currentPane.siteName } };
   return { path: currentPane.path || '' };
 }
 function reopenLocation(where, opts) {
   if (where && where.skills) return openSkills(where.skills, opts);
   if (where && where.tables) return openTables(where.tables.name, where.tables.row, opts);
+  if (where && where.sites) return openSites(where.sites.name, opts);
   return openKbPath((where && where.path) || '', opts);
 }
 function locationUrl(where) {
   if (where && where.tables) return tablesUrl(where.tables.name, where.tables.row);
+  if (where && where.sites) return sitesUrl(where.sites.name);
   return where && where.skills ? skillsUrl(where.skills) : pathToKbUrl((where && where.path) || '');
 }
 
@@ -2174,6 +2197,251 @@ async function openTables(name, row, opts) {
   await loadTablesPane();
 }
 
+// --- public sites (docs/decisions/0032) ------------------------------------
+//
+// A group in the left pane and a view in the centre one. sites.js draws; this
+// owns the fetches, the address bar, and the frame onto the public app that
+// shows a draft. Nothing the agent designed is drawn on this origin.
+
+let sitesNavState = { state: 'unknown', sites: [] };
+// site name -> { url, at }: a preview address is good for half an hour.
+const sitePreviews = new Map();
+const SITE_PREVIEW_REUSE_MS = 20 * 60 * 1000;
+// publish id -> its chat card. Reset per conversation.
+let siteCards = new Map();
+
+function sitesUrl(name) {
+  return '/sites' + (name ? '/' + encodeURIComponent(name) : '');
+}
+
+function sitesRouteFromUrl() {
+  return siteLinkOf(location.pathname);
+}
+
+function sitesOpen(name) {
+  return !!currentPane && currentPane.kind === 'sites'
+    && (name === undefined || currentPane.siteName === name);
+}
+
+async function loadSitesNav() {
+  const nav = document.getElementById('sites-nav');
+  if (!nav) return;
+  try {
+    const data = await tasksFetch('/api/sites');
+    sitesNavState = { state: data.state, sites: data.sites || [] };
+  } catch {
+    if (sitesNavState.state === 'unknown') nav.hidden = true;
+    return;
+  }
+  nav.hidden = sitesNavState.state !== 'ready';
+  if (!nav.hidden) renderSitesNav(sitesNavState.sites, nav, siteHandlers);
+}
+
+async function sitePreviewUrl(name, fresh) {
+  const had = sitePreviews.get(name);
+  if (!fresh && had && Date.now() - had.at < SITE_PREVIEW_REUSE_MS) return had.url;
+  const minted = await tablesSend('POST', '/api/sites/' + encodeURIComponent(name) + '/preview');
+  // Only ever a web address: it becomes a frame's src.
+  if (!/^https?:\/\//.test(String(minted.url))) throw new Error('the preview address was not a web address');
+  sitePreviews.set(name, { url: minted.url, at: Date.now() });
+  return minted.url;
+}
+
+// The draft, in a frame onto the public app. That app serves our wrapper
+// page, which confines the agent's page in a second, sandboxed frame; this
+// frame adds that it cannot navigate this window.
+async function mountSitePreview(slot, name, fresh) {
+  if (!slot) return;
+  let url;
+  try { url = await sitePreviewUrl(name, fresh); }
+  catch (e) {
+    slot.replaceChildren(kbEl('p', 'verdict', 'The preview could not be made: ' + ((e && e.message) || 'failed')));
+    return;
+  }
+  if (!sitesOpen(name) || !slot.isConnected) return;
+  const frame = document.createElement('iframe');
+  frame.className = 'site-preview-frame';
+  frame.title = 'Preview of the draft';
+  frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox');
+  frame.setAttribute('referrerpolicy', 'no-referrer');
+  frame.src = url;
+  slot.replaceChildren(frame);
+}
+
+let siteSlots = null;
+
+async function siteAct(url, body, btn, note) {
+  if (btn) btn.disabled = true;
+  if (note) note.textContent = '';
+  try {
+    return await tablesSend('POST', url, body);
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    if (note) note.textContent = (e && e.message) || 'that did not work';
+    // Someone else decided it, or the draft moved: show what is true now.
+    if (e && e.status === 409) setTimeout(() => { if (sitesOpen()) loadSitesPane(); }, 1500);
+    return null;
+  }
+}
+
+const siteHandlers = {
+  icon,
+  isActive: (name) => sitesOpen(name),
+  onOpenSite: (name) => { openSites(name); goToArticleOnMobile(); },
+  onBack: () => openSites(null),
+  onRetry: () => loadSitesPane(),
+  onCopy: async (address, note) => {
+    try { await navigator.clipboard.writeText(String(address)); note.textContent = 'Copied'; }
+    catch { note.textContent = 'Could not copy; select the address instead.'; }
+  },
+  onOpenAddress: (address) => {
+    if (/^https?:\/\//.test(String(address))) window.open(String(address), '_blank', 'noopener,noreferrer');
+  },
+  onReloadPreview: () => {
+    if (siteSlots && currentPane) mountSitePreview(siteSlots.previewSlot, currentPane.siteName, false);
+  },
+  onOpenPreview: async () => {
+    if (!currentPane || !currentPane.siteName) return;
+    // Its own address: the one in the frame is used up by nothing, but a
+    // second tab outlives this page.
+    try { window.open(await sitePreviewUrl(currentPane.siteName, true), '_blank', 'noopener,noreferrer'); } catch {}
+  },
+  onDecide: async (review, decision, buttons, note) => {
+    buttons.forEach((b) => { b.disabled = true; });
+    const done = await siteAct('/api/site-proposals/' + encodeURIComponent(review.publish_id), { decision }, null, note);
+    if (!done) { buttons.forEach((b) => { b.disabled = false; }); return; }
+    markSiteCard(review.publish_id, done.decision, myEmail);
+    loadSitesNav();
+    if (done.change_id) refreshTablesSoon();
+    if (sitesOpen()) loadSitesPane();
+  },
+  onPropose: async (audience, emails, btn, note) => {
+    const name = currentPane && currentPane.siteName;
+    if (!name) return;
+    const asked = await siteAct('/api/sites/' + encodeURIComponent(name) + '/proposals', { audience, emails }, btn, note);
+    if (asked && sitesOpen(name)) loadSitesPane();
+  },
+  onUnpublish: async (btn, note) => {
+    const name = currentPane && currentPane.siteName;
+    if (!name) return;
+    const done = await siteAct('/api/sites/' + encodeURIComponent(name) + '/unpublish', {}, btn, note);
+    if (done) { loadSitesNav(); if (sitesOpen(name)) loadSitesPane(); }
+  },
+  onRestore: async (version, btn, note) => {
+    const name = currentPane && currentPane.siteName;
+    if (!name) return;
+    const done = await siteAct('/api/sites/' + encodeURIComponent(name) + '/restore', { version }, btn, note);
+    if (done && sitesOpen(name)) loadSitesPane();
+  },
+};
+
+function sitesBody() {
+  let wrap = content.firstElementChild;
+  if (!wrap || !wrap.classList.contains('sites-view') || content.children.length !== 1) {
+    wrap = kbEl('div', 'tables-view sites-view prose');
+    content.textContent = '';
+    content.appendChild(wrap);
+  }
+  return wrap;
+}
+
+async function loadSitesPane() {
+  if (!sitesOpen()) return;
+  const seq = paneSeq;
+  const name = currentPane.siteName;
+  const body = sitesBody();
+  let data;
+  let review = null;
+  try {
+    data = await tasksFetch(name ? '/api/sites/' + encodeURIComponent(name) : '/api/sites');
+    if (name && data.pending) {
+      // What approving would publish, as the server holds it now.
+      review = await tasksFetch('/api/site-proposals/' + encodeURIComponent(data.pending));
+    }
+  } catch (e) {
+    if (seq !== paneSeq) return;
+    if (e && e.status === 404 && name) {
+      renderSiteGone(body, 'There is no site called ' + name + '.', siteHandlers);
+      return;
+    }
+    renderSitesError(body, e && e.message, siteHandlers);
+    return;
+  }
+  if (seq !== paneSeq || !sitesOpen(name)) return;
+  if (!name) {
+    siteSlots = null;
+    if (data.state === 'off') {
+      renderSitesError(body, 'Public sites are not set up in this deployment.', { ...siteHandlers, onRetry: null });
+      return;
+    }
+    renderSitesList(data, body, siteHandlers);
+    return;
+  }
+  // The frame reloads when the page is redrawn, which is the point: a
+  // redraw follows a change to the draft.
+  const wasPhone = !!(siteSlots && siteSlots.previewSlot.classList.contains('is-phone'));
+  siteSlots = renderSiteView(data, body, siteHandlers);
+  if (wasPhone) siteSlots.previewSlot.classList.add('is-phone');
+  if (review) siteSlots.reviewSlot.appendChild(siteReview(review, siteHandlers));
+  if (data.draft && data.draft.has_page) mountSitePreview(siteSlots.previewSlot, name, false);
+}
+
+async function openSites(name, opts) {
+  if (!leaveEditor()) return;
+  ++paneSeq;
+  const wasOpen = sitesOpen(name || null);
+  currentPane = { kind: 'sites', siteName: name || null, filePath: null };
+  if (!wasOpen) siteSlots = null;
+  updateOneOnOneBar();
+  renderViewerContextChip();
+  clearPendingSelection();
+  setActiveTreeLink(null);
+  updateEditButton();
+  if (!(opts && opts.push === false)) history.pushState({}, '', sitesUrl(name));
+  if (!wasOpen) {
+    mainPane.scrollTop = 0;
+    sitesBody().replaceChildren(kbEl('div', 'empty', 'Loading…'));
+  }
+  const nav = document.getElementById('sites-nav');
+  if (nav && !nav.hidden) renderSitesNav(sitesNavState.sites, nav, siteHandlers);
+  const tablesNav = document.getElementById('tables-nav');
+  if (tablesNav && !tablesNav.hidden) renderTablesNav(tablesNavState.tables, tablesNav, tableHandlers);
+  await loadSitesPane();
+}
+
+// A draft the agent just changed follows itself into the pane, so someone
+// saying "make the title bigger" watches it happen. Deferred and re-checked,
+// as a plan is, so a replayed conversation does not take the pane.
+function followSiteDraft(name, ui) {
+  loadSitesNav();
+  setTimeout(() => {
+    if (!ui || ui !== turnUI || ui.finished) return;
+    markArticleDot();
+    if (editorDirty() || oneOnOneLanding) return;
+    if (sitesOpen(name)) loadSitesPane();
+    else openSites(name);
+  }, 400);
+}
+
+function markSiteCard(publishId, decision, actor, address) {
+  const entry = siteCards.get(String(publishId));
+  if (!entry || entry.decided) return;
+  entry.decided = true;
+  entry.card.classList.add('decided');
+  const who = actor && actor !== myEmail ? ' by ' + displayNameFor(actor) : '';
+  if (decision === 'published') {
+    entry.status.textContent = 'Published' + who + '.' + (address ? ' ' + String(address) : '');
+    entry.open.textContent = 'Open its page';
+    entry.open.className = 'text-btn';
+  } else if (decision === 'superseded') {
+    entry.status.textContent = 'Replaced by a newer request.';
+    entry.open.remove();
+  } else {
+    entry.status.textContent = 'Not published' + (who ? ' (turned down' + who + ')' : '') + '.';
+    entry.open.remove();
+  }
+}
+
 // The card a table change leaves in chat: what happened, and its own Undo.
 // A Revert of the turn does not undo it - a savepoint is the wiki's files.
 function buildTableChangeCard(d) {
@@ -2823,6 +3091,8 @@ window.addEventListener('popstate', () => {
   }
   const tableAt = tablesRouteFromUrl();
   if (tableAt) { openTables(tableAt.name, tableAt.row, { push: false }); return; }
+  const siteAt = sitesRouteFromUrl();
+  if (siteAt) { openSites(siteAt.name, { push: false }); return; }
   const backstageAt = backstageRouteFromUrl();
   if (backstageAt) { openBackstage(backstageAt.section, backstageAt.id, { push: false, loc: backstageAt.loc }); return; }
   openKbPath(initialKbPathFromUrl() || '', { push: false });
@@ -4320,7 +4590,8 @@ function wireStreamHandlers(stream) {
       // week must not take the questions and the Start button away. Only
       // this, the agent's own writes: a link someone clicks still opens.
       // The landing ends with the first message sent, by Start or by hand.
-      if (target && !oneOnOneLanding) openInPane(target);
+      if (target && target.kind === 'site') followSiteDraft(String(target.name), turnUI);
+      else if (target && !oneOnOneLanding) openInPane(target);
     }
   });
 
@@ -4748,6 +5019,31 @@ function wireStreamHandlers(stream) {
     else { chatLog.appendChild(card); scroll(); }
     refreshTablesSoon();
   });
+  // A request to publish a site. The card decides nothing: its button opens
+  // the site's page, where the SQL is and where a person publishes.
+  stream.addEventListener('site_publish_proposed', (e) => {
+    const d = parse(e); if (!d || !d.publish_id || siteCards.has(String(d.publish_id))) return;
+    // One site, one question: an older request for the same site lapsed.
+    siteCards.forEach((entry, id) => { if (entry.site === d.site) markSiteCard(id, 'superseded'); });
+    const entry = buildSiteCard(d, siteHandlers);
+    entry.site = d.site;
+    siteCards.set(String(d.publish_id), entry);
+    const live = turnUI && !turnUI.finished && turnUI.msg;
+    if (live) insertTop(entry.card);
+    else { chatLog.appendChild(entry.card); scroll(); }
+    if (live) followSiteDraft(String(d.site), turnUI);
+  });
+  stream.addEventListener('site_published', (e) => {
+    const d = parse(e); if (!d) return;
+    markSiteCard(d.publish_id, 'published', d.actor, d.address);
+    loadSitesNav();
+    if (sitesOpen(d.site)) loadSitesPane();
+  });
+  stream.addEventListener('site_publish_rejected', (e) => {
+    const d = parse(e); if (!d) return;
+    markSiteCard(d.publish_id, 'rejected', d.actor);
+    if (sitesOpen(d.site)) loadSitesPane();
+  });
   stream.addEventListener('table_change_undone', (e) => {
     const d = parse(e); if (!d) return;
     markTableChangeUndone(d.id, d.actor);
@@ -4971,6 +5267,7 @@ function openConversation(id) {
   editCards = new Map();
   skillCards = new Map();
   tableChangeCards = new Map();
+  siteCards = new Map();
   planCards = new Map();
   // A plan left in the reading pane belongs to the conversation being left.
   if (currentPane && currentPane.kind === 'plan') openKbPath('', { push: false });
@@ -5105,9 +5402,12 @@ async function boot() {
   // tree. An empty path is the workspace root, which is a directory view.
   loadFiles();
   loadTablesNav();
+  loadSitesNav();
   const tasksAt = backstageRouteFromUrl();
   const tableAt = tablesRouteFromUrl();
+  const siteAt = sitesRouteFromUrl();
   if (tableAt) openTables(tableAt.name, tableAt.row, { push: false });
+  else if (siteAt) openSites(siteAt.name, { push: false });
   else if (tasksAt) openBackstage(tasksAt.section, tasksAt.id, { push: false, loc: tasksAt.loc });
   else openKbPath(initialKbPath || '', { push: false });
 
@@ -5126,7 +5426,7 @@ async function boot() {
   // is what an unscrolled carousel would otherwise show. No smooth-scroll -
   // this is the initial position, not a navigation.
   // The 1:1 link is the exception: what it came to show is the questions.
-  if (MOBILE_QUERY.matches) layout.scrollLeft = (oneOnOneLanding || tasksAt || tableAt) ? mainPane.offsetLeft : layout.scrollWidth;
+  if (MOBILE_QUERY.matches) layout.scrollLeft = (oneOnOneLanding || tasksAt || tableAt || siteAt) ? mainPane.offsetLeft : layout.scrollWidth;
   updateActiveTab();
 }
 

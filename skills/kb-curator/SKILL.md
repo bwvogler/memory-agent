@@ -131,6 +131,14 @@ When you delete rows, or drop or rename a table, the result of
 pages in the same turn. `references/checks.md` explains every code the table
 checks return.
 
+### When people outside the household should see it
+
+If you have the `mcp__sites__*` tools, a table can be given a public site: a
+page neighbours or guests open with a link and a Google sign-in. The `sites`
+skill is the procedure and `references/sites.md` is what a page can do. You
+draft and propose; a person publishes. Never say a site is live unless a
+person published it.
+
 ## Read before you write
 
 Search first, always, with `mcp__wiki__search`. It ranks passages from across

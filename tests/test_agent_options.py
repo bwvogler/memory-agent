@@ -417,3 +417,52 @@ def test_the_reading_subagents_get_the_reading_tools_only(isolated, monkeypatch)
         assert "mcp__tables__query" in tools, name
         assert agent.tables.RUN_TOOL not in tools, name
     assert "mcp__tables__check" in (agents["kb-lint"].tools or [])
+
+
+# --- public sites (docs/decisions/0032) -------------------------------------------
+
+
+def test_without_sites_no_turn_has_a_site_tool(isolated):
+    """Off is the shipped state: no tool, no server, no hook, no prompt."""
+    opts = agent._options("alice", None, _turn())
+
+    assert agent.sites.SERVER not in _servers(opts)
+    assert not [t for t in opts.allowed_tools if t.startswith("mcp__sites__")]
+    assert "mcp__sites__" not in _appended(opts)
+
+
+def test_with_sites_every_tool_is_allowed_because_none_can_publish(
+    isolated, monkeypatch
+):
+    """Allowlisted, and that is only safe while nothing in the list publishes:
+    a draft is seen by the household alone and a proposal is a question."""
+    monkeypatch.setattr(agent.sites, "enabled", lambda: True)
+    opts = agent._options("alice", None, _turn())
+
+    assert agent.sites.SERVER in _servers(opts)
+    for name in agent.sites.TOOLS:
+        assert name in opts.allowed_tools
+    said = _appended(opts)
+    for short in ("set_statements", "propose_publish", "textContent", ":visitor"):
+        assert short in said, short
+    published = [t for t in opts.allowed_tools if "publish" in t]
+    assert published == [agent.sites.PROPOSE_TOOL]
+
+
+def test_a_reflection_never_gets_the_site_tools(isolated, monkeypatch):
+    monkeypatch.setattr(agent.sites, "enabled", lambda: True)
+    opts = agent._reflection_options("alice", _turn(interactive=False))
+
+    assert agent.sites.SERVER not in _servers(opts)
+    assert not [t for t in opts.allowed_tools if t.startswith("mcp__sites__")]
+
+
+def test_the_lint_subagent_can_check_sites_and_cannot_draft_them(isolated, monkeypatch):
+    monkeypatch.setattr(agent.sites, "enabled", lambda: True)
+    agents = agent._options("alice", None, _turn()).agents
+    assert agents is not None
+
+    tools = agents["kb-lint"].tools or []
+    assert "mcp__sites__check" in tools
+    assert not set(tools) & {*agent.sites.DRAFT_TOOLS, agent.sites.PROPOSE_TOOL}
+    assert "mcp__sites__check" in agents["kb-lint"].prompt
