@@ -50,6 +50,8 @@ EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 # Shared with scripts/deploy_plan.py, which checks deploy/households.json
 # against the same rule before anything is deployed.
+# A household's part of a public site's address (publicsite/ uses the same rule).
+SITE_HANDLE_PATTERN = re.compile(r"[a-z][a-z0-9-]{1,29}")
 BEADS_PREFIX_PATTERN = re.compile(r"[a-z][a-z0-9]{1,9}")
 REPO_BEADS_PREFIX = "img"
 
@@ -84,6 +86,12 @@ class Config:
     # a fallback to KB_DATABASE_URL - that is the owning role, and the role
     # is the control. Unset turns tables off: no tool, no view.
     kb_tables_database_url: str = os.environ.get("KB_TABLES_DATABASE_URL", "")
+    # Public sites over those tables (app/sitestore.py). The address of the
+    # public app (publicsite/), and this household's handle there: a site is
+    # reached at <SITE_PUBLIC_URL>/<SITE_HANDLE>/<slug>. Either unset, or no
+    # tables connection, and there are no sites and no site tools.
+    site_public_url: str = os.environ.get("SITE_PUBLIC_URL", "").rstrip("/")
+    site_handle: str = os.environ.get("SITE_HANDLE", "").strip().lower()
 
     session_database_url: str = os.environ.get("SESSION_DATABASE_URL", "")
     work_dir: str = os.environ.get("WORK_DIR", "/work")
@@ -317,6 +325,25 @@ class Config:
             problems.append(
                 "JEV_ENFORCE is set but TYPESAFE_API_KEY is not, so nothing is "
                 "asked and nothing is enforced"
+            )
+        if bool(self.site_public_url) != bool(self.site_handle):
+            problems.append(
+                "SITE_PUBLIC_URL and SITE_HANDLE must be set together; with "
+                "one of them there are no sites"
+            )
+        if self.site_handle and not SITE_HANDLE_PATTERN.fullmatch(self.site_handle):
+            problems.append(
+                f"SITE_HANDLE {self.site_handle!r} must be 2-30 lowercase "
+                "letters, digits or hyphens, starting with a letter"
+            )
+        if self.site_public_url and not self.site_public_url.startswith(
+            ("https://", "http://localhost", "http://127.0.0.1")
+        ):
+            problems.append("SITE_PUBLIC_URL must be an https:// address")
+        if self.site_public_url and not self.kb_tables_database_url:
+            problems.append(
+                "SITE_PUBLIC_URL is set but KB_TABLES_DATABASE_URL is not: a "
+                "site is a face on a table, so there are no sites"
             )
         return problems
 

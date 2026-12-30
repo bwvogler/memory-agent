@@ -52,6 +52,7 @@ from . import (
     schedule,
     search,
     signals,
+    sitestore,
     tablecheck,
     tables,
     tablesql,
@@ -230,6 +231,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # connection is the narrow role it must be, and settles any change a
     # restart cut off. Off without KB_TABLES_DATABASE_URL. Never raises.
     await tablestore.start()
+    # After tables: a site is a face on one, and hooks into their changes.
+    await sitestore.start()
     # After search.start() and the ledger, so their tables exist to be seen.
     # In a thread: it is a directory listing on the FUSE mount, which blocks.
     await asyncio.to_thread(kb.exposed_tables, refresh=True)
@@ -293,6 +296,7 @@ async def _shutdown() -> None:
                 await store.close()
         finally:
             try:
+                sitestore.stop()
                 await tablestore.close()
             finally:
                 await kb.close_pool()
@@ -363,6 +367,7 @@ async def healthz() -> JSONResponse:
             # `refused` when that connection is not the narrow role it has to
             # be. Not part of `ok`, like every optional subsystem here.
             "tables": tablestore.status(),
+            "sites": sitestore.status(),
             "queued": len(outbox),
             # Which household's ledger this is: the configured prefix, and the
             # prefixes the ledger's ids actually use (read at startup, after

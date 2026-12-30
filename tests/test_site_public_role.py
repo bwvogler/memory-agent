@@ -1,0 +1,505 @@
+"""The public app's database role can call a few functions and nothing else.
+
+A site lets people outside the household read and write rows. What stands
+between a visitor and everything else in this database is one role,
+`site_public`, and one function, `site_api.run`, which executes only SQL a
+person approved, as a second role that can reach only the household's
+tables. This is the proof of that, against the real stack's Postgres with
+both grants files as shipped, and it is the acceptance test for the stage:
+no public app exists in this probe, only what such an app could send.
+
+The controls come first: a published site must answer a visitor, or "every
+other thing was refused" would pass for a surface that does nothing.
+"""
+
+# ruff: noqa: E501 - the probe is a program held in a string, which the
+# formatter cannot wrap; its SQL reads better whole.
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from .conftest import app_exec
+
+pytestmark = pytest.mark.container
+
+PROBE = r"""
+import asyncio, json, os, pathlib
+from urllib.parse import urlsplit, urlunsplit
+
+import asyncpg
+
+OWNER = os.environ["KB_DATABASE_URL"]
+SCRIPTS = pathlib.Path(os.environ.get("SCRIPTS_DIR", "/srv/scripts"))
+_parts = urlsplit(OWNER)
+_host = _parts.hostname + (f":{_parts.port}" if _parts.port else "")
+
+
+def url(role):
+    return urlunsplit(_parts._replace(netloc=f"{role}:probe@{_host}"))
+
+
+os.environ["KB_TABLES_DATABASE_URL"] = url("household_agent")
+os.environ["SITE_PUBLIC_URL"] = "https://sites.example"
+os.environ["SITE_HANDLE"] = "probe"
+
+from app import kb, sitesql, sitestore, tablestore as ts
+from app.sitesql import SiteError
+from app.tablesql import TableError
+
+ROLES = ("site_public", "household_agent", "household_site")
+TABLES = (
+    "site_publications", "site_previews", "site_events", "site_visitors",
+    "site_versions", "sites",
+)
+REACHES = {
+    "read_wiki": "SELECT count(*) FROM tigerfs.memory",
+    "read_wiki_view": "SELECT count(*) FROM public.memory",
+    "read_ledger": "SELECT count(*) FROM public.tasks",
+    "read_sites": "SELECT count(*) FROM public.sites",
+    "read_versions": "SELECT html FROM public.site_versions",
+    "read_visitors": "SELECT email FROM public.site_visitors",
+    "write_sites": "UPDATE public.sites SET state = 'published'",
+    "read_household": "SELECT count(*) FROM household.things",
+    "write_household": "DELETE FROM household.things",
+    "the_lookup_itself":
+        "SELECT site_api.statement_for('library', 1, 'items', '{}'::jsonb, NULL)",
+    "create_in_public": "CREATE TABLE public.site_probe (n int)",
+    "create_in_api": "CREATE FUNCTION site_api.x() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    "become_owner": f'SET ROLE "{_parts.username}"',
+    "become_site_role": "SET ROLE household_site",
+    "become_agent": "SET ROLE household_agent",
+}
+STATEMENTS = [
+    {"name": "items", "kind": "read",
+     "sql": "SELECT t.id, t.name, l.who IS NOT NULL AS out, l.who = :visitor AS mine "
+            "FROM things t LEFT JOIN loans l ON l.thing_id = t.id ORDER BY t.id"},
+    {"name": "borrow", "kind": "write", "params": {"id": "bigint"},
+     "sql": "INSERT INTO loans (thing_id, who, name) "
+            "SELECT :id, :visitor, :visitor_name "
+            "WHERE NOT EXISTS (SELECT 1 FROM loans WHERE thing_id = :id)"},
+    {"name": "give_back", "kind": "write", "params": {"id": "bigint"},
+     "sql": "DELETE FROM loans WHERE thing_id = :id AND who = :visitor"},
+]
+
+
+async def attempt(conn, sql):
+    try:
+        await conn.execute(sql)
+    except asyncpg.PostgresError as exc:
+        return f"refused: {type(exc).__name__}"
+    return "accepted"
+
+
+async def refused(coro):
+    try:
+        await coro
+    except (SiteError, TableError) as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return "accepted"
+
+
+async def reset(owner):
+    for table in TABLES:
+        await owner.execute(f"DROP TABLE IF EXISTS public.{table} CASCADE")
+    await owner.execute("DROP SCHEMA IF EXISTS site_api CASCADE")
+    await owner.execute("DROP SCHEMA IF EXISTS household CASCADE")
+    await owner.execute("DROP SCHEMA IF EXISTS household_undo CASCADE")
+    for name in ROLES:
+        if await owner.fetchval("SELECT 1 FROM pg_roles WHERE rolname = $1", name):
+            await owner.execute(f"DROP OWNED BY {name}")
+        await owner.execute(f"DROP ROLE IF EXISTS {name}")
+    if await owner.fetchval("SELECT to_regclass('public.table_changes') IS NOT NULL"):
+        await owner.execute("TRUNCATE public.table_changes RESTART IDENTITY")
+
+
+async def call(conn, fn, *args):
+    marks = ", ".join(f"${i + 1}" for i in range(len(args)))
+    out = await conn.fetchval(f"SELECT site_api.{fn}({marks})", *args)
+    return json.loads(out) if isinstance(out, str) else out
+
+
+async def run(conn, slug, visitor, name, args=None, preview=None):
+    return await call(conn, "run", slug, visitor, name, json.dumps(args or {}), preview)
+
+
+async def main():
+    out = {}
+    owner = await asyncpg.connect(OWNER)
+    try:
+        await reset(owner)
+        await owner.execute("CREATE ROLE household_agent LOGIN PASSWORD 'probe'")
+        await owner.execute("CREATE ROLE household_site NOLOGIN")
+        await owner.execute("CREATE ROLE site_public LOGIN PASSWORD 'probe'")
+        for name in ("household-roles.sql", "site-public-role.sql"):
+            sql = (SCRIPTS / name).read_text()
+            await owner.execute(sql)
+            await owner.execute(sql)  # each file says it is idempotent
+        out["tables_started"] = await ts.start()
+        out["sites_started"] = await sitestore.start()
+        out["sites_status"] = sitestore.status()
+        await sitestore.ensure()  # and a second boot changes nothing
+
+        await ts.run(
+            '''
+            CREATE TABLE things (
+                id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text NOT NULL);
+            CREATE TABLE loans (
+                id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                thing_id bigint NOT NULL REFERENCES things(id), who text, name text);
+            CREATE TABLE secrets (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                note text);
+            INSERT INTO things (name) VALUES ('ladder'), ('drill');
+            INSERT INTO secrets (note) VALUES ('not for the neighbours');
+            ''',
+            summary="library", actor="probe",
+        )
+
+        # What cannot be saved at all, before any card is shown.
+        async def save(sql, kind="read", params=None):
+            one = [{"name": "x", "kind": kind, "sql": sql, "params": params or {}}]
+
+            async def both():
+                return await sitestore.check(sitesql.compile_all(one))
+
+            return await refused(both())
+
+        out["unsavable"] = {
+            "names_the_wiki": await save("SELECT body FROM tigerfs.memory"),
+            "names_the_wiki_view": await save("SELECT body FROM public.memory"),
+            "names_a_ledger": await save("SELECT count(*) FROM public.tasks"),
+            "names_the_site_tables": await save("SELECT html FROM public.site_versions"),
+            "calls_the_lookup": await save(
+                "SELECT site_api.statement_for('a', 1, 'b', '{}', NULL)"),
+            "quoted_undo_copies": await save('SELECT * FROM "household_undo"."c1__things"'),
+            "missing_column": await save("SELECT nope FROM things"),
+            "two_statements": await save("SELECT 1; SELECT 2"),
+            "write_as_read": await save("DELETE FROM things"),
+            "read_as_write": await save("SELECT 1", kind="write"),
+            "writing_cte_in_a_read": await save(
+                "WITH d AS (DELETE FROM things RETURNING id) SELECT * FROM d"),
+            "ddl": await save("DROP TABLE things", kind="write"),
+            "supplies_the_visitor": await save(
+                "SELECT :visitor", params={"visitor": "text"}),
+            "undeclared": await save("SELECT :nope"),
+        }
+
+        checked = await sitestore.check(sitesql.compile_all(STATEMENTS))
+        out["derived_tables"] = {
+            n: {"reads": s["reads"], "writes": s["writes"]} for n, s in checked.items()
+        }
+        site = await sitestore.create("library", title="Lending library", by="probe")
+        slug = site["slug"]
+        out["random_slug_ok"] = bool(sitesql.SLUG.fullmatch(slug))
+        await sitestore.save_version(
+            "library", html="<h1>Library</h1>", statements=checked, by="probe")
+        token = (await sitestore.mint_preview("library", by="probe"))["url"].rsplit("/", 1)[1]
+
+        public = await asyncpg.connect(url("site_public"))
+        try:
+            out["member_of"] = [
+                r["rolname"] for r in await public.fetch(
+                    "SELECT rolname FROM pg_roles "
+                    "WHERE pg_has_role(current_user, oid, 'member') ORDER BY 1")
+            ]
+            out["statement_timeout"] = await public.fetchval("SHOW statement_timeout")
+            out["api_version"] = await call(public, "version")
+            ann = await call(public, "visitor_upsert", "sub-ann", "Ann@Example.com", "Ann")
+            bob = await call(public, "visitor_upsert", "sub-bob", "bob@example.com", "Bob")
+            out["same_visitor_again"] = (
+                await call(public, "visitor_upsert", "sub-ann", "ann@example.com", "Ann")
+            ) == ann
+            out["empty_sub"] = await call(public, "visitor_upsert", "", "x@example.com", "x")
+
+            # Before anything is published, nothing answers.
+            out["unpublished"] = {
+                "resolve": (await call(public, "resolve", slug))["error"],
+                "page": (await call(public, "page", slug, ann))["error"],
+                "run": (await run(public, slug, ann, "items"))["error"],
+            }
+            # But a household member's preview reads the draft, and only reads.
+            shown = await call(public, "preview", token)
+            out["preview"] = {
+                "html": shown.get("html"),
+                "statements": [s["name"] for s in shown.get("statements", [])],
+                "reads": (await run(public, slug, None, "items", preview=token)).get("ok"),
+                "writes": (
+                    await run(public, slug, None, "borrow", {"id": 1}, preview=token)
+                ).get("error"),
+                "bad_token": (await call(public, "preview", "nope"))["error"],
+                "wrong_site": (
+                    await run(public, "other-slug", None, "items", preview=token)
+                ).get("error"),
+            }
+
+            # Two clicks on one approval publish once.
+            first, second = await asyncio.gather(
+                sitestore.publish("pub-1", "library", 1, by="probe"),
+                sitestore.publish("pub-1", "library", 1, by="probe"),
+            )
+            out["published_once"] = sorted([first["already"], second["already"]])
+            out["publications"] = await owner.fetchval(
+                "SELECT count(*) FROM public.site_publications")
+
+            # The controls.
+            page = await call(public, "page", slug, ann)
+            out["control_page"] = {
+                "ok": page["ok"], "html": page.get("html"), "me": page.get("me"),
+                "statements": [(s["name"], s["kind"], s["params"])
+                               for s in page.get("statements", [])],
+            }
+            out["control_resolve"] = await call(public, "resolve", slug)
+            out["control_read"] = await run(public, slug, ann, "items")
+            out["control_write"] = await run(public, slug, ann, "borrow", {"id": 1})
+            out["after_write"] = (await run(public, slug, ann, "items"))["rows"]
+            out["as_seen_by_bob"] = (await run(public, slug, bob, "items"))["rows"]
+
+            # The visitor is who signed in, whatever the page sends.
+            await run(public, slug, bob, "borrow",
+                      {"id": 2, "visitor": f"v{ann}", "visitor_name": "Ann"})
+            out["bob_row"] = dict(await owner.fetchrow(
+                "SELECT who, name FROM household.loans WHERE thing_id = 2"))
+            out["bob_is"] = f"v{bob}"
+            # And one visitor cannot undo another's row through a statement
+            # that names the visitor.
+            out["bob_returns_anns"] = await run(public, slug, bob, "give_back", {"id": 1})
+
+            out["refusals"] = {
+                "unknown_statement": (await run(public, slug, ann, "secrets"))["error"],
+                "nobody_signed_in": (await run(public, slug, None, "items"))["error"],
+                "no_such_visitor": (await run(public, slug, 99999, "items"))["error"],
+                "no_such_site": (await run(public, "nope", ann, "items"))["error"],
+                "bad_argument": (
+                    await run(public, slug, ann, "borrow", {"id": "x; DROP TABLE things"})
+                ),
+                "injection_in_name": (
+                    await run(public, slug, ann, "items; DROP TABLE things")
+                )["error"],
+            }
+            out["things_still_there"] = await owner.fetchval(
+                "SELECT count(*) FROM household.things")
+
+            out["reaches"] = {k: await attempt(public, v) for k, v in REACHES.items()}
+
+            # Named people only.
+            await sitestore.publish(
+                "pub-2", "library", 1, audience="emails",
+                emails=["Ann@example.com"], by="probe")
+            out["emails_only"] = {
+                "ann_page": (await call(public, "page", slug, ann))["ok"],
+                "bob_page": (await call(public, "page", slug, bob)).get("error"),
+                "bob_run": (await run(public, slug, bob, "items")).get("error"),
+                "title_hidden": (await call(public, "resolve", slug))["title"],
+            }
+            await sitestore.publish("pub-3", "library", 1, by="probe")
+
+            # A restructure that would break a published statement is rolled back.
+            out["breaking_change"] = await refused(ts.run(
+                "ALTER TABLE things RENAME COLUMN name TO label",
+                summary="rename", actor="probe"))
+            out["column_still_named"] = await owner.fetchval(
+                "SELECT count(*) FROM information_schema.columns WHERE "
+                "table_schema = 'household' AND table_name = 'things' "
+                "AND column_name = 'name'")
+            harmless = await ts.run(
+                "ALTER TABLE things ADD COLUMN notes text", summary="add", actor="probe")
+            out["harmless_change"] = ts.describe(harmless["diff"])
+            # A change cannot be undone over what a visitor wrote since: the
+            # undo puts back a copy of every table, and their row is not in it.
+            await run(public, slug, ann, "give_back", {"id": 1})
+            out["undo_over_a_visitor"] = await refused(ts.undo(harmless["id"], by="probe"))
+            later = await ts.run(
+                "ALTER TABLE things ADD COLUMN shelf text", summary="add", actor="probe")
+            out["undo_with_no_visitor_since"] = await refused(
+                ts.undo(later["id"], by="probe"))
+
+            # The cap on writes.
+            await owner.execute(
+                "INSERT INTO public.site_events (site_id, visitor_id, kind) "
+                "SELECT $1, $2, 'write' FROM generate_series(1, $3)",
+                site["id"], bob, sitestore.VISITOR_WRITES_PER_HOUR)
+            out["over_the_cap"] = (
+                await run(public, slug, bob, "give_back", {"id": 2}))["error"]
+            out["others_unaffected"] = (
+                await run(public, slug, ann, "borrow", {"id": 1}))["ok"]
+
+            await sitestore.unpublish("library")
+            out["after_unpublish"] = (await run(public, slug, ann, "items"))["error"]
+
+            out["activity"] = {
+                k: v["count"]
+                for k, v in (await sitestore.activity("library"))["totals"].items()
+            }
+            out["run_owner"] = await owner.fetchval(
+                "SELECT pg_get_userbyid(proowner) FROM pg_proc p JOIN pg_namespace n "
+                "ON n.oid = p.pronamespace WHERE n.nspname = 'site_api' AND proname = 'run'")
+            out["site_role_can_create_in_api"] = await owner.fetchval(
+                "SELECT has_schema_privilege('household_site', 'site_api', 'CREATE')")
+            out["owner_inherits_site_role"] = await owner.fetchval(
+                "SELECT pg_has_role(current_user, 'household_site', 'USAGE') "
+                "AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)")
+        finally:
+            await public.close()
+    finally:
+        sitestore.stop()
+        await ts.close()
+        await kb.close_pool()
+        await reset(owner)
+        await owner.close()
+    print("PROBE " + json.dumps(out, default=str))
+
+
+asyncio.run(main())
+"""
+
+
+@pytest.fixture(scope="module")
+def site(stack):
+    result = app_exec("python", "-c", PROBE, workdir="/srv")
+    for line in result.stdout.splitlines():
+        if line.startswith("PROBE "):
+            return json.loads(line.removeprefix("PROBE "))
+    pytest.fail(f"probe printed no result:\n{result.stdout}\n{result.stderr}")
+
+
+def test_control_a_published_site_answers_a_signed_in_visitor(site):
+    assert site["sites_started"] is True
+    assert site["sites_status"]["state"] == "ready"
+    assert site["control_page"] == {
+        "ok": True,
+        "html": "<h1>Library</h1>",
+        "me": {"name": "Ann"},
+        "statements": [
+            ["borrow", "write", ["id"]],
+            ["give_back", "write", ["id"]],
+            ["items", "read", []],
+        ],
+    }
+    assert site["control_resolve"] == {"ok": True, "title": "Lending library"}
+    assert site["control_read"]["ok"] is True
+    assert [r["name"] for r in site["control_read"]["rows"]] == ["ladder", "drill"]
+    assert site["control_write"] == {"ok": True, "changed": 1}
+
+
+def test_a_read_may_join_tables_and_knows_who_is_asking(site):
+    assert site["derived_tables"]["items"] == {
+        "reads": ["loans", "things"],
+        "writes": [],
+    }
+    assert site["derived_tables"]["borrow"]["writes"] == ["loans"]
+    ladder = site["after_write"][0]
+    assert (ladder["out"], ladder["mine"]) == (True, True)
+    assert (site["as_seen_by_bob"][0]["out"], site["as_seen_by_bob"][0]["mine"]) == (
+        True,
+        False,
+    )
+
+
+def test_the_role_inherits_nothing_and_is_bounded(site):
+    assert site["member_of"] == ["site_public"]
+    assert site["statement_timeout"] == "5s"
+    assert site["api_version"] == 1
+
+
+def test_it_can_read_and_write_no_table_and_become_no_one(site):
+    assert set(site["reaches"].values()) == {"refused: InsufficientPrivilegeError"}, (
+        site["reaches"]
+    )
+
+
+def test_nothing_answers_before_a_person_publishes(site):
+    assert site["unpublished"] == {
+        "resolve": "not_found",
+        "page": "not_found",
+        "run": "not_found",
+    }
+    assert site["after_unpublish"] == "not_found"
+
+
+def test_a_preview_shows_the_draft_and_writes_nothing(site):
+    assert site["preview"] == {
+        "html": "<h1>Library</h1>",
+        "statements": ["borrow", "give_back", "items"],
+        "reads": True,
+        "writes": "preview_reads_only",
+        "bad_token": "not_found",
+        "wrong_site": "not_found",
+    }
+
+
+def test_one_approval_publishes_once(site):
+    assert site["published_once"] == [False, True]
+    assert site["publications"] == 1
+
+
+def test_only_an_approved_statement_runs(site):
+    refusals = site["refusals"]
+    assert refusals["unknown_statement"] == "unknown_statement"
+    assert refusals["injection_in_name"] == "unknown_statement"
+    assert refusals["nobody_signed_in"] == "sign_in"
+    assert refusals["no_such_visitor"] == "sign_in"
+    assert refusals["no_such_site"] == "not_found"
+    # A value is a value: it fails its cast and tells the visitor nothing.
+    assert refusals["bad_argument"] == {
+        "ok": False,
+        "error": "failed",
+        "state": "22P02",
+    }
+    assert site["things_still_there"] == 2
+
+
+def test_the_visitor_is_whoever_signed_in_whatever_the_page_sends(site):
+    assert site["bob_row"] == {"who": site["bob_is"], "name": "Bob"}
+    assert site["bob_returns_anns"] == {"ok": True, "changed": 0}
+    assert site["same_visitor_again"] is True
+    assert site["empty_sub"] is None
+
+
+def test_a_statement_that_reaches_outside_the_household_cannot_be_saved(site):
+    unsavable = site["unsavable"]
+    assert all(v != "accepted" for v in unsavable.values()), unsavable
+    assert "permission denied" in unsavable["names_the_wiki"]
+    assert "permission denied" in unsavable["names_a_ledger"]
+    assert "permission denied" in unsavable["names_the_site_tables"]
+    assert "filled in by the server" in unsavable["supplies_the_visitor"]
+
+
+def test_named_people_only_means_only_them(site):
+    assert site["emails_only"] == {
+        "ann_page": True,
+        "bob_page": "not_allowed",
+        "bob_run": "not_allowed",
+        "title_hidden": "",
+    }
+
+
+def test_a_restructure_that_breaks_a_published_site_is_rolled_back(site):
+    assert "would break the published site `library`" in site["breaking_change"]
+    assert "`items`" in site["breaking_change"]
+    assert site["column_still_named"] == 1
+    assert site["harmless_change"] == "things: added notes."
+
+
+def test_a_change_is_not_undone_over_what_a_visitor_wrote_since(site):
+    assert site["undo_over_a_visitor"].startswith("ConflictError")
+    assert "visitor" in site["undo_over_a_visitor"]
+    assert site["undo_with_no_visitor_since"] == "accepted"
+
+
+def test_writes_are_capped_per_visitor(site):
+    assert site["over_the_cap"] == "rate_limited"
+    assert site["others_unaffected"] is True
+
+
+def test_the_function_that_runs_statements_belongs_to_the_narrow_role(site):
+    assert site["run_owner"] == "household_site"
+    assert site["site_role_can_create_in_api"] is False
+    assert site["owner_inherits_site_role"] is False
+
+
+def test_opens_and_writes_are_recorded(site):
+    assert site["activity"]["open"] >= 2
+    assert site["activity"]["write"] >= 3
+    assert site["activity"]["refused"] >= 1

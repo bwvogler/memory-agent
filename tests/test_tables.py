@@ -325,7 +325,7 @@ def test_a_change_event_carries_what_the_card_draws_and_no_rows():
         "summary": "Split name in two",
         "lines": [
             "Created table loans.",
-            "people: added first, last; removed name; changed values in its 3 rows.",
+            "people: added first, last; removed name.",
         ],
         "tables": ["people"],
         "by": "Brian",

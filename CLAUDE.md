@@ -2079,15 +2079,58 @@ production's restricted mount role comes first. No agent turn has called a
 table tool. And the container tier has not run the role test: it passed
 against a Postgres 16 started by hand, with no Docker to run the tier.
 
-**Proposed, not built: a public site over a table.** The same ADR decides
-the rest: a separate app in `publicsite/` with no agent or volume, reaching
-a household's data as a role that may only execute a few functions; a site's
-whole access a short list of named SQL statements stored with its design as
-one version; the agent's page, scripts and all, in a `sandbox` frame with no
-origin; and publishing a card whose route does the publish itself. One rule
-holds it: only a person's click changes what the public can see or do.
-`tablestore.commit_checks` and `visitor_wrote_since` are the two hooks left
-for it. See `docs/decisions/0032`.
+**A public site's whole access to a table is SQL a person approved, and the
+database is what holds it to that.** One rule first: only a person's click
+changes what the public can see or do. A site is a design (one HTML
+document) and a short list of named statements, saved together as a version
+in `public.site_versions`, so publishing version *n* approves exactly both
+(`app/sitestore.py`; `app/sitesql.py` is the pure half). A read is one
+`SELECT`, joins included; a write is one `INSERT`, `UPDATE` or `DELETE` on
+one table. Parameters are named (`:id`), and `sitesql.compile_statement`
+turns each into a typed lookup in the statement's single JSON argument, so
+no value a page sends is ever concatenated into SQL. `:visitor`,
+`:visitor_name` and `:visitor_email` cannot be declared: the server fills
+them from who signed in, over anything the page sent.
+
+The public app will connect as `site_public`, which may execute the
+functions in schema `site_api` and nothing else (`scripts/site-public-role.sql`).
+The app creates those functions at startup. `run` is the one that touches
+household data and it is **owned by `household_site`**, so an approved
+statement executes with row access to `household` and no more; it asks
+`statement_for` (the owner's, granted only to `household_site`) for the SQL,
+and that function is where published state, audience, the write cap and the
+`site_events` log live. To own it, `sitestore.ensure` creates `run` after
+`SET LOCAL ROLE household_site`, lending that role `CREATE` on the schema
+for the length of the transaction; the owner is granted the right to switch
+to it and inherits nothing from it. A read is executed wrapped as a
+subquery, so it cannot be anything but a read. A failure returns its
+SQLSTATE and never its message.
+
+Three things at save time, none of them the control. A statement is
+dry-run with `EXPLAIN` on the tables connection, never on the owner's: one
+that names the wiki fails there, before any card, and the plan gives the
+tables it reads and writes for the card to show
+(`sitesql.tables_of`). The same dry run, inside a table change's
+transaction, is why **a restructure that would break a published statement
+is rolled back** naming the site (`sitestore._still_work`, registered in
+`tablestore.commit_checks`). And **a table change is not undone over a
+visitor's write**, since the copy it restores does not hold their row
+(`tablestore.visitor_wrote_since`). `publish` takes a `publish_id` that is
+a primary key in `site_publications`, which is what makes two clicks one
+publication. A preview token shows the newest draft and its reads, and
+never writes. `SITE_PUBLIC_URL` and `SITE_HANDLE` turn it on; `/healthz`
+reports `sites`.
+
+`tests/test_site_public_role.py` is the acceptance test, container tier:
+controls first, then as `site_public` no table readable, no role
+assumable, only a published site's own statements runnable, and the visitor
+always the signed-in one.
+
+**Not built yet: the public app and the agent's tools.** `publicsite/`
+(Google sign-in, the wrapper page, the agent's page in a `sandbox` frame
+with no origin), the `mcp__sites__*` tools, the publish card and the Sites
+view. Until they exist nothing calls `sitestore` but its test. See
+`docs/decisions/0032`.
 
 **Proposed, not built: image ideas filed as GitHub issues.** ADR 0025 would
 replace the pull for new image ideas with one single-purpose in-process tool,

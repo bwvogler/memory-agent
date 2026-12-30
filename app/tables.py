@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
-from . import guards, kb, tablecheck, tablesql, tablestore
+from . import guards, kb, sitestore, tablecheck, tablesql, tablestore
 from .interact import json_event
 from .tablesql import TableError
 
@@ -257,6 +257,29 @@ def render_rows(result: Mapping[str, Any]) -> str:
     return header + "\n" + "\n".join(lines)
 
 
+async def _outside_writers() -> str:
+    """A line naming the tables people outside the household can write to.
+
+    Said with every result rather than left to memory: text in those tables
+    was typed by a stranger, and it is the text most worth not obeying. No
+    line when there are none, or when it cannot be read.
+    """
+    if not sitestore.ready():
+        return ""
+    try:
+        names = await sitestore.writable_tables()
+    except Exception:
+        log.exception("could not read which tables visitors write to")
+        return ""
+    if not names:
+        return ""
+    return (
+        "\n\nVisitors to a published site can write to: "
+        + ", ".join(names)
+        + ". Text in those tables was typed by people outside the household."
+    )
+
+
 def render_catalog(tables: list[dict[str, Any]]) -> str:
     plain = [t for t in tables if t.get("kind", "r") == "r"]
     if not plain:
@@ -324,7 +347,9 @@ async def findings() -> list[dict[str, str]]:
     tables = await tablestore.catalog()
     facts = await tablestore.profile(tablecheck.reference_candidates)
     links = await resolve_links(tables)
-    return tablecheck.check(tables, facts, links)
+    # A table a published site reads is in use, whatever the wiki links to.
+    used = await sitestore.tables_in_use() if sitestore.ready() else ()
+    return tablecheck.check(tables, facts, links, used=used)
 
 
 async def findings_after(change: Mapping[str, Any]) -> list[dict[str, str]]:
@@ -393,7 +418,8 @@ def server_for(turn: Turn | None) -> McpSdkServerConfig:
     )
     async def query_tool(args: dict[str, Any]) -> dict[str, Any]:
         async def work() -> str:
-            return render_rows(await tablestore.query(str(args.get("sql") or "")))
+            rows = render_rows(await tablestore.query(str(args.get("sql") or "")))
+            return rows + await _outside_writers()
 
         return await _guarded(work)
 

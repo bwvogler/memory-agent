@@ -684,7 +684,9 @@ def describe(change: Mapping[str, Any]) -> str:
         before, after = entry["rows_before"], entry["rows_after"]
         if before != after:
             parts.append(f"rows {before} -> {after}")
-        elif entry["data_changed"]:
+        elif entry["data_changed"] and not parts:
+            # Only when the columns are as they were: a new or dropped column
+            # changes every row's contents by itself, and is already named.
             parts.append(f"changed values in its {after} rows")
         lines.append(f"{entry['name']}: {'; '.join(parts)}.")
     return "\n".join(lines) or "Nothing changed."
@@ -702,6 +704,26 @@ def _is_fault(exc: BaseException) -> bool:
 
 
 # --- the agent's SQL ------------------------------------------------------------
+
+
+async def explain(sql: str) -> Any:
+    """The database's plan for one statement, as the tables role. Nothing runs.
+
+    Raises TableError with the database's own message when the statement
+    would not: a column that is not there, a table this role cannot reach.
+    """
+    async with _conn() as conn:
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            plan = await conn.fetchval("EXPLAIN (VERBOSE, FORMAT JSON) " + sql)
+        except asyncpg.PostgresError as exc:
+            if _is_fault(exc):
+                raise
+            raise TableError(_pg_message(exc)) from exc
+        finally:
+            await tx.rollback()
+    return json.loads(plan) if isinstance(plan, str) else plan
 
 
 async def query(sql: str, *, limit: int = QUERY_ROW_LIMIT) -> dict[str, Any]:

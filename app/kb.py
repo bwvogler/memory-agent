@@ -1237,6 +1237,11 @@ async def _ledger_conn() -> AsyncIterator[asyncpg.Connection]:
         await pool.release(conn)
 
 
+# For a module that keeps its own tables in this database and its SQL beside
+# its logic (app/sitestore.py), rather than adding to this file.
+ledger_conn = _ledger_conn
+
+
 _ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 # Three characters reads like the ids already cited everywhere (`kb-3sv`); a
 # clash tries again, a little longer each time.
