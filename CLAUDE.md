@@ -2080,11 +2080,10 @@ header saying so, and rows are never indexed by search or offered as related
 pages. That is a prompt, not a guard. The `table_change` event carries which
 tables and columns changed and how many rows, never the rows.
 
-Three things not done. On a mount that uses the owning role, a household
+Two things not done. On a mount that uses the owning role, a household
 table is a writable directory on the mount (the amendments in ADR 0024), so
-production's restricted mount role comes first. No agent turn has called a
-table tool. And the container tier has not run the role test: it passed
-against a Postgres 16 started by hand, with no Docker to run the tier.
+production's restricted mount role comes first. And no agent turn has called
+a table tool.
 
 **A public site's whole access to a table is SQL a person approved, and the
 database is what holds it to that.** One rule first: only a person's click

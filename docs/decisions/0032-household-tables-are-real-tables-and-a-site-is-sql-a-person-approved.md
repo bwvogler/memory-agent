@@ -251,8 +251,8 @@ Stage 1, in a cloud session with no Docker:
   index, `CREATE` in `public`, `SET ROLE`); a restructure that added,
   dropped and retyped columns and dropped a linked table was undone to an
   identical state, redone, and undone again; and the owner's URL given as
-  the tables connection was refused. **That test has not run in its own
-  tier**: `pytest --container` needs Docker, and the stack's Postgres is 18.
+  the tables connection was refused. The session had no Docker, so the
+  test's own tier ran in CI instead: see the end of this note.
 - **The Tables view was driven in a headless browser** against the app
   running locally on that database, with no wiki mount: list, sort, search
   with its hidden count, cell edit, a refused value, add row, delete row,
@@ -277,7 +277,7 @@ Stages 2 to 4, in the same kind of session:
   newer draft lapses it, two approvals at once give one publication and one
   refusal, a rejected request cannot be approved, and a carried table
   change that would break the site leaves both the tables and the request
-  as they were. **Not run in its own tier**, for the reason above.
+  as they were.
 - **The public app was driven in headless Chromium** against a real
   Postgres with a stubbed sign-in. From inside the agent's frame: origin
   `null`; cookies and storage throw; `fetch`, XHR, WebSocket, beacon, image,
@@ -301,9 +301,13 @@ Stages 2 to 4, in the same kind of session:
 - **The agent's part was a stand-in.** The tools' handlers were called by a
   script. No model has called a site tool, read the skill, or designed a
   page.
-- **Not run at all:** a real Google sign-in; a deploy of `publicsite`; the
-  first Docker build of its image and both site tests on the stack's
-  Postgres 18, which are CI's to run; any role or variable in production.
+- **CI ran the container tier on each stage's commit, and it passed**: the
+  real image and stack, Postgres 18. That is `tests/test_household_roles.py`,
+  `tests/test_site_public_role.py` and `tests/test_mount_role.py` in their
+  own tier, and `tests/test_publicsite_image.py`, which builds the public
+  app's image and takes a visitor's click through to a row.
+- **Not run at all:** a real Google sign-in; a deploy of `publicsite`; any
+  role or variable in production.
 
 Still unknown: whether a Fly deploy token for a second app needs anything
 new, and Google's consent-screen requirements for a public sign-in.
