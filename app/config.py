@@ -48,7 +48,7 @@ JEV_PURPOSES = ("reflect", "search", "deferral", "effort")
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 
-# Shared with scripts/deploy_plan.py, which checks deploy/households.json
+# Shared with scripts/deploy_plan.py, which checks an operator's households.json
 # against the same rule before anything is deployed.
 BEADS_PREFIX_PATTERN = re.compile(r"[a-z][a-z0-9]{1,9}")
 REPO_BEADS_PREFIX = "img"
@@ -225,7 +225,7 @@ class Config:
     # between a volume ledger and this repo's (scripts/beads-pull.sh,
     # docs/shipped-beads.jsonl), so each household's deployment needs its own
     # (docs/decisions/0023). Fixed when the ledger is first created: changing
-    # it later renames nothing. CI passes it from deploy/households.json.
+    # it later renames nothing. The deploy passes it from the registry.
     beads_prefix: str = os.environ.get("BEADS_PREFIX", "").strip() or "kb"
 
     # The commit this image was built from, passed by the deploy with

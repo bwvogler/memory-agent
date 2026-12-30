@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Wake each household's app so anything scheduled runs, and hold it awake while
-# it works. Run on a timer by .github/workflows/tick.yml (docs/decisions/0030).
+# it works. Run on a timer by the deploy workflow in an operator's repository
+# (deploy/operator-template/, docs/decisions/0030), which passes each
+# household's url.
 #
-#   scripts/tick.sh [url ...]     default: every url in deploy/households.json
+#   scripts/tick.sh <url> [url ...]
 #
 # The request itself wakes a suspended machine; the app then notices what is
 # due by itself. Polling while `busy` is not politeness: the host suspends a
@@ -38,9 +40,8 @@ hold() {
 }
 
 if [ "$#" -eq 0 ]; then
-  root=$(cd "$(dirname "$0")/.." && pwd)
-  mapfile -t urls < <(jq -r '.households[].url' "$root/deploy/households.json")
-  set -- "${urls[@]}"
+  echo "usage: $0 <url> [url ...]" >&2
+  exit 2
 fi
 
 pids=()
