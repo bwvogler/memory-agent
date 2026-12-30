@@ -563,3 +563,26 @@ token is stored. Read from source, not run: the caveat format, and that the
 pinned `flyctl` prints an app's numeric id as `InternalNumericID`. Not
 measured at all: that Fly accepts the narrowed token for `flyctl deploy`,
 in particular for the remote builder.
+
+## Amendment: the app's numeric id comes from Fly's Machines API
+
+The first run of the narrowed-token path stopped where it was built to:
+`flyctl apps list --json` carries no numeric id. The pinned `flyctl` builds
+that listing from a struct it fills with a name and a status, so
+`InternalNumericID` is always 0, and the script refused to narrow a token to
+no app. The amendment above read the field's name from source and missed
+that nothing sets it.
+
+`fly_household.sh` now asks `GET /v1/apps/<app>` on Fly's Machines API,
+whose answer has `internal_numeric_id`, and narrows only when the answer
+names this app and the id is a whole number above zero. The organization
+token reaches `curl` as a config line on stdin, never as an argument.
+
+### Note on verification
+
+Measured: the listing gives no id, and the run ended red with the by-hand
+instructions and stored nothing. Read from source, not run: that the
+Machines API returns `internal_numeric_id` (`fly-go`'s `flaps.App`), and
+that it accepts an organization token in an `Authorization` header as
+`flyctl` sends it. Still not measured: that Fly accepts the narrowed token
+for a deploy.

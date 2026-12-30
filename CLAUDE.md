@@ -1992,7 +1992,9 @@ token is not one Fly issued: Fly refuses an organization token that request
 (measured on the first real apply), so the script narrows the organization
 token itself to the one app, the builder and reads
 (`flyctl tokens attenuate`, no request to Fly), and never without that
-app's own numeric id. That copy is revoked with the organization token.
+app's own numeric id, which comes from Fly's Machines API because
+`flyctl apps list --json` always prints it as 0 (measured). That copy is
+revoked with the organization token.
 Whether Fly accepts it for a deploy is not measured. And a provisioned
 household's Fly region travels to the deploy (`deploy_plan.region_of`,
 `--primary-region`): a first deploy creates the machine, and in `fly.toml`'s

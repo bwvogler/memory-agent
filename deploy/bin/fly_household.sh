@@ -108,14 +108,23 @@ if [ -n "${DEPLOY_REPO:-}" ] && [ -n "${SECRET_SUFFIX:-}" ]; then
     if ! token=$(flyctl tokens create deploy -a "$FLY_APP" --name "deploy from $DEPLOY_REPO" --expiry 8760h); then
       how="narrowed from the organization token, and revoked with it"
       by_hand="Make a deploy token yourself, where you are logged in to Fly: 'fly tokens create deploy -a $FLY_APP'. Store its whole output as the secret $secret on $DEPLOY_REPO, then run this again."
-      listing=$(flyctl apps list --org "$FLY_ORG" --json)
-      app_id=$(jq -r --arg v "$FLY_APP" \
-        'if type == "array"
-         then [.[] | select((.Name // .name) == $v) | (.InternalNumericID // .internal_numeric_id)] | first // empty
-         else error("not a list") end' <<<"$listing")
+      # flyctl prints no app's numeric id: `apps list --json` leaves it 0
+      # (measured on the first household). Fly's Machines API returns it.
+      # The token goes to curl on stdin, never as an argument.
+      case "$FLY_API_TOKEN" in
+        *" "*) auth="$FLY_API_TOKEN" ;;
+        *) auth="Bearer $FLY_API_TOKEN" ;;
+      esac
+      app_id=""
+      if described=$(printf 'header = "Authorization: %s"\n' "$auth" |
+        curl -sS --fail --max-time 30 -K - "${FLY_MACHINES_API:-https://api.machines.dev}/v1/apps/$FLY_APP"); then
+        app_id=$(jq -r --arg v "$FLY_APP" \
+          'if type == "object" and .name == $v then .internal_numeric_id // empty else empty end' <<<"$described") || app_id=""
+      fi
+      unset auth
       case "$app_id" in
         "" | 0 | *[!0-9]*)
-          echo "::error::Fly would not make a deploy token for $FLY_APP, and its listing gave no numeric id to narrow this token to. $by_hand" >&2
+          echo "::error::Fly would not make a deploy token for $FLY_APP, and Fly gave no numeric id for it to narrow this token to. $by_hand" >&2
           exit 1
           ;;
       esac

@@ -36,6 +36,8 @@ GRANTS = REPO / "scripts" / "kb-mount-role.sql"
 # $STATE/import-fails makes staging fail, $STATE/token-refused makes Fly
 # refuse to make a deploy token, and $STATE/attenuate-fails makes narrowing
 # one fail. A secret that was staged is listed afterwards, as Fly lists it.
+# `curl` stands in for Fly's Machines API: it answers from $STATE/app.json,
+# fails without one, and keeps what it was sent on stdin in $STATE/curl-config.
 FLYCTL = """#!/bin/sh
 echo "flyctl $*" >> "$CALLS"
 case "$1 $2" in
@@ -62,6 +64,13 @@ esac
 exit 0
 """
 
+CURL = """#!/bin/sh
+echo "curl $*" >> "$CALLS"
+cat > "$STATE/curl-config"
+[ -e "$STATE/app.json" ] || exit 22
+cat "$STATE/app.json"
+"""
+
 GH = """#!/bin/sh
 echo "gh $*" >> "$CALLS"
 case "$1 $2" in
@@ -77,7 +86,7 @@ class Fly:
         self.state = tmp_path
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        for name, body in (("flyctl", FLYCTL), ("gh", GH)):
+        for name, body in (("flyctl", FLYCTL), ("gh", GH), ("curl", CURL)):
             stub = bin_dir / name
             stub.write_text(body)
             stub.chmod(0o755)
@@ -101,6 +110,9 @@ class Fly:
 
     def has(self, noun: str, *rows: dict[str, str]) -> None:
         (self.state / f"{noun}.json").write_text(json.dumps(list(rows)))
+
+    def described(self, **app: object) -> None:
+        (self.state / "app.json").write_text(json.dumps(app))
 
     def run(self, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -202,11 +214,9 @@ def test_a_refused_deploy_token_is_narrowed_from_the_organization_token(fly):
     # Measured: an organization token may create the app and may not ask Fly
     # for a deploy token. It can be narrowed locally to the one app.
     (fly.state / "token-refused").touch()
-    fly.has(
-        "apps",
-        {"Name": "app-jones", "InternalNumericID": 111},
-        {"Name": "app-smiths", "InternalNumericID": 555},
-    )
+    # Measured too: flyctl's listing carries no numeric id, so it is not read.
+    fly.has("apps", {"Name": "app-smiths", "InternalNumericID": 111})
+    fly.described(name="app-smiths", internal_numeric_id=555)
     before = int(time.time())
     result = fly.run()
     assert result.returncode == 0, result.stdout + result.stderr
@@ -225,19 +235,38 @@ def test_a_refused_deploy_token_is_narrowed_from_the_organization_token(fly):
     assert before + year <= window["body"]["not_after"] <= time.time() + year
 
 
+def test_the_token_reaches_the_machines_api_on_stdin_only(fly):
+    (fly.state / "token-refused").touch()
+    fly.described(name="app-smiths", internal_numeric_id=555)
+    sent = "FlyV1 fm2_org-token"
+    result = fly.run(FLY_API_TOKEN=sent)
+    assert result.returncode == 0, result.stdout + result.stderr
+    (call,) = fly.calls("curl")
+    assert call.endswith("https://api.machines.dev/v1/apps/app-smiths")
+    assert "org-token" not in call
+    assert (fly.state / "curl-config").read_text() == (
+        f'header = "Authorization: {sent}"\n'
+    )
+    assert "org-token" not in result.stdout + result.stderr
+
+
 @pytest.mark.parametrize(
-    "apps",
+    "app",
     [
-        [{"Name": "app-smiths"}],
-        [{"Name": "app-smiths", "InternalNumericID": 0}],
-        [{"Name": "app-jones", "InternalNumericID": 111}],
+        None,
+        {"name": "app-smiths"},
+        {"name": "app-smiths", "internal_numeric_id": 0},
+        {"name": "app-smiths", "internal_numeric_id": "5a"},
+        {"name": "app-jones", "internal_numeric_id": 111},
+        [{"name": "app-smiths", "internal_numeric_id": 555}],
     ],
 )
-def test_a_token_is_never_narrowed_without_this_apps_own_id(fly, apps):
+def test_a_token_is_never_narrowed_without_this_apps_own_id(fly, app):
     # Narrowed to no app, or to another household's, the copy would be the
     # organization token under a household's name.
     (fly.state / "token-refused").touch()
-    fly.has("apps", *apps)
+    if app is not None:
+        (fly.state / "app.json").write_text(json.dumps(app))
     result = fly.run()
     assert result.returncode != 0
     assert fly.calls("flyctl tokens attenuate") == []
@@ -250,7 +279,7 @@ def test_a_token_is_never_narrowed_without_this_apps_own_id(fly, apps):
 def test_a_token_that_cannot_be_narrowed_says_how_to_make_one(fly):
     (fly.state / "token-refused").touch()
     (fly.state / "attenuate-fails").touch()
-    fly.has("apps", {"Name": "app-smiths", "InternalNumericID": 555})
+    fly.described(name="app-smiths", internal_numeric_id=555)
     result = fly.run()
     assert result.returncode != 0
     assert fly.calls("gh secret set") == []
@@ -371,6 +400,9 @@ class Mount:
             "CREATE TABLE public.kb_chunks (id int)",
         )
         assert made.returncode == 0, made.stderr
+
+    def described(self, **app: object) -> None:
+        (self.state / "app.json").write_text(json.dumps(app))
 
     def run(self, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
