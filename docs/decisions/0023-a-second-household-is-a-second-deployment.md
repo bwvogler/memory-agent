@@ -525,3 +525,41 @@ Not measured when this was written: the poke itself. No `notify deploy` job
 has run, so that the token can start the workflow, and that a poked run
 finds the commit's checks already passed, are first tested by the merge
 that carries this amendment.
+
+## Amendment: the first apply, and a deploy token narrowed from the operator's
+
+The module's first run against the real services made a household's DNS
+record, Access application, Neon project, Fly app, volume and certificate,
+and turned up two things the design had wrong.
+
+**Neon will not make a project without an organization id.** `neon_org_id`
+was described as needed only for an account with several organizations. It
+is required, and the template now asks for it.
+
+**Fly will not issue a deploy token to an organization token.**
+`flyctl tokens create deploy` answered "Not authorized to access this
+createlimitedaccesstoken", after the app existed and before its settings
+were staged. Settings are now staged first. For the token, the script
+narrows the organization token itself: `flyctl tokens attenuate` adds
+caveats locally, with no request to Fly, and the copy may act on the one
+app, use WireGuard and the builder, and otherwise only read, for a year.
+The shape follows Fly's own account of a deploy token in
+`superfly/macaroon` (`IfPresent` over `Apps` and `FeatureSet`, else read).
+It is never narrowed without that app's own numeric id from Fly's listing:
+a copy narrowed to nothing would be the organization token under a
+household's name. If any of it fails, the run ends red naming the command
+to make a deploy token by hand and the secret to store it as.
+
+The cost is that such a token is revoked with the organization token, so
+replacing `FLY_ORG_TOKEN` means deleting each household's secret and
+applying again. A personal Fly login token in its place would have let Fly
+issue real deploy tokens, and was rejected: it can do anything on the
+account.
+
+### Note on verification
+
+Measured: the refusal, and that an apply succeeds once a hand-made deploy
+token is stored. Read from source, not run: the caveat format, and that the
+pinned `flyctl` prints an app's numeric id as `InternalNumericID`. Not
+measured at all: that Fly accepts the narrowed token for `flyctl deploy`,
+in particular for the remote builder.

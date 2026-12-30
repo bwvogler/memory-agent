@@ -106,17 +106,12 @@ their own from the same template.
 2. Push. The `infra` run's summary shows the plan. Read it: a new household
    adds resources and changes none of another's.
 3. Run `infra` by hand with **apply** ticked. It makes the databases, the DNS
-   record, the Access application and the Fly app, and stages the app's
-   settings. Its last step is the household's deploy token, and with an
-   organization token Fly refuses that, so this first apply ends red with
-   the command to run. Make the token where you are logged in to Fly:
-
-   ```bash
-   fly tokens create deploy -a memory-agent-smiths
-   ```
-
-   Store its whole output as the repository secret `FLY_API_TOKEN_SMITHS`
-   and run `infra` with **apply** again, which now has nothing left to do.
+   record, the Access application and the Fly app, stages the app's
+   settings, and stores the household's deploy token as
+   `FLY_API_TOKEN_<NAME>`. Fly will not issue a token to an organization
+   token, so the one stored is a copy of `FLY_ORG_TOKEN` narrowed to this
+   one app. If narrowing fails, the run ends red with the command to make a
+   deploy token yourself; store it under that name and apply again.
 4. Give the app its model key, from your own machine (it is the one secret
    Terraform does not hold):
 
@@ -169,9 +164,11 @@ does not expose and is switched on in the dashboard.
   the timer; the run goes red, and a deploy by hand is the retry.
 - **Changing members** stages the new list. It reaches the running app at its
   next deploy. To apply it now: `fly secrets deploy -a <app>`.
-- **The household's deploy token** lasts a year. To replace it, delete the
-  `FLY_API_TOKEN_<NAME>` secret, revoke the old token
-  (`fly tokens list -a <app>`), and apply.
+- **The household's deploy token** lasts a year, and stops working sooner
+  if `FLY_ORG_TOKEN` is revoked, since it is a narrowed copy of it. To
+  replace it, or after replacing `FLY_ORG_TOKEN`, delete the
+  `FLY_API_TOKEN_<NAME>` secret and apply. A token you made by hand is
+  separate: revoke that one with `fly tokens list -a <app>`.
 
 ## A household you made by hand
 
