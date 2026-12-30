@@ -210,10 +210,111 @@ def test_the_output_is_a_matrix_the_deploy_job_can_read(repo, tmp_path, monkeypa
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     monkeypatch.setattr(dp, "_gh", _gh({}))
     args = ["--repo", "o/r", "--sha", sha, "--main-head", sha]
+    args += ["--site-registry", str(tmp_path / "absent.json")]
     assert dp.main([*args, "--registry", str(registry)]) == 0
     lines = dict(line.split("=", 1) for line in out.read_text().splitlines())
     assert lines["any"] == "true"
     assert [h["fly_app"] for h in json.loads(lines["deploy"])] == ["app-one"]
+
+
+# --- the public sites app: a second thing to deploy ---------------------------
+
+
+def _site(tmp_path: Path, **over: str) -> Path:
+    path = tmp_path / "public-site.json"
+    data = {
+        "fly_app": "sites-app",
+        "environment": "public-site",
+        "url": "https://sites.example",
+    }
+    data.update(over)
+    path.write_text(json.dumps(data))
+    return path
+
+
+def test_the_committed_site_registry_is_valid_and_not_a_household():
+    households = dp.load()
+    site = dp.load_site(households=households)
+    # Unset is the shipped state; once set it must share nothing with a household.
+    assert site is None or site["environment"] not in {
+        h["environment"] for h in households
+    }
+
+
+def test_an_unset_public_site_deploys_nothing_and_fails_nothing(repo, tmp_path):
+    sha = repo("publicsite/main.py")
+    assert dp.load_site(_site(tmp_path, fly_app="", url="")) is None
+    assert dp.load_site(tmp_path / "absent.json") is None
+
+    target, note = dp.plan_site(None, "o/r", sha, sha, gh=_gh({}))
+
+    assert target is None
+    assert "not set up" in note
+
+
+@pytest.mark.parametrize(
+    ("over", "complaint"),
+    [
+        ({"url": ""}, "is not"),
+        ({"url": "http://sites.example"}, "https"),
+        ({"fly_app": "app-one"}, "belongs to household"),
+        ({"environment": "env-one"}, "belongs to household"),
+        ({"extra": "x"}, "unknown fields"),
+    ],
+)
+def test_a_wrong_site_registry_is_refused(tmp_path, over, complaint):
+    with pytest.raises(dp.RegistryError, match=complaint):
+        dp.load_site(_site(tmp_path, **over), [_household("one")])
+
+
+def test_the_public_site_ships_on_its_own_files_and_not_on_the_wikis(repo, tmp_path):
+    site = dp.load_site(_site(tmp_path), [_household("one")])
+    assert site is not None
+    first = repo("publicsite/main.py")
+    deployed = {"public-site": first, "env-one": first}
+
+    wiki_only = repo("app/main.py")
+    target, note = dp.plan_site(site, "o/r", wiki_only, wiki_only, gh=_gh(deployed))
+    assert target is None
+    assert "skipping" in note
+    # And the other way round: the wiki is not restarted for the public app.
+    own = repo("publicsite/pages.py")
+    deployed = {"public-site": first, "env-one": wiki_only}
+    assert _plan([_household("one")], own, deployed)[0] == []
+    target, note = dp.plan_site(site, "o/r", own, own, gh=_gh(deployed))
+    assert target == site
+    assert "deploying" in note
+
+
+def test_the_public_site_is_not_deployed_from_a_run_main_has_moved_past(repo, tmp_path):
+    site = dp.load_site(_site(tmp_path))
+    old = repo("publicsite/a.py")
+    new = repo("publicsite/b.py")
+    target, note = dp.plan_site(site, "o/r", old, new, gh=_gh({}))
+    assert target is None
+    assert "moved on" in note
+
+
+def test_the_site_output_is_one_object_the_site_job_reads(repo, tmp_path, monkeypatch):
+    sha = repo("publicsite/main.py")
+    out = tmp_path / "out"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setattr(dp, "_gh", _gh({"env-one": sha}))
+    args = ["--repo", "o/r", "--sha", sha, "--main-head", sha]
+    args += ["--registry", str(_write(tmp_path, [_household("one")]))]
+
+    assert dp.main([*args, "--site-registry", str(_site(tmp_path))]) == 0
+    lines = dict(line.split("=", 1) for line in out.read_text().splitlines())
+    assert lines["site_any"] == "true"
+    assert json.loads(lines["site"])["fly_app"] == "sites-app"
+    assert lines["any"] == "false"
+
+    out.write_text("")
+    unset = _site(tmp_path, fly_app="", url="")
+    assert dp.main([*args, "--site-registry", str(unset)]) == 0
+    lines = dict(line.split("=", 1) for line in out.read_text().splitlines())
+    assert lines["site_any"] == "false"
+    assert json.loads(lines["site"]) == {}
 
 
 # --- the app's side of the same rule ----------------------------------------

@@ -112,8 +112,12 @@ CREATE TABLE IF NOT EXISTS public.site_events (
     visitor_id bigint REFERENCES public.site_visitors(id) ON DELETE SET NULL,
     kind       text NOT NULL CHECK (kind IN ('open', 'write', 'refused')),
     statement  text NOT NULL DEFAULT '',
+    -- For a write: how many rows it changed. NULL until it has run, and
+    -- for good if it failed, so an attempt is told from a change.
+    changed    integer,
     at         timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE public.site_events ADD COLUMN IF NOT EXISTS changed integer;
 CREATE INDEX IF NOT EXISTS site_events_site_at
     ON public.site_events (site_id, at DESC);
 CREATE INDEX IF NOT EXISTS site_events_writes
@@ -251,6 +255,7 @@ DECLARE
     args jsonb;
     given jsonb := p_args;
     recent integer;
+    event bigint;
 BEGIN
     IF p_preview IS NOT NULL THEN
         SELECT site.* INTO s
@@ -322,12 +327,25 @@ BEGIN
             VALUES (s.id, v.id, 'refused', p_statement);
             RETURN jsonb_build_object('ok', false, 'error', 'rate_limited');
         END IF;
+        -- Logged before it runs, so the cap counts attempts. `settle`
+        -- records what it changed.
         INSERT INTO public.site_events (site_id, visitor_id, kind, statement)
-        VALUES (s.id, v.id, 'write', p_statement);
+        VALUES (s.id, v.id, 'write', p_statement) RETURNING id INTO event;
     END IF;
     RETURN jsonb_build_object(
-        'ok', true, 'kind', st->>'kind', 'sql', st->>'sql', 'args', args);
+        'ok', true, 'kind', st->>'kind', 'sql', st->>'sql', 'args', args,
+        'event', event);
 END
+$fn$;
+
+-- Called by `run` once a write has run. It can only fill in a count nobody
+-- has filled in, on a write logged in the last minute.
+CREATE OR REPLACE FUNCTION site_api.settle(p_event bigint, p_changed bigint)
+RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+    UPDATE public.site_events SET changed = least(p_changed, 2147483647)::integer
+    WHERE id = p_event AND kind = 'write' AND changed IS NULL
+      AND at > now() - interval '1 minute'
 $fn$;
 
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA site_api FROM PUBLIC;
@@ -338,6 +356,7 @@ GRANT EXECUTE ON FUNCTION site_api.page(text, bigint) TO site_public;
 GRANT EXECUTE ON FUNCTION site_api.preview(text) TO site_public;
 GRANT EXECUTE ON FUNCTION site_api.statement_for(text, bigint, text, jsonb, text)
     TO household_site;
+GRANT EXECUTE ON FUNCTION site_api.settle(bigint, bigint) TO household_site;
 """  # noqa: S608 - module constants only
 
 # Created AS household_site, so it is that role's function and the approved
@@ -371,6 +390,7 @@ BEGIN
         END IF;
         EXECUTE spec->>'sql' USING spec->'args';
         GET DIAGNOSTICS changed = ROW_COUNT;
+        PERFORM site_api.settle((spec->>'event')::bigint, changed);
         RETURN jsonb_build_object('ok', true, 'changed', changed);
     EXCEPTION WHEN OTHERS THEN
         -- The message could name a column or a value; the visitor gets the
@@ -564,14 +584,16 @@ async def activity(name: str, limit: int = 50) -> dict[str, Any]:
     site = await get(name)
     async with kb.ledger_conn() as conn:
         totals = await conn.fetch(
-            "SELECT kind, count(*) AS n, count(DISTINCT visitor_id) AS people "
-            "FROM public.site_events WHERE site_id = $1 GROUP BY kind",
+            "SELECT CASE WHEN kind = 'write' AND coalesce(changed, 0) = 0 "
+            "THEN 'no_change' ELSE kind END AS kind, "
+            "count(*) AS n, count(DISTINCT visitor_id) AS people "
+            "FROM public.site_events WHERE site_id = $1 GROUP BY 1",
             site["id"],
         )
         people = await conn.fetch(
             "SELECT v.id, v.name, v.email, "
             "count(*) FILTER (WHERE e.kind = 'open') AS opens, "
-            "count(*) FILTER (WHERE e.kind = 'write') AS writes, "
+            "count(*) FILTER (WHERE e.kind = 'write' AND e.changed > 0) AS writes, "
             "min(e.at) AS first_at, max(e.at) AS last_at "
             "FROM public.site_events e JOIN public.site_visitors v "
             "ON v.id = e.visitor_id WHERE e.site_id = $1 "
@@ -586,12 +608,15 @@ async def activity(name: str, limit: int = 50) -> dict[str, Any]:
 
 
 async def wrote_since(moment: Any) -> bool:
-    """Whether any visitor has written to any site since `moment`."""
+    """Whether any visitor has changed a row through any site since `moment`.
+
+    A write that failed, or matched no row, is not one.
+    """
     async with kb.ledger_conn() as conn:
         return bool(
             await conn.fetchval(
                 "SELECT EXISTS (SELECT 1 FROM public.site_events "
-                "WHERE kind = 'write' AND at >= $1)",
+                "WHERE kind = 'write' AND changed > 0 AND at >= $1)",
                 moment,
             )
         )

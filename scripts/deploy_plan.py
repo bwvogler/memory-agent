@@ -12,6 +12,12 @@ The base is per environment, and that is the point of this file. Diffing
 against one shared base would let household A's deploy move it past a commit
 household B never received.
 
+The public sites app (publicsite/, docs/decisions/0032) is a second thing to
+deploy and is planned here too, by the same rule against its own
+environment's history. It is not a household and is not in that registry: it
+has its own one-entry file, deploy/public-site.json, and an empty `fly_app`
+there means it has not been set up, so nothing is deployed and nothing fails.
+
 Stdlib only, because it runs on a bare CI runner. `gh` is called as a
 subprocess so the tests can replace it.
 """
@@ -43,6 +49,12 @@ IMAGE_RELEVANT = re.compile(
     r"^(app/|static/|skills/|bootstrap/|scripts/|entrypoint\.sh$|Dockerfile$"
     r"|fly\.toml$|requirements\.txt$|docs/shipped-beads\.jsonl$)"
 )
+
+
+SITE_REGISTRY = REGISTRY.parent / "public-site.json"
+SITE_FIELDS = ("fly_app", "environment", "url")
+# What publicsite/Dockerfile COPYs, plus the file that says where it goes.
+SITE_RELEVANT = re.compile(r"^(publicsite/|deploy/public-site\.json$)")
 
 
 class RegistryError(ValueError):
@@ -90,6 +102,44 @@ def load(path: Path = REGISTRY) -> list[dict[str, str]]:
     return households
 
 
+def load_site(
+    path: Path = SITE_REGISTRY, households: list[dict[str, str]] | None = None
+) -> dict[str, str] | None:
+    """Where the public sites app deploys, or None when it is not set up.
+
+    Refused if it would share a Fly app or a GitHub environment with a
+    household: a shared environment would hide one's undeployed changes
+    behind the other's deployment history.
+    """
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError) as e:
+        raise RegistryError(f"{path}: {e}") from e
+    if not isinstance(data, dict):
+        raise RegistryError(f"{path}: must be an object")
+    extra = sorted(set(data) - set(SITE_FIELDS))
+    if extra:
+        raise RegistryError(f"{path}: unknown fields {extra}")
+    if any(not isinstance(data.get(f, ""), str) for f in SITE_FIELDS):
+        raise RegistryError(f"{path}: every field is a string")
+    if not data.get("fly_app"):
+        return None
+    missing = [f for f in SITE_FIELDS if not data.get(f)]
+    if missing:
+        raise RegistryError(f"{path}: fly_app is set but {missing} is not")
+    if not data["url"].startswith("https://"):
+        raise RegistryError(f"{path}: url must be https")
+    for h in households or []:
+        for f in ("fly_app", "environment"):
+            if h[f] == data[f]:
+                raise RegistryError(
+                    f"{path}: {f} {data[f]!r} belongs to household {h['name']!r}"
+                )
+    return {f: data[f] for f in SITE_FIELDS}
+
+
 def _gh(*args: str) -> str:
     return subprocess.run(
         ["gh", "api", *args], check=True, capture_output=True, text=True
@@ -126,6 +176,7 @@ def decide(
     sha: str,
     base: str,
     git: Callable[..., subprocess.CompletedProcess[str]] = _git,
+    relevant: re.Pattern[str] = IMAGE_RELEVANT,
 ) -> tuple[bool, str]:
     """Whether to deploy `sha` to this household, and why."""
     name = household["name"]
@@ -142,7 +193,7 @@ def decide(
     if diff.returncode != 0:
         return True, f"{name}: could not diff {base}..{sha}; deploying."
     changed = [line for line in diff.stdout.splitlines() if line]
-    if any(IMAGE_RELEVANT.match(path) for path in changed):
+    if any(relevant.match(path) for path in changed):
         return True, f"{name}: image-relevant changes since {base}; deploying."
     return False, f"{name}: nothing image-relevant changed since {base}; skipping."
 
@@ -173,12 +224,32 @@ def plan(
     return targets, notes
 
 
+def plan_site(
+    site: dict[str, str] | None,
+    repo: str,
+    sha: str,
+    main_head: str,
+    gh: Callable[..., str] | None = None,
+    git: Callable[..., subprocess.CompletedProcess[str]] = _git,
+) -> tuple[dict[str, str] | None, str]:
+    """The public sites app, if it should be deployed, and why or why not."""
+    if site is None:
+        return None, "public site: not set up (deploy/public-site.json); skipping."
+    if main_head != sha:
+        return None, f"public site: main has moved on to {main_head}."
+    target = {"name": "public site", **site}
+    base = last_deployed(repo, site["environment"], gh)
+    ship, why = decide(target, sha, base, git, SITE_RELEVANT)
+    return (site if ship else None), why
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--main-head", required=True)
     parser.add_argument("--registry", type=Path, default=REGISTRY)
+    parser.add_argument("--site-registry", type=Path, default=SITE_REGISTRY)
     parser.add_argument(
         "--check", action="store_true", help="validate the registry only"
     )
@@ -186,18 +257,25 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         households = load(args.registry)
+        site = load_site(args.site_registry, households)
     except RegistryError as e:
         print(f"::error::{e}")
         return 1
     if args.check:
         print(f"{len(households)} household(s): {[h['name'] for h in households]}")
+        print(f"public site: {site['fly_app'] if site else 'not set up'}")
         return 0
 
     targets, notes = plan(households, args.repo, args.sha, args.main_head)
-    for note in notes:
+    site_target, site_note = plan_site(site, args.repo, args.sha, args.main_head)
+    for note in [*notes, site_note]:
         print(f"::notice::{note}")
     out = os.environ.get("GITHUB_OUTPUT")
-    lines = f"deploy={json.dumps(targets)}\nany={'true' if targets else 'false'}\n"
+    lines = (
+        f"deploy={json.dumps(targets)}\nany={'true' if targets else 'false'}\n"
+        f"site={json.dumps(site_target or {})}\n"
+        f"site_any={'true' if site_target else 'false'}\n"
+    )
     if out:
         with Path(out).open("a") as f:
             f.write(lines)

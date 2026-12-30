@@ -1,0 +1,43 @@
+# The public sites app (docs/decisions/0032). A second Fly app, separate
+# from every household's: it holds no volume, no agent and no wiki, only one
+# narrow database credential per household (the SITE_DATABASES secret).
+#
+# `app` is a placeholder. Create the app, put its name here and in
+# deploy/public-site.json, and the pipeline deploys it from then on:
+#
+#   fly apps create <name>
+#   fly secrets set -a <name> SITE_DATABASES='{"<handle>": "postgres://site_public:...@host/db"}' \
+#       GOOGLE_CLIENT_ID=... GOOGLE_CLIENT_SECRET=... SESSION_SECRET="$(openssl rand -hex 32)"
+#
+# By hand: `fly deploy publicsite` from the repository root.
+app = "memory-agent-sites"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  # This app's own https address, with no trailing slash. The Google redirect
+  # address is built from it, so it must be the address visitors use.
+  PUBLIC_URL = "https://memory-agent-sites.fly.dev"
+  # The household apps allowed to show a preview in a frame, space-separated.
+  PREVIEW_ANCESTORS = ""
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Nothing is lost by stopping: there is no state here. A visit starts it.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

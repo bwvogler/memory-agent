@@ -2126,11 +2126,82 @@ controls first, then as `site_public` no table readable, no role
 assumable, only a published site's own statements runnable, and the visitor
 always the signed-in one.
 
-**Not built yet: the public app and the agent's tools.** `publicsite/`
-(Google sign-in, the wrapper page, the agent's page in a `sandbox` frame
-with no origin), the `mcp__sites__*` tools, the publish card and the Sites
-view. Until they exist nothing calls `sitestore` but its test. See
-`docs/decisions/0032`.
+**The public app is a second program in this repository, and it holds
+nothing but narrow credentials.** `publicsite/` imports nothing from `app/`
+and has its own `Dockerfile`, `requirements.txt` and `fly.toml`: no agent,
+no volume, no wiki. Its `SITE_DATABASES` secret maps a household's handle to
+that household's `site_public` connection string, so the handle in an
+address (`/<handle>/<slug>`) is the whole registry and two households cannot
+collide. Every statement it sends is `SELECT site_api.<one of six names>(...)`
+(`publicsite/db.py`).
+
+Sign-in is Google's OpenID Connect code flow (`publicsite/google.py`) with
+`state`, `nonce` and PKCE held in a signed cookie between the two requests;
+the ID token is checked against Google's keys for issuer, audience, expiry
+and `email_verified`, and a visitor is keyed on `sub`. Scopes are
+`openid email profile`. The session is a signed cookie
+(`publicsite/session.py`, standard library only): HttpOnly, Secure,
+SameSite=Lax, `__Host-` prefixed. The redirect address is built from
+`PUBLIC_URL`, never from a request. Sign-in returns only to a site's own
+address (`_safe_next`).
+
+**A page the agent wrote is never served as one of ours.** `GET
+/<handle>/<slug>` is our wrapper: a thin bar and a frame. `.../frame` is the
+agent's HTML with `Content-Security-Policy: sandbox allow-scripts;
+default-src 'none'` and inline script and style allowed back
+(`pages.frame_csp`). The header is on the response and not only on the frame
+element, so opening that address directly is confined the same way (and is
+redirected to the wrapper when the browser says it is not a frame load). The
+page's one door is `window.site`, a bridge `pages.frame_document` puts in
+front of it: `me` (a display name, never an address), `statements`,
+`query`/`run`, `onChange`, `open`. It posts a message; `static/wrapper.js`
+POSTs `.../call`, which runs one approved statement as the signed-in
+visitor. `site.open` shows the address and asks. The wrapper's own policy
+allows only its own script, and `frame-src 'self'` is what stops the frame
+being navigated to another site with data in the address.
+
+Measured in headless Chromium against the app and a real Postgres, from
+inside the frame: origin `null`; `document.cookie` and `localStorage` throw;
+`fetch`, XHR, WebSocket, beacon, image, script, stylesheet and prefetch to
+this server and to another are all blocked; a popup, top navigation, a form
+post, `eval` and `alert` do nothing; navigating the frame to another site,
+by `location` or a meta refresh, ends on the browser's error page with no
+request reaching that site. **One thing is not blocked: `RTCPeerConnection`
+still works**, so `webrtc 'block'` in the policy is not enforced by that
+browser and a script could signal out through a STUN address. What that can
+carry is what the page's approved reads return to that visitor.
+
+Three rules to keep. **A visitor's id is asked of the database on every
+request and never remembered in the process**: a cached id outlived a
+restored database in testing and the app acted as a different visitor.
+**A POST must come from our own page** (`Origin` equal to `PUBLIC_URL`'s,
+plus a header), which is the whole check for a preview since a preview has
+no cookie. And **a preview is the only thing that may be framed**, by the
+origins in `PREVIEW_ANCESTORS`; a published site is framed by nobody.
+`/healthz` there is unauthenticated, names no household, and reports
+`api.mismatched`: the wiki app creates the database functions, so the two
+programs can be a deploy apart.
+
+A write is logged before it runs, so the cap counts attempts, and
+`site_api.settle` then records how many rows it changed. Only a write that
+changed a row counts as a visitor having written
+(`sitestore.wrote_since`).
+
+It deploys by its own job, `site deploy`, against its own environment
+(`deploy/public-site.json`, read by `scripts/deploy_plan.py` as a second
+target with its own path list). It is not a row in `deploy/households.json`:
+changing it must not restart a wiki, a shared environment would hide one
+program's undeployed changes behind the other's history, and the hourly tick
+must not wake it. **An empty `fly_app` there means not set up**: the plan
+says so and the job is skipped, not failed. `tests/test_publicsite.py` is
+the fast tier (database and Google stubbed); `tests/test_publicsite_image.py`
+builds the real image in the container tier and takes a visitor's click
+through to a row. No real Google sign-in has run, and the app has never been
+deployed.
+
+**Not built yet: the agent's tools.** The `mcp__sites__*` tools, the publish
+card and the Sites view. Until they exist nothing calls `sitestore` but its
+tests. See `docs/decisions/0032`.
 
 **Proposed, not built: image ideas filed as GitHub issues.** ADR 0025 would
 replace the pull for new image ideas with one single-purpose in-process tool,

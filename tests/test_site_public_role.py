@@ -66,6 +66,7 @@ REACHES = {
     "write_household": "DELETE FROM household.things",
     "the_lookup_itself":
         "SELECT site_api.statement_for('library', 1, 'items', '{}'::jsonb, NULL)",
+    "settle_a_write": "SELECT site_api.settle(1, 5)",
     "create_in_public": "CREATE TABLE public.site_probe (n int)",
     "create_in_api": "CREATE FUNCTION site_api.x() RETURNS int LANGUAGE sql AS 'SELECT 1'",
     "become_owner": f'SET ROLE "{_parts.username}"',
@@ -308,7 +309,15 @@ async def main():
             out["harmless_change"] = ts.describe(harmless["diff"])
             # A change cannot be undone over what a visitor wrote since: the
             # undo puts back a copy of every table, and their row is not in it.
+            # A write that changes nothing is not one: the copy still holds
+            # everything, so the undo goes ahead.
+            moment = await owner.fetchval(
+                "SELECT created_at FROM public.table_changes WHERE id = $1", harmless["id"])
+            await run(public, slug, ann, "give_back", {"id": 2})
+            await run(public, slug, ann, "borrow", {"id": "not a number"})
+            out["wrote_nothing_since"] = await sitestore.wrote_since(moment)
             await run(public, slug, ann, "give_back", {"id": 1})
+            out["wrote_since"] = await sitestore.wrote_since(moment)
             out["undo_over_a_visitor"] = await refused(ts.undo(harmless["id"], by="probe"))
             later = await ts.run(
                 "ALTER TABLE things ADD COLUMN shelf text", summary="add", actor="probe")
@@ -483,6 +492,8 @@ def test_a_restructure_that_breaks_a_published_site_is_rolled_back(site):
 
 
 def test_a_change_is_not_undone_over_what_a_visitor_wrote_since(site):
+    assert site["wrote_nothing_since"] is False
+    assert site["wrote_since"] is True
     assert site["undo_over_a_visitor"].startswith("ConflictError")
     assert "visitor" in site["undo_over_a_visitor"]
     assert site["undo_with_no_visitor_since"] == "accepted"
@@ -501,5 +512,8 @@ def test_the_function_that_runs_statements_belongs_to_the_narrow_role(site):
 
 def test_opens_and_writes_are_recorded(site):
     assert site["activity"]["open"] >= 2
-    assert site["activity"]["write"] >= 3
+    assert site["activity"]["write"] == 4
+    # Tried and changed nothing: someone else's loan, a bad value, and the
+    # 120 attempts the cap test logged.
+    assert site["activity"]["no_change"] >= 3
     assert site["activity"]["refused"] >= 1
