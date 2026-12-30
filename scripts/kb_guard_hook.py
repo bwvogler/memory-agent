@@ -354,6 +354,12 @@ _SENDS_A_BODY = re.compile(
     r"|(?:^|\s)(?:-X|--method)[=\s]*POST\b",
     re.IGNORECASE,
 )
+# An explicit method other than POST is not a create, whatever fields ride on
+# it: `gh api -X GET .../issues -f state=open` is how gh sends query
+# parameters, and it lists issues.
+_OTHER_METHOD = re.compile(
+    r"(?:^|\s)(?:-X|--method)[=\s]*(?!POST\b)[A-Za-z]+", re.IGNORECASE
+)
 
 
 def creates_an_issue(command: str) -> bool:
@@ -363,6 +369,7 @@ def creates_an_issue(command: str) -> bool:
             return True
         if (
             _GH_API.search(part)
+            and not _OTHER_METHOD.search(part)
             and _ISSUES_COLLECTION.search(part)
             and _SENDS_A_BODY.search(part)
         ):

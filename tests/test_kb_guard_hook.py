@@ -317,6 +317,8 @@ def _runs(command: str, text: str = "That's a follow-up for a later session.") -
         "gh api repos/o/r/issues --field title=x --raw-field body=y",
         "gh api repos/o/r/issues --input issue.json",
         "gh api --method POST repos/o/r/issues --input -",
+        "gh api -XPOST repos/o/r/issues -f title=x",
+        "gh api --method=post repos/o/r/issues -f title=x",
         'gh -R o/r issue create --title "x"',
         "cd repo && gh issue create --title x",
     ],
@@ -341,6 +343,11 @@ def test_a_turn_that_filed_a_github_issue_is_not_blocked(tmp_path, command):
         "gh api repos/o/r/issues",
         "gh api repos/o/r/issues/90 -f state=closed",
         "gh issue view 90 | grep create",
+        # Fields on an explicit GET are query parameters: this lists issues.
+        "gh api -X GET repos/o/r/issues -f labels=from-beads -f state=open",
+        "gh api --method GET repos/o/r/issues -F per_page=100",
+        "gh api --method=get repos/o/r/issues -f state=open",
+        "gh api -XGET repos/o/r/issues -f state=open",
     ],
 )
 def test_reading_issues_is_not_filing_one(tmp_path, command):
