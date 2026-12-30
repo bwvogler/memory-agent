@@ -318,3 +318,160 @@ needs to sit with anyone else.
 
 **When to revisit:** before a second household's entry is added, if that
 household is not the owner's.
+
+## Amendment: the machinery stays public, and a private repository holds only an operator's config
+
+The amendment above put the planner, its tests and the deploy workflow in
+the private repository. That was drawn for one operator. Asked whether
+another person could run their own households on their own domain "with just
+another config", the answer under that split was no: they would copy the
+machinery, and every fix to it would have to be copied again.
+
+**So the split is the other way round. Everything that does the work is in
+this repository, and a private repository holds two JSON files and
+secrets.** One private repository per operator, made from
+`deploy/operator-template/`. Nobody shares one, because its secrets can
+deploy every household in it.
+
+- `operator.json` names the operator's accounts, their domain, and which
+  commit or branch of which app repository they run (`app_repo`, `app_ref`).
+- `households.json` is the registry, with an optional `infra` object per
+  household: its members, hostname and regions.
+- The two workflows there are thin. Each checks this repository out at
+  `app_ref` and runs its scripts: `scripts/deploy_plan.py`,
+  `deploy/bin/deploy_household.sh`, and Terraform against
+  `deploy/terraform/modules/household`. A fix to a deploy step reaches every
+  operator who follows the ref, with nothing re-copied.
+
+**The move forced three changes, and each is a thing the old design got for
+free.**
+
+1. **The app says which commit it runs.** The planner's base was the last
+   successful deployment in the household's GitHub environment. A deployment
+   recorded by a private repository carries that repository's commit, not
+   the app's. The deploy now passes `--env APP_COMMIT=<sha>`, `/healthz`
+   reports it as `commit`, and the planner diffs against that. It is a
+   better base than the one it replaces: it is what is running, not what a
+   job once claimed. An app that does not answer is deployed when a person
+   or a poke asked, and is not deployed by the hourly timer, so a dead app
+   is a red run every hour and not a redeploy every hour.
+2. **A token is a repository secret named for its household.** GitHub Free
+   has no environments in a private repository, which is where each token
+   lived. `FLY_API_TOKEN_<NAME>` is picked by the matrix. Any workflow in
+   that private repository can read every token in it; only its operator
+   pushes there.
+3. **CI's verdict is asked for, not waited on.** The public deploy job had
+   `needs:` on the test jobs. A private repository has no such edge, so the
+   planner reads the commit's check runs by name
+   (`deploy_plan.REQUIRED_CHECKS`, held to `ci.yml`'s job names by a test)
+   and deploys nothing it cannot confirm passed. A commit can carry a job
+   more than once: a pull request's head has two check suites, and a branch
+   pushed while it points at main's head adds its own run to main's commit.
+   So a name passes when a run of it succeeded and none failed or is still
+   going. A cancelled or skipped run is left out, because CI cancels a
+   branch's run when the branch is pushed again; counted, it vetoed main's
+   own green run on three of main's last forty commits.
+
+**The trigger is a poke plus an hourly check.** CI here will start the
+owner's private workflow after a merge passes, with a token that can only
+start workflows there. The poke carries nothing: the private run resolves
+the ref's head and reads CI itself. The hourly run is what catches a poke
+that never arrived, and is the clock ADR 0030 needs, so `tick.yml` moves
+there too, as the last step of the plan job. Another operator following
+this repository gets no poke and deploys on their hourly run.
+
+**Terraform makes a household, except on Fly.** The module creates the Neon
+project and both databases, the DNS record, the Access application and its
+policies, and an optional service token for `/mcp`. Fly archived its
+provider in 2024, so the app, volume, certificate and deploy token are made
+by `deploy/bin/fly_household.sh`, which Terraform runs and which only ever
+adds what is missing. Four choices in it:
+
+- **No database password is in the state.** Connection strings are read
+  through ephemeral resources and handed to Fly on stdin.
+- **The mount role is made by SQL** (`deploy/bin/mount_role.sh`), after the
+  first deploy. A role made through Neon's API is a member of
+  `neon_superuser`, which is every right `scripts/kb-mount-role.sql`
+  withholds. The script refuses a role that is a member of anything, and
+  never changes the password of a role the app already holds a connection
+  string for: a staged secret does not reach a running app until its next
+  deploy, so a changed password would lock the wiki out at the next cold
+  start. It asks Fly which case it is in. A role the app holds nothing for
+  is one an earlier run made and then failed to hand over; the password is
+  made fresh each run and kept nowhere, so that role is given a new one.
+  Not being able to tell, from a listing that failed or is not the list
+  expected, is a stop and never a "holds nothing".
+- **Nothing is destroyed by an apply.** The Neon project and the Access
+  application carry `prevent_destroy`, so removing a registry entry fails
+  the plan. Taking a household down is done by hand.
+- **Apply is a button.** A push shows the plan; nothing changes until the
+  workflow is run with apply ticked.
+
+**The bead prefix rule got a second half.** `docs/shipped-beads.jsonl`
+closes ids by name in every deployment running the image. A prefix unique
+within one operator's registry can still collide with the manifest's, and
+another operator's household named `kb` would have its tasks closed by this
+repository's shipped work. The planner refuses a prefix the manifest names
+unless the registry claims it (`manifest_prefixes` in `operator.json`,
+`--own-prefix`).
+
+**A pin can move even though a commit cannot.** The deploy script already
+refused a commit its branch had moved past, because a re-run of an old run
+reuses that run's plan. An operator pinned to a commit has no branch to
+check, but the pin is a line in their repository, and a re-run there still
+carries the old one. So the script is also told which commit of the
+operator's repository the run was planned from, and deploys nothing once
+that branch has moved.
+
+**The registry check refuses an unknown key in `infra`.** Terraform does
+not: converting to the module's object type drops what the type does not
+name, so `region` written for `fly_region` made a household in the default
+region, which `prevent_destroy` then makes a teardown by hand. The key list
+in `deploy_plan.INFRA_KEYS` is held to the module's `variables.tf` by a
+test.
+
+**What an operator who is not the owner should hear.** The first of the two
+points above changes: they choose what they run, by pinning `app_ref` or
+forking, and the template ships pinned. The second does not change for the
+households in *their* registry, and no longer involves this repository's
+owner at all. Their agents' `image` ideas have no route back here until ADR
+0025 is built.
+
+**What this costs:**
+
+- **Private Actions minutes.** 2,000 a month on Free. The hourly run is
+  about 720 before it holds anything awake.
+- **A failed deploy is retried every hour** while the app is up and behind,
+  where before it waited for the next merge.
+- **Changed settings wait for a deploy.** Members are staged on Fly, not
+  set, so that an apply restarts nobody. They apply at the next deploy.
+- **The poke's token expires**, a year at most. Deploys then arrive up to
+  an hour late until it is replaced.
+- **The Neon provider is a beta**, pinned to one exact version.
+- **Managed OAuth for `/mcp` is still a dashboard step.** The Cloudflare
+  provider version pinned here has no attribute for it.
+
+**Where it stands.** This repository now holds the planner on its new base,
+the deploy script, the module and the template, and its own deploy jobs
+call the same script. Those jobs, `deploy/households.json` and `tick.yml`
+are still here, on purpose: they go only once the owner's private
+repository has run by hand against production and answered "already
+deployed". The existing household stays outside Terraform until an import
+plans no changes.
+
+### Note on verification
+
+Measured here: the planner and both test files in the fast tier; the deploy
+script against stand-ins for `flyctl`, `curl`, `git` and `gh`, with its
+mutations each caught; `mount_role.sh` against a real Postgres 16,
+including that the role it makes cannot read `kb_chunks` or drop the wiki;
+`fly_household.sh` against a stand-in, with its flags read from the pinned
+`flyctl`'s own help; the module and template with `terraform validate`
+against the real provider schemas, and a plan with invented credentials
+that proposed the expected resources for three example households.
+
+Not measured: anything against Fly, Neon, Cloudflare, HCP Terraform or
+GitHub's secrets API. No household has been made this way, the poke has
+never been sent, and whether Neon's ephemeral connection string resource
+behaves as its schema says is known only from the schema. Production has
+still never booted on a restricted mount (ADR 0024).

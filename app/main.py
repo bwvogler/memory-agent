@@ -356,6 +356,11 @@ async def healthz() -> JSONResponse:
             # collide across households (docs/decisions/0023).
             "beads_prefix": config.beads_prefix,
             "ledger_prefixes": kb.ledger_prefixes(),
+            # The commit this image was built from, or `null` when the deploy
+            # did not say (one made by hand). The deploy plan diffs against
+            # it, per household, to decide whether a merge has anything to
+            # ship here.
+            "commit": config.app_commit or None,
             # The task ledger (docs/decisions/0024). `state` is the tables
             # (`ready`, `unavailable`, `unknown`); `import` is the one-shot
             # copy of the old volume ledgers: `done`, `none`, `blocked` (two

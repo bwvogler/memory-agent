@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Make what one household needs on Fly, and hand its settings to the app.
+#
+# Fly has no Terraform provider, so this is the part of provisioning that
+# Terraform runs as a script (deploy/terraform/modules/household). It only
+# ever ADDS what is missing: an app, its volume, a certificate, a deploy
+# token. It never deletes or replaces anything, so running it again is safe,
+# and removing a household is done by hand.
+#
+#   FLY_APP        the app to make
+#   FLY_ORG        the Fly organization it belongs to
+#   FLY_REGION     where its volume lives; the same region as its database
+#   FLY_API_TOKEN  a token that may create apps in that organization
+#   VOLUME_GB      size of a new volume (default 5)
+#   APP_HOSTNAME   optional: the public hostname to get a certificate for
+#   DEPLOY_REPO    optional: owner/name of the repository whose deploy
+#   SECRET_SUFFIX  workflow needs this app's token, stored there as
+#                  FLY_API_TOKEN_<SECRET_SUFFIX>. Needs GH_TOKEN, with
+#                  permission to write that repository's secrets.
+#   APP_SECRETS    optional: NAME=value lines to stage on the app
+#
+# Secrets are read from the environment and passed on through stdin, never as
+# arguments, so none appears in a process list or in this script's output.
+set -euo pipefail
+
+: "${FLY_APP:?}" "${FLY_ORG:?}" "${FLY_REGION:?}"
+VOLUME="memory_agent_work"   # the name fly.toml's [mounts] expects
+VOLUME_GB="${VOLUME_GB:-5}"
+
+# flyctl's JSON has spelled these keys both ways between releases.
+#
+# Prints true or false, and fails for anything that is not a JSON list. It
+# is called in an assignment and not in an `if`, where a failure - no jq, a
+# listing in some other shape - would read as "not there" and go on to create.
+# A listing that came back empty is a failure too: jq prints nothing for it
+# and exits 0.
+present() {  # present <key> <value>, reading a JSON list on stdin
+  local answer
+  answer=$(jq --arg k "$1" --arg v "$2" \
+    'if type == "array"
+     then any(.[]; (.[$k] // .[$k | ascii_downcase] // .[$k | ascii_upcase]) == $v)
+     else error("not a list") end')
+  case "$answer" in
+    true | false) echo "$answer" ;;
+    *) echo "::error::A listing from flyctl came back empty; nothing was created." >&2; return 1 ;;
+  esac
+}
+
+# Each listing is read whole before it is searched. Piped straight into the
+# test, a listing that FAILED reads as one without the item, and for the
+# volume the create that follows succeeds: a second volume, and exit 0.
+listing=$(flyctl apps list --org "$FLY_ORG" --json)
+found=$(present Name "$FLY_APP" <<<"$listing")
+if [ "$found" = "true" ]; then
+  echo "App $FLY_APP exists."
+else
+  flyctl apps create "$FLY_APP" --org "$FLY_ORG"
+fi
+
+# The volume holds kb.git, scratch and the CLI's sessions. One, never more:
+# a second would be a second machine's (docs/decisions/0009).
+listing=$(flyctl volumes list -a "$FLY_APP" --json)
+found=$(present Name "$VOLUME" <<<"$listing")
+if [ "$found" = "true" ]; then
+  echo "Volume $VOLUME exists."
+else
+  flyctl volumes create "$VOLUME" --size "$VOLUME_GB" --region "$FLY_REGION" --yes -a "$FLY_APP"
+fi
+
+if [ -n "${APP_HOSTNAME:-}" ]; then
+  listing=$(flyctl certs list -a "$FLY_APP" --json)
+  found=$(present Hostname "$APP_HOSTNAME" <<<"$listing")
+  if [ "$found" = "true" ]; then
+    echo "Certificate for $APP_HOSTNAME exists."
+  else
+    flyctl certs add "$APP_HOSTNAME" -a "$FLY_APP"
+    echo "Fly issues the certificate once the DNS record resolves. When 'fly certs check $APP_HOSTNAME -a $FLY_APP' says Issued, set this household's \"proxied\": true."
+  fi
+fi
+
+# A deploy token is scoped to this one app. It is made once: a second one
+# would leave the first valid and unaccounted for. To replace it, delete the
+# secret and revoke the old token (fly tokens list -a <app>), then run again.
+if [ -n "${DEPLOY_REPO:-}" ] && [ -n "${SECRET_SUFFIX:-}" ]; then
+  secret="FLY_API_TOKEN_${SECRET_SUFFIX}"
+  # Read whole before it is searched: a listing that fails must stop here,
+  # not read as "no such secret" and mint a second token.
+  secrets=$(gh secret list --repo "$DEPLOY_REPO" --json name --jq '.[].name')
+  if grep -qx "$secret" <<<"$secrets"; then
+    echo "Secret $secret exists on $DEPLOY_REPO."
+  else
+    token=$(flyctl tokens create deploy -a "$FLY_APP" --name "deploy from $DEPLOY_REPO" --expiry 8760h)
+    printf '%s' "$token" | gh secret set "$secret" --repo "$DEPLOY_REPO"
+    unset token
+    echo "Stored a deploy token for $FLY_APP as $secret on $DEPLOY_REPO. It expires in a year."
+  fi
+fi
+
+# Staged, not set: nothing restarts. A new app has no machine yet and reads
+# these at its first deploy. An existing one keeps running on what it has
+# until its next deploy - or until `fly secrets deploy -a <app>`, which
+# restarts it and is the operator's call.
+if [ -n "${APP_SECRETS:-}" ]; then
+  printf '%s\n' "$APP_SECRETS" | flyctl secrets import --stage -a "$FLY_APP"
+  echo "Staged $(printf '%s\n' "$APP_SECRETS" | grep -c '=') settings on $FLY_APP; they apply at its next deploy."
+fi

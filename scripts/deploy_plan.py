@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""Decide which households a push to main deploys to.
+"""Decide which households a commit deploys to.
 
-Reads deploy/households.json, the registry of deployments (one per
-household, docs/decisions/0023), and for each one asks the question the
-`plan deploy` job always asked of the single app: has anything that goes into
-the image changed since the last commit *that household's* GitHub
-environment successfully deployed? Writes the households to deploy as a JSON
-list for the `fly deploy` job's matrix.
+Reads a registry of deployments (one per household, docs/decisions/0023) and
+for each one asks: has anything that goes into the image changed since the
+commit *that household* is running? Writes the households to deploy as a JSON
+list for the deploy job's matrix.
 
-The base is per environment, and that is the point of this file. Diffing
+The base is per household, and that is the point of this file. Diffing
 against one shared base would let household A's deploy move it past a commit
 household B never received.
 
-Stdlib only, because it runs on a bare CI runner. `gh` is called as a
-subprocess so the tests can replace it.
+The base is what the app itself reports: /healthz returns `commit`, which the
+deploy passed in as APP_COMMIT. It used to be the household's GitHub
+environment's deployment history. That stopped being possible when the
+registry moved to an operator's private repository: a deployment recorded
+there carries that repository's commit, not this one's.
+
+The registry is not in this repository. deploy/operator-template/ holds an
+example, and each operator keeps their own beside their tokens.
+
+Stdlib only, because it runs on a bare CI runner. The network and git are
+reached through functions the tests replace.
 """
 
 from __future__ import annotations
@@ -24,10 +31,16 @@ import os
 import re
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-REGISTRY = Path(__file__).resolve().parent.parent / "deploy" / "households.json"
+ROOT = Path(__file__).resolve().parent.parent
+REGISTRY = ROOT / "deploy" / "households.json"
+MANIFEST = Path("docs") / "shipped-beads.jsonl"
 
 # The same rule as app/config.py's BEADS_PREFIX_PATTERN and REPO_BEADS_PREFIX;
 # a test asserts the two agree. Duplicated rather than imported so this script
@@ -36,7 +49,46 @@ PREFIX = re.compile(r"[a-z][a-z0-9]{1,9}")
 REPO_PREFIX = "img"
 NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
 HOSTS = frozenset({"fly"})
-FIELDS = ("name", "host", "fly_app", "environment", "url", "bead_prefix")
+FIELDS = ("name", "host", "fly_app", "url", "bead_prefix")
+# `environment` is a GitHub environment holding the household's deploy token.
+# Optional, because GitHub Free has no environments in a private repository:
+# without one the token is a repository secret named for the household
+# (`secret_suffix` below).
+OPTIONAL = ("environment",)
+# What Terraform reads (deploy/terraform/modules/household). Its values are
+# checked there and never written to the matrix, since they hold people's
+# email addresses and a job's outputs are printed in its log. Its KEYS are
+# checked here, because Terraform does not: converting to the module's
+# object type drops a key the type does not name, so a misspelt `fly_region`
+# makes the household in the default region without a word. Held to the
+# module's variables.tf by a test.
+INFRA = "infra"
+INFRA_KEYS = (
+    "members",
+    "hostname",
+    "proxied",
+    "mount_role",
+    "fly_region",
+    "neon_region",
+    "mcp_identity_email",
+)
+UNIQUE = ("name", "fly_app", "url", "bead_prefix", "environment")
+
+# The jobs .github/workflows/ci.yml runs on every push, by the names
+# GitHub shows. A caller outside that workflow has no `needs:` to wait on
+# them, so it asks whether they passed for the commit it is about to deploy.
+REQUIRED_CHECKS = (
+    "ruff",
+    "ty",
+    "pytest (fast)",
+    "pytest --container",
+    "deploy checks",
+)
+
+# Conclusions that say nothing about the code (see `_check_runs`).
+SAYS_NOTHING = ("cancelled", "skipped")
+
+EVENTS = ("dispatch", "schedule")
 
 # What the Dockerfile COPYs or `fly deploy` reads.
 IMAGE_RELEVANT = re.compile(
@@ -49,7 +101,7 @@ class RegistryError(ValueError):
     pass
 
 
-def load(path: Path = REGISTRY) -> list[dict[str, str]]:
+def load(path: Path = REGISTRY) -> list[dict[str, Any]]:
     """The registry's households, refused whole if any entry is wrong."""
     try:
         data = json.loads(path.read_text())
@@ -58,7 +110,7 @@ def load(path: Path = REGISTRY) -> list[dict[str, str]]:
     households = data.get("households") if isinstance(data, dict) else None
     if not isinstance(households, list) or not households:
         raise RegistryError(f"{path}: needs a non-empty 'households' list")
-    seen: dict[str, set[str]] = {f: set() for f in FIELDS if f != "host"}
+    seen: dict[str, set[str]] = {f: set() for f in UNIQUE}
     for i, h in enumerate(households):
         where = f"{path}: household {i}"
         if not isinstance(h, dict):
@@ -66,9 +118,21 @@ def load(path: Path = REGISTRY) -> list[dict[str, str]]:
         missing = [f for f in FIELDS if not isinstance(h.get(f), str) or not h[f]]
         if missing:
             raise RegistryError(f"{where} is missing {missing}")
-        extra = sorted(set(h) - set(FIELDS))
+        extra = sorted(set(h) - set(FIELDS) - set(OPTIONAL) - {INFRA})
         if extra:
             raise RegistryError(f"{where} has unknown fields {extra}")
+        for f in OPTIONAL:
+            if f in h and (not isinstance(h[f], str) or not h[f]):
+                raise RegistryError(f"{where}: {f} must be a non-empty string")
+        if INFRA in h:
+            if not isinstance(h[INFRA], dict):
+                raise RegistryError(f"{where}: {INFRA} must be an object")
+            unknown = sorted(set(h[INFRA]) - set(INFRA_KEYS))
+            if unknown:
+                raise RegistryError(
+                    f"{where}: {INFRA} has unknown keys {unknown}; "
+                    f"the ones it reads are {sorted(INFRA_KEYS)}"
+                )
         if not NAME.fullmatch(h["name"]):
             raise RegistryError(f"{where}: name {h['name']!r} is not a short slug")
         if h["host"] not in HOSTS:
@@ -84,57 +148,208 @@ def load(path: Path = REGISTRY) -> list[dict[str, str]]:
         if not h["url"].startswith("https://"):
             raise RegistryError(f"{where}: url must be https")
         for f, values in seen.items():
+            if f not in h:
+                continue
             if h[f] in values:
                 raise RegistryError(f"{where}: {f} {h[f]!r} is used twice")
             values.add(h[f])
     return households
 
 
-def _gh(*args: str) -> str:
-    return subprocess.run(
-        ["gh", "api", *args], check=True, capture_output=True, text=True
-    ).stdout.strip()
+def secret_suffix(name: str) -> str:
+    """The household's part of its repository secrets' names.
+
+    `FLY_API_TOKEN_<suffix>` and the like. A name is lowercase letters, digits
+    and hyphens, and a secret's may not hold a hyphen, so two names never
+    share a suffix.
+    """
+    return name.upper().replace("-", "_")
 
 
-def last_deployed(
-    repo: str, environment: str, gh: Callable[..., str] | None = None
-) -> str:
-    """The commit of the newest successful deployment to `environment`, or ''."""
-    gh = gh or _gh
-    ids = gh(
-        f"repos/{repo}/deployments?environment={environment}&per_page=30",
-        "--jq",
-        ".[].id",
-    ).split()
-    for dep in ids:
-        state = gh(
-            f"repos/{repo}/deployments/{dep}/statuses?per_page=1",
-            "--jq",
-            '.[0].state // ""',
+def manifest_prefixes(path: Path) -> set[str]:
+    """The id prefixes docs/shipped-beads.jsonl names, or none if unreadable."""
+    prefixes: set[str] = set()
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return prefixes
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        bead = entry.get("id") if isinstance(entry, dict) else None
+        if isinstance(bead, str) and "-" in bead:
+            prefixes.add(bead.split("-", 1)[0])
+    return prefixes
+
+
+def check_prefixes(
+    households: list[dict[str, Any]], manifest: Path, own: set[str]
+) -> None:
+    """Refuse a prefix the shipped manifest closes ids under, unless it is ours.
+
+    The manifest closes each id it lists in every deployment that runs the
+    image (kb.reconcile_shipped_all). Its ids belong to the household whose
+    agent filed them. Another operator's household on the same prefix could
+    hold an unrelated task with the same id, and a deploy would close it. So
+    a prefix found there has to be claimed with --own-prefix by the operator
+    whose ledger those ids came from.
+    """
+    taken = manifest_prefixes(manifest) - own
+    for h in households:
+        if h["bead_prefix"] in taken:
+            raise RegistryError(
+                f"household {h['name']!r}: bead_prefix {h['bead_prefix']!r} is "
+                f"one {manifest} closes ids under. Those ids are another "
+                "household's; choose a different prefix (or pass --own-prefix "
+                "if this registry is the one they came from)."
+            )
+
+
+FETCH_TRIES = 6
+FETCH_PAUSE_SECONDS = 10.0
+
+
+def _get(url: str, headers: dict[str, str] | None = None) -> bytes:
+    request = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read()
+    except urllib.error.HTTPError as e:
+        # /healthz answers 503 with a JSON body when the KB is not mounted,
+        # and that body still says which commit is running.
+        return e.read()
+
+
+def _fetch(url: str) -> dict[str, Any] | None:
+    """A household's /healthz body, or None if the app does not answer.
+
+    The request wakes a suspended machine, and a cold start mounts the wiki
+    before it answers, so it is tried for about a minute before giving up.
+    """
+    for attempt in range(FETCH_TRIES):
+        if attempt:
+            time.sleep(FETCH_PAUSE_SECONDS)
+        try:
+            body = json.loads(_get(f"{url}/healthz"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(body, dict):
+            return body
+    return None
+
+
+def deployed(
+    url: str, fetch: Callable[[str], dict[str, Any] | None] | None = None
+) -> tuple[bool, str]:
+    """Whether the app answered, and the commit it says it is running ('')."""
+    body = (fetch or _fetch)(url)
+    if body is None:
+        return False, ""
+    commit = body.get("commit")
+    return True, commit if isinstance(commit, str) else ""
+
+
+def _check_runs(repo: str, sha: str) -> dict[str, str]:
+    """The conclusion of each check name on a commit: `success` only if a run
+    of that name succeeded and none failed or is still going.
+
+    A commit can carry a job more than once: a pull request's head has a push
+    suite and a pull request suite, and a branch pushed while it points at
+    main's head adds its own run to main's commit. Which is "the" run is not
+    something the response's order says, so a name carries the first
+    conclusion that is not success ('' for a run still going).
+
+    A cancelled or skipped run is left out of that, because it says nothing
+    about the code: CI cancels a branch's run when the branch is pushed
+    again, and counted, that would veto main's own green run of the same
+    commit for good. A name with nothing but such runs is not a pass.
+    """
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs?per_page=100"
+    data = json.loads(_get(url, headers))
+    runs = data.get("check_runs") if isinstance(data, dict) else None
+    if not isinstance(runs, list):
+        msg = f"could not read check runs for {sha}: {str(data)[:200]}"
+        raise OSError(msg)
+    by_name: dict[str, list[str]] = {}
+    for r in runs:
+        by_name.setdefault(str(r.get("name")), []).append(
+            str(r.get("conclusion") or "")
         )
-        if state == "success":
-            return gh(f"repos/{repo}/deployments/{dep}", "--jq", ".sha")
-    return ""
+    seen: dict[str, str] = {}
+    for name, conclusions in by_name.items():
+        counted = [c for c in conclusions if c not in SAYS_NOTHING]
+        if counted:
+            seen[name] = next((c for c in counted if c != "success"), "success")
+        else:
+            seen[name] = conclusions[0]
+    return seen
+
+
+def ci_green(
+    repo: str,
+    sha: str,
+    checks: Callable[[str, str], dict[str, str]] | None = None,
+) -> tuple[bool, str]:
+    """Whether every required CI job passed for `sha`, and a line saying so."""
+    try:
+        seen = (checks or _check_runs)(repo, sha)
+    except (OSError, ValueError) as e:
+        return False, f"could not read CI's result for {sha}: {e}"
+    waiting = [n for n in REQUIRED_CHECKS if seen.get(n) != "success"]
+    if waiting:
+        return False, f"CI has not passed for {sha}: {waiting}; not deploying it."
+    return True, f"CI passed for {sha}."
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], capture_output=True, text=True, check=False)
 
 
-def decide(
-    household: dict[str, str],
+def git_in(directory: Path) -> Callable[..., subprocess.CompletedProcess[str]]:
+    """`git` run in a checkout that is not the working directory."""
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return _git("-C", str(directory), *args)
+
+    return git
+
+
+def decide(  # noqa: PLR0913 - one argument per fact the answer depends on
+    household: dict[str, Any],
     sha: str,
     base: str,
     git: Callable[..., subprocess.CompletedProcess[str]] = _git,
+    *,
+    reachable: bool = True,
+    event: str = "dispatch",
 ) -> tuple[bool, str]:
-    """Whether to deploy `sha` to this household, and why."""
+    """Whether to deploy `sha` to this household, and why.
+
+    `base` is the commit the app says it runs. An app that does not answer
+    is deployed when a merge asked (a deploy is how a broken app gets fixed)
+    and left alone on the hourly check, which would otherwise redeploy a dead
+    app every hour; the tick beside that check is what reports it.
+    """
     name = household["name"]
+    if not reachable:
+        if event == "schedule":
+            return (
+                False,
+                f"{name}: did not answer /healthz; not deploying it from a timer.",
+            )
+        return True, f"{name}: did not answer /healthz; deploying."
     if not base:
-        return True, f"{name}: no successful deployment on record; deploying."
+        return True, f"{name}: does not report the commit it runs; deploying."
     if git("cat-file", "-e", f"{base}^{{commit}}").returncode != 0:
         return (
             True,
-            f"{name}: last deployed commit {base} is not in history; deploying.",
+            f"{name}: running commit {base} is not in history; deploying.",
         )
     if base == sha:
         return False, f"{name}: {sha} is already deployed."
@@ -147,38 +362,87 @@ def decide(
     return False, f"{name}: nothing image-relevant changed since {base}; skipping."
 
 
-def plan(
-    households: list[dict[str, str]],
-    repo: str,
+def region_of(household: dict[str, Any], default: str) -> str:
+    """The Fly region a provisioned household's volume was made in.
+
+    A first deploy creates the machine, and creates it in fly.toml's region
+    unless told otherwise - where it would find no volume and make a second
+    one, far from its database. Empty for a household with no `infra`: that
+    one was made by hand, and fly.toml's region is whatever its maker chose.
+    """
+    infra = household.get(INFRA)
+    if not isinstance(infra, dict):
+        return ""
+    return str(infra.get("fly_region") or default or "")
+
+
+def plan(  # noqa: PLR0913
+    households: list[dict[str, Any]],
     sha: str,
     main_head: str,
-    gh: Callable[..., str] | None = None,
+    fetch: Callable[[str], dict[str, Any] | None] | None = None,
     git: Callable[..., subprocess.CompletedProcess[str]] = _git,
-) -> tuple[list[dict[str, str]], list[str]]:
+    *,
+    event: str = "dispatch",
+    default_region: str = "",
+) -> tuple[list[dict[str, Any]], list[str]]:
     """The households to deploy to, and one line of reasoning per household."""
     if main_head != sha:
-        # Covered by the newer run's diff, which is against each household's
-        # last deploy too. The deploy job repeats this check, because a
+        # Covered by the newer run's diff, which is against what each
+        # household runs too. The deploy job repeats this check, because a
         # partial re-run reuses this job's old output.
         return [], [
             f"main has moved on to {main_head}; that run deploys this commit too."
         ]
-    targets: list[dict[str, str]] = []
+    targets: list[dict[str, Any]] = []
     notes: list[str] = []
     for h in households:
-        ship, why = decide(h, sha, last_deployed(repo, h["environment"], gh), git)
+        reachable, base = deployed(h["url"], fetch)
+        ship, why = decide(h, sha, base, git, reachable=reachable, event=event)
         notes.append(why)
         if ship:
-            targets.append(h)
+            entry = {k: v for k, v in h.items() if k != INFRA}
+            entry["secret_suffix"] = secret_suffix(h["name"])
+            entry["fly_region"] = region_of(h, default_region)
+            targets.append(entry)
     return targets, notes
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--sha", required=True)
-    parser.add_argument("--main-head", required=True)
+    parser.add_argument("--repo", help="owner/name of the app's repository")
+    parser.add_argument("--sha")
+    parser.add_argument("--main-head")
     parser.add_argument("--registry", type=Path, default=REGISTRY)
+    parser.add_argument(
+        "--app-dir",
+        type=Path,
+        default=ROOT,
+        help="the app repository's checkout, when it is not this script's own",
+    )
+    parser.add_argument(
+        "--event",
+        choices=EVENTS,
+        default="dispatch",
+        help="what started this run; decides what an unreachable app means",
+    )
+    parser.add_argument(
+        "--require-ci",
+        action="store_true",
+        help="deploy nothing unless the app repository's CI passed for --sha",
+    )
+    parser.add_argument(
+        "--own-prefix",
+        action="append",
+        default=[],
+        help="a bead prefix whose ids in docs/shipped-beads.jsonl are this "
+        "registry's own (repeatable)",
+    )
+    parser.add_argument(
+        "--default-region",
+        default="",
+        help="the Fly region of a provisioned household that names none",
+    )
     parser.add_argument(
         "--check", action="store_true", help="validate the registry only"
     )
@@ -186,14 +450,34 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         households = load(args.registry)
+        check_prefixes(households, args.app_dir / MANIFEST, set(args.own_prefix))
     except RegistryError as e:
         print(f"::error::{e}")
         return 1
     if args.check:
         print(f"{len(households)} household(s): {[h['name'] for h in households]}")
         return 0
+    if not args.sha or not args.main_head:
+        parser.error("--sha and --main-head are required unless --check")
 
-    targets, notes = plan(households, args.repo, args.sha, args.main_head)
+    notes: list[str] = []
+    targets: list[dict[str, Any]] = []
+    green = True
+    if args.require_ci:
+        if not args.repo:
+            parser.error("--require-ci needs --repo")
+        green, why = ci_green(args.repo, args.sha)
+        notes.append(why)
+    if green:
+        targets, more = plan(
+            households,
+            args.sha,
+            args.main_head,
+            git=git_in(args.app_dir),
+            event=args.event,
+            default_region=args.default_region,
+        )
+        notes += more
     for note in notes:
         print(f"::notice::{note}")
     out = os.environ.get("GITHUB_OUTPUT")

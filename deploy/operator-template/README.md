@@ -1,0 +1,186 @@
+# Your households
+
+This is the starting point for a **private** repository that runs one or more
+households of [memory-agent](https://github.com/bwvogler/memory-agent). It
+holds two config files and your secrets. Everything that does the work - the
+app, the deploy steps, the Terraform module - lives in the app repository and
+is checked out at the commit `operator.json` names.
+
+Keep this repository private and your own. `households.json` holds each
+household's member addresses, and the repository's secrets can deploy to
+every household in it. Do not share one with another operator: they make
+their own from the same template.
+
+| File | What it is |
+| --- | --- |
+| `operator.json` | Your accounts (Cloudflare, Fly, Neon), your domain, and which commit of the app you run |
+| `households.json` | One entry per household: its app, its members, its hostname |
+| `.github/workflows/deploy.yml` | Deploys the app to each household not already running `app_ref`; hourly, or by hand |
+| `.github/workflows/infra.yml` | Runs Terraform: shows a plan on every config change, applies only when you say |
+| `terraform/` | Calls the app repository's household module once per household |
+
+## Before you start: what you are choosing
+
+- **Which code you run.** `app_ref` is a commit or a branch of `app_repo`.
+  A branch means every change merged there reaches your households within
+  the hour, and the scripts that handle your tokens come from that branch
+  too. Pin a commit, or fork the app and point `app_repo` at your fork, unless
+  the app repository is yours. Nothing is deployed unless that repository's
+  own CI passed for the commit, so a fork needs Actions switched on.
+- **Bead prefixes.** Each household needs a `bead_prefix` unique in this
+  file. It also must not be one the app repository's
+  `docs/shipped-beads.jsonl` names (today: `kb`), because every deployment
+  running the image closes those ids at startup. The registry check refuses
+  one. If the app repository is your own and those ids are yours, list the
+  prefix in `manifest_prefixes`.
+- **Cost.** A private repository on GitHub Free has 2,000 Actions minutes a
+  month. The hourly run uses about 720 of them when nothing is working, more
+  when it holds an app awake through a scheduled run, plus a few minutes per
+  deploy.
+
+## One-time setup
+
+1. **Create the repository.** Private, on your account. Copy this directory
+   into it, dot-directories included (`.github/`, `.gitignore`).
+2. **Cloudflare.** A zone for your domain on your account. Zero Trust set up,
+   with an identity provider (One-time PIN is the simplest for personal
+   addresses). SSL/TLS mode **Full (strict)** on the zone. Then an API token
+   with `Zone / DNS / Edit` on that zone and `Account / Access: Apps and
+   Policies / Edit` and `Account / Access: Service Tokens / Edit` on the
+   account.
+3. **Neon.** An account and an API key.
+4. **Fly.** An organization with billing set up, and a token that may create
+   apps in it:
+
+   ```bash
+   fly tokens create org -o <your-org>
+   ```
+
+5. **HCP Terraform** (where the state is kept; the free tier is enough). An
+   organization, a workspace whose **execution mode is Local**, and a user or
+   team API token.
+6. **GitHub token for this repository's own secrets.** A fine-grained
+   personal access token limited to this repository with `Secrets: Read and
+   write`. Terraform uses it to store each household's deploy token here.
+7. **Repository variables** (Settings, Secrets and variables, Actions,
+   Variables): `TF_CLOUD_ORGANIZATION`, `TF_WORKSPACE`.
+8. **Repository secrets**:
+
+   | Secret | From step |
+   | --- | --- |
+   | `CLOUDFLARE_API_TOKEN` | 2 |
+   | `NEON_API_KEY` | 3 |
+   | `FLY_ORG_TOKEN` | 4 |
+   | `TF_API_TOKEN` | 5 |
+   | `DEPLOY_REPO_TOKEN` | 6 |
+
+9. **Fill in `operator.json`.** The Cloudflare account and zone ids are on
+   the zone's overview page. `fly_region` and `neon_region` should be the
+   same place: every file read is a database query.
+
+## Add a household
+
+1. Add an entry to `households.json`:
+
+   ```json
+   {
+     "name": "smiths",
+     "host": "fly",
+     "fly_app": "memory-agent-smiths",
+     "url": "https://memory-agent-smiths.fly.dev",
+     "bead_prefix": "sm",
+     "infra": {
+       "members": { "alex@example.org": "Alex", "sam@example.org": "Sam" },
+       "proxied": false,
+       "mount_role": false
+     }
+   }
+   ```
+
+   `url` is the app's own `fly.dev` address, which is where its health is
+   read; it is not where people sign in. That is `<name>.<zone>`, or
+   `infra.hostname` if you set one. `fly_app` must be free across all of Fly.
+
+2. Push. The `infra` run's summary shows the plan. Read it: a new household
+   adds resources and changes none of another's.
+3. Run `infra` by hand with **apply** ticked. It makes the databases, the DNS
+   record, the Access application and the Fly app, stores the household's
+   deploy token as `FLY_API_TOKEN_<NAME>`, and stages the app's settings.
+4. Give the app its model key, from your own machine (it is the one secret
+   Terraform does not hold):
+
+   ```bash
+   fly secrets set --stage ANTHROPIC_API_KEY=<key> -a memory-agent-smiths
+   ```
+
+   `VOYAGE_API_KEY` the same way if you want semantic search.
+5. Run `deploy` by hand. The first deploy creates the machine. It ends by
+   checking the app reports the commit, a mounted wiki and the right prefix.
+6. Wait for the certificate, then turn the proxy on:
+
+   ```bash
+   fly certs check smiths.example.org -a memory-agent-smiths
+   ```
+
+   When it says Issued, set `"proxied": true`, push, and apply. Until then
+   nobody can sign in, because Access only sees requests that go through
+   Cloudflare's proxy. Proxied before the certificate exists, Fly cannot
+   issue it.
+7. Set `"mount_role": true`, push, and apply. This makes the restricted
+   database role the wiki is mounted with and stages its connection string.
+   It only works after the first deploy, which is what creates the wiki's
+   tables. It takes effect at the next deploy, or at once with
+   `fly secrets deploy -a memory-agent-smiths`, which restarts the app.
+   Afterwards `/healthz` should report `"mount_exposes": []`.
+
+Optional, per household: Google Calendar and Gmail (the app repository's
+`scripts/google-auth.sh`, on a laptop); a machine caller for `/mcp` (set
+`infra.mcp_identity_email` to a member; the service token's id and secret are
+Terraform outputs); Managed OAuth for `/mcp`, which the Cloudflare provider
+does not expose and is switched on in the dashboard.
+
+## What happens when
+
+- **Every hour** `deploy` asks each app which commit it runs. One that is
+  behind `app_ref`, and whose commit passed the app repository's CI, is
+  deployed. The same run wakes each app so its scheduled runs can start, and
+  waits while one works.
+- **A deploy that fails** is tried again the next hour, for as long as the
+  app is up and behind. An app that does not answer at all is not deployed by
+  the timer; the run goes red, and a deploy by hand is the retry.
+- **Changing members** stages the new list. It reaches the running app at its
+  next deploy. To apply it now: `fly secrets deploy -a <app>`.
+- **The household's deploy token** lasts a year. To replace it, delete the
+  `FLY_API_TOKEN_<NAME>` secret, revoke the old token
+  (`fly tokens list -a <app>`), and apply.
+
+## A household you made by hand
+
+An entry with no `infra` object is deployed by `deploy` and ignored by
+Terraform. Store a deploy token for it yourself:
+
+```bash
+fly tokens create deploy -a <app>
+```
+
+as the repository secret `FLY_API_TOKEN_<NAME>`, where `<NAME>` is the
+household's name in capitals with `-` as `_`.
+
+## Taking a household down
+
+Not from here, on purpose. Removing an entry from `households.json` makes the
+plan fail: the Neon project and the Access application refuse to be
+destroyed, so a slip in a JSON file cannot delete a wiki. To remove one, take
+it out of the Terraform state (`terraform state rm 'module.household["<name>"]'`),
+remove the entry, and delete the Fly app, the Neon project, the DNS record
+and the Access application by hand.
+
+## What is kept where
+
+- **No database password is in the Terraform state.** Connection strings are
+  read while a run is in progress and handed straight to Fly.
+- **In the state:** resource ids, member addresses, and the `/mcp` service
+  token's secret if a household has one.
+- **In this repository's secrets:** the provider tokens above and one deploy
+  token per household, each limited to its own app.
+- **On Fly only:** `ANTHROPIC_API_KEY` and any other key you set by hand.

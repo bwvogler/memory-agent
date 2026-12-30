@@ -228,6 +228,13 @@ class Config:
     # it later renames nothing. CI passes it from deploy/households.json.
     beads_prefix: str = os.environ.get("BEADS_PREFIX", "").strip() or "kb"
 
+    # The commit this image was built from, passed by the deploy with
+    # `flyctl deploy --env` and reported by /healthz as `commit`. It is what
+    # scripts/deploy_plan.py diffs against, so it has to be what is actually
+    # running. Empty for a deploy made by hand, which the next pipeline run
+    # then treats as "unknown" and deploys over.
+    app_commit: str = os.environ.get("APP_COMMIT", "").strip()
+
     # Attachments arrive base64-encoded inside a JSON body, which has no
     # natural size limit: without a cap, one large file is decoded into memory
     # and written to the volume before anything can object. The per-request cap

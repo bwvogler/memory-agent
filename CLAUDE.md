@@ -64,6 +64,11 @@ the TigerFS workspace.
   advise three existing rules, logged beside what the rule did, and off without
   a key (`docs/decisions/0022`)
 - `app/config.py` — all config read from environment variables
+- `deploy/` — how a household is made and deployed, run by an operator's
+  private repository as well as this one's CI: `bin/` (the deploy and
+  provisioning scripts), `terraform/modules/household`, and
+  `operator-template/`, what such a repository starts from
+  (third amendment to `docs/decisions/0023`)
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
 - `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one) plus example wiki folders; editable in the KB
 - `static/` — web UI (chat at `/`, wiki view at `/kb`); `view.js` is the
@@ -1898,7 +1903,7 @@ Its two prerequisites have landed (the amendment in ADR 0023), and no second
 household exists yet. `deploy/households.json` is the registry, one entry per
 deployment with its app, GitHub environment, URL, host and bead prefix.
 `scripts/deploy_plan.py` replaces the inline `plan deploy` step and diffs each
-household against the last commit *its own* environment deployed; `fly deploy`
+household against the commit *that household's app* reports running; `fly deploy`
 is a matrix over the households it selects. `BEADS_PREFIX` (default `kb`) is
 validated by `config.validate()` against the same rule the registry uses,
 passed by the deploy with `--env` and reported by `/healthz`. It decides
@@ -1921,6 +1926,89 @@ private deployment repository that holds the registry, the deploy workflow and
 the tokens, and checks this one out. It also records two things no
 arrangement changes: every household runs what main holds, and the operator
 can reach every household's data until that household hosts itself.
+
+**That private repository holds config and secrets, and nothing that does
+work.** The third amendment in ADR 0023 turned the split round so that
+another person can run their own households on their own domain from a copy
+of `deploy/operator-template/`: `operator.json` (their accounts, their
+domain, and which commit or branch of which app repository they run),
+`households.json`, and two thin workflows that check this repository out at
+that ref and run its scripts. A fix to a deploy step reaches every operator
+following the ref. One private repository per operator, never shared: its
+secrets can deploy every household in it.
+
+Three things the move forced, each of which the old arrangement got for free.
+**The app says which commit it runs**: the deploy passes `--env APP_COMMIT`,
+`/healthz` reports `commit`, and that is the planner's base, because a
+deployment recorded by a private repository carries that repository's commit
+and not the app's. An app that does not answer is deployed when a person or a
+poke asked and never by the hourly timer, or a dead app would be redeployed
+every hour. **A deploy token is a repository secret named for its household**
+(`FLY_API_TOKEN_<NAME>`, `deploy_plan.secret_suffix`), since GitHub Free has
+no environments in a private repository. **CI's verdict is read, not waited
+on**: with no `needs:` edge the planner asks for the commit's check runs by
+name (`REQUIRED_CHECKS`, held to `ci.yml`'s job names by a test) and deploys
+nothing it cannot confirm passed. A commit can carry a job more than once (a
+pull request's head has two check suites, and a branch pushed while it points
+at main's head adds its run to main's commit), so a name passes when a run of
+it succeeded and none failed or is still going. A cancelled or skipped run is
+left out of that: CI cancels a branch's run when the branch is pushed again,
+and counted, it vetoed main's own green run on three of main's last forty
+commits.
+
+`deploy/bin/deploy_household.sh` is the idle wait, the secret staging,
+`flyctl deploy` and the `/healthz` check, moved out of `ci.yml` so every
+operator runs the same steps; this repository's own deploy job calls it too.
+It also fails unless the app comes back reporting the commit it was sent.
+From an operator's repository it is told which commit of *that* repository
+the run was planned from (`CONFIG_REPO`, `CONFIG_REF`, `CONFIG_SHA`) and
+deploys nothing once that branch has moved: a pinned app commit cannot move,
+but the pin is a line in `operator.json`, and a re-run of an old run still
+carries the old one.
+`deploy/` is not image-relevant, so editing it restarts nobody.
+
+Terraform makes a household except on Fly, which has had no provider since
+2024: `deploy/terraform/modules/household` creates the Neon project and both
+databases, the DNS record, the Access application and policies, and runs
+`deploy/bin/fly_household.sh`, which only ever adds what is missing. Keep
+four things. No database password is in the state: connection strings come
+from ephemeral resources and reach Fly on stdin. The mount role is made **by
+SQL** (`deploy/bin/mount_role.sh`), because a role made through Neon's API
+joins `neon_superuser`; the script refuses a role that is a member of
+anything and never changes the password of a role the app already holds a
+connection string for, since a staged secret does not reach a running app
+until its next deploy. It asks Fly which case it is in, because the password
+is made fresh each run and kept nowhere: a role the app holds nothing for is
+one an earlier run failed to hand over, and that one gets a new password.
+Every listing either script reads from Fly or GitHub is read whole before it
+is searched, and the search's answer is read into a variable before it is
+tested: inside an `if`, a listing that failed, a `jq` that is missing or
+output that is not the list expected all read as "not there", and what
+follows is a second volume, a second token or a changed password. Nothing is
+destroyed by an apply (`prevent_destroy` on the project and the Access
+application), so removing a registry entry fails the plan. And a provisioned
+household's Fly region travels to the deploy (`deploy_plan.region_of`,
+`--primary-region`): a first deploy creates the machine, and in `fly.toml`'s
+region it would find no volume and make a second one away from its database.
+
+The registry check refuses an unknown key inside `infra`
+(`deploy_plan.INFRA_KEYS`, held to the module's `variables.tf` by a test),
+because Terraform does not: converting to the module's object type drops a
+key the type does not name, so `region` for `fly_region` made the household
+in the default region without a word.
+
+A bead prefix must also not be one `docs/shipped-beads.jsonl` names, unless
+the registry claims it (`manifest_prefixes`, `--own-prefix`): the manifest
+closes ids in every deployment running the image, so another operator's
+household named `kb` would have its tasks closed by this repository's
+shipped work.
+
+Not done yet, in order: the owner's private repository running by hand
+against production and answering "already deployed"; then this repository's
+deploy jobs give way to one that pokes it, and `deploy/households.json` and
+`tick.yml` leave; then the module is proven on a throwaway household; the
+existing household is imported last, only when its plan shows no changes.
+Nothing here has run against Fly, Neon, Cloudflare or HCP Terraform.
 
 **The work ledger is a table** (ADR 0024, accepted); see **Task state lives
 in a table** above. The KB database rather than the session one, because the
@@ -2279,9 +2367,11 @@ add rules to `ALL` in a patch release and ty is pre-1.0; either drifting turns a
 unrelated PR red, which is how a team learns to ignore CI. The commit hook is not
 a third place, because it reads the pins out of `requirements-dev.txt`.
 
-CI runs four jobs on every push: ruff, ty, the fast pytest tier, and
-`pytest --container`. A push to `main` adds `plan deploy` and `fly deploy`,
-which need all four (see **Deploying**). The commit hook deliberately runs only the static checks —
+CI runs five jobs on every push: ruff, ty, the fast pytest tier,
+`pytest --container`, and `deploy checks` (shellcheck, actionlint, and
+`terraform fmt` and `validate` over `deploy/`, none of which the Python jobs
+read). A push to `main` adds `plan deploy` and `fly deploy`,
+which need all five (see **Deploying**). The commit hook deliberately runs only the static checks —
 a commit hook that stands up Docker and Postgres gets bypassed with
 `--no-verify` until it may as well not be installed. `dev-checks` has the
 `scripts/install-hooks.sh` and blame-ignore setup commands.
@@ -2377,23 +2467,26 @@ see `scripts/dev-readonly-role.sql`.
 ## Deploying
 
 **Merging to `main` deploys.** Two jobs at the end of `.github/workflows/ci.yml`
-do it once lint, types and both test tiers pass, with no approval step - the
-merge is the decision. `plan deploy` decides whether there is anything to ship;
-`fly deploy` waits for `/healthz` to stop reporting `busy` so a running turn is
-not cut off (30 minutes at most, since a turn past its own 15-minute timeout is
-wedged and a restart is the cure), runs `flyctl deploy --remote-only`, and fails
-unless `/healthz` then reports `kb_mounted` and `transcripts: ready`.
+do it once lint, types, both test tiers and the deploy checks pass, with no
+approval step - the merge is the decision. `plan deploy` decides whether there
+is anything to ship; `fly deploy` runs `deploy/bin/deploy_household.sh`, which
+waits for `/healthz` to stop reporting `busy` so a running turn is not cut off
+(30 minutes at most, since a turn past its own 15-minute timeout is wedged and
+a restart is the cure), runs `flyctl deploy --remote-only`, and fails unless
+`/healthz` then reports `kb_mounted`, `transcripts: ready` and the commit it
+was sent.
 
-The part to preserve is what `plan deploy` diffs against: **the last commit
-actually deployed**, read from each household's own environment's deployment
-history (`deploy/households.json`; today one household, on `production`),
-never the previous push. Main's runs are not cancelled once started,
+The part to preserve is what `plan deploy` diffs against: **the commit each
+household's app reports running** (`/healthz` `commit`, for every entry in
+`deploy/households.json`; today one household), never the previous push. An
+app that reports none, as production does until its first deploy from this
+version, is deployed once. Main's runs are not cancelled once started,
 but GitHub keeps only one *pending* run per concurrency group and a newer one
 replaces it - so an app change whose run was replaced, or whose run failed,
 would otherwise be merged, skipped by the next docs-only merge with a green
-job, and never deployed. That is also why `fly deploy` is a separate job that
-runs only when there is something to ship: a run that skipped but still
-recorded a successful deployment would move the base past undeployed code. A
+job, and never deployed. The base used to be the environment's deployment
+history, which only held because a run that skipped recorded no deployment;
+asking the app cannot drift that way. A
 run whose commit main has already moved past skips too, and `fly deploy`
 re-checks that its commit is still main's head - failing, not passing, if not
 - because "Re-run failed jobs" reuses the plan's old answer. Re-running an old
@@ -2411,7 +2504,9 @@ stored as `FLY_API_TOKEN` (the whole output, `FlyV1 ` prefix included) on that
 environment. Without it a merge that changes the image fails the job loudly
 rather than skipping it. `fly deploy` by hand still
 works for an emergency, but do not run it while a pipeline deploy is in
-flight - two deploys restart the one machine twice.
+flight - two deploys restart the one machine twice. A hand deploy passes no
+`APP_COMMIT`, so the app then reports no commit and the next pipeline run
+deploys it again.
 
 One app secret travels through the pipeline instead of `fly secrets set`:
 `TYPESAFE_API_KEY`, if set on the `production` environment, is staged on Fly
