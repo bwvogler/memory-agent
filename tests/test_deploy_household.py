@@ -47,6 +47,14 @@ echo "curl" >> "$CALLS"
 if [ -e "$DEPLOYED" ]; then cat "$AFTER"; else cat "$BEFORE"; fi
 """
 
+# `gh api .../commits/<ref>` answers the head of the operator's repository,
+# from a file, or fails when the file is absent.
+GH = """#!/bin/sh
+echo "gh $*" >> "$CALLS"
+[ -e "$CONFIG_HEAD" ] || exit 1
+cat "$CONFIG_HEAD"
+"""
+
 # `git ls-remote` answers the first line of a file and then drops it, so the
 # branch can be made to move between the script's two looks at it.
 GIT = """#!/bin/sh
@@ -82,7 +90,9 @@ class Stage:
         self.heads = tmp_path / "heads"
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
-        for name, body in (("flyctl", FLYCTL), ("curl", CURL), ("git", GIT)):
+        self.config_head = tmp_path / "config-head"
+        stubs = (("flyctl", FLYCTL), ("curl", CURL), ("git", GIT), ("gh", GH))
+        for name, body in stubs:
             stub = bin_dir / name
             stub.write_text(body)
             stub.chmod(0o755)
@@ -97,6 +107,7 @@ class Stage:
             "BEFORE": str(self.before),
             "AFTER": str(self.after),
             "HEADS": str(self.heads),
+            "CONFIG_HEAD": str(self.config_head),
             "FLY_APP": "app-smiths",
             "APP_URL": "https://smiths.example",
             "BEADS_PREFIX": "sm",
@@ -107,7 +118,7 @@ class Stage:
             "VERIFY_INTERVAL": "0",
             "VERIFY_TRIES": "2",
         }
-        for unset in ("TYPESAFE_API_KEY", "FLY_REGION"):
+        for unset in ("TYPESAFE_API_KEY", "FLY_REGION", "CONFIG_REPO"):
             self.env.pop(unset, None)
         self.before.write_text(json.dumps(_healthy(commit=OTHER)))
         self.after.write_text(json.dumps(_healthy()))
@@ -173,6 +184,34 @@ def test_a_pinned_commit_has_no_branch_to_check(stage):
     assert result.returncode == 0, result.stdout + result.stderr
     assert not any(c.startswith("git") for c in stage.called())
     assert len(stage.deploys()) == 1
+
+
+CONFIG = {"CONFIG_REPO": "someone/deploy", "CONFIG_REF": "main", "CONFIG_SHA": "c" * 40}
+
+
+def test_a_pin_that_has_moved_since_the_run_was_planned_is_not_deployed(stage):
+    # The commit a pin names cannot move; the pin can. A re-run of an old
+    # run in the operator's repository still carries the old one.
+    stage.config_head.write_text("d" * 40 + "\n")
+    result = stage.run(HEAD_REF="", **CONFIG)
+    assert result.returncode == 1
+    assert "someone/deploy" in result.stdout
+    assert not any(c.startswith("flyctl") for c in stage.called())
+
+
+def test_a_config_repository_that_cannot_be_read_is_not_deployed(stage):
+    result = stage.run(HEAD_REF="", **CONFIG)
+    assert result.returncode == 1
+    assert "unreadable" in result.stdout
+    assert stage.deploys() == []
+
+
+def test_a_run_planned_from_the_current_config_deploys(stage):
+    stage.config_head.write_text("c" * 40 + "\n")
+    result = stage.run(HEAD_REF="", **CONFIG)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(stage.deploys()) == 1
+    assert "gh api repos/someone/deploy/commits/main --jq .sha" in stage.called()
 
 
 def test_no_token_fails_before_anything_is_asked_of_fly(stage):

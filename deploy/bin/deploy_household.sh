@@ -17,6 +17,11 @@
 #   HEAD_REF       the branch APP_COMMIT must still be the head of. Empty for
 #                  an operator pinned to a commit, where nothing can move.
 #   HEAD_REMOTE    the remote that branch is read from (default: origin)
+#   CONFIG_REPO    optional, for a run started from an operator's private
+#   CONFIG_REF     repository: its owner/name, the branch the run is on, and
+#   CONFIG_SHA     the commit of it the run was planned from. Read with `gh`,
+#                  which needs GH_TOKEN. With these, a run planned from an
+#                  operator.json that has since changed deploys nothing.
 #   TOKEN_HINT     where the token is expected, for the error that says it is
 #                  missing
 #   FLY_REGION     optional: the region the app's volume was made in. Passed
@@ -49,8 +54,19 @@ error() { echo "::error::$*"; }
 # it did not deploy is how a merge ends up never deployed. Called again just
 # before `flyctl deploy`, since the branch can move during the idle wait.
 check_head() {
-  [ -n "$HEAD_REF" ] || return 0
   local head
+  # A pinned app commit cannot move, but the pin can: it is a line in the
+  # operator's repository. A re-run of an old run there still carries the
+  # old pin, and would put the household back on it.
+  if [ -n "${CONFIG_REPO:-}" ]; then
+    : "${CONFIG_REF:?}" "${CONFIG_SHA:?}"
+    head=$(gh api "repos/$CONFIG_REPO/commits/$CONFIG_REF" --jq .sha) || head=""
+    if [ "$head" != "$CONFIG_SHA" ]; then
+      error "$CONFIG_REPO's $CONFIG_REF is at ${head:-(unreadable)}, not $CONFIG_SHA, which this run was planned from. Its config may have changed; the run for $CONFIG_REF's head deploys instead."
+      exit 1
+    fi
+  fi
+  [ -n "$HEAD_REF" ] || return 0
   head=$(git ls-remote "$HEAD_REMOTE" "refs/heads/$HEAD_REF" | cut -f1) || head=""
   if [ "$head" != "$APP_COMMIT" ]; then
     error "$HEAD_REF is at ${head:-(unreadable)}, not $APP_COMMIT. Deploying this commit would roll $FLY_APP back; the run for $HEAD_REF's head deploys it instead."

@@ -1938,12 +1938,19 @@ every hour. **A deploy token is a repository secret named for its household**
 no environments in a private repository. **CI's verdict is read, not waited
 on**: with no `needs:` edge the planner asks for the commit's check runs by
 name (`REQUIRED_CHECKS`, held to `ci.yml`'s job names by a test) and deploys
-nothing it cannot confirm passed.
+nothing it cannot confirm passed. A commit that heads a pull request has two
+check suites and so each job twice; a name passes only when every run of it
+did.
 
 `deploy/bin/deploy_household.sh` is the idle wait, the secret staging,
 `flyctl deploy` and the `/healthz` check, moved out of `ci.yml` so every
 operator runs the same steps; this repository's own deploy job calls it too.
 It also fails unless the app comes back reporting the commit it was sent.
+From an operator's repository it is told which commit of *that* repository
+the run was planned from (`CONFIG_REPO`, `CONFIG_REF`, `CONFIG_SHA`) and
+deploys nothing once that branch has moved: a pinned app commit cannot move,
+but the pin is a line in `operator.json`, and a re-run of an old run still
+carries the old one.
 `deploy/` is not image-relevant, so editing it restarts nobody.
 
 Terraform makes a household except on Fly, which has had no provider since
@@ -1954,13 +1961,25 @@ four things. No database password is in the state: connection strings come
 from ephemeral resources and reach Fly on stdin. The mount role is made **by
 SQL** (`deploy/bin/mount_role.sh`), because a role made through Neon's API
 joins `neon_superuser`; the script refuses a role that is a member of
-anything and never changes an existing role's password, since a staged
-secret does not reach a running app until its next deploy. Nothing is
+anything and never changes the password of a role the app already holds a
+connection string for, since a staged secret does not reach a running app
+until its next deploy. It asks Fly which case it is in, because the password
+is made fresh each run and kept nowhere: a role the app holds nothing for is
+one an earlier run failed to hand over, and that one gets a new password.
+Every listing either script reads from Fly or GitHub is read whole before it
+is searched, since a listing that failed otherwise reads as "not there" and
+the create that follows makes a second volume or a second token. Nothing is
 destroyed by an apply (`prevent_destroy` on the project and the Access
 application), so removing a registry entry fails the plan. And a provisioned
 household's Fly region travels to the deploy (`deploy_plan.region_of`,
 `--primary-region`): a first deploy creates the machine, and in `fly.toml`'s
 region it would find no volume and make a second one away from its database.
+
+The registry check refuses an unknown key inside `infra`
+(`deploy_plan.INFRA_KEYS`, held to the module's `variables.tf` by a test),
+because Terraform does not: converting to the module's object type drops a
+key the type does not name, so `region` for `fly_region` made the household
+in the default region without a word.
 
 A bead prefix must also not be one `docs/shipped-beads.jsonl` names, unless
 the registry claims it (`manifest_prefixes`, `--own-prefix`): the manifest

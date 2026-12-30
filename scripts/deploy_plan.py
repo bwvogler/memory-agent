@@ -55,10 +55,23 @@ FIELDS = ("name", "host", "fly_app", "url", "bead_prefix")
 # without one the token is a repository secret named for the household
 # (`secret_suffix` below).
 OPTIONAL = ("environment",)
-# What Terraform reads (deploy/terraform/modules/household): hostname, region,
-# members. Checked there, not here, and never written to the matrix, since it
-# holds people's email addresses and a job's outputs are printed in its log.
+# What Terraform reads (deploy/terraform/modules/household). Its values are
+# checked there and never written to the matrix, since they hold people's
+# email addresses and a job's outputs are printed in its log. Its KEYS are
+# checked here, because Terraform does not: converting to the module's
+# object type drops a key the type does not name, so a misspelt `fly_region`
+# makes the household in the default region without a word. Held to the
+# module's variables.tf by a test.
 INFRA = "infra"
+INFRA_KEYS = (
+    "members",
+    "hostname",
+    "proxied",
+    "mount_role",
+    "fly_region",
+    "neon_region",
+    "mcp_identity_email",
+)
 UNIQUE = ("name", "fly_app", "url", "bead_prefix", "environment")
 
 # The jobs .github/workflows/ci.yml runs on every push, by the names
@@ -108,8 +121,15 @@ def load(path: Path = REGISTRY) -> list[dict[str, Any]]:
         for f in OPTIONAL:
             if f in h and (not isinstance(h[f], str) or not h[f]):
                 raise RegistryError(f"{where}: {f} must be a non-empty string")
-        if INFRA in h and not isinstance(h[INFRA], dict):
-            raise RegistryError(f"{where}: {INFRA} must be an object")
+        if INFRA in h:
+            if not isinstance(h[INFRA], dict):
+                raise RegistryError(f"{where}: {INFRA} must be an object")
+            unknown = sorted(set(h[INFRA]) - set(INFRA_KEYS))
+            if unknown:
+                raise RegistryError(
+                    f"{where}: {INFRA} has unknown keys {unknown}; "
+                    f"the ones it reads are {sorted(INFRA_KEYS)}"
+                )
         if not NAME.fullmatch(h["name"]):
             raise RegistryError(f"{where}: name {h['name']!r} is not a short slug")
         if h["host"] not in HOSTS:
@@ -229,7 +249,15 @@ def deployed(
 
 
 def _check_runs(repo: str, sha: str) -> dict[str, str]:
-    """The conclusion of each check run on a commit, newest per name."""
+    """The conclusion of each check name on a commit: `success` only if every
+    run of that name succeeded.
+
+    A commit that heads a pull request has two check suites, one for the push
+    and one for the pull request, so each job appears twice. Which is "the"
+    run is not something the response's order says, so a name passes only
+    when all of its runs did; otherwise it carries the first conclusion that
+    is not success ('' for a run still going).
+    """
     headers = {"Accept": "application/vnd.github+json"}
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if token:
@@ -240,7 +268,12 @@ def _check_runs(repo: str, sha: str) -> dict[str, str]:
     if not isinstance(runs, list):
         msg = f"could not read check runs for {sha}: {str(data)[:200]}"
         raise OSError(msg)
-    return {str(r.get("name")): str(r.get("conclusion") or "") for r in runs}
+    seen: dict[str, str] = {}
+    for r in runs:
+        name, conclusion = str(r.get("name")), str(r.get("conclusion") or "")
+        if seen.get(name, "success") == "success":
+            seen[name] = conclusion
+    return seen
 
 
 def ci_green(

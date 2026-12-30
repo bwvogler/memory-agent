@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import http.server
 import importlib.util
 import json
+import re
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -323,11 +326,54 @@ def test_the_checkout_need_not_be_the_working_directory(repo, tmp_path, monkeypa
     assert [h["name"] for h in targets] == ["one"]
 
 
-def test_healthz_is_read_even_when_it_answers_503(monkeypatch):
+def _serve(status: int, body: bytes):
+    """A local server answering every GET with `status` and `body`."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):  # noqa: A002 - the base class's name
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_healthz_is_read_even_when_it_answers_503():
     # An unmounted KB answers 503 with a JSON body, and that body still says
-    # which commit is running.
-    monkeypatch.setattr(dp, "_get", lambda _url, _headers=None: b'{"commit": "abc"}')
-    assert dp.deployed("https://one.example") == (True, "abc")
+    # which commit is running. Read as unreachable, such an app would be
+    # redeployed by every merge and never by the timer. A real server,
+    # because the handling is in `_get` and a stand-in for it would skip it.
+    server = _serve(503, b'{"commit": "abc"}')
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        assert dp.deployed(url) == (True, "abc")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_an_unknown_key_in_infra_is_refused(tmp_path):
+    # Terraform drops a key its object type does not name, so `region` for
+    # `fly_region` made the household in the default region without a word.
+    infra = {"members": {"a@example.org": "A"}, "region": "lhr"}
+    with pytest.raises(dp.RegistryError, match="region"):
+        dp.load(_write(tmp_path, [_household("one", infra=infra)]))
+
+
+def test_the_infra_keys_are_the_ones_the_module_reads():
+    variables = ROOT / "deploy" / "terraform" / "modules" / "household" / "variables.tf"
+    text = variables.read_text()
+    block = text[text.index("infra = object({") :]
+    block = block[: block.index("})")]
+    declared = re.findall(r"^\s+(\w+)\s+=", block, flags=re.MULTILINE)
+    assert sorted(declared) == sorted(dp.INFRA_KEYS)
 
 
 def test_an_app_that_never_answers_is_unreachable(monkeypatch):
@@ -414,6 +460,32 @@ def test_ci_is_green_only_when_all_four_jobs_passed():
         ok, why = dp.ci_green("o/r", "abc", missing)
         assert ok is False
         assert "pytest --container" in why
+
+
+def _runs(*runs: tuple[str, str | None]):
+    body = {"check_runs": [{"name": n, "conclusion": c} for n, c in runs]}
+    return lambda _url, _headers=None: json.dumps(body).encode()
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_name_passes_only_if_every_run_of_it_passed(monkeypatch, order):
+    # A commit that heads a pull request has a push suite and a pull request
+    # suite, so every job is there twice, in an order the response does not
+    # promise. Keeping one per name kept the older.
+    runs = [("ruff", "success"), ("ty", "success"), ("ty", "failure")][::order]
+    monkeypatch.setattr(dp, "_get", _runs(*runs))
+    assert dp._check_runs("o/r", "abc") == {"ruff": "success", "ty": "failure"}
+
+
+def test_a_run_still_going_is_not_a_pass(monkeypatch):
+    monkeypatch.setattr(dp, "_get", _runs(("ty", "success"), ("ty", None)))
+    assert dp._check_runs("o/r", "abc") == {"ty": ""}
+
+
+def test_a_response_that_is_not_check_runs_is_an_error(monkeypatch):
+    monkeypatch.setattr(dp, "_get", lambda _u, _h=None: b'{"message": "Not Found"}')
+    with pytest.raises(OSError, match="Not Found"):
+        dp._check_runs("o/r", "abc")
 
 
 def test_the_required_checks_are_the_workflows_job_names():

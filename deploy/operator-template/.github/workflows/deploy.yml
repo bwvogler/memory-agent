@@ -145,6 +145,12 @@ jobs:
           APP_COMMIT: ${{ needs.plan.outputs.sha }}
           FLY_REGION: ${{ matrix.household.fly_region }}
           HEAD_REF: ${{ needs.plan.outputs.head_ref }}
+          # This repository can move as well as the app's: a re-run of an
+          # old run still holds the operator.json of its day.
+          CONFIG_REPO: ${{ github.repository }}
+          CONFIG_REF: ${{ github.ref_name }}
+          CONFIG_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
           TOKEN_HINT: ${{ format('the repository secret FLY_API_TOKEN_{0}', matrix.household.secret_suffix) }}
           FLY_API_TOKEN: ${{ secrets[format('FLY_API_TOKEN_{0}', matrix.household.secret_suffix)] }}
           TYPESAFE_API_KEY: ${{ secrets[format('TYPESAFE_API_KEY_{0}', matrix.household.secret_suffix)] }}

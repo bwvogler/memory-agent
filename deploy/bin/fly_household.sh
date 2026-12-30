@@ -33,7 +33,11 @@ has() {  # has <key> <value>, reading a JSON list on stdin
     'any(.[]?; (.[$k] // .[$k | ascii_downcase] // .[$k | ascii_upcase]) == $v)' >/dev/null
 }
 
-if flyctl apps list --org "$FLY_ORG" --json | has Name "$FLY_APP"; then
+# Each listing is read whole before it is searched. Piped straight into the
+# test, a listing that FAILED reads as one without the item, and for the
+# volume the create that follows succeeds: a second volume, and exit 0.
+listing=$(flyctl apps list --org "$FLY_ORG" --json)
+if has Name "$FLY_APP" <<<"$listing"; then
   echo "App $FLY_APP exists."
 else
   flyctl apps create "$FLY_APP" --org "$FLY_ORG"
@@ -41,14 +45,16 @@ fi
 
 # The volume holds kb.git, scratch and the CLI's sessions. One, never more:
 # a second would be a second machine's (docs/decisions/0009).
-if flyctl volumes list -a "$FLY_APP" --json | has Name "$VOLUME"; then
+listing=$(flyctl volumes list -a "$FLY_APP" --json)
+if has Name "$VOLUME" <<<"$listing"; then
   echo "Volume $VOLUME exists."
 else
   flyctl volumes create "$VOLUME" --size "$VOLUME_GB" --region "$FLY_REGION" --yes -a "$FLY_APP"
 fi
 
 if [ -n "${APP_HOSTNAME:-}" ]; then
-  if flyctl certs list -a "$FLY_APP" --json | has Hostname "$APP_HOSTNAME"; then
+  listing=$(flyctl certs list -a "$FLY_APP" --json)
+  if has Hostname "$APP_HOSTNAME" <<<"$listing"; then
     echo "Certificate for $APP_HOSTNAME exists."
   else
     flyctl certs add "$APP_HOSTNAME" -a "$FLY_APP"

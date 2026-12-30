@@ -31,12 +31,23 @@ GRANTS = REPO / "scripts" / "kb-mount-role.sql"
 
 # Answers `<noun> list` from $STATE/<noun>.json, so a test decides what
 # already exists, and records every call and whatever it was sent on stdin.
+# A file named $STATE/<noun>-list-fails makes that listing fail, and
+# $STATE/import-fails makes staging fail. A secret that was staged is listed
+# afterwards, as Fly lists it.
 FLYCTL = """#!/bin/sh
 echo "flyctl $*" >> "$CALLS"
 case "$1 $2" in
-  "apps list"|"volumes list"|"certs list") cat "$STATE/$1.json" ;;
+  "apps list"|"volumes list"|"certs list"|"secrets list")
+    [ -e "$STATE/$1-list-fails" ] && exit 1
+    if [ -e "$STATE/$1.json" ]; then cat "$STATE/$1.json"; else echo "[]"; fi
+    ;;
   "tokens create") echo "FlyV1 made-token" ;;
-  "secrets import") cat > "$STATE/staged" ;;
+  "secrets import")
+    if [ -e "$STATE/import-fails" ]; then cat > /dev/null; exit 1; fi
+    cat > "$STATE/staged"
+    name=$(head -n 1 "$STATE/staged" | cut -d= -f1)
+    printf '[{"Name": "%s"}]' "$name" > "$STATE/secrets.json"
+    ;;
 esac
 exit 0
 """
@@ -119,6 +130,20 @@ def test_a_new_household_gets_an_app_a_volume_a_certificate_and_a_token(fly):
     # Stored without a trailing newline, under the name the deploy job reads.
     stored = (fly.state / "secret-FLY_API_TOKEN_SMITHS").read_text()
     assert stored == "FlyV1 made-token"
+
+
+@pytest.mark.parametrize("noun", ["apps", "volumes", "certs"])
+def test_a_listing_that_fails_creates_nothing(fly, noun):
+    # Read as "not there", a failed volume listing made a second volume and
+    # exited 0; the app and the certificate only failed later by luck.
+    fly.has("apps", {"Name": "app-smiths"})
+    fly.has("volumes", {"name": "memory_agent_work"})
+    fly.has("certs", {"Hostname": "smiths.example.org"})
+    (fly.state / f"{noun}-list-fails").touch()
+    result = fly.run()
+    assert result.returncode != 0
+    created = ("apps create", "volumes create", "certs add", "tokens create")
+    assert [c for c in fly.calls() if c.split(" ", 1)[1].startswith(created)] == []
 
 
 def test_what_already_exists_is_left_alone(fly):
@@ -339,7 +364,51 @@ def test_a_role_that_inherited_something_is_refused(mount):
 
 def test_a_connection_parameter_it_does_not_pass_on_is_refused(mount):
     mount.start_the_app()
-    result = mount.run(KB_OWNER_URL=mount.url + "&target_session_attrs=any")
+    # With a connection already in the environment, a refusal that did not
+    # stop the script went on to make the role there and exit 0.
+    url = urlsplit(mount.url)
+    ambient = {
+        "PGHOST": url.hostname or "",
+        "PGPORT": str(url.port),
+        "PGUSER": url.username or "",
+        "PGPASSWORD": url.password or "",
+        "PGDATABASE": url.path.lstrip("/"),
+        "PGSSLMODE": "disable",
+    }
+    result = mount.run(KB_OWNER_URL=mount.url + "&target_session_attrs=any", **ambient)
     assert result.returncode != 0
     assert "target_session_attrs" in result.stderr
+    made = _psql(mount.url, "SELECT 1 FROM pg_roles WHERE rolname = 'kb_mount'")
+    assert made.stdout == ""
     assert mount.staged() == ""
+
+
+def test_a_run_that_made_the_role_and_staged_nothing_is_finished_by_the_next(mount):
+    # The password is made fresh for each run and kept nowhere. Deciding by
+    # "did this run create the role", the retry found the role, staged
+    # nothing and exited 0, and the mount stayed the owner's for good.
+    mount.start_the_app()
+    (mount.state / "import-fails").touch()
+    assert mount.run().returncode != 0
+    assert mount.staged() == ""
+    (mount.state / "import-fails").unlink()
+    result = mount.run(MOUNT_ROLE_PASSWORD="the-retry's-own")  # noqa: S106
+    assert result.returncode == 0, result.stdout + result.stderr
+    name, _, url = mount.staged().partition("=")
+    assert name == "KB_MOUNT_DATABASE_URL"
+    assert _psql(url, "SELECT current_user").stdout.strip() == "kb_mount"
+    assert "the-retry's-own" not in result.stdout + result.stderr
+
+
+def test_secrets_that_cannot_be_listed_touch_no_role(mount):
+    # "Does the app hold the connection string" decides whether a password
+    # may change, so not knowing is a stop, not a no.
+    mount.start_the_app()
+    assert mount.run().returncode == 0
+    _, _, url = mount.staged().partition("=")
+    (mount.state / "staged").unlink()
+    (mount.state / "secrets-list-fails").touch()
+    result = mount.run(MOUNT_ROLE_PASSWORD="a-different-one")  # noqa: S106
+    assert result.returncode != 0
+    assert mount.staged() == ""
+    assert _psql(url, "SELECT current_user").stdout.strip() == "kb_mount"

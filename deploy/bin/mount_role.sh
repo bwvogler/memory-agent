@@ -17,10 +17,12 @@
 #   FLY_APP              the app to stage the connection string on
 #   FLY_API_TOKEN        a token that may set that app's secrets
 #
-# An existing role's password is never changed. The app that is running reads
-# its connection string again at every cold start, and a staged secret does
-# not reach it until the next deploy: a changed password would lock the wiki
-# out in between.
+# The password of a role the app already holds a connection string for is
+# never changed. The app that is running reads that string again at every
+# cold start, and a staged secret does not reach it until the next deploy: a
+# changed password would lock the wiki out in between. A role the app holds
+# nothing for is one an earlier run made and then failed to hand over; that
+# one is given a new password, since nothing else can finish the job.
 set -euo pipefail
 
 : "${KB_OWNER_URL:?}" "${MOUNT_ROLE_PASSWORD:?}" "${GRANTS_SQL:?}" "${FLY_APP:?}"
@@ -34,7 +36,10 @@ error() { echo "::error::$*"; }
 # refused: silently dropping an `sslmode` would be a different connection.
 export KB_OWNER_URL MOUNT_ROLE_PASSWORD
 export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-30}"
-eval "$(python3 - <<'PY'
+# Into a variable first: the status of a substitution written straight into
+# `eval` is thrown away, and a refused URL would then go on to psql with
+# whatever connection the environment already described.
+connection=$(python3 - <<'PY'
 import os
 import shlex
 import sys
@@ -63,7 +68,8 @@ if not all(found[k] for k in ("PGHOST", "PGUSER", "PGDATABASE")):
 for name, value in found.items():
     print(f"export {name}={shlex.quote(value)}")
 PY
-)"
+)
+eval "$connection"
 sql() { psql -X -q -v ON_ERROR_STOP=1 "$@"; }
 ask() { sql -At -c "$1"; }
 
@@ -75,19 +81,40 @@ if [ "$ready" != "t" ]; then
   exit 1
 fi
 
-created=""
-exists=$(ask "SELECT 1 FROM pg_roles WHERE rolname = '$ROLE'")
-if [ -n "$exists" ]; then
-  echo "Role $ROLE exists; its password is left alone."
+# Whether the app already holds a connection string for the role decides
+# what may be done to the role's password, so it is read first, and read
+# whole: a listing that fails must stop here and not read as "no secret".
+held=$(flyctl secrets list -a "$FLY_APP" --json)
+if jq -e 'any(.[]?; (.Name // .name) == "KB_MOUNT_DATABASE_URL")' <<<"$held" >/dev/null; then
+  held=1
 else
-  # Plain SQL, so the role inherits nothing. The password reaches the server
-  # as a quoted literal built by format(), read from the environment.
+  held=""
+fi
+
+# Plain SQL, so the role inherits nothing. The password reaches the server
+# as a quoted literal built by format(), read from the environment.
+set_password() {  # set_password CREATE|ALTER
   sql <<SQL
 \\getenv pw MOUNT_ROLE_PASSWORD
-SELECT format('CREATE ROLE $ROLE LOGIN PASSWORD %L', :'pw') \\gexec
+SELECT format('$1 ROLE $ROLE LOGIN PASSWORD %L', :'pw') \\gexec
 SQL
-  created=1
+}
+
+stage=""
+exists=$(ask "SELECT 1 FROM pg_roles WHERE rolname = '$ROLE'")
+if [ -z "$exists" ]; then
+  set_password CREATE
+  stage=1
   echo "Created role $ROLE."
+elif [ -n "$held" ]; then
+  echo "Role $ROLE exists and $FLY_APP holds its connection string; its password is left alone."
+else
+  # An earlier run made the role and stopped before the app was given its
+  # connection string. That password is gone, and no app holds it, which is
+  # the one time changing it locks nobody out.
+  set_password ALTER
+  stage=1
+  echo "Role $ROLE exists but $FLY_APP was never given its connection string; set a new password."
 fi
 
 sql -f "$GRANTS_SQL"
@@ -98,8 +125,8 @@ if [ -n "$members" ]; then
   exit 1
 fi
 
-if [ -z "$created" ]; then
-  echo "Grants are in place. KB_MOUNT_DATABASE_URL was staged when the role was made."
+if [ -z "$stage" ]; then
+  echo "Grants are in place. Nothing to stage."
   exit 0
 fi
 

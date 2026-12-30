@@ -364,7 +364,9 @@ free.**
    `needs:` on the test jobs. A private repository has no such edge, so the
    planner reads the commit's check runs by name
    (`deploy_plan.REQUIRED_CHECKS`, held to `ci.yml`'s job names by a test)
-   and deploys nothing it cannot confirm passed.
+   and deploys nothing it cannot confirm passed. A commit that heads a pull
+   request has each job twice, once per check suite, so a name passes only
+   when every run of it did.
 
 **The trigger is a poke plus an hourly check.** CI here will start the
 owner's private workflow after a merge passes, with a token that can only
@@ -387,9 +389,12 @@ adds what is missing. Four choices in it:
   first deploy. A role made through Neon's API is a member of
   `neon_superuser`, which is every right `scripts/kb-mount-role.sql`
   withholds. The script refuses a role that is a member of anything, and
-  never changes an existing role's password: a staged secret does not reach
-  a running app until its next deploy, so a changed password would lock the
-  wiki out at the next cold start.
+  never changes the password of a role the app already holds a connection
+  string for: a staged secret does not reach a running app until its next
+  deploy, so a changed password would lock the wiki out at the next cold
+  start. It asks Fly which case it is in. A role the app holds nothing for
+  is one an earlier run made and then failed to hand over; the password is
+  made fresh each run and kept nowhere, so that role is given a new one.
 - **Nothing is destroyed by an apply.** The Neon project and the Access
   application carry `prevent_destroy`, so removing a registry entry fails
   the plan. Taking a household down is done by hand.
@@ -403,6 +408,21 @@ another operator's household named `kb` would have its tasks closed by this
 repository's shipped work. The planner refuses a prefix the manifest names
 unless the registry claims it (`manifest_prefixes` in `operator.json`,
 `--own-prefix`).
+
+**A pin can move even though a commit cannot.** The deploy script already
+refused a commit its branch had moved past, because a re-run of an old run
+reuses that run's plan. An operator pinned to a commit has no branch to
+check, but the pin is a line in their repository, and a re-run there still
+carries the old one. So the script is also told which commit of the
+operator's repository the run was planned from, and deploys nothing once
+that branch has moved.
+
+**The registry check refuses an unknown key in `infra`.** Terraform does
+not: converting to the module's object type drops what the type does not
+name, so `region` written for `fly_region` made a household in the default
+region, which `prevent_destroy` then makes a teardown by hand. The key list
+in `deploy_plan.INFRA_KEYS` is held to the module's `variables.tf` by a
+test.
 
 **What an operator who is not the owner should hear.** The first of the two
 points above changes: they choose what they run, by pinning `app_ref` or
@@ -436,7 +456,7 @@ plans no changes.
 ### Note on verification
 
 Measured here: the planner and both test files in the fast tier; the deploy
-script against stand-ins for `flyctl`, `curl` and `git`, with four
+script against stand-ins for `flyctl`, `curl`, `git` and `gh`, with its
 mutations each caught; `mount_role.sh` against a real Postgres 16,
 including that the role it makes cannot read `kb_chunks` or drop the wiki;
 `fly_household.sh` against a stand-in, with its flags read from the pinned
