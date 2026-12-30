@@ -89,7 +89,13 @@ fi
 # `if`, either would read as "holds nothing" and change a password in use.
 listing=$(flyctl secrets list -a "$FLY_APP" --json)
 held=$(jq 'if type == "array" then any(.[]; (.Name // .name) == "KB_MOUNT_DATABASE_URL") else error("not a list") end' <<<"$listing")
-if [ "$held" = "true" ]; then held=1; else held=""; fi
+# Only the two answers jq can give. For a listing that came back empty it
+# gives neither and still exits 0, and "not true" is not "holds nothing".
+case "$held" in
+  true) held=1 ;;
+  false) held="" ;;
+  *) error "Could not tell whether $FLY_APP holds KB_MOUNT_DATABASE_URL: its secrets listing was empty."; exit 1 ;;
+esac
 
 # Plain SQL, so the role inherits nothing. The password reaches the server
 # as a quoted literal built by format(), read from the environment.

@@ -32,11 +32,18 @@ VOLUME_GB="${VOLUME_GB:-5}"
 # Prints true or false, and fails for anything that is not a JSON list. It
 # is called in an assignment and not in an `if`, where a failure - no jq, a
 # listing in some other shape - would read as "not there" and go on to create.
+# A listing that came back empty is a failure too: jq prints nothing for it
+# and exits 0.
 present() {  # present <key> <value>, reading a JSON list on stdin
-  jq --arg k "$1" --arg v "$2" \
+  local answer
+  answer=$(jq --arg k "$1" --arg v "$2" \
     'if type == "array"
      then any(.[]; (.[$k] // .[$k | ascii_downcase] // .[$k | ascii_upcase]) == $v)
-     else error("not a list") end'
+     else error("not a list") end')
+  case "$answer" in
+    true | false) echo "$answer" ;;
+    *) echo "::error::A listing from flyctl came back empty; nothing was created." >&2; return 1 ;;
+  esac
 }
 
 # Each listing is read whole before it is searched. Piped straight into the

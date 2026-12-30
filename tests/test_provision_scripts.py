@@ -147,13 +147,14 @@ def test_a_listing_that_fails_creates_nothing(fly, noun):
 
 
 @pytest.mark.parametrize("noun", ["apps", "volumes", "certs"])
-def test_a_listing_that_is_not_a_json_list_creates_nothing(fly, noun):
-    # A table printed where JSON was asked for, or a jq that is not there,
-    # is not "nothing exists".
+@pytest.mark.parametrize("listing", ["NAME  STATE\nsomething  ok\n", ""])
+def test_a_listing_that_is_not_a_json_list_creates_nothing(fly, noun, listing):
+    # A table printed where JSON was asked for, or nothing at all, is not
+    # "nothing exists". jq exits 0 for the second, having printed nothing.
     fly.has("apps", {"Name": "app-smiths"})
     fly.has("volumes", {"name": "memory_agent_work"})
     fly.has("certs", {"Hostname": "smiths.example.org"})
-    (fly.state / f"{noun}.json").write_text("NAME  STATE\nsomething  ok\n")
+    (fly.state / f"{noun}.json").write_text(listing)
     result = fly.run()
     assert result.returncode != 0
     created = ("apps create", "volumes create", "certs add", "tokens create")
@@ -415,7 +416,7 @@ def test_a_run_that_made_the_role_and_staged_nothing_is_finished_by_the_next(mou
 
 
 @pytest.mark.parametrize(
-    "listing", ["NAME  DIGEST\nKB_MOUNT_DATABASE_URL  abc\n", "{}"]
+    "listing", ["NAME  DIGEST\nKB_MOUNT_DATABASE_URL  abc\n", "{}", "null", ""]
 )
 def test_a_secrets_listing_that_cannot_be_read_changes_no_password(mount, listing):
     # Read as "the app holds nothing", it changed the password of a role
