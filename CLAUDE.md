@@ -1987,7 +1987,13 @@ tested: inside an `if`, a listing that failed, a `jq` that is missing or
 output that is not the list expected all read as "not there", and what
 follows is a second volume, a second token or a changed password. Nothing is
 destroyed by an apply (`prevent_destroy` on the project and the Access
-application), so removing a registry entry fails the plan. And a provisioned
+application), so removing a registry entry fails the plan. A household's deploy
+token is not one Fly issued: Fly refuses an organization token that request
+(measured on the first real apply), so the script narrows the organization
+token itself to the one app, the builder and reads
+(`flyctl tokens attenuate`, no request to Fly), and never without that
+app's own numeric id. That copy is revoked with the organization token.
+Whether Fly accepts it for a deploy is not measured. And a provisioned
 household's Fly region travels to the deploy (`deploy_plan.region_of`,
 `--primary-region`): a first deploy creates the machine, and in `fly.toml`'s
 region it would find no volume and make a second one away from its database.

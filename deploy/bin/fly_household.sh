@@ -78,7 +78,17 @@ if [ -n "${APP_HOSTNAME:-}" ]; then
   fi
 fi
 
-# A deploy token is scoped to this one app. It is made once: a second one
+# Staged, not set: nothing restarts. A new app has no machine yet and reads
+# these at its first deploy. An existing one keeps running on what it has
+# until its next deploy - or until `fly secrets deploy -a <app>`, which
+# restarts it and is the operator's call.
+if [ -n "${APP_SECRETS:-}" ]; then
+  printf '%s\n' "$APP_SECRETS" | flyctl secrets import --stage -a "$FLY_APP"
+  echo "Staged $(printf '%s\n' "$APP_SECRETS" | grep -c '=') settings on $FLY_APP; they apply at its next deploy."
+fi
+
+# Last, because it is the step a token may be refused: the settings above
+# are staged either way. A deploy token is scoped to this one app. It is made once: a second one
 # would leave the first valid and unaccounted for. To replace it, delete the
 # secret and revoke the old token (fly tokens list -a <app>), then run again.
 if [ -n "${DEPLOY_REPO:-}" ] && [ -n "${SECRET_SUFFIX:-}" ]; then
@@ -89,18 +99,47 @@ if [ -n "${DEPLOY_REPO:-}" ] && [ -n "${SECRET_SUFFIX:-}" ]; then
   if grep -qx "$secret" <<<"$secrets"; then
     echo "Secret $secret exists on $DEPLOY_REPO."
   else
-    token=$(flyctl tokens create deploy -a "$FLY_APP" --name "deploy from $DEPLOY_REPO" --expiry 8760h)
+    # An organization token may not ask Fly for a token ("Not authorized to
+    # access this createlimitedaccesstoken"), but it can be narrowed where it
+    # stands, with no request to Fly: a copy that may act on this one app and
+    # use the builder, and read otherwise. That copy stops working when the
+    # organization token does, which a token Fly made would not.
+    how="made by Fly"
+    if ! token=$(flyctl tokens create deploy -a "$FLY_APP" --name "deploy from $DEPLOY_REPO" --expiry 8760h); then
+      how="narrowed from the organization token, and revoked with it"
+      by_hand="Make a deploy token yourself, where you are logged in to Fly: 'fly tokens create deploy -a $FLY_APP'. Store its whole output as the secret $secret on $DEPLOY_REPO, then run this again."
+      listing=$(flyctl apps list --org "$FLY_ORG" --json)
+      app_id=$(jq -r --arg v "$FLY_APP" \
+        'if type == "array"
+         then [.[] | select((.Name // .name) == $v) | (.InternalNumericID // .internal_numeric_id)] | first // empty
+         else error("not a list") end' <<<"$listing")
+      case "$app_id" in
+        "" | 0 | *[!0-9]*)
+          echo "::error::Fly would not make a deploy token for $FLY_APP, and its listing gave no numeric id to narrow this token to. $by_hand" >&2
+          exit 1
+          ;;
+      esac
+      now=$(date +%s)
+      caveats=$(jq -cn --arg id "$app_id" --argjson now "$now" \
+        '[{type: "IfPresent", body: {
+             ifs: [{type: "Apps", body: {apps: {($id): "rwcdC"}}},
+                   {type: "FeatureSet", body: {features: {wg: "rwcdC", builder: "rwcdC"}}}],
+             else: "r"}},
+          {type: "ValidityWindow", body: {not_before: $now, not_after: ($now + 31536000)}}]')
+      if ! token=$(printf '%s' "$caveats" | flyctl tokens attenuate); then
+        echo "::error::Fly would not make a deploy token for $FLY_APP, and this token could not be narrowed to it. $by_hand" >&2
+        exit 1
+      fi
+      case "$token" in
+        "FlyV1 "*) ;;
+        *)
+          echo "::error::Narrowing this token for $FLY_APP did not print a token. $by_hand" >&2
+          exit 1
+          ;;
+      esac
+    fi
     printf '%s' "$token" | gh secret set "$secret" --repo "$DEPLOY_REPO"
     unset token
-    echo "Stored a deploy token for $FLY_APP as $secret on $DEPLOY_REPO. It expires in a year."
+    echo "Stored a deploy token for $FLY_APP as $secret on $DEPLOY_REPO ($how). It expires in a year."
   fi
-fi
-
-# Staged, not set: nothing restarts. A new app has no machine yet and reads
-# these at its first deploy. An existing one keeps running on what it has
-# until its next deploy - or until `fly secrets deploy -a <app>`, which
-# restarts it and is the operator's call.
-if [ -n "${APP_SECRETS:-}" ]; then
-  printf '%s\n' "$APP_SECRETS" | flyctl secrets import --stage -a "$FLY_APP"
-  echo "Staged $(printf '%s\n' "$APP_SECRETS" | grep -c '=') settings on $FLY_APP; they apply at its next deploy."
 fi

@@ -8,5 +8,6 @@
   "access_team_domain": "yourteam.cloudflareaccess.com",
   "fly_org": "personal",
   "fly_region": "iad",
-  "neon_region": "aws-us-east-1"
+  "neon_region": "aws-us-east-1",
+  "neon_org_id": "REPLACE"
 }

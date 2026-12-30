@@ -48,7 +48,9 @@ their own from the same template.
    with `Zone / DNS / Edit` on that zone and `Account / Access: Apps and
    Policies / Edit` and `Account / Access: Service Tokens / Edit` on the
    account.
-3. **Neon.** An account and an API key.
+3. **Neon.** An account and a personal API key. Also note the organization's
+   id, from its Settings page (`org-...`): Neon refuses to make a project
+   without one, and it goes in `operator.json` as `neon_org_id`.
 4. **Fly.** An organization with billing set up, and a token that may create
    apps in it:
 
@@ -104,8 +106,12 @@ their own from the same template.
 2. Push. The `infra` run's summary shows the plan. Read it: a new household
    adds resources and changes none of another's.
 3. Run `infra` by hand with **apply** ticked. It makes the databases, the DNS
-   record, the Access application and the Fly app, stores the household's
-   deploy token as `FLY_API_TOKEN_<NAME>`, and stages the app's settings.
+   record, the Access application and the Fly app, stages the app's
+   settings, and stores the household's deploy token as
+   `FLY_API_TOKEN_<NAME>`. Fly will not issue a token to an organization
+   token, so the one stored is a copy of `FLY_ORG_TOKEN` narrowed to this
+   one app. If narrowing fails, the run ends red with the command to make a
+   deploy token yourself; store it under that name and apply again.
 4. Give the app its model key, from your own machine (it is the one secret
    Terraform does not hold):
 
@@ -158,9 +164,11 @@ does not expose and is switched on in the dashboard.
   the timer; the run goes red, and a deploy by hand is the retry.
 - **Changing members** stages the new list. It reaches the running app at its
   next deploy. To apply it now: `fly secrets deploy -a <app>`.
-- **The household's deploy token** lasts a year. To replace it, delete the
-  `FLY_API_TOKEN_<NAME>` secret, revoke the old token
-  (`fly tokens list -a <app>`), and apply.
+- **The household's deploy token** lasts a year, and stops working sooner
+  if `FLY_ORG_TOKEN` is revoked, since it is a narrowed copy of it. To
+  replace it, or after replacing `FLY_ORG_TOKEN`, delete the
+  `FLY_API_TOKEN_<NAME>` secret and apply. A token you made by hand is
+  separate: revoke that one with `fly tokens list -a <app>`.
 
 ## A household you made by hand
 

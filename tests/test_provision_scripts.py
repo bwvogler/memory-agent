@@ -18,6 +18,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -31,9 +32,10 @@ GRANTS = REPO / "scripts" / "kb-mount-role.sql"
 
 # Answers `<noun> list` from $STATE/<noun>.json, so a test decides what
 # already exists, and records every call and whatever it was sent on stdin.
-# A file named $STATE/<noun>-list-fails makes that listing fail, and
-# $STATE/import-fails makes staging fail. A secret that was staged is listed
-# afterwards, as Fly lists it.
+# A file named $STATE/<noun>-list-fails makes that listing fail,
+# $STATE/import-fails makes staging fail, $STATE/token-refused makes Fly
+# refuse to make a deploy token, and $STATE/attenuate-fails makes narrowing
+# one fail. A secret that was staged is listed afterwards, as Fly lists it.
 FLYCTL = """#!/bin/sh
 echo "flyctl $*" >> "$CALLS"
 case "$1 $2" in
@@ -41,7 +43,15 @@ case "$1 $2" in
     [ -e "$STATE/$1-list-fails" ] && exit 1
     if [ -e "$STATE/$1.json" ]; then cat "$STATE/$1.json"; else echo "[]"; fi
     ;;
-  "tokens create") echo "FlyV1 made-token" ;;
+  "tokens create")
+    if [ -e "$STATE/token-refused" ]; then echo "Not authorized" >&2; exit 1; fi
+    echo "FlyV1 made-token"
+    ;;
+  "tokens attenuate")
+    cat > "$STATE/caveats"
+    [ -e "$STATE/attenuate-fails" ] && exit 1
+    echo "FlyV1 narrowed-token"
+    ;;
   "secrets import")
     if [ -e "$STATE/import-fails" ]; then cat > /dev/null; exit 1; fi
     cat > "$STATE/staged"
@@ -186,6 +196,70 @@ def test_secrets_that_cannot_be_listed_mint_no_second_token(fly):
     result = fly.run()
     assert result.returncode != 0
     assert fly.calls("flyctl tokens create") == []
+
+
+def test_a_refused_deploy_token_is_narrowed_from_the_organization_token(fly):
+    # Measured: an organization token may create the app and may not ask Fly
+    # for a deploy token. It can be narrowed locally to the one app.
+    (fly.state / "token-refused").touch()
+    fly.has(
+        "apps",
+        {"Name": "app-jones", "InternalNumericID": 111},
+        {"Name": "app-smiths", "InternalNumericID": 555},
+    )
+    before = int(time.time())
+    result = fly.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (fly.state / "secret-FLY_API_TOKEN_SMITHS").read_text() == (
+        "FlyV1 narrowed-token"
+    )
+    assert "narrowed-token" not in result.stdout + result.stderr
+    scope, window = json.loads((fly.state / "caveats").read_text())
+    apps, features = scope["body"]["ifs"]
+    assert scope["type"] == "IfPresent"
+    assert scope["body"]["else"] == "r"
+    assert apps == {"type": "Apps", "body": {"apps": {"555": "rwcdC"}}}
+    assert set(features["body"]["features"]) == {"wg", "builder"}
+    assert window["type"] == "ValidityWindow"
+    year = 365 * 24 * 3600
+    assert before + year <= window["body"]["not_after"] <= time.time() + year
+
+
+@pytest.mark.parametrize(
+    "apps",
+    [
+        [{"Name": "app-smiths"}],
+        [{"Name": "app-smiths", "InternalNumericID": 0}],
+        [{"Name": "app-jones", "InternalNumericID": 111}],
+    ],
+)
+def test_a_token_is_never_narrowed_without_this_apps_own_id(fly, apps):
+    # Narrowed to no app, or to another household's, the copy would be the
+    # organization token under a household's name.
+    (fly.state / "token-refused").touch()
+    fly.has("apps", *apps)
+    result = fly.run()
+    assert result.returncode != 0
+    assert fly.calls("flyctl tokens attenuate") == []
+    assert fly.calls("gh secret set") == []
+    assert "fly tokens create deploy -a app-smiths" in result.stderr
+    assert "FLY_API_TOKEN_SMITHS" in result.stderr
+    assert (fly.state / "staged").exists()
+
+
+def test_a_token_that_cannot_be_narrowed_says_how_to_make_one(fly):
+    (fly.state / "token-refused").touch()
+    (fly.state / "attenuate-fails").touch()
+    fly.has("apps", {"Name": "app-smiths", "InternalNumericID": 555})
+    result = fly.run()
+    assert result.returncode != 0
+    assert fly.calls("gh secret set") == []
+    assert "fly tokens create deploy -a app-smiths" in result.stderr
+
+    (fly.state / "secrets").write_text("FLY_API_TOKEN_SMITHS\n")
+    again = fly.run()
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert len(fly.calls("flyctl tokens create")) == 1
 
 
 def test_nothing_is_ever_deleted(fly):
