@@ -335,10 +335,39 @@ FILE_IT = (
 # the deployed agent has no `gh`. So the laptop's own filing command is
 # recognised here. Only a command that creates an issue counts; listing or
 # reading issues files nothing.
-_ISSUE_FILED = re.compile(
-    r"\bgh\s+issue\s+create\b"
-    r"|\bgh\s+api\b(?=.*\brepos/[^\s/]+/[^\s/]+/issues(?![/\w]))(?=.*\s-[fF]\s*title=)"
+#
+# A shell line is judged one simple command at a time. Matched across the
+# whole line, `gh api .../pulls -f title=x && gh api ".../issues?state=open"`
+# read as an issue created, with nothing filed. Within one command, `gh api`
+# on the issues collection is a create when it sends a body: any field flag,
+# `--input`, or an explicit POST (gh itself switches to POST once a field is
+# given). How the field is quoted, or which line it sits on, is not looked at.
+_CONTINUATION = re.compile(r"\\\r?\n")
+_COMMAND_BREAK = re.compile(r"&&|\|\||[;|\n]")
+_GH_ISSUE_CREATE = re.compile(
+    r"\bgh\b(?:\s+-{1,2}[\w-]+(?:[=\s]\S+)?)*\s+issue\s+create\b"
 )
+_GH_API = re.compile(r"\bgh\b(?:\s+-{1,2}[\w-]+(?:[=\s]\S+)?)*\s+api\b")
+_ISSUES_COLLECTION = re.compile(r"\brepos/[^\s/'\"]+/[^\s/'\"]+/issues(?![/?\w])")
+_SENDS_A_BODY = re.compile(
+    r"(?:^|\s)(?:-[fF]|--field|--raw-field|--input)(?:[=\s]|$)"
+    r"|(?:^|\s)(?:-X|--method)[=\s]*POST\b",
+    re.IGNORECASE,
+)
+
+
+def creates_an_issue(command: str) -> bool:
+    """Whether a shell line holds one command that creates a GitHub issue."""
+    for part in _COMMAND_BREAK.split(_CONTINUATION.sub(" ", command)):
+        if _GH_ISSUE_CREATE.search(part):
+            return True
+        if (
+            _GH_API.search(part)
+            and _ISSUES_COLLECTION.search(part)
+            and _SENDS_A_BODY.search(part)
+        ):
+            return True
+    return False
 
 
 def filed_an_issue(turn: list[dict[str, Any]]) -> bool:
@@ -351,7 +380,7 @@ def filed_an_issue(turn: list[dict[str, Any]]) -> bool:
             if not isinstance(block, dict) or block.get("type") != "tool_use":
                 continue
             command = (block.get("input") or {}).get("command") or ""
-            if _ISSUE_FILED.search(str(command)):
+            if creates_an_issue(str(command)):
                 return True
     return False
 

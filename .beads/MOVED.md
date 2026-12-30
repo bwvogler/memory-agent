@@ -33,5 +33,5 @@ Not moved:
 |---|---|
 | `img-hb0` | Done: a conversation is titled after its first successful turn (`agent._maybe_title_conversation`). |
 | `img-idq` | Done: `cards` is the third directory-view layout (amendment in `docs/decisions/0018`). |
-| `kb-1m7` | Done: a skill's page in the Skills view shows its instructions and lists its other files. The id also exists in production's task ledger. |
+| `kb-1m7` | Done: a skill's page in the Skills view shows its instructions and lists its other files. The id also exists in production's task ledger, and that copy was not checked or closed here: if it is still open it needs a line in `docs/shipped-beads.jsonl`, after the id is verified against production (the `ship` skill). |
 | `kb-3sv` | Deferred, never decided: `docs/decisions/0008` records the gate as overridden twice. #101 names it. |

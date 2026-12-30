@@ -311,6 +311,14 @@ def _runs(command: str, text: str = "That's a follow-up for a later session.") -
         'gh issue create --title "x" --body "y" --label bug',
         "gh api repos/o/r/issues -f title=x -F body=@issue.md",
         "gh api -X POST repos/o/r/issues -F body=@issue.md -f title='a b'",
+        # The spellings a review found the first pattern missed.
+        'gh api repos/o/r/issues \\\n  -f title="Short title" \\\n  -F body=@issue.md',
+        "gh api repos/o/r/issues -f 'title=Short title' -f 'labels[]=bug'",
+        "gh api repos/o/r/issues --field title=x --raw-field body=y",
+        "gh api repos/o/r/issues --input issue.json",
+        "gh api --method POST repos/o/r/issues --input -",
+        'gh -R o/r issue create --title "x"',
+        "cd repo && gh issue create --title x",
     ],
 )
 def test_a_turn_that_filed_a_github_issue_is_not_blocked(tmp_path, command):
@@ -327,6 +335,12 @@ def test_a_turn_that_filed_a_github_issue_is_not_blocked(tmp_path, command):
         "gh api repos/o/r/issues?state=open",
         "gh api repos/o/r/issues/90/comments -f body=x -f title=y",
         "gh api repos/o/r/pulls -f title=x",
+        # Two commands on one line: a body sent elsewhere, and issues only read.
+        'gh api repos/o/r/pulls -f title=x && gh api "repos/o/r/issues?state=open"',
+        'gh api "repos/o/r/issues?state=open"; gh api repos/o/r/pulls -f title=x',
+        "gh api repos/o/r/issues",
+        "gh api repos/o/r/issues/90 -f state=closed",
+        "gh issue view 90 | grep create",
     ],
 )
 def test_reading_issues_is_not_filing_one(tmp_path, command):
