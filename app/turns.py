@@ -318,6 +318,9 @@ class Turn:
     # refused. Without the distinction a guard doing its job files a P1 bead
     # reporting itself as a deployment defect.
     guard_denials: list[str] = field(default_factory=list)
+    # Wiki links this turn's own table changes left pointing at nothing, as
+    # "page -> address". The tables Stop hook reads it: see app/tables.py.
+    table_links_broken: set[str] = field(default_factory=set, repr=False)
 
     # Questions and permission requests this turn is blocked on, keyed by
     # request id. `resolved` keeps the answers so a client replaying the event

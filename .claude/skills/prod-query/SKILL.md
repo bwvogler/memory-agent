@@ -66,9 +66,15 @@ is the owning role and can write to and drop production tables.
 | What Jev was asked and whether it was right | `jev_decisions` |
 | Scheduled runs | `schedules`, `schedule_runs` |
 | The task ledger | `tasks`, `task_notes`, `task_blocks` |
+| Changes to household tables (who, when, the SQL, whether undone) | `table_changes` |
 | The wiki itself | `tigerfs.memory` (one row per file; `filetype = 'directory'` for a directory) |
 | Search chunks | `kb_chunks` |
 | CLI transcripts | `agent_sessions`, `agent_session_lines` |
+
+The household's own tables (schema `household`) are not in that list and
+`dev_readonly` cannot read them: they belong to a different role
+(`scripts/household-roles.sql`), and what a family keeps in them is theirs.
+`table_changes` says what was done to them without the rows.
 
 Two things that trip a first query:
 

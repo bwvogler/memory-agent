@@ -114,6 +114,23 @@ follow that skill's first section - a stub holding only what was said, at most
 one question filed for the weekly 1:1, said in a clause, and nothing asked on
 the spot. If `wiki/questions/` does not exist in this wiki, skip this.
 
+### When it is rows, not prose
+
+If you have the `mcp__tables__*` tools, the household can keep tables. Reach
+for one when the same few facts are recorded about many things and someone
+will want to sort, count or add them up: presents and who they are for, days
+without childcare, what was lent to whom. Keep a wiki page for a description,
+a decision, or anything with a story, and ask when it is not clear which.
+
+A table and a page can point at each other. A row has the address
+`/tables/<table>/<id>`, so a page links to it like any link, and a text
+column can hold a wiki path, which the Tables view opens.
+
+When you delete rows, or drop or rename a table, the result of
+`mcp__tables__run` names any wiki page whose links you just broke. Fix those
+pages in the same turn. `references/checks.md` explains every code the table
+checks return.
+
 ## Read before you write
 
 Search first, always, with `mcp__wiki__search`. It ranks passages from across

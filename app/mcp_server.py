@@ -76,7 +76,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 
-from . import agent, auth, kb
+from . import agent, auth, kb, tables
 from .auth import Identity
 from .config import config
 from .turns import BUSY, TurnInProgressError, TurnState, registry
@@ -219,8 +219,20 @@ async def lint(scope: str = "") -> dict[str, Any]:
     rather than prose nobody reads twice.
     """
     where = scope.strip() or "the whole knowledge base"
+    # Named here as well as in the skill: a household that has edited its
+    # lint skill keeps its own copy, which may never mention the tool.
+    tables_too = (
+        "\n\nIf you have the `mcp__tables__check` tool, call it once as part of "
+        "this audit and file one task per finding, under the finding's own "
+        "bracketed title."
+        if tables.enabled()
+        else ""
+    )
     return await _run(
-        _skill_prompt("lint", f"Audit {where}.\n\nReport a summary of what you filed.")
+        _skill_prompt(
+            "lint",
+            f"Audit {where}.{tables_too}\n\nReport a summary of what you filed.",
+        )
     )
 
 

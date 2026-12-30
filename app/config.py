@@ -78,6 +78,12 @@ class Config:
 
     kb_database_url: str = os.environ.get("KB_DATABASE_URL", "")
     kb_mount: str = os.environ.get("KB_MOUNT", "/mnt/kb")
+    # The connection household tables are reached with (app/tablestore.py,
+    # docs/decisions/0032): a role that owns the `household` schema and can
+    # touch nothing else, since what runs on it is SQL the agent wrote. Never
+    # a fallback to KB_DATABASE_URL - that is the owning role, and the role
+    # is the control. Unset turns tables off: no tool, no view.
+    kb_tables_database_url: str = os.environ.get("KB_TABLES_DATABASE_URL", "")
 
     session_database_url: str = os.environ.get("SESSION_DATABASE_URL", "")
     work_dir: str = os.environ.get("WORK_DIR", "/work")

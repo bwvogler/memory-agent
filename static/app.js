@@ -79,10 +79,12 @@ const ICONS = {
   edit_square: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h333q15 0 22.5 9.32t7.5 20.5q0 11.18-7.68 20.68-7.69 9.5-22.32 9.5H180v600h600v-336q0-15 9.32-22.5t20.5-7.5q11.18 0 20.68 7.5T840-516v336q0 24-18 42t-42 18H180Zm300-360Zm-120 90v-115q0-12.44 5-23.72T378-548l364-364q9-9 20-13t22-4q11 0 22.32 4.5Q817.63-920 827-911l83 84q8.61 8.96 13.3 19.78 4.7 10.83 4.7 22.02 0 11.2-4.5 22.7T910-742L548-378q-8 8-19.28 13-11.28 5-23.72 5H390q-12.75 0-21.37-8.63Q360-377.25 360-390Zm508-395-84-84 84 84ZM420-420h85l253-253-43-42-43-42-252 251v86Zm295-295-43-42 43 42 43 42-43-42Z',
   folder: 'M140-160q-24 0-42-18.5T80-220v-520q0-23 18-41.5t42-18.5h256q12.44 0 23.72 5t19.37 13.09L481-740h339q23 0 41.5 18.5T880-680v460q0 23-18.5 41.5T820-160H140Zm0-60h680v-460H456l-60-60H140v520Zm0 0v-520 520Z',
   image: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h600q24 0 42 18t18 42v600q0 24-18 42t-42 18H180Zm0-60h600v-600H180v600Zm0 0v-600 600Zm86-97h429q8.5 0 12.75-8t-.75-16L590-457q-5-6-12-6t-12 6L446-302l-81-111q-5-6-12-6t-12 6l-86 112q-6 8-1.75 16t12.75 8Z',
+  open_in_new: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h249q12.75 0 21.38 8.68 8.62 8.67 8.62 21.5 0 12.82-8.62 21.32-8.63 8.5-21.38 8.5H180v600h600v-249q0-12.75 8.68-21.38 8.67-8.62 21.5-8.62 12.82 0 21.32 8.62 8.5 8.63 8.5 21.38v249q0 24-18 42t-42 18H180Zm600-617L403-360q-9 9-21 8.5t-21-9.5q-9-9-9-21t9-21l377-377H549q-12.75 0-21.37-8.68-8.63-8.67-8.63-21.5 0-12.82 8.63-21.32 8.62-8.5 21.37-8.5h261q12.75 0 21.38 8.62Q840-822.75 840-810v261q0 12.75-8.68 21.37-8.67 8.63-21.5 8.63-12.82 0-21.32-8.63-8.5-8.62-8.5-21.37v-188Z',
   refresh: 'M480-160q-133 0-226.5-93.5T160-480q0-133 93.5-226.5T480-800q85 0 149 34.5T740-671v-99q0-13 8.5-21.5T770-800q13 0 21.5 8.5T800-770v194q0 13-8.5 21.5T770-546H576q-13 0-21.5-8.5T546-576q0-13 8.5-21.5T576-606h138q-38-60-97-97t-137-37q-109 0-184.5 75.5T220-480q0 109 75.5 184.5T480-220q75 0 140-39.5T717-366q5-11 16.5-16.5t22.5-.5q12 5 16 16.5t-1 23.5q-39 84-117.5 133.5T480-160Z',
   search: 'M378-329q-108.16 0-183.08-75Q120-479 120-585t75-181q75-75 181.5-75t181 75Q632-691 632-584.85 632-542 618-502q-14 40-42 75l242 240q9 8.56 9 21.78T818-143q-9 9-22.22 9-13.22 0-21.78-9L533-384q-30 26-69.96 40.5Q423.08-329 378-329Zm-1-60q81.25 0 138.13-57.5Q572-504 572-585t-56.87-138.5Q458.25-781 377-781q-82.08 0-139.54 57.5Q180-666 180-585t57.46 138.5Q294.92-389 377-389Z',
   smart_toy: 'M147-376q-45 0-76-31.21T40-483q0-44.58 31.21-75.79Q102.42-590 147-590v-123q0-24 18-42t42-18h166q0-45 31-76t76-31q45 0 76 31.21T587-773h166q24 0 42 18t18 42v123q45 0 76 31.21T920-483q0 44.58-31.21 75.79Q857.58-376 813-376v196q0 24-18 42t-42 18H207q-24 0-42-18t-18-42v-196Zm224.5-111.74q11.5-11.73 11.5-28.5 0-16.76-11.74-28.26-11.73-11.5-28.5-11.5-16.76 0-28.26 11.74-11.5 11.73-11.5 28.5 0 16.76 11.74 28.26 11.73 11.5 28.5 11.5 16.76 0 28.26-11.74Zm274 0q11.5-11.73 11.5-28.5 0-16.76-11.74-28.26-11.73-11.5-28.5-11.5-16.76 0-28.26 11.74-11.5 11.73-11.5 28.5 0 16.76 11.74 28.26 11.73 11.5 28.5 11.5 16.76 0 28.26-11.74ZM342-285h276q12.75 0 21.38-8.68 8.62-8.67 8.62-21.5 0-12.82-8.62-21.32-8.63-8.5-21.38-8.5H342q-12.75 0-21.37 8.68-8.63 8.67-8.63 21.5 0 12.82 8.63 21.32 8.62 8.5 21.37 8.5ZM207-180h546v-533H207v533Zm273-267Z',
   stop: 'M240-300v-360q0-24.75 17.63-42.38Q275.25-720 300-720h360q24.75 0 42.38 17.62Q720-684.75 720-660v360q0 24.75-17.62 42.37Q684.75-240 660-240H300q-24.75 0-42.37-17.63Q240-275.25 240-300Zm60 0h360v-360H300v360Zm180-180Z',
+  table: 'M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h600q24 0 42 18t18 42v600q0 24-18 42t-42 18H180Zm270-250H180v190h270v-190Zm60 0v190h270v-190H510Zm-60-60v-190H180v190h270Zm60 0h270v-190H510v190ZM180-680h600v-100H180v100Z',
 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -1011,6 +1013,19 @@ function normaliseKbPath(p) {
 // earlier conversations: `/?c=<id>`. The id is what the server mints
 // (uuid4().hex), so anything else is left to be treated as a wiki path.
 const CHAT_LINK = /^\/?\?c=([0-9a-f]{32})$/;
+// A household table, or one row of it: /tables/<name> and /tables/<name>/<id>
+// (docs/decisions/0032). Recognised before a link is read as a wiki path, in
+// chat and in a page alike, and opened in the centre pane without a reload.
+const TABLE_LINK = /^\/tables(?:\/([a-z][a-z0-9_]{0,39})(?:\/([^/?#]+))?)?\/?$/;
+
+function tableLinkOf(href) {
+  const m = href && String(href).match(TABLE_LINK);
+  if (!m) return null;
+  let row = null;
+  // A hand-typed `%` must not break the click.
+  try { row = m[2] ? decodeURIComponent(m[2]) : null; } catch { row = null; }
+  return { name: m[1] || null, row };
+}
 
 function wireRelativeKbLinks(container, baseDir) {
   container.querySelectorAll('a').forEach(a => {
@@ -1023,6 +1038,16 @@ function wireRelativeKbLinks(container, baseDir) {
       a.onclick = (e) => {
         e.preventDefault();
         if (chat[1] !== activeConversationId) openConversation(chat[1]);
+      };
+      return;
+    }
+    const table = tableLinkOf(href);
+    if (table) {
+      a.href = tablesUrl(table.name, table.row);
+      a.onclick = (e) => {
+        e.preventDefault();
+        openTables(table.name, table.row);
+        goToArticleOnMobile();
       };
       return;
     }
@@ -1220,13 +1245,16 @@ function updateEditButton() {
 function paneLocation() {
   if (!currentPane) return { path: '' };
   if (currentPane.kind === 'skills') return { skills: currentPane.loc || {} };
+  if (currentPane.kind === 'tables') return { tables: { name: currentPane.tableName, row: currentPane.rowId } };
   return { path: currentPane.path || '' };
 }
 function reopenLocation(where, opts) {
   if (where && where.skills) return openSkills(where.skills, opts);
+  if (where && where.tables) return openTables(where.tables.name, where.tables.row, opts);
   return openKbPath((where && where.path) || '', opts);
 }
 function locationUrl(where) {
+  if (where && where.tables) return tablesUrl(where.tables.name, where.tables.row);
   return where && where.skills ? skillsUrl(where.skills) : pathToKbUrl((where && where.path) || '');
 }
 
@@ -1514,17 +1542,20 @@ function markSkillChangeUndone(changeId, by) {
 async function confirmRevert(turnId) {
   let edits;
   let undos;
+  let tableChanges = [];
   try {
     const res = await fetch('/api/turns/' + turnId + '/revert-preview', { cache: 'no-store' });
     if (!res.ok) throw new Error(String(res.status));
     const body = await res.json();
     edits = body.edits || [];
     undos = body.skill_undos || [];
+    // null means the server could not look, which is said rather than hidden.
+    tableChanges = body.table_changes === null ? null : (body.table_changes || []);
   } catch {
     return confirm('Could not check whether reverting this turn would also roll back '
       + 'hand edits to the wiki. Revert anyway?');
   }
-  if (!edits.length && !undos.length) return true;
+  if (!edits.length && !undos.length && tableChanges && !tableChanges.length) return true;
   const parts = [];
   if (edits.length) {
     const lines = edits.map((e) => e.path + ' (' + (e.actor === myEmail ? 'you' : displayNameFor(e.actor)) + ')');
@@ -1537,6 +1568,16 @@ async function confirmRevert(turnId) {
     const lines = undos.map((u) => u.summary || u.skill);
     parts.push('It also brings back skill changes that were undone since it started:\n\n'
       + Array.from(new Set(lines)).join('\n'));
+  }
+  if (tableChanges === null) {
+    parts.push('Could not check for changes to tables since this turn started. '
+      + 'A revert never undoes those; use Undo in the Tables view.');
+  } else if (tableChanges.length) {
+    // A savepoint is the wiki's files. Tables are not in it.
+    const lines = tableChanges.map((c) => c.summary || ('change #' + c.id));
+    parts.push('Reverting does NOT undo changes to tables made since this turn started. '
+      + 'Undo those from their cards or the Tables view:\n\n'
+      + Array.from(new Set(lines)).slice(0, 12).join('\n'));
   }
   return confirm(parts.join('\n\n') + '\n\nRevert anyway?');
 }
@@ -1917,6 +1958,256 @@ function lastBackstageSection() {
   let saved = null;
   try { saved = localStorage.getItem(BACKSTAGE_SECTION_KEY); } catch { saved = null; }
   return saved === 'skills' || saved === 'schedules' || saved === 'costs' ? saved : 'tasks';
+}
+
+// --- household tables (docs/decisions/0032) --------------------------------
+//
+// A group in the left pane and a view in the centre one. tables.js draws;
+// this owns the fetches, the address bar and what happens after an edit.
+
+let tablesNavState = { state: 'unknown', tables: [] };
+let tableControls = { sort: null, desc: false, q: '' };
+let tableSearchTimer = null;
+// change id -> its chat card, so `table_change_undone` can find it. Reset per
+// conversation.
+let tableChangeCards = new Map();
+
+function tablesUrl(name, row) {
+  return '/tables' + (name ? '/' + encodeURIComponent(name) : '')
+    + (name && row !== null && row !== undefined && row !== '' ? '/' + encodeURIComponent(row) : '');
+}
+
+function tablesRouteFromUrl() {
+  const at = tableLinkOf(location.pathname);
+  return at || null;
+}
+
+function tablesOpen(name) {
+  return !!currentPane && currentPane.kind === 'tables'
+    && (name === undefined || currentPane.tableName === name);
+}
+
+function tablesBody() {
+  let wrap = content.firstElementChild;
+  if (!wrap || !wrap.classList.contains('tables-view') || content.children.length !== 1) {
+    wrap = kbEl('div', 'tables-view prose');
+    content.textContent = '';
+    content.appendChild(wrap);
+  }
+  return wrap;
+}
+
+async function tablesSend(method, url, body) {
+  const res = await fetch(url, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  if (!res.ok) {
+    const err = new Error(await responseDetail(res, 'HTTP ' + res.status));
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+async function loadTablesNav() {
+  const nav = document.getElementById('tables-nav');
+  if (!nav) return;
+  try {
+    const data = await tasksFetch('/api/tables');
+    tablesNavState = { state: data.state, tables: data.tables || [] };
+  } catch {
+    // The group stays as it was: a failed refresh must not make tables that
+    // exist look as though they do not.
+    if (tablesNavState.state === 'unknown') { nav.hidden = true; }
+    return;
+  }
+  nav.hidden = tablesNavState.state !== 'ready';
+  if (!nav.hidden) renderTablesNav(tablesNavState.tables, nav, tableHandlers);
+}
+
+// One refresh for a burst of events: replaying a conversation delivers every
+// table change it ever held, and each would otherwise refetch the pane.
+let tablesRefreshTimer = null;
+function refreshTablesSoon() {
+  clearTimeout(tablesRefreshTimer);
+  tablesRefreshTimer = setTimeout(() => {
+    loadTablesNav();
+    // Not over an open cell editor: the row would be redrawn under the cursor.
+    if (tablesOpen() && !content.querySelector('.table-edit')) loadTablesPane();
+  }, 300);
+}
+
+async function undoTableChange(change, btn, note) {
+  btn.disabled = true;
+  note.textContent = '';
+  try {
+    await tablesSend('POST', '/api/tables/changes/' + encodeURIComponent(change.id) + '/undo',
+      { conversation_id: activeConversationId });
+  } catch (e) {
+    btn.disabled = false;
+    note.textContent = (e && e.message) || 'undo failed';
+    return false;
+  }
+  markTableChangeUndone(change.id);
+  loadTablesNav();
+  if (tablesOpen()) loadTablesPane();
+  return true;
+}
+
+const tableHandlers = {
+  icon,
+  isKbPath: (text) => knownKbFiles.has(text),
+  isActive: (name) => tablesOpen(name),
+  onOpenPath: (path) => { openKbPath(path); goToArticleOnMobile(); },
+  onOpenTable: (name) => { openTables(name, null); goToArticleOnMobile(); },
+  onOpenRow: (name, row) => openTables(name, row),
+  onBack: () => openTables(currentPane && currentPane.rowId !== null ? currentPane.tableName : null, null),
+  onRetry: () => loadTablesPane(),
+  onSort: (column) => {
+    tableControls = {
+      ...tableControls,
+      sort: column,
+      desc: tableControls.sort === column ? !tableControls.desc : false,
+    };
+    loadTablesPane();
+  },
+  onSearch: (q) => {
+    tableControls = { ...tableControls, q };
+    clearTimeout(tableSearchTimer);
+    tableSearchTimer = setTimeout(() => loadTablesPane(true), 200);
+  },
+  onSaveCell: async (row, column, value) => {
+    const name = currentPane.tableName;
+    await tablesSend('PATCH', '/api/tables/' + encodeURIComponent(name) + '/rows/' + encodeURIComponent(row.id),
+      { column, value, v: row.v });
+    await loadTablesPane();
+  },
+  onAddRow: async (pairs) => {
+    const name = currentPane.tableName;
+    // Sent as an object because that is what the route takes; built with
+    // Object.fromEntries so a column called `__proto__` is a key, not a setter.
+    await tablesSend('POST', '/api/tables/' + encodeURIComponent(name) + '/rows',
+      { values: Object.fromEntries(pairs) });
+    loadTablesNav();
+    await loadTablesPane();
+  },
+  onDeleteRow: async (row) => {
+    const name = currentPane.tableName;
+    if (!confirm('Delete this row from ' + name + '? It can be undone from the table\'s changes.')) {
+      throw new Error('Not deleted.');
+    }
+    await tablesSend('DELETE', '/api/tables/' + encodeURIComponent(name) + '/rows/' + encodeURIComponent(row.id),
+      { v: row.v });
+    loadTablesNav();
+    openTables(name, null);
+  },
+  onUndo: undoTableChange,
+};
+
+async function loadTablesPane(keepSearchFocus) {
+  if (!tablesOpen()) return;
+  const seq = paneSeq;
+  const { tableName, rowId } = currentPane;
+  const body = tablesBody();
+  let data;
+  try {
+    if (!tableName) data = await tasksFetch('/api/tables');
+    else if (rowId !== null) {
+      data = await tasksFetch('/api/tables/' + encodeURIComponent(tableName) + '/rows/' + encodeURIComponent(rowId));
+    } else {
+      const params = new URLSearchParams();
+      if (tableControls.sort) params.set('sort', tableControls.sort);
+      if (tableControls.desc) params.set('desc', '1');
+      if (tableControls.q) params.set('q', tableControls.q);
+      data = await tasksFetch('/api/tables/' + encodeURIComponent(tableName) + '?' + params);
+    }
+  } catch (e) {
+    if (seq !== paneSeq) return;
+    if (e && e.status === 404 && tableName) {
+      // A link to a row or table that has since gone says so; it is not an error.
+      renderTableGone(body, rowId !== null
+        ? 'This row no longer exists.' : 'There is no table called ' + tableName + '.', {
+        ...tableHandlers,
+        onBack: () => openTables(rowId !== null ? tableName : null, null),
+      });
+      return;
+    }
+    renderTablesError(body, e && e.message, tableHandlers);
+    return;
+  }
+  if (seq !== paneSeq || !tablesOpen()) return;
+  if (!tableName) {
+    if (data.state === 'off') {
+      renderTablesError(body, 'Tables are not set up in this deployment.', { ...tableHandlers, onRetry: null });
+      return;
+    }
+    renderTablesList(data, body, tableHandlers);
+  } else if (rowId !== null) {
+    renderRowView(data, body, tableHandlers);
+  } else {
+    const typing = keepSearchFocus && document.activeElement && document.activeElement.closest
+      && document.activeElement.closest('.tasks-search');
+    const caret = typing ? document.activeElement.selectionStart : null;
+    const { search } = renderTableView(data, body, tableHandlers);
+    if (typing) { search.focus(); search.setSelectionRange(caret, caret); }
+  }
+}
+
+async function openTables(name, row, opts) {
+  if (!leaveEditor()) return;
+  ++paneSeq; // a page still loading must not land on top of the table
+  const rowId = name && row !== null && row !== undefined && row !== '' ? String(row) : null;
+  if (!tablesOpen(name || null)) tableControls = { sort: null, desc: false, q: '' };
+  currentPane = { kind: 'tables', tableName: name || null, rowId, filePath: null };
+  updateOneOnOneBar();
+  renderViewerContextChip();
+  clearPendingSelection();
+  setActiveTreeLink(null);
+  updateEditButton();
+  if (!(opts && opts.push === false)) history.pushState({}, '', tablesUrl(name, rowId));
+  mainPane.scrollTop = 0;
+  const nav = document.getElementById('tables-nav');
+  if (nav && !nav.hidden) renderTablesNav(tablesNavState.tables, nav, tableHandlers);
+  tablesBody().replaceChildren(kbEl('div', 'empty', 'Loading…'));
+  await loadTablesPane();
+}
+
+// The card a table change leaves in chat: what happened, and its own Undo.
+// A Revert of the turn does not undo it - a savepoint is the wiki's files.
+function buildTableChangeCard(d) {
+  const card = el('div', 'edit-card table-change-card');
+  const head = el('div', 'edit-head');
+  head.appendChild(document.createTextNode('Tables: ' + String(d.summary || 'changed')));
+  card.appendChild(head);
+  (Array.isArray(d.lines) ? d.lines : []).slice(0, 12)
+    .forEach((line) => card.appendChild(el('div', 'table-change-line', String(line))));
+  const tables = Array.isArray(d.tables) ? d.tables : [];
+  if (tables.length) {
+    const open = el('button', 'text-btn', 'Open ' + String(tables[0]));
+    open.type = 'button';
+    open.onclick = () => { openTables(String(tables[0]), null); goToArticleOnMobile(); };
+    card.appendChild(open);
+  }
+  const note = el('div', 'verdict undo-error');
+  const btn = el('button', 'revert', 'Undo this change');
+  btn.type = 'button';
+  btn.onclick = () => undoTableChange({ id: d.id }, btn, note);
+  card.appendChild(btn);
+  card.appendChild(note);
+  return card;
+}
+
+function markTableChangeUndone(id, actor) {
+  const card = tableChangeCards.get(String(id));
+  if (!card || card.classList.contains('undone')) return;
+  card.classList.add('undone');
+  card.querySelector('button.revert')?.remove();
+  card.querySelector('.undo-error')?.remove();
+  let note = 'Undone';
+  if (actor && actor !== myEmail) note += ' (by ' + displayNameFor(actor) + ')';
+  card.appendChild(el('div', 'verdict', note));
 }
 
 function backstageRouteFromUrl() {
@@ -2530,6 +2821,8 @@ window.addEventListener('popstate', () => {
       return;
     }
   }
+  const tableAt = tablesRouteFromUrl();
+  if (tableAt) { openTables(tableAt.name, tableAt.row, { push: false }); return; }
   const backstageAt = backstageRouteFromUrl();
   if (backstageAt) { openBackstage(backstageAt.section, backstageAt.id, { push: false, loc: backstageAt.loc }); return; }
   openKbPath(initialKbPathFromUrl() || '', { push: false });
@@ -4445,6 +4738,21 @@ function wireStreamHandlers(stream) {
   stream.addEventListener('kb_edit_undone', (e) => {
     const d = parse(e); if (d) markEditUndone(d.edit_id, d.actor);
   });
+  // A change the agent made to a household table: placed in the turn that
+  // made it, with its own Undo. The pane and the left group follow it.
+  stream.addEventListener('table_change', (e) => {
+    const d = parse(e); if (!d || d.id === undefined || tableChangeCards.has(String(d.id))) return;
+    const card = buildTableChangeCard(d);
+    tableChangeCards.set(String(d.id), card);
+    if (turnUI && !turnUI.finished && turnUI.msg) insertTop(card);
+    else { chatLog.appendChild(card); scroll(); }
+    refreshTablesSoon();
+  });
+  stream.addEventListener('table_change_undone', (e) => {
+    const d = parse(e); if (!d) return;
+    markTableChangeUndone(d.id, d.actor);
+    refreshTablesSoon();
+  });
 
   stream.addEventListener('status', (e) => {
     if (e.data === 'stopped' && turnUI) turnUI.stopped = true;
@@ -4662,6 +4970,7 @@ function openConversation(id) {
   lastYouBubble = null;
   editCards = new Map();
   skillCards = new Map();
+  tableChangeCards = new Map();
   planCards = new Map();
   // A plan left in the reading pane belongs to the conversation being left.
   if (currentPane && currentPane.kind === 'plan') openKbPath('', { push: false });
@@ -4795,8 +5104,11 @@ async function boot() {
   // know what to show, so the reader gets their page without waiting on the
   // tree. An empty path is the workspace root, which is a directory view.
   loadFiles();
+  loadTablesNav();
   const tasksAt = backstageRouteFromUrl();
-  if (tasksAt) openBackstage(tasksAt.section, tasksAt.id, { push: false, loc: tasksAt.loc });
+  const tableAt = tablesRouteFromUrl();
+  if (tableAt) openTables(tableAt.name, tableAt.row, { push: false });
+  else if (tasksAt) openBackstage(tasksAt.section, tasksAt.id, { push: false, loc: tasksAt.loc });
   else openKbPath(initialKbPath || '', { push: false });
 
   const conversationList = await loadConversations();
@@ -4814,7 +5126,7 @@ async function boot() {
   // is what an unscrolled carousel would otherwise show. No smooth-scroll -
   // this is the initial position, not a navigation.
   // The 1:1 link is the exception: what it came to show is the questions.
-  if (MOBILE_QUERY.matches) layout.scrollLeft = (oneOnOneLanding || tasksAt) ? mainPane.offsetLeft : layout.scrollWidth;
+  if (MOBILE_QUERY.matches) layout.scrollLeft = (oneOnOneLanding || tasksAt || tableAt) ? mainPane.offsetLeft : layout.scrollWidth;
   updateActiveTab();
 }
 

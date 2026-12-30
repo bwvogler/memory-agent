@@ -52,6 +52,11 @@ from . import (
     schedule,
     search,
     signals,
+    tablecheck,
+    tables,
+    tablesql,
+    tablestore,
+    tableview,
     taskview,
 )
 from .auth import Identity, current_identity, display_name_for
@@ -221,6 +226,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # see docs/decisions/0010.
     if closed := await kb.reconcile_shipped_all():
         log.info("closed shipped tasks: %s", closed)
+    # Household tables (docs/decisions/0032): checks that the second
+    # connection is the narrow role it must be, and settles any change a
+    # restart cut off. Off without KB_TABLES_DATABASE_URL. Never raises.
+    await tablestore.start()
     # After search.start() and the ledger, so their tables exist to be seen.
     # In a thread: it is a directory listing on the FUSE mount, which blocks.
     await asyncio.to_thread(kb.exposed_tables, refresh=True)
@@ -283,7 +292,10 @@ async def _shutdown() -> None:
             if store:
                 await store.close()
         finally:
-            await kb.close_pool()
+            try:
+                await tablestore.close()
+            finally:
+                await kb.close_pool()
 
 
 # A bare POST /mcp (no trailing slash - the URL published everywhere,
@@ -347,6 +359,10 @@ async def healthz() -> JSONResponse:
             # machine is awake, or a `last_run` that stopped moving, means
             # something is wrong here or with .github/workflows/tick.yml.
             "schedules": schedule.status(),
+            # Household tables: `off` with no second connection configured,
+            # `refused` when that connection is not the narrow role it has to
+            # be. Not part of `ok`, like every optional subsystem here.
+            "tables": tablestore.status(),
             "queued": len(outbox),
             # Which household's ledger this is: the configured prefix, and the
             # prefixes the ledger's ids actually use (read at startup, after
@@ -1382,7 +1398,22 @@ async def revert_preview(turn_id: str, identity: CurrentUser) -> dict[str, Any]:
         # The other write that takes no savepoint: a skill change undone since
         # this turn started comes back with the reset.
         "skill_undos": await asyncio.to_thread(evolve.undone_since, turn.started_at),
+        # A savepoint does not cover household tables, so a revert leaves
+        # these exactly as they are. Named so that nobody assumes otherwise.
+        "table_changes": await _table_changes_since(turn.started_at),
     }
+
+
+async def _table_changes_since(started_at: float) -> list[dict[str, Any]] | None:
+    """Table changes still standing since a turn began; None if unreadable."""
+    if not tablestore.ready():
+        return []
+    try:
+        rows = await kb.table_changes_since(datetime.fromtimestamp(started_at, UTC))
+    except Exception:
+        log.exception("could not read table changes for a revert preview")
+        return None
+    return [{"id": r["id"], "kind": r["kind"], "summary": r["summary"]} for r in rows]
 
 
 _SAVEPOINT_KINDS = (
@@ -2389,6 +2420,208 @@ async def task_detail(task_id: str) -> dict[str, Any]:
     return {"ledger": kb.ledger_status(), "task": task}
 
 
+# --- household tables (docs/decisions/0032) ----------------------------------
+#
+# The view reads and edits rows directly, outside the turn system like a
+# ticked checkbox: no savepoint (one would not cover these tables anyway) and
+# no busy-turn refusal. Each edit carries the row's version, so a row that
+# moved underneath is a 409 and not an overwrite, and each is recorded with
+# its own Undo.
+
+
+def _require_tables() -> None:
+    if not tablestore.enabled():
+        raise HTTPException(404, "household tables are not set up here")
+    if not tablestore.ready():
+        raise HTTPException(503, "household tables could not be reached")
+
+
+def _table_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, tablestore.NotFoundError):
+        return HTTPException(404, str(exc))
+    if isinstance(exc, tablestore.ConflictError):
+        return HTTPException(409, str(exc))
+    if isinstance(exc, tablesql.TableError):
+        return HTTPException(400, str(exc))
+    log.exception("a tables request failed", exc_info=exc)
+    return HTTPException(503, "household tables could not be reached")
+
+
+def _history_json(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            **_iso_row(c),
+            "actor_name": display_name_for(c["actor"]) if c["actor"] else "",
+            "lines": tablestore.describe(c["diff"]).splitlines() if c["diff"] else [],
+        }
+        for c in tableview.history(rows)
+    ]
+
+
+@app.get("/api/tables", dependencies=AUTHENTICATED)
+async def tables_list() -> dict[str, Any]:
+    """Every household table, and the recent changes to any of them.
+
+    `state` is `off` when the feature is not configured, and the list is then
+    empty by design; a store that should answer and does not is a 503, never
+    an empty list.
+    """
+    if not tablestore.enabled():
+        return {"state": "off", "tables": [], "changes": []}
+    _require_tables()
+    try:
+        catalog = await tablestore.catalog()
+        changes = await kb.list_table_changes(limit=200)
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    return {
+        "state": "ready",
+        "tables": tableview.summary(catalog),
+        "changes": _history_json(changes)[:50],
+    }
+
+
+@app.get("/api/tables/{name}", dependencies=AUTHENTICATED)
+async def tables_read(
+    name: str, sort: str | None = None, desc: str | None = None, q: str = ""
+) -> dict[str, Any]:
+    """One table: its rows, sorted and searched, with every check's result."""
+    _require_tables()
+    try:
+        data = await tablestore.read_table(name)
+        changes = await kb.list_table_changes(limit=200)
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    view = tableview.build(
+        data["table"],
+        data["rows"],
+        sort=sort,
+        desc=desc in ("1", "true"),
+        q=q,
+        truncated=data["truncated"],
+    )
+    return {
+        **view,
+        "changes": [c for c in _history_json(changes) if name in c["tables"]][:20],
+        "checks": await _table_checks(name),
+    }
+
+
+async def _table_checks(name: str) -> list[dict[str, Any]] | None:
+    """Every check with what it found for one table; None if it could not run."""
+    try:
+        async with asyncio.timeout(tables.FINDINGS_TIMEOUT_SECONDS):
+            found = await tables.findings()
+    except Exception:
+        log.exception("could not run the table checks for %s", name)
+        return None
+    mine = [
+        f
+        for f in found
+        if f["subject"] == name
+        or f["subject"].startswith(f"{name}.")
+        or f"-> /tables/{name}" in f["subject"]
+    ]
+    return tablecheck.by_code(mine)
+
+
+@app.get("/api/tables/{name}/rows/{row_id}", dependencies=AUTHENTICATED)
+async def tables_row(name: str, row_id: str) -> dict[str, Any]:
+    """One row in full, for its own address. 404 for a row that is gone."""
+    _require_tables()
+    try:
+        data = await tablestore.read_row(name, row_id)
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    return tableview.row_detail(data["table"], data["row"], data["v"])
+
+
+@app.patch("/api/tables/{name}/rows/{row_id}")
+async def tables_cell(
+    name: str, row_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Set one cell by hand. `v` is the row version the editor started from."""
+    _require_tables()
+    body = await request.json()
+    try:
+        done = await tablestore.update_cell(
+            name,
+            row_id,
+            str(body.get("column") or ""),
+            body.get("value"),
+            version=str(body.get("v") or ""),
+            actor=identity.email,
+        )
+        data = await tablestore.read_row(name, row_id)
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    return {
+        **tableview.row_detail(data["table"], data["row"], data["v"]),
+        "change_id": done["change_id"],
+    }
+
+
+@app.post("/api/tables/{name}/rows")
+async def tables_add_row(
+    name: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Add one row by hand from `values`: column name to text."""
+    _require_tables()
+    body = await request.json()
+    values = body.get("values")
+    if not isinstance(values, dict):
+        raise HTTPException(400, "values must be an object")
+    try:
+        done = await tablestore.add_row(name, values, actor=identity.email)
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    return {"change_id": done["change_id"]}
+
+
+@app.delete("/api/tables/{name}/rows/{row_id}")
+async def tables_delete_row(
+    name: str, row_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Delete one row by hand, if it is still the row the page showed."""
+    _require_tables()
+    body = await request.json() if await request.body() else {}
+    try:
+        done = await tablestore.delete_row(
+            name, row_id, version=str(body.get("v") or ""), actor=identity.email
+        )
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    return {"change_id": done["change_id"]}
+
+
+@app.post("/api/tables/changes/{change_id}/undo")
+async def tables_undo(change_id: int, identity: CurrentUser) -> dict[str, Any]:
+    """Put one table change back.
+
+    A 409 says why not: later changes still stand, the row has moved, or the
+    copies are gone. Outside the turn system, and safe beside a running turn
+    only because the store takes one change at a time.
+    """
+    _require_tables()
+    try:
+        done = await tablestore.undo(change_id, by=identity.email)
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    try:
+        # To the chat the change's card is in, whichever chat the person
+        # pressed Undo from: that card is what has to stop offering it.
+        await _log_edit(
+            str(done.get("conversation_id") or ""),
+            tables.UNDONE_KIND,
+            id=change_id,
+            summary=done["summary"],
+            actor=identity.email,
+        )
+    except Exception:
+        log.exception("could not log the undo of table change %s", change_id)
+    return done
+
+
 @app.get("/api/kb/log", dependencies=AUTHENTICATED)
 async def kb_log() -> dict[str, Any]:
     """Recent knowledge-base operations, with per-user attribution."""
@@ -2815,6 +3048,9 @@ def _sse_escape(text: str) -> str:
 @app.get("/kb/{path:path}", dependencies=AUTHENTICATED)
 @app.get("/c/{conversation_id}", dependencies=AUTHENTICATED)
 @app.get("/1on1", dependencies=AUTHENTICATED)
+@app.get("/tables", dependencies=AUTHENTICATED)
+@app.get("/tables/{table_name}", dependencies=AUTHENTICATED)
+@app.get("/tables/{table_name}/{row_id}", dependencies=AUTHENTICATED)
 @app.get("/tasks", dependencies=AUTHENTICATED)
 @app.get("/tasks/{task_id}", dependencies=AUTHENTICATED)
 @app.get("/schedules", dependencies=AUTHENTICATED)

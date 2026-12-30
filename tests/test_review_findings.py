@@ -277,7 +277,41 @@ def test_the_revert_preview_route_carries_them(workspace, monkeypatch):
     monkeypatch.setattr(main.kb, "edits_since", lambda _at: [])
     monkeypatch.setattr(main.evolve, "undone_since", lambda _at: [{"skill": "lint"}])
     out = asyncio.run(main.revert_preview("t1", BRIAN))
-    assert out == {"edits": [], "skill_undos": [{"skill": "lint"}]}
+    # Tables are off here, so there is nothing a revert would leave standing.
+    assert out == {
+        "edits": [],
+        "skill_undos": [{"skill": "lint"}],
+        "table_changes": [],
+    }
+
+
+def test_the_revert_preview_names_table_changes_it_will_not_undo(monkeypatch):
+    """A revert is `git reset` on the wiki; household tables are outside it.
+    The dialog has to say which changes stay, and say when it cannot tell."""
+    turn = types.SimpleNamespace(started_at=0.0)
+
+    async def load(_turn_id):
+        return turn
+
+    async def since(_moment):
+        return [{"id": 7, "kind": "run", "summary": "Split name in two", "sql": "x"}]
+
+    async def unreadable(_moment):
+        raise OSError("gone")
+
+    monkeypatch.setattr(main, "_load_turn", load)
+    monkeypatch.setattr(main.kb, "edits_since", lambda _at: [])
+    monkeypatch.setattr(main.evolve, "undone_since", lambda _at: [])
+    monkeypatch.setattr(main.tablestore, "ready", lambda: True)
+    monkeypatch.setattr(main.kb, "table_changes_since", since)
+    out = asyncio.run(main.revert_preview("t1", BRIAN))
+    assert out["table_changes"] == [
+        {"id": 7, "kind": "run", "summary": "Split name in two"}
+    ]
+
+    monkeypatch.setattr(main.kb, "table_changes_since", unreadable)
+    out = asyncio.run(main.revert_preview("t1", BRIAN))
+    assert out["table_changes"] is None
 
 
 # --- reads that must retry, and a reflection that must see the skills -------------

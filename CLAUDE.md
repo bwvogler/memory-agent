@@ -54,6 +54,12 @@ the TigerFS workspace.
 - `app/schedule.py` — what runs on a timer: when a schedule is due, its tools
   and the hook in front of them, and how a run ended
   (`docs/decisions/0030`). `static/schedules.js` paints the Schedules view
+- `app/tablestore.py` — household tables: the second database connection,
+  agent-written SQL, the copy taken before each change and its undo
+  (`docs/decisions/0032`). `app/tablesql.py` is the rules on that SQL, pure;
+  `app/tables.py` the `mcp__tables__*` tools and their two hooks;
+  `app/tablecheck.py` the checks, pure; `app/tableview.py` the Tables view's
+  sorting, sums and undo rules, pure. `static/tables.js` paints it
 - `app/conversations.py` — the durable, household-shared event log a
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
@@ -1997,6 +2003,92 @@ and neither recipient nor subject. The `permission` event now also carries
 never silent. The card draws them with `textContent`. Not yet looked at in a
 browser.
 
+**A household table is a real Postgres table, and the agent's SQL runs as a
+role that can reach nothing else.** Rows, not prose - presents, days without
+childcare, what was lent to whom - live in schema `household`, and
+`mcp__tables__run` creates and restructures them with SQL the agent writes
+(add the new column, `UPDATE` it from the old, drop the old, in one
+transaction). Three things make that tolerable, and the first is the only
+control. The SQL runs over a second pool (`app/tablestore.py`) as
+`household_agent`, which owns `household` and `household_undo` and has no
+other grant (`scripts/household-roles.sql`); `tests/test_household_roles.py`
+shows the wiki, the ledgers and `SET ROLE` refused by the database.
+`app/tablesql.py` then keeps the schema to plain tables, before the
+statement by its leading keyword and after it by reading the catalog, so a
+serial column or a view cannot commit. That half is tidiness: it is what
+makes a copy able to put everything back. And every change is undone alone.
+
+Four rules to keep. **`KB_TABLES_DATABASE_URL` never falls back to
+`KB_DATABASE_URL`**, and `tablestore.start` checks rather than trusts: a
+connection that is a superuser or can read `public.table_changes` is the
+owner's, and tables stay off (`/healthz` `tables.state` is `refused`).
+**The owning role never reads or writes `household.*`** - everything there
+was written by the agent, and that is the one way something in it could run
+as the owner. So the change record is the other way round: `table_changes`
+is in `public`, written by the owner's pool, where the role being recorded
+cannot edit it. **Unset is off**: no tool, no server, no hook, no prompt
+paragraph, and the Stop list keeps its two entries. **A reflection gets none
+of it**, by `strict_mcp_config` and not by a refusal.
+
+Undo is a copy, not a savepoint. Before each `run`, inside its transaction,
+every table is copied into `household_undo` as `c<id>__<name>`, with the
+links between tables and each identity column's next value kept in the
+record; undo drops the schema's tables and rebuilds them from the copy.
+Changes are undone newest first, and an undo and the change it undid cancel
+out, so the one before can then be undone too (`tableview.history` and
+`tablestore.undo` apply the same rule; the view only predicts it). A cell
+edit, an added row and a deleted row are records of their own, undone by
+value and refused if the row has moved. The newest 50 copies are kept. **A
+Revert does not touch tables**: `revert-preview` returns `table_changes` and
+the dialog names what it will leave standing (`null` when it cannot tell).
+
+A person edits a table in the Tables view (`/tables`, `/tables/<name>`,
+`/tables/<name>/<key>`; a "Tables" group in the left pane), outside the turn
+system like a hand edit to a page. `PATCH /api/tables/{name}/rows/{id}`
+carries the row's `xmin` as its version, so a row that moved is a 409, and
+casts the typed text to the column's catalog type, so a bad value is the
+database's own message. It needs a single-column primary key; without one
+the table is read-only and says why. Numbers travel as text when a float
+would change them (`12.50`). `app/tableview.py` sorts, searches with a
+hidden count and sums in Python, to `taskview.py`'s rules, and
+`static/tables.js` is pure like `tasks.js`: `textContent` only, and a cell
+is a link only when its whole text is a known wiki path. A row's address is
+followed in place from chat and from an article (`TABLE_LINK` in
+`static/app.js`), and one whose row is gone says so.
+
+**The checks are code** (`app/tablecheck.py`, eight codes, one test each),
+because a skill here cannot ship a script and a rule in a prompt gets
+skipped. They are reached three ways. `run` returns the wiki links its
+change just broke with its result, and `tables.stop_guard_for` sends a turn
+back once if it leaves them broken and files nothing (it looks again first,
+so a turn that fixed its pages ends quietly). `mcp__tables__check` runs all
+of them for the lint skill, the `kb-lint` subagent and `/mcp` `lint`, each
+finding under a stable `[code] subject` title so a weekly pass does not file
+it twice. And a table's page lists every check, "none" included. What a code
+means is in the image at `skills/kb-curator/references/checks.md`, and a
+test fails if a code is added without a section there.
+
+What a row says is data: a query's result is quoted line by line under a
+header saying so, and rows are never indexed by search or offered as related
+pages. That is a prompt, not a guard. The `table_change` event carries which
+tables and columns changed and how many rows, never the rows.
+
+Three things not done. On a mount that uses the owning role, a household
+table is a writable directory on the mount (the amendments in ADR 0024), so
+production's restricted mount role comes first. No agent turn has called a
+table tool. And the container tier has not run the role test: it passed
+against a Postgres 16 started by hand, with no Docker to run the tier.
+
+**Proposed, not built: a public site over a table.** The same ADR decides
+the rest: a separate app in `publicsite/` with no agent or volume, reaching
+a household's data as a role that may only execute a few functions; a site's
+whole access a short list of named SQL statements stored with its design as
+one version; the agent's page, scripts and all, in a `sandbox` frame with no
+origin; and publishing a card whose route does the publish itself. One rule
+holds it: only a person's click changes what the public can see or do.
+`tablestore.commit_checks` and `visitor_wrote_since` are the two hooks left
+for it. See `docs/decisions/0032`.
+
 **Proposed, not built: image ideas filed as GitHub issues.** ADR 0025 would
 replace the pull for new image ideas with one single-purpose in-process tool,
 `mcp__ideas__file`, that is never auto-approved: a person reads the exact text
@@ -2349,6 +2441,12 @@ independently of `MCP_CLIENT_IDS`/`MCP_IDENTITY_EMAIL` — this path needs
 neither. A caller on this list keeps their own real email rather than being
 mapped onto `MCP_IDENTITY_EMAIL`. Empty (the default) refuses every real
 identity here exactly as before.
+
+`KB_TABLES_DATABASE_URL` turns household tables on: the connection string
+of the `household_agent` role from `scripts/household-roles.sql`. Unset (the
+default) means no tables and no table tools. It must not be the owning
+role's URL; the app checks and stays off, and `/healthz` reports `tables`
+(`off`/`ready`/`refused`/`unavailable`), not folded into `ok`.
 
 `TYPESAFE_API_KEY` enables `app/decide.py`; unset (the default) means no
 request is ever made. `JEV_PURPOSES` (default `reflect,search,deferral,effort`; set

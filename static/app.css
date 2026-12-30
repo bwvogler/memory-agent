@@ -618,6 +618,109 @@ nav .empty { padding: 24px 16px; }
 .kbview-table tr.kbview-opens:hover td { background: var(--state-hover); }
 .kbview-opens:active { opacity: .88; }
 
+/* --- household tables (docs/decisions/0032) ----------------------------- */
+/*
+   A group in the left pane and a view in this one. Wider than a page of
+   prose, since a table is columns. Every class is a literal from tables.js:
+   none is derived from a table's or a column's name.
+*/
+.prose.tables-view { max-width: 1100px; }
+nav .table-nav-title {
+  display: block; width: 100%; text-align: left; border: 0; background: none; cursor: pointer;
+}
+nav .table-nav-title:hover { color: var(--md-sys-color-on-surface); }
+nav .table-nav-row {
+  display: flex; align-items: center; gap: 4px; width: calc(100% - 16px);
+  min-height: 36px; margin: 0 8px; padding: 4px 16px 4px 16px;
+  border: 0; border-radius: var(--md-sys-shape-corner-full); background: none;
+  font: var(--md-sys-typescale-body-medium); color: var(--md-sys-color-on-surface-variant);
+  text-align: left; cursor: pointer;
+}
+nav .table-nav-row:hover { background: var(--state-hover); }
+nav .table-nav-row.active {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+nav .table-nav-row .icon { width: 18px; height: 18px; flex: none; }
+nav .table-nav-row .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.table-scroll {
+  overflow-x: auto; margin-bottom: 8px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+.prose .hh-table { border-collapse: collapse; width: 100%; margin: 0; font: var(--md-sys-typescale-body-medium); }
+.hh-table th, .hh-table td { padding: 8px 12px; text-align: left; vertical-align: top; }
+.hh-table td { border-top: 1px solid var(--md-sys-color-outline-variant); overflow-wrap: break-word; min-width: 96px; }
+.hh-table th { background: var(--md-sys-color-surface-container-low); white-space: nowrap; padding: 4px; }
+.hh-table tfoot td {
+  background: var(--md-sys-color-surface-container-low);
+  font: var(--md-sys-typescale-title-small); color: var(--md-sys-color-on-surface-variant);
+}
+.hh-table .is-number { text-align: right; font-variant-numeric: tabular-nums; }
+.table-sort {
+  border: 0; background: none; cursor: pointer; padding: 6px 8px; width: 100%; text-align: inherit;
+  border-radius: var(--md-sys-shape-corner-small);
+  font: var(--md-sys-typescale-title-small); color: var(--md-sys-color-on-surface-variant);
+}
+.table-sort:hover { background: var(--state-hover); }
+.hh-table td.is-editable, .table-row-fields dd.is-editable { cursor: text; }
+.hh-table td.is-editable:hover, .hh-table td.is-editable:focus-visible,
+.table-row-fields dd.is-editable:hover, .table-row-fields dd.is-editable:focus-visible {
+  background: var(--state-hover); outline: none;
+}
+.hh-table td.table-open { width: 1%; padding: 2px 4px; }
+.table-null { color: var(--md-sys-color-outline); font-style: italic; }
+.table-link {
+  border: 0; background: none; padding: 0; cursor: pointer; text-align: inherit;
+  font: inherit; color: var(--md-sys-color-primary); text-decoration: underline;
+}
+.table-edit {
+  width: 100%; min-width: 120px; box-sizing: border-box; padding: 4px 6px;
+  border: 1px solid var(--md-sys-color-primary); border-radius: var(--md-sys-shape-corner-extra-small);
+  background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface); font: inherit;
+}
+textarea.table-edit { min-height: 96px; resize: vertical; }
+.table-edit.is-error { border-color: var(--md-sys-color-error); }
+
+/* Row direction said out loud: the composer's `form` rule is a column. */
+.table-add { display: flex; flex-direction: row; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; margin: 16px 0; }
+.prose .table-add h2 { flex-basis: 100%; margin: 0; }
+.table-add input {
+  height: 40px; padding: 0 12px; box-sizing: border-box;
+  border: 1px solid var(--md-sys-color-outline); border-radius: var(--md-sys-shape-corner-extra-small);
+  background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface); font: var(--md-sys-typescale-body-medium);
+}
+.table-add .verdict { flex-basis: 100%; margin: 0; }
+
+.prose .table-change-list, .prose .table-check-list { list-style: none; padding: 0; margin: 0 0 16px; }
+.prose .table-change, .prose .table-check {
+  margin: 0 0 8px; padding: 12px 16px;
+  background: var(--md-sys-color-surface-container-low);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+.table-change-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.table-change-summary { font: var(--md-sys-typescale-title-small); overflow-wrap: anywhere; }
+.table-change-meta, .table-change-line, .table-check-detail {
+  font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-on-surface-variant);
+}
+.table-change-sql pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.table-check { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.table-check-label { flex: 1; min-width: 0; }
+.table-check-result { font: var(--md-sys-typescale-label-large); color: var(--md-sys-color-on-surface-variant); }
+.table-check-result.is-found { color: var(--md-sys-color-tertiary); }
+.table-check-detail { flex-basis: 100%; }
+.table-check-fix { color: var(--md-sys-color-on-surface); }
+
+.prose .table-row-fields { display: grid; grid-template-columns: minmax(96px, max-content) 1fr; gap: 0; margin: 8px 0 16px; }
+.table-row-fields dt, .table-row-fields dd {
+  margin: 0; padding: 10px 12px; border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+.table-row-fields dt { font: var(--md-sys-typescale-label-large); color: var(--md-sys-color-on-surface-variant); }
+.table-row-fields dd { white-space: pre-wrap; overflow-wrap: anywhere; }
+.table-change-card .table-change-line { margin-top: 2px; }
+.table-change-card .text-btn { margin-top: 4px; }
+
 /* --- centre: the Tasks view (docs/decisions/0024) ----------------------- */
 /*
    Not a pane: it opens in this one, from a button in the app bar. As wide as

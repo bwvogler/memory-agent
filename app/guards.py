@@ -689,6 +689,16 @@ def _reply(rows: list[dict[str, Any]]) -> tuple[str, bool]:
     return "\n".join(said), filed
 
 
+def transcript_rows(path: str) -> list[dict[str, Any]]:
+    """A transcript's rows, for a Stop hook kept in another module."""
+    return _transcript_rows(path)
+
+
+def filed_this_turn(rows: list[dict[str, Any]]) -> bool:
+    """Whether the turn these rows end with filed anything in a ledger."""
+    return _reply(rows)[1]
+
+
 def unfiled_deferral(rows: list[dict[str, Any]]) -> str | None:
     """Return the deferral phrase that was never filed, or None.
 
