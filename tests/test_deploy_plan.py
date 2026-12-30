@@ -1,12 +1,15 @@
-"""scripts/deploy_plan.py: which households a push to main deploys to.
+"""scripts/deploy_plan.py: which households a commit deploys to.
 
-The `plan deploy` job only runs on main, so nothing on a branch exercises it;
-these tests are the check. A real throwaway git repository stands in for the
-checkout and a dict stands in for GitHub's deployment history.
+The deploy jobs only run on main, or in an operator's private repository, so
+nothing on a branch exercises the planner; these tests are the check. A real
+throwaway git repository stands in for the checkout and a dict stands in for
+what each household's /healthz reports.
 """
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import importlib.util
 import json
 import subprocess
@@ -15,8 +18,10 @@ from pathlib import Path
 import pytest
 
 from app import config as config_module
+from app import main as main_module
 
 ROOT = Path(__file__).resolve().parent.parent
+TEMPLATE = ROOT / "deploy" / "operator-template"
 _spec = importlib.util.spec_from_file_location(
     "deploy_plan", ROOT / "scripts" / "deploy_plan.py"
 )
@@ -26,12 +31,11 @@ dp = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(dp)
 
 
-def _household(name: str, **over: str) -> dict[str, str]:
-    h = {
+def _household(name: str, **over: object) -> dict[str, object]:
+    h: dict[str, object] = {
         "name": name,
         "host": "fly",
         "fly_app": f"app-{name}",
-        "environment": f"env-{name}",
         "url": f"https://{name}.example",
         "bead_prefix": name[:4],
     }
@@ -51,7 +55,15 @@ def _write(tmp_path: Path, households: list) -> Path:
 def test_the_committed_registry_is_valid():
     households = dp.load()
     assert households
-    assert any(h["environment"] == "production" for h in households)
+    assert any(h.get("environment") == "production" for h in households)
+
+
+def test_the_templates_registry_is_valid():
+    households = dp.load(TEMPLATE / "households.json")
+    assert households
+    # An operator starting from the template is not the one the shipped
+    # manifest's ids belong to, so its example must pass with nothing claimed.
+    dp.check_prefixes(households, ROOT / dp.MANIFEST, set())
 
 
 def test_the_prefix_rule_is_the_apps_rule():
@@ -70,7 +82,15 @@ def test_the_prefix_rule_is_the_apps_rule():
         ([{**_household("one"), "token": "x"}], "unknown fields"),
         ([{k: v for k, v in _household("one").items() if k != "fly_app"}], "missing"),
         ([_household("one"), _household("two", bead_prefix="one")], "bead_prefix"),
-        ([_household("one"), _household("two", environment="env-one")], "environment"),
+        (
+            [
+                _household("one", environment="e"),
+                _household("two", environment="e"),
+            ],
+            "environment",
+        ),
+        ([_household("one", environment="")], "environment"),
+        ([_household("one", infra="eu")], "infra"),
         ([_household("one"), _household("two", fly_app="app-one")], "fly_app"),
         (
             [
@@ -78,7 +98,6 @@ def test_the_prefix_rule_is_the_apps_rule():
                 _household(
                     "one",
                     fly_app="x",
-                    environment="y",
                     url="https://y",
                     bead_prefix="y1",
                 ),
@@ -94,9 +113,65 @@ def test_a_wrong_registry_is_refused_whole(tmp_path, households, complaint):
 
 def test_check_mode_fails_on_a_bad_registry(tmp_path, capsys):
     path = _write(tmp_path, [_household("one", host="pi")])
-    args = ["--repo", "o/r", "--sha", "a", "--main-head", "a", "--check"]
-    assert dp.main([*args, "--registry", str(path)]) == 1
+    assert dp.main(["--check", "--registry", str(path)]) == 1
     assert "::error::" in capsys.readouterr().out
+
+
+def test_an_environment_and_infra_are_optional(tmp_path):
+    infra = {"members": ["a@example.com"]}
+    path = _write(
+        tmp_path,
+        [_household("one", environment="e", infra=infra), _household("two")],
+    )
+    one, two = dp.load(path)
+    assert one["infra"] == infra
+    assert "environment" not in two
+
+
+def test_a_secret_suffix_is_a_legal_secret_name_and_unique_per_name():
+    assert dp.secret_suffix("first") == "FIRST"
+    assert dp.secret_suffix("the-smiths-2") == "THE_SMITHS_2"
+
+
+# --- the shipped manifest's prefixes ----------------------------------------
+
+
+def _manifest(tmp_path: Path, *ids: str) -> Path:
+    path = tmp_path / "docs" / "shipped-beads.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ['{"_comment": "ignored"}', "not json"]
+    lines += [json.dumps({"id": i, "summary": "s", "commit": "c"}) for i in ids]
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def test_a_prefix_the_manifest_closes_ids_under_must_be_claimed(tmp_path):
+    manifest = _manifest(tmp_path, "kb-068", "kb-3cl")
+    theirs = [_household("one", bead_prefix="kb")]
+    with pytest.raises(dp.RegistryError, match="another household"):
+        dp.check_prefixes(theirs, manifest, set())
+    dp.check_prefixes(theirs, manifest, {"kb"})
+    dp.check_prefixes([_household("one", bead_prefix="sm")], manifest, set())
+
+
+def test_no_manifest_refuses_nothing(tmp_path):
+    households = [_household("one", bead_prefix="kb")]
+    dp.check_prefixes(households, tmp_path / "absent", set())
+
+
+def test_this_repositorys_manifest_names_kb():
+    # The rule above is only worth having if the real file is read the way
+    # the test's file is.
+    assert "kb" in dp.manifest_prefixes(ROOT / dp.MANIFEST)
+
+
+def test_the_planner_refuses_an_unclaimed_manifest_prefix(tmp_path, capsys):
+    _manifest(tmp_path, "kb-068")
+    registry = _write(tmp_path, [_household("one", bead_prefix="kb")])
+    args = ["--check", "--registry", str(registry), "--app-dir", str(tmp_path)]
+    assert dp.main(args) == 1
+    assert "another household" in capsys.readouterr().out
+    assert dp.main([*args, "--own-prefix", "kb"]) == 0
 
 
 # --- the plan --------------------------------------------------------------
@@ -130,67 +205,97 @@ def repo(tmp_path, monkeypatch):
     return commit
 
 
-def _gh(deployed: dict[str, str]):
-    """A stand-in for `gh api`, answering from {environment: sha}."""
-    ids = {env: str(i) for i, env in enumerate(deployed)}
+def _fetch(running: dict[str, str | None]):
+    """A stand-in for /healthz, answering from {url: commit}.
 
-    def gh(path: str, *_jq: str) -> str:
-        if "deployments?environment=" in path:
-            env = path.split("environment=", 1)[1].split("&", 1)[0]
-            return ids.get(env, "")
-        dep = path.split("/deployments/", 1)[1].split("/", 1)[0]
-        if "/statuses" in path:
-            return "success"
-        return next(sha for env, sha in deployed.items() if ids[env] == dep)
+    A url that is absent does not answer; one mapped to None answers without
+    saying which commit it runs.
+    """
 
-    return gh
+    def fetch(url: str) -> dict[str, object] | None:
+        if url not in running:
+            return None
+        return {"ok": True, "commit": running[url]}
+
+    return fetch
 
 
-def _plan(households, sha, deployed, main_head=None):
-    targets, notes = dp.plan(households, "o/r", sha, main_head or sha, gh=_gh(deployed))
+def _url(name: str) -> str:
+    return f"https://{name}.example"
+
+
+def _plan(households, sha, running, main_head=None, event="dispatch"):
+    targets, notes = dp.plan(
+        households,
+        sha,
+        main_head or sha,
+        fetch=_fetch({_url(name): commit for name, commit in running.items()}),
+        event=event,
+    )
     return [h["name"] for h in targets], notes
 
 
-def test_each_household_is_diffed_against_its_own_last_deploy(repo):
+def test_each_household_is_diffed_against_the_commit_it_runs(repo):
     old = repo("app/a.py")
     mid = repo("app/b.py")
     new = repo("docs/notes.md")
     households = [_household("ahead"), _household("behind")]
     # `ahead` already has mid, so only a docs change separates it from new;
     # `behind` is still on old and has never received app/b.py.
-    names, _ = _plan(households, new, {"env-ahead": mid, "env-behind": old})
+    names, _ = _plan(households, new, {"ahead": mid, "behind": old})
     assert names == ["behind"]
 
 
-def test_a_household_with_no_deploy_on_record_is_deployed(repo):
+def test_a_household_that_reports_no_commit_is_deployed(repo):
     sha = repo("docs/notes.md")
-    names, notes = _plan([_household("fresh")], sha, {})
+    names, notes = _plan([_household("fresh")], sha, {"fresh": None})
     assert names == ["fresh"]
-    assert "no successful deployment" in notes[0]
+    assert "does not report" in notes[0]
+
+
+def test_an_app_that_does_not_answer_is_deployed_by_a_merge_not_a_timer(repo):
+    sha = repo("docs/notes.md")
+    names, notes = _plan([_household("down")], sha, {})
+    assert names == ["down"]
+    assert "did not answer" in notes[0]
+    names, notes = _plan([_household("down")], sha, {}, event="schedule")
+    assert names == []
+    assert "timer" in notes[0]
+
+
+def test_a_timer_still_deploys_what_a_lost_poke_left_behind(repo):
+    base = repo("app/a.py")
+    sha = repo("app/b.py")
+    names, _ = _plan([_household("one")], sha, {"one": base}, event="schedule")
+    assert names == ["one"]
 
 
 def test_nothing_image_relevant_skips_and_an_image_change_ships(repo):
     base = repo("app/a.py")
     docs = repo("docs/notes.md")
-    assert _plan([_household("one")], docs, {"env-one": base})[0] == []
+    assert _plan([_household("one")], docs, {"one": base})[0] == []
     app = repo("Dockerfile")
-    assert _plan([_household("one")], app, {"env-one": base})[0] == ["one"]
+    assert _plan([_household("one")], app, {"one": base})[0] == ["one"]
 
 
-def test_the_registry_alone_is_not_image_relevant(repo):
+def test_the_deploy_machinery_is_not_image_relevant(repo):
+    # Editing how a deploy is done, or the template an operator starts from,
+    # must not restart every household.
     base = repo("app/a.py")
-    sha = repo("deploy/households.json")
-    assert _plan([_household("one")], sha, {"env-one": base})[0] == []
+    repo("deploy/bin/deploy_household.sh")
+    repo("deploy/terraform/modules/household/main.tf")
+    sha = repo("deploy/operator-template/households.json")
+    assert _plan([_household("one")], sha, {"one": base})[0] == []
 
 
 def test_an_already_deployed_commit_is_skipped(repo):
     sha = repo("app/a.py")
-    assert _plan([_household("one")], sha, {"env-one": sha})[0] == []
+    assert _plan([_household("one")], sha, {"one": sha})[0] == []
 
 
 def test_a_base_missing_from_history_deploys(repo):
     sha = repo("app/a.py")
-    names, notes = _plan([_household("one")], sha, {"env-one": "f" * 40})
+    names, notes = _plan([_household("one")], sha, {"one": "f" * 40})
     assert names == ["one"]
     assert "not in history" in notes[0]
 
@@ -203,17 +308,135 @@ def test_a_run_main_has_moved_past_deploys_nothing(repo):
     assert "moved on" in notes[0]
 
 
+def test_the_checkout_need_not_be_the_working_directory(repo, tmp_path, monkeypatch):
+    base = repo("app/a.py")
+    sha = repo("app/b.py")
+    checkout = Path.cwd()
+    monkeypatch.chdir(tmp_path)
+    targets, _ = dp.plan(
+        [_household("one")],
+        sha,
+        sha,
+        fetch=_fetch({_url("one"): base}),
+        git=dp.git_in(checkout),
+    )
+    assert [h["name"] for h in targets] == ["one"]
+
+
+def test_healthz_is_read_even_when_it_answers_503(monkeypatch):
+    # An unmounted KB answers 503 with a JSON body, and that body still says
+    # which commit is running.
+    monkeypatch.setattr(dp, "_get", lambda _url, _headers=None: b'{"commit": "abc"}')
+    assert dp.deployed("https://one.example") == (True, "abc")
+
+
+def test_an_app_that_never_answers_is_unreachable(monkeypatch):
+    def refuse(_url, _headers=None):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(dp, "_get", refuse)
+    monkeypatch.setattr(dp, "FETCH_PAUSE_SECONDS", 0)
+    assert dp.deployed("https://one.example") == (False, "")
+
+
 def test_the_output_is_a_matrix_the_deploy_job_can_read(repo, tmp_path, monkeypatch):
     sha = repo("app/a.py")
-    registry = _write(tmp_path, [_household("one")])
+    infra = {"members": ["someone@example.com"]}
+    household = _household("one-two", bead_prefix="onet", infra=infra)
+    registry = _write(tmp_path, [household])
     out = tmp_path / "out"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
-    monkeypatch.setattr(dp, "_gh", _gh({}))
-    args = ["--repo", "o/r", "--sha", sha, "--main-head", sha]
+    monkeypatch.setattr(dp, "_fetch", _fetch({}))
+    args = ["--sha", sha, "--main-head", sha, "--app-dir", str(Path.cwd())]
     assert dp.main([*args, "--registry", str(registry)]) == 0
-    lines = dict(line.split("=", 1) for line in out.read_text().splitlines())
+    text = out.read_text()
+    lines = dict(line.split("=", 1) for line in text.splitlines())
     assert lines["any"] == "true"
-    assert [h["fly_app"] for h in json.loads(lines["deploy"])] == ["app-one"]
+    (target,) = json.loads(lines["deploy"])
+    assert target["fly_app"] == "app-one-two"
+    assert target["secret_suffix"] == "ONE_TWO"  # noqa: S105 - a name, not a secret
+    # A job's outputs are printed in its log, and `infra` holds addresses.
+    assert "someone@example.com" not in text
+
+
+def test_a_provisioned_household_is_deployed_to_the_region_of_its_volume(repo):
+    # A first deploy creates the machine. Left to fly.toml's region it finds
+    # no volume there and makes a second one, away from the database.
+    sha = repo("app/a.py")
+    named = _household("named", infra={"members": {}, "fly_region": "lhr"})
+    default = _household("default", bead_prefix="dflt", infra={"members": {}})
+    by_hand = _household("byhand", bead_prefix="hand")
+    targets, _ = dp.plan(
+        [named, default, by_hand], sha, sha, fetch=_fetch({}), default_region="ams"
+    )
+    assert {t["name"]: t["fly_region"] for t in targets} == {
+        "named": "lhr",
+        "default": "ams",
+        # Made by hand, so fly.toml's region is its maker's choice.
+        "byhand": "",
+    }
+
+
+# --- CI's verdict, for a caller outside CI ----------------------------------
+
+
+def _checks(**conclusions: str):
+    names = {
+        "ruff": "ruff",
+        "ty": "ty",
+        "fast": "pytest (fast)",
+        "container": "pytest --container",
+        "deploy": "deploy checks",
+    }
+
+    def checks(_repo: str, _sha: str) -> dict[str, str]:
+        return {names[k]: v for k, v in conclusions.items()}
+
+    return checks
+
+
+ALL_GREEN = {
+    "ruff": "success",
+    "ty": "success",
+    "fast": "success",
+    "deploy": "success",
+}
+
+
+def test_ci_is_green_only_when_all_four_jobs_passed():
+    green = _checks(**ALL_GREEN, container="success")
+    assert dp.ci_green("o/r", "abc", green)[0] is True
+    for missing in (
+        _checks(**ALL_GREEN),
+        _checks(**ALL_GREEN, container="failure"),
+        _checks(**ALL_GREEN, container=""),
+    ):
+        ok, why = dp.ci_green("o/r", "abc", missing)
+        assert ok is False
+        assert "pytest --container" in why
+
+
+def test_the_required_checks_are_the_workflows_job_names():
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    for name in dp.REQUIRED_CHECKS:
+        assert f"name: {name}\n" in workflow
+
+
+def test_ci_that_cannot_be_read_deploys_nothing(repo, tmp_path, monkeypatch):
+    sha = repo("app/a.py")
+    registry = _write(tmp_path, [_household("one")])
+
+    def unreadable(_repo, _sha):
+        raise OSError("rate limited")
+
+    monkeypatch.setattr(dp, "_check_runs", unreadable)
+    monkeypatch.setattr(dp, "_fetch", _fetch({}))
+    out = tmp_path / "out"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    args = ["--sha", sha, "--main-head", sha, "--app-dir", str(Path.cwd())]
+    args += ["--registry", str(registry), "--require-ci", "--repo", "o/r"]
+    assert dp.main(args) == 0
+    assert "any=false" in out.read_text()
 
 
 # --- the app's side of the same rule ----------------------------------------
@@ -235,3 +458,20 @@ def test_the_default_prefix_is_kb_and_valid():
 @pytest.mark.parametrize("prefix", ["img", "K", "kb-2", "9kb", "abcdefghijk"])
 def test_a_prefix_the_registry_would_refuse_is_reported(prefix):
     assert _prefix_problems(prefix)
+
+
+def _healthz(monkeypatch, commit: str) -> dict:
+    cfg = dataclasses.replace(main_module.config, app_commit=commit)
+    monkeypatch.setattr(main_module, "config", cfg)
+    return json.loads(bytes(asyncio.run(main_module.healthz()).body))
+
+
+def test_healthz_reports_the_commit_the_deploy_passed(monkeypatch):
+    assert _healthz(monkeypatch, "abc123")["commit"] == "abc123"
+
+
+def test_healthz_reports_no_commit_rather_than_an_empty_one(monkeypatch):
+    # The planner reads a missing commit as "unknown, deploy". An empty
+    # string would mean the same, but `null` is what the other fields here
+    # use for "not told".
+    assert _healthz(monkeypatch, "")["commit"] is None

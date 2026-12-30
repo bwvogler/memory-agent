@@ -117,6 +117,12 @@ authentication completely and the app logs an error at startup saying so.
 
 ## Deploy
 
+The steps below make one household by hand. To have them done for you, and
+to run several households on your own domain, start a private repository from
+[`deploy/operator-template/`](deploy/operator-template/README.md): Terraform
+makes the databases, the hostname and the Access application, and a workflow
+deploys the app to each household.
+
 **1. Postgres.** Any provider, free tier is fine. Note its region.
 
 **2. Fly.** Same region as the database.

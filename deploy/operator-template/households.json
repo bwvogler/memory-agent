@@ -1,0 +1,19 @@
+{
+  "households": [
+    {
+      "name": "smiths",
+      "host": "fly",
+      "fly_app": "memory-agent-smiths",
+      "url": "https://memory-agent-smiths.fly.dev",
+      "bead_prefix": "sm",
+      "infra": {
+        "members": {
+          "alex@example.org": "Alex",
+          "sam@example.org": "Sam"
+        },
+        "proxied": false,
+        "mount_role": false
+      }
+    }
+  ]
+}
