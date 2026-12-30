@@ -48,7 +48,9 @@ their own from the same template.
    with `Zone / DNS / Edit` on that zone and `Account / Access: Apps and
    Policies / Edit` and `Account / Access: Service Tokens / Edit` on the
    account.
-3. **Neon.** An account and an API key.
+3. **Neon.** An account and a personal API key. Also note the organization's
+   id, from its Settings page (`org-...`): Neon refuses to make a project
+   without one, and it goes in `operator.json` as `neon_org_id`.
 4. **Fly.** An organization with billing set up, and a token that may create
    apps in it:
 
@@ -104,8 +106,17 @@ their own from the same template.
 2. Push. The `infra` run's summary shows the plan. Read it: a new household
    adds resources and changes none of another's.
 3. Run `infra` by hand with **apply** ticked. It makes the databases, the DNS
-   record, the Access application and the Fly app, stores the household's
-   deploy token as `FLY_API_TOKEN_<NAME>`, and stages the app's settings.
+   record, the Access application and the Fly app, and stages the app's
+   settings. Its last step is the household's deploy token, and with an
+   organization token Fly refuses that, so this first apply ends red with
+   the command to run. Make the token where you are logged in to Fly:
+
+   ```bash
+   fly tokens create deploy -a memory-agent-smiths
+   ```
+
+   Store its whole output as the repository secret `FLY_API_TOKEN_SMITHS`
+   and run `infra` with **apply** again, which now has nothing left to do.
 4. Give the app its model key, from your own machine (it is the one secret
    Terraform does not hold):
 

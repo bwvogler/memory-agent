@@ -78,7 +78,17 @@ if [ -n "${APP_HOSTNAME:-}" ]; then
   fi
 fi
 
-# A deploy token is scoped to this one app. It is made once: a second one
+# Staged, not set: nothing restarts. A new app has no machine yet and reads
+# these at its first deploy. An existing one keeps running on what it has
+# until its next deploy - or until `fly secrets deploy -a <app>`, which
+# restarts it and is the operator's call.
+if [ -n "${APP_SECRETS:-}" ]; then
+  printf '%s\n' "$APP_SECRETS" | flyctl secrets import --stage -a "$FLY_APP"
+  echo "Staged $(printf '%s\n' "$APP_SECRETS" | grep -c '=') settings on $FLY_APP; they apply at its next deploy."
+fi
+
+# Last, because it is the step a token may be refused: the settings above
+# are staged either way. A deploy token is scoped to this one app. It is made once: a second one
 # would leave the first valid and unaccounted for. To replace it, delete the
 # secret and revoke the old token (fly tokens list -a <app>), then run again.
 if [ -n "${DEPLOY_REPO:-}" ] && [ -n "${SECRET_SUFFIX:-}" ]; then
@@ -89,18 +99,16 @@ if [ -n "${DEPLOY_REPO:-}" ] && [ -n "${SECRET_SUFFIX:-}" ]; then
   if grep -qx "$secret" <<<"$secrets"; then
     echo "Secret $secret exists on $DEPLOY_REPO."
   else
-    token=$(flyctl tokens create deploy -a "$FLY_APP" --name "deploy from $DEPLOY_REPO" --expiry 8760h)
+    # An organization token cannot make one: Fly answers "Not authorized to
+    # access this createlimitedaccesstoken". Everything above is done by
+    # then, so say what is left and how to do it, and fail so nobody takes
+    # the household for deployable.
+    if ! token=$(flyctl tokens create deploy -a "$FLY_APP" --name "deploy from $DEPLOY_REPO" --expiry 8760h); then
+      echo "::error::Fly would not make a deploy token for $FLY_APP with this token. Make one yourself, where you are logged in to Fly: 'fly tokens create deploy -a $FLY_APP'. Store its whole output as the secret $secret on $DEPLOY_REPO, then run this again." >&2
+      exit 1
+    fi
     printf '%s' "$token" | gh secret set "$secret" --repo "$DEPLOY_REPO"
     unset token
     echo "Stored a deploy token for $FLY_APP as $secret on $DEPLOY_REPO. It expires in a year."
   fi
-fi
-
-# Staged, not set: nothing restarts. A new app has no machine yet and reads
-# these at its first deploy. An existing one keeps running on what it has
-# until its next deploy - or until `fly secrets deploy -a <app>`, which
-# restarts it and is the operator's call.
-if [ -n "${APP_SECRETS:-}" ]; then
-  printf '%s\n' "$APP_SECRETS" | flyctl secrets import --stage -a "$FLY_APP"
-  echo "Staged $(printf '%s\n' "$APP_SECRETS" | grep -c '=') settings on $FLY_APP; they apply at its next deploy."
 fi
