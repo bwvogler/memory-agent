@@ -1,0 +1,5 @@
+# The app repository, checked out here by the workflows.
+/app/
+.terraform/
+*.tfplan
+tfplan

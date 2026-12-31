@@ -77,6 +77,11 @@ the TigerFS workspace.
   advise three existing rules, logged beside what the rule did, and off without
   a key (`docs/decisions/0022`)
 - `app/config.py` — all config read from environment variables
+- `deploy/` — how a household is made and deployed, run by an operator's
+  private repository as well as this one's CI: `bin/` (the deploy and
+  provisioning scripts), `terraform/modules/household`, and
+  `operator-template/`, what such a repository starts from
+  (third amendment to `docs/decisions/0023`)
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
 - `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one, sites) plus example wiki folders; editable in the KB
 - `static/` — web UI (chat at `/`, wiki view at `/kb`); `view.js` is the
@@ -908,7 +913,16 @@ of its own, whether the role it connected as can change any table, and does
 not send the query if so: that is how the owner's URL, or the mount role's,
 under the read-only name is caught, however it is spelled.
 
-**Ideas about the image live in a second ledger, in git.** The agent is the
+**Ideas about the image used to be pulled into a second ledger in git, and
+no longer are.** That ledger (`.beads/`) is retired: see **The work ledger**
+below. An `image` task now stays in prod's task ledger, where the Tasks view,
+`scripts/fly.sh tasks export --label image` and the `prod-query` skill read
+it. What follows is how the pull worked, kept because `kb-` ids, the
+`docs/shipped-beads.jsonl` manifest and ADR 0010 only make sense with it. The
+manifest itself is still live: it closes a task in **prod's** ledger at the
+next deploy and has nothing to do with `bd`.
+
+The agent is the
 only user who sees this product from the inside, and most of what it files is
 about the app rather than the wiki — which it cannot touch: no repo, no git, a
 read-only image. Those tasks are labelled `image` and created `deferred`, out of
@@ -1001,7 +1015,8 @@ comes back rather than being nagged about.
 The deferred-work guard is scoped to sessions with a live mount, since this is
 also where the app is developed, and it offers two ledgers: wiki content to
 prod's task ledger (`scripts/fly.sh --write tasks add`) where the household
-agent can act on it, app work to this repo's committed `.beads/`.
+agent can act on it, app work to a GitHub issue on this repository, and a
+command that creates one counts as filing (`filed_an_issue`).
 
 What stays lost is stated rather than patched: no signal bead, no conversation
 event, no `AGENT_GUIDE.md` in the prompt, no Revert button. The `kb-direct`
@@ -1483,7 +1498,7 @@ were taken from TypeSafe's OpenAPI document and then checked against the
 service: `tests/test_live_decide.py` (needs `--live` and a key) passes, and
 the amendment in ADR 0022 records the first measured answers and latencies.
 That proves the wire format and that a passage inside a question is read; it
-fits no threshold, so `img-u33` still gates enforcing anything. `conftest.py`
+fits no threshold, so `img-u33` (issue #90) still gates enforcing anything. `conftest.py`
 blanks the key for every fast-tier
 test and for the container stack in both tiers, for the reason it blanks
 Voyage's. See `docs/decisions/0022`, including what each purpose sends.
@@ -1898,10 +1913,11 @@ The reason is isolation: in one process two wikis are two directories in one
 filesystem namespace, kept apart only by permissions and hooks.
 
 Its two prerequisites have landed (the amendment in ADR 0023), and no second
-household exists yet. `deploy/households.json` is the registry, one entry per
-deployment with its app, GitHub environment, URL, host and bead prefix.
-`scripts/deploy_plan.py` replaces the inline `plan deploy` step and diffs each
-household against the last commit *its own* environment deployed; `fly deploy`
+household exists yet. `households.json` is the registry, one entry per
+deployment with its app, URL, host and bead prefix, and it lives in the
+operator's private repository, not here (below).
+`scripts/deploy_plan.py` diffs each
+household against the commit *that household's app* reports running; `fly deploy`
 is a matrix over the households it selects. `BEADS_PREFIX` (default `kb`) is
 validated by `config.validate()` against the same rule the registry uses,
 passed by the deploy with `--env` and reported by `/healthz`. It decides
@@ -1924,6 +1940,133 @@ private deployment repository that holds the registry, the deploy workflow and
 the tokens, and checks this one out. It also records two things no
 arrangement changes: every household runs what main holds, and the operator
 can reach every household's data until that household hosts itself.
+
+**That private repository holds config and secrets, and nothing that does
+work.** The third amendment in ADR 0023 turned the split round so that
+another person can run their own households on their own domain from a copy
+of `deploy/operator-template/`: `operator.json` (their accounts, their
+domain, and which commit or branch of which app repository they run),
+`households.json`, and two thin workflows that check this repository out at
+that ref and run its scripts. A fix to a deploy step reaches every operator
+following the ref. One private repository per operator, never shared: its
+secrets can deploy every household in it.
+
+Three things the move forced, each of which the old arrangement got for free.
+**The app says which commit it runs**: the deploy passes `--env APP_COMMIT`,
+`/healthz` reports `commit`, and that is the planner's base, because a
+deployment recorded by a private repository carries that repository's commit
+and not the app's. An app that does not answer is deployed when a person or a
+poke asked and never by the hourly timer, or a dead app would be redeployed
+every hour. **A deploy token is a repository secret named for its household**
+(`FLY_API_TOKEN_<NAME>`, `deploy_plan.secret_suffix`), since GitHub Free has
+no environments in a private repository. **CI's verdict is read, not waited
+on**: with no `needs:` edge the planner asks for the commit's check runs by
+name (`REQUIRED_CHECKS`, held to `ci.yml`'s job names by a test) and deploys
+nothing it cannot confirm passed. A commit can carry a job more than once (a
+pull request's head has two check suites, and a branch pushed while it points
+at main's head adds its run to main's commit), so a name passes when a run of
+it succeeded and none failed or is still going. A cancelled or skipped run is
+left out of that: CI cancels a branch's run when the branch is pushed again,
+and counted, it vetoed main's own green run on three of main's last forty
+commits.
+
+`deploy/bin/deploy_household.sh` is the idle wait, the secret staging,
+`flyctl deploy` and the `/healthz` check, moved out of `ci.yml` so every
+operator runs the same steps; this repository's own deploy job calls it too.
+It also fails unless the app comes back reporting the commit it was sent.
+From an operator's repository it is told which commit of *that* repository
+the run was planned from (`CONFIG_REPO`, `CONFIG_REF`, `CONFIG_SHA`) and
+deploys nothing once that branch has moved: a pinned app commit cannot move,
+but the pin is a line in `operator.json`, and a re-run of an old run still
+carries the old one.
+`deploy/` is not image-relevant, so editing it restarts nobody.
+
+Terraform makes a household except on Fly, which has had no provider since
+2024: `deploy/terraform/modules/household` creates the Neon project and both
+databases, the DNS record, the Access application and policies, and runs
+`deploy/bin/fly_household.sh`, which only ever adds what is missing. Keep
+four things. No database password is in the state: connection strings come
+from ephemeral resources and reach Fly on stdin. The mount role is made **by
+SQL** (`deploy/bin/mount_role.sh`), because a role made through Neon's API
+joins `neon_superuser`; the script refuses a role that is a member of
+anything and never changes the password of a role the app already holds a
+connection string for, since a staged secret does not reach a running app
+until its next deploy. It asks Fly which case it is in, because the password
+is made fresh each run and kept nowhere: a role the app holds nothing for is
+one an earlier run failed to hand over, and that one gets a new password.
+Every listing either script reads from Fly or GitHub is read whole before it
+is searched, and the search's answer is read into a variable before it is
+tested: inside an `if`, a listing that failed, a `jq` that is missing or
+output that is not the list expected all read as "not there", and what
+follows is a second volume, a second token or a changed password. Nothing is
+destroyed by an apply (`prevent_destroy` on the project and the Access
+application), so removing a registry entry fails the plan. Taking one down
+is `deploy/bin/remove_household.sh`, run by the template's `remove
+household` workflow and by hand only: it refuses a household or a Fly app
+the registry still lists, deletes nothing without the words `remove <name>`,
+and finds each thing by the name the module gave it, so it does not need
+the Terraform state. A listing that fails or comes back in another shape is
+a failure, never "already gone", and the state is left alone unless
+everything else went. A household's deploy
+token is not one Fly issued: Fly refuses an organization token that request
+(measured on the first real apply), so the script narrows the organization
+token itself to the one app, the builder and reads
+(`flyctl tokens attenuate`, no request to Fly), and never without that
+app's own numeric id, which comes from Fly's Machines API because
+`flyctl apps list --json` always prints it as 0 (measured). That copy is
+revoked with the organization token. Terraform hides a provisioner's output when it was
+handed an ephemeral value, so both provisioning scripts also write each
+outcome line to the run's summary (`say`), never a secret.
+Fly accepts it for a deploy: the throwaway household's first pipeline
+deploy after its apply ran on one (measured). And a provisioned
+household's Fly region travels to the deploy (`deploy_plan.region_of`,
+`--primary-region`): a first deploy creates the machine, and in `fly.toml`'s
+region it would find no volume and make a second one away from its database.
+
+Four settings on an Access application are left as the dashboard has
+them (`ignore_changes`): Managed OAuth, the identity providers allowed,
+auto-redirect and the cookie setting, plus `connection_rules` on a policy.
+Terraform reads a setting the configuration leaves out as one to clear, and
+the first plan against a household made by hand would have switched Managed
+OAuth off. Only those: any other setting changed in the dashboard is still
+cleared by the next apply. A service token cannot be protected the same
+way. The provider defaults `client_secret_version` to 1, so an imported
+token's first plan sets it, and a secret is replaced when that number goes
+up: read the token's version before applying an import.
+
+The registry check refuses an unknown key inside `infra`
+(`deploy_plan.INFRA_KEYS`, held to the module's `variables.tf` by a test),
+because Terraform does not: converting to the module's object type drops a
+key the type does not name, so `region` for `fly_region` made the household
+in the default region without a word.
+
+A bead prefix must also not be one `docs/shipped-beads.jsonl` names, unless
+the registry claims it (`manifest_prefixes`, `--own-prefix`): the manifest
+closes ids in every deployment running the image, so another operator's
+household named `kb` would have its tasks closed by this repository's
+shipped work.
+
+Done: the owner's private repository ran by hand against production and
+answered "already deployed", and this repository's deploy jobs, its
+`deploy/households.json` and `tick.yml` are gone (the fourth amendment in
+ADR 0023). The module has been proven on a throwaway
+household: Terraform and the scripts made it, the pipeline deployed it on a
+deploy token narrowed from the organization's, sign-in worked, and its
+operator reported it mounted on the restricted role (not read here). The existing household
+has since been imported (the last amendment in ADR 0023): its first plan
+would have switched Managed OAuth off, which is where the `ignore_changes`
+above and `infra.neon_database`, `neon_role`, `sessions_database` and
+`neon_pooled` come from. An import's first apply stages the app's settings
+again, so compare `fly secrets list` digests with the deployed ones before
+the deploy: Neon's spelling of the database URL is not the one a hand-made
+household runs on (#127). The throwaway
+household was then taken down by `remove_household.sh`: a listing run, then
+the real one, which deleted the Fly app, the Neon project, the Access
+application and policy, the DNS record and the token secret (as the run
+reported; not read here). Not exercised: Managed OAuth, the script's own
+`terraform state rm` and its service-token step (that household had been
+taken out of the state by hand and had no token), and the `household` input
+run by hand.
 
 **The work ledger is a table** (ADR 0024, accepted); see **Task state lives
 in a table** above. The KB database rather than the session one, because the
@@ -1956,15 +2099,17 @@ writes, renames and deletes, the root shows only `memory`, and DROP and
 workspace creation are refused by the database. One grant names
 `public.memory`, because a workspace is a `tigerfs` table presented through a
 view in `public` - "rights on the `tigerfs` schema only" does not mount a
-wiki. What is not yet done is production: the role does not exist there, and
-the app has never *booted* on a restricted mount, only been probed beside one.
+wiki. Production mounts with such a role (`KB_MOUNT_DATABASE_URL` is set
+there, and the role is a member of nothing, on its operator's report);
+`mount_exposes` there has not been read from this repository.
 `/healthz` reports `mount_exposes` - the names beside `memory/` at the mount
 root - so `[]` is how you know it worked.
 
 **The agent runs on a timer, and the clock is outside the app.** A schedule is
 a stored request a person approved; a run is an ordinary conversation turn
-nobody typed (`app/schedule.py`). `.github/workflows/tick.yml` requests
-`/healthz` every hour, which wakes the suspended machine, and keeps
+nobody typed (`app/schedule.py`). The deploy workflow in the operator's
+private repository runs `scripts/tick.sh` every hour, which requests
+`/healthz`, which wakes the suspended machine, and keeps
 requesting it while `busy` is true - the host counts proxy requests, so that
 polling is what stops an unattended run being frozen halfway. `busy` therefore
 includes a due schedule (`schedule.due_now`, cached, never a query).
@@ -2541,9 +2686,11 @@ add rules to `ALL` in a patch release and ty is pre-1.0; either drifting turns a
 unrelated PR red, which is how a team learns to ignore CI. The commit hook is not
 a third place, because it reads the pins out of `requirements-dev.txt`.
 
-CI runs four jobs on every push: ruff, ty, the fast pytest tier, and
-`pytest --container`. A push to `main` adds `plan deploy` and `fly deploy`,
-which need all four (see **Deploying**). The commit hook deliberately runs only the static checks —
+CI runs five jobs on every push: ruff, ty, the fast pytest tier,
+`pytest --container`, and `deploy checks` (shellcheck, actionlint, and
+`terraform fmt` and `validate` over `deploy/`, none of which the Python jobs
+read). A push to `main` adds `notify deploy`,
+which needs all five (see **Deploying**). The commit hook deliberately runs only the static checks —
 a commit hook that stands up Docker and Postgres gets bypassed with
 `--no-verify` until it may as well not be installed. `dev-checks` has the
 `scripts/install-hooks.sh` and blame-ignore setup commands.
@@ -2653,45 +2800,53 @@ see `scripts/dev-readonly-role.sql`.
 
 ## Deploying
 
-**Merging to `main` deploys.** Two jobs at the end of `.github/workflows/ci.yml`
-do it once lint, types and both test tiers pass, with no approval step - the
-merge is the decision. `plan deploy` decides whether there is anything to ship;
-`fly deploy` waits for `/healthz` to stop reporting `busy` so a running turn is
-not cut off (30 minutes at most, since a turn past its own 15-minute timeout is
-wedged and a restart is the cure), runs `flyctl deploy --remote-only`, and fails
-unless `/healthz` then reports `kb_mounted` and `transcripts: ready`.
+**Merging to `main` deploys, and the deploy runs in the operator's private
+repository.** `notify deploy`, the last job in `.github/workflows/ci.yml`,
+runs once lint, types, both test tiers and the deploy checks pass, with no
+approval step - the merge is the decision. It deploys nothing itself: it
+starts the `deploy` workflow in the private repository named by the
+`DEPLOY_REPO` variable (`deploy/operator-template/` is what that repository
+holds). That workflow reads this commit's check runs, runs
+`scripts/deploy_plan.py` against its own `households.json`, and for each
+household that is behind runs `deploy/bin/deploy_household.sh`, which
+waits for `/healthz` to stop reporting `busy` so a running turn is not cut off
+(30 minutes at most, since a turn past its own 15-minute timeout is wedged and
+a restart is the cure), runs `flyctl deploy --remote-only`, and fails unless
+`/healthz` then reports `kb_mounted`, `transcripts: ready` and the commit it
+was sent. **A green run here therefore says the poke was sent, not that the
+deploy passed**: the deploy's result is a run in the private repository.
 
-The part to preserve is what `plan deploy` diffs against: **the last commit
-actually deployed**, read from each household's own environment's deployment
-history (`deploy/households.json`; today one household, on `production`),
-never the previous push. Main's runs are not cancelled once started,
-but GitHub keeps only one *pending* run per concurrency group and a newer one
-replaces it - so an app change whose run was replaced, or whose run failed,
-would otherwise be merged, skipped by the next docs-only merge with a green
-job, and never deployed. That is also why `fly deploy` is a separate job that
-runs only when there is something to ship: a run that skipped but still
-recorded a successful deployment would move the base past undeployed code. A
-run whose commit main has already moved past skips too, and `fly deploy`
-re-checks that its commit is still main's head - failing, not passing, if not
-- because "Re-run failed jobs" reuses the plan's old answer. Re-running an old
-main run is therefore harmless rather than a rollback.
+The part to preserve is what the plan diffs against: **the commit each
+household's app reports running** (`/healthz` `commit`), never the previous
+push. That is what makes everything around it safe to lose. GitHub keeps
+only one *pending* run per concurrency group and a newer one replaces it, a
+poke can fail to arrive, and a deploy can fail; in each case the app still
+reports the old commit, so the next run, poked or hourly, deploys it. The
+same workflow runs every hour, which is the backstop for a lost poke and the
+clock behind scheduled runs. A hand deploy passes no `APP_COMMIT`, so the
+app then reports no commit and the next run deploys it again; do not run one
+while a pipeline deploy is in flight, since two deploys restart the one
+machine twice. The way to redeploy a household that is already on the
+commit is the workflow's `household` input, which the planner takes as
+`--force`: that one household is deployed anyway, through the same script,
+and a timer or an unknown name asking is refused.
 
-The token lives on the household's environment (`production` for today's
-one) rather than the repo, so no other job can read it. It is a deploy token
-scoped to that one app:
+Two tokens, in two places. The poke's is `DEPLOY_DISPATCH_TOKEN` on this
+repository's `deploy-notify` environment, which only `main` may use: a
+fine-grained token with Actions: write on the private repository and nothing
+else. It expires, a year at most; `notify deploy` then goes red and deploys
+arrive on the hourly run until it is replaced. Each household's deploy token
+is a repository secret in the private repository, `FLY_API_TOKEN_<NAME>`:
 
 ```sh
 fly tokens create deploy -a memory-agent-proud-island-3747
 ```
 
-stored as `FLY_API_TOKEN` (the whole output, `FlyV1 ` prefix included) on that
-environment. Without it a merge that changes the image fails the job loudly
-rather than skipping it. `fly deploy` by hand still
-works for an emergency, but do not run it while a pipeline deploy is in
-flight - two deploys restart the one machine twice.
+stored whole, `FlyV1 ` prefix included. This repository holds no Fly token.
 
 One app secret travels through the pipeline instead of `fly secrets set`:
-`TYPESAFE_API_KEY`, if set on the `production` environment, is staged on Fly
+`TYPESAFE_API_KEY_<NAME>`, if set as a secret in the private repository, is staged on Fly
+as `TYPESAFE_API_KEY`
 (`flyctl secrets import --stage`, value on stdin) just before `flyctl deploy`,
 which applies it without a second restart. Unset is skipped; set-but-unstageable
 fails the job, because a deploy that silently dropped the key would look like
@@ -2708,12 +2863,57 @@ overwritten.
 
 ## The work ledger
 
-This section is about **this repository's** ledger, which stays on `bd`; the
-deployed one is a table (ADR 0024, above). `bd ready` is the source of truth for
-what is open here. This file deliberately keeps
-no snapshot of the backlog — a list here would be wrong within a week. The
+**This repository's bead ledger is retired.** Do not file, close, pull or
+export a bead: no `bd create`, `bd close`, `scripts/beads-pull.sh` or
+`bd export`, and no `.beads/issues.jsonl` in a commit.
+
+**Work on the app or this repository is tracked as GitHub issues on this
+repository.** Something found and not done is filed as an issue, in the same
+session that found it, and named in the pull request's description; saying it
+in chat is not filing it. The pull request that does the work closes the issue
+(`Fixes #N`). A decision worth keeping still goes in an ADR. From a cloud
+session:
+
+```sh
+gh api repos/bwvogler/memory-agent/issues -f title="Short, specific title" \
+  -F body=@issue.md -f 'labels[]=bug'     # or enhancement
+```
+
+and `gh issue create` does the same from a laptop. Write the body for someone
+with no memory of the session: what needs doing, where, and why.
+
+Two limits. **This repository is public, so an issue is public**: it never
+quotes wiki content, chat text, a production row or anything else about the
+household, and a defect found by reading production is described, not pasted.
+And an issue is for the app. Work on the wiki's *content* (a page to write, a
+folder to restructure) goes to production's task ledger, where the household
+agent can act on it: `scripts/fly.sh --write tasks add`, with the person's
+say-so.
+
+`.beads/issues.jsonl` stays in the repository as the frozen record of the old
+ledger. The beads that were open on the day it stopped and still worth doing
+are issues now, labelled `from-beads`; `.beads/MOVED.md` maps each bead id to
+its issue, and says which were already done. An `img-` or `kb-` id in this
+file, an ADR or a commit message still names a line in `issues.jsonl`, and
+that table says where it went.
+
+Three things are not retired, and are easy to take for part of it:
+
+- **The deployed task ledger** (ADR 0024) is a table and is in use. The
+  `prod-ops` skill reaches it.
+- **`docs/shipped-beads.jsonl`** still closes a task in prod's ledger at the
+  next deploy. Append a line when a change resolves a task that exists there.
+- **`.beads/hooks`** is where git's hooks live (`core.hooksPath`), so the
+  ruff and ty commit check runs from there. Leave the directory alone.
+
+The rest of this section is the history of the `bd` ledger: what went wrong
+with it and why. It describes nothing a session should do now.
+
+This section was about **this repository's** ledger, which stayed on `bd`; the
+deployed one is a table (ADR 0024, above). `bd ready` was the source of truth for
+what was open here. The
 `prod-ops` skill has the commands for reaching the deployed ledger, and `ship`
-has the ritual for closing a bead after its code lands.
+has what is left of the ritual for a change that resolves a prod task.
 
 **With one exception, and it is upstream's: a blocking edge between the two
 prefixes does not block.** `bd dep add kb-x img-y` is accepted, stored, and

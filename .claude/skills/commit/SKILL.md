@@ -18,11 +18,10 @@ copying a generic commit-message habit produces something visibly off-house.
 1. Only commit when explicitly asked — this skill exists to be invoked
    directly, never to fire on its own judgment about whether code "looks
    ready."
-2. **If `.beads/` state changed this session, run
-   `bd export -o .beads/issues.jsonl` and stage it before committing.** bd's
-   own pre-commit hook refuses to auto-export when run as a git hook
-   (`auto-export: skipping — running as git hook`), so skipping this step
-   ships a stale ledger that *looks* committed.
+2. **Never stage `.beads/issues.jsonl`.** This repo's bead ledger is retired
+   and that file is a frozen record (CLAUDE.md, "The work ledger"). Work that
+   is left over is a GitHub issue, not a bead; a commit that resolves one says
+   `Fixes #N` in its body.
 3. **Before claiming a commit is or isn't pushed, check `git ls-remote origin
    <branch>` — never infer from `git status` alone.** bd's own backup pushes
    the branch on its own whenever the bead database changed and its 15-minute
@@ -72,7 +71,8 @@ in this repo; don't add one.
 
 1. `git status`, `git diff --staged` and `git diff`, and `git log -5` to see
    what's actually changing and refresh the voice.
-2. If beads changed: `bd export -o .beads/issues.jsonl` and stage it.
+2. Check nothing under `.beads/` is staged, except a deliberate change to
+   `.beads/MOVED.md` or `.beads/hooks`.
 3. Draft the subject and body per the rules above.
 4. Commit via a heredoc, to avoid quoting problems:
    ```sh

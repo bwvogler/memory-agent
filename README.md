@@ -117,6 +117,12 @@ authentication completely and the app logs an error at startup saying so.
 
 ## Deploy
 
+The steps below make one household by hand. To have them done for you, and
+to run several households on your own domain, start a private repository from
+[`deploy/operator-template/`](deploy/operator-template/README.md): Terraform
+makes the databases, the hostname and the Access application, and a workflow
+deploys the app to each household.
+
 **1. Postgres.** Any provider, free tier is fine. Note its region.
 
 **2. Fly.** Same region as the database.
@@ -323,23 +329,22 @@ scratch, the SDK transcripts — attached to exactly one machine
 
 ```bash
 scripts/fly.sh doctor            # slug, volume usage, bd versions
-scripts/fly.sh bd ready --json   # the deployed ledger
+scripts/fly.sh tasks export      # the deployed task ledger, as JSONL
 scripts/fly.sh run ls -la /work
 scripts/fly.sh shell
 ```
 
-It is read-only by default: `bd close` and friends need `--write`, because that
-graph sits on an unreplicated volume and no savepoint covers it. Two things it
+It is read-only by default: `tasks add`, `update` and `note` need `--write`,
+because no savepoint covers the task ledger. Two things it
 handles that a hand-written `fly ssh` does not — the machine is suspended
 (`min_machines_running = 0`, and SSH is not proxy traffic, so it must be woken
 over HTTP first), and `flyctl ssh console -C` runs no shell, strips quote
 characters and splits on whitespace, so any argument containing a space arrives
 mangled unless it is encoded.
 
-Keep local `bd` on the version the `Dockerfile` pins. bd refuses to open a
-database written by a newer schema, and this repo now has a `.beads` of its own
-— a newer local bd would upgrade it in place. `scripts/fly.sh doctor` prints
-both versions side by side.
+This repo's own bead ledger (`.beads/`, `bd`) is retired. Work on the app is
+tracked as GitHub issues on this repository; `CLAUDE.md` ("The work ledger")
+has the rule and `.beads/MOVED.md` says where each old bead went.
 
 ## Curating the wiki with Claude Code
 
@@ -381,8 +386,8 @@ append into the mount is refused; a write to an *unmounted* mountpoint is refuse
 a write to a *read-only* mount is refused, naming the database, because that one
 reports success and reaches nothing; and the first write opens
 `savepoint:laptop-<session-id>` over the whole workspace. Ending a turn having
-deferred work without filing a bead is blocked too, and offers both ledgers —
-wiki content to the volume, app work to this repo's `.beads`.
+deferred work without filing it is blocked too, and offers both places —
+wiki content to production's task ledger, app work to a GitHub issue here.
 
 What this route does *not* give you, and what the skill makes the agent say
 rather than leave you to discover: no signal bead, no conversation event, no
@@ -411,7 +416,7 @@ app/
   main.py            HTTP surface
 static/index.html    Minimal chat UI, SSE, per-turn revert button
 skills/kb-curator/   Teaches the agent how to tend the knowledge base
-scripts/             Operational tooling: mount-kb.sh, fly.sh, beads-pull.sh,
+scripts/             Operational tooling: mount-kb.sh, fly.sh, prod_query.py,
                      kb_guard_hook.py (the laptop-side guards), plus the
                      original Phase 0 de-risking spikes
 .claude/             Claude Code's own config for this repo — skills, and the

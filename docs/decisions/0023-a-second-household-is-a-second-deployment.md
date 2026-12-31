@@ -318,3 +318,472 @@ needs to sit with anyone else.
 
 **When to revisit:** before a second household's entry is added, if that
 household is not the owner's.
+
+## Amendment: the machinery stays public, and a private repository holds only an operator's config
+
+The amendment above put the planner, its tests and the deploy workflow in
+the private repository. That was drawn for one operator. Asked whether
+another person could run their own households on their own domain "with just
+another config", the answer under that split was no: they would copy the
+machinery, and every fix to it would have to be copied again.
+
+**So the split is the other way round. Everything that does the work is in
+this repository, and a private repository holds two JSON files and
+secrets.** One private repository per operator, made from
+`deploy/operator-template/`. Nobody shares one, because its secrets can
+deploy every household in it.
+
+- `operator.json` names the operator's accounts, their domain, and which
+  commit or branch of which app repository they run (`app_repo`, `app_ref`).
+- `households.json` is the registry, with an optional `infra` object per
+  household: its members, hostname and regions.
+- The two workflows there are thin. Each checks this repository out at
+  `app_ref` and runs its scripts: `scripts/deploy_plan.py`,
+  `deploy/bin/deploy_household.sh`, and Terraform against
+  `deploy/terraform/modules/household`. A fix to a deploy step reaches every
+  operator who follows the ref, with nothing re-copied.
+
+**The move forced three changes, and each is a thing the old design got for
+free.**
+
+1. **The app says which commit it runs.** The planner's base was the last
+   successful deployment in the household's GitHub environment. A deployment
+   recorded by a private repository carries that repository's commit, not
+   the app's. The deploy now passes `--env APP_COMMIT=<sha>`, `/healthz`
+   reports it as `commit`, and the planner diffs against that. It is a
+   better base than the one it replaces: it is what is running, not what a
+   job once claimed. An app that does not answer is deployed when a person
+   or a poke asked, and is not deployed by the hourly timer, so a dead app
+   is a red run every hour and not a redeploy every hour.
+2. **A token is a repository secret named for its household.** GitHub Free
+   has no environments in a private repository, which is where each token
+   lived. `FLY_API_TOKEN_<NAME>` is picked by the matrix. Any workflow in
+   that private repository can read every token in it; only its operator
+   pushes there.
+3. **CI's verdict is asked for, not waited on.** The public deploy job had
+   `needs:` on the test jobs. A private repository has no such edge, so the
+   planner reads the commit's check runs by name
+   (`deploy_plan.REQUIRED_CHECKS`, held to `ci.yml`'s job names by a test)
+   and deploys nothing it cannot confirm passed. A commit can carry a job
+   more than once: a pull request's head has two check suites, and a branch
+   pushed while it points at main's head adds its own run to main's commit.
+   So a name passes when a run of it succeeded and none failed or is still
+   going. A cancelled or skipped run is left out, because CI cancels a
+   branch's run when the branch is pushed again; counted, it vetoed main's
+   own green run on three of main's last forty commits.
+
+**The trigger is a poke plus an hourly check.** CI here will start the
+owner's private workflow after a merge passes, with a token that can only
+start workflows there. The poke carries nothing: the private run resolves
+the ref's head and reads CI itself. The hourly run is what catches a poke
+that never arrived, and is the clock ADR 0030 needs, so `tick.yml` moves
+there too, as the last step of the plan job. Another operator following
+this repository gets no poke and deploys on their hourly run.
+
+**Terraform makes a household, except on Fly.** The module creates the Neon
+project and both databases, the DNS record, the Access application and its
+policies, and an optional service token for `/mcp`. Fly archived its
+provider in 2024, so the app, volume, certificate and deploy token are made
+by `deploy/bin/fly_household.sh`, which Terraform runs and which only ever
+adds what is missing. Four choices in it:
+
+- **No database password is in the state.** Connection strings are read
+  through ephemeral resources and handed to Fly on stdin.
+- **The mount role is made by SQL** (`deploy/bin/mount_role.sh`), after the
+  first deploy. A role made through Neon's API is a member of
+  `neon_superuser`, which is every right `scripts/kb-mount-role.sql`
+  withholds. The script refuses a role that is a member of anything, and
+  never changes the password of a role the app already holds a connection
+  string for: a staged secret does not reach a running app until its next
+  deploy, so a changed password would lock the wiki out at the next cold
+  start. It asks Fly which case it is in. A role the app holds nothing for
+  is one an earlier run made and then failed to hand over; the password is
+  made fresh each run and kept nowhere, so that role is given a new one.
+  Not being able to tell, from a listing that failed or is not the list
+  expected, is a stop and never a "holds nothing".
+- **Nothing is destroyed by an apply.** The Neon project and the Access
+  application carry `prevent_destroy`, so removing a registry entry fails
+  the plan. Taking a household down is done by hand.
+- **Apply is a button.** A push shows the plan; nothing changes until the
+  workflow is run with apply ticked.
+
+**The bead prefix rule got a second half.** `docs/shipped-beads.jsonl`
+closes ids by name in every deployment running the image. A prefix unique
+within one operator's registry can still collide with the manifest's, and
+another operator's household named `kb` would have its tasks closed by this
+repository's shipped work. The planner refuses a prefix the manifest names
+unless the registry claims it (`manifest_prefixes` in `operator.json`,
+`--own-prefix`).
+
+**A pin can move even though a commit cannot.** The deploy script already
+refused a commit its branch had moved past, because a re-run of an old run
+reuses that run's plan. An operator pinned to a commit has no branch to
+check, but the pin is a line in their repository, and a re-run there still
+carries the old one. So the script is also told which commit of the
+operator's repository the run was planned from, and deploys nothing once
+that branch has moved.
+
+**The registry check refuses an unknown key in `infra`.** Terraform does
+not: converting to the module's object type drops what the type does not
+name, so `region` written for `fly_region` made a household in the default
+region, which `prevent_destroy` then makes a teardown by hand. The key list
+in `deploy_plan.INFRA_KEYS` is held to the module's `variables.tf` by a
+test.
+
+**What an operator who is not the owner should hear.** The first of the two
+points above changes: they choose what they run, by pinning `app_ref` or
+forking, and the template ships pinned. The second does not change for the
+households in *their* registry, and no longer involves this repository's
+owner at all. Their agents' `image` ideas have no route back here until ADR
+0025 is built.
+
+**What this costs:**
+
+- **Private Actions minutes.** 2,000 a month on Free. The hourly run is
+  about 720 before it holds anything awake.
+- **A failed deploy is retried every hour** while the app is up and behind,
+  where before it waited for the next merge.
+- **Changed settings wait for a deploy.** Members are staged on Fly, not
+  set, so that an apply restarts nobody. They apply at the next deploy.
+- **The poke's token expires**, a year at most. Deploys then arrive up to
+  an hour late until it is replaced.
+- **The Neon provider is a beta**, pinned to one exact version.
+- **Managed OAuth for `/mcp` is still a dashboard step.** The Cloudflare
+  provider version pinned here has no attribute for it.
+
+**Where it stands.** This repository now holds the planner on its new base,
+the deploy script, the module and the template, and its own deploy jobs
+call the same script. Those jobs, `deploy/households.json` and `tick.yml`
+are still here, on purpose: they go only once the owner's private
+repository has run by hand against production and answered "already
+deployed". The existing household stays outside Terraform until an import
+plans no changes.
+
+### Note on verification
+
+Measured here: the planner and both test files in the fast tier; the deploy
+script against stand-ins for `flyctl`, `curl`, `git` and `gh`, with its
+mutations each caught; `mount_role.sh` against a real Postgres 16,
+including that the role it makes cannot read `kb_chunks` or drop the wiki;
+`fly_household.sh` against a stand-in, with its flags read from the pinned
+`flyctl`'s own help; the module and template with `terraform validate`
+against the real provider schemas, and a plan with invented credentials
+that proposed the expected resources for three example households.
+
+Not measured: anything against Fly, Neon, Cloudflare, HCP Terraform or
+GitHub's secrets API. No household has been made this way, the poke has
+never been sent, and whether Neon's ephemeral connection string resource
+behaves as its schema says is known only from the schema. Production has
+still never booted on a restricted mount (ADR 0024).
+
+
+## Amendment: this repository pokes, and no longer deploys
+
+The third amendment left this repository's deploy jobs, its registry and
+its hourly timer in place until the owner's private repository had run by
+hand against production. It has: started by hand, with production already
+running main's head, its plan read this repository's check runs, asked the
+app which commit it runs, answered "already deployed" and skipped the
+deploy job.
+
+**So the deploy jobs are gone from `ci.yml`, and with them
+`deploy/households.json` and `tick.yml`.** What is left is one job,
+`notify deploy`, which needs all five checks and starts the private
+repository's `deploy` workflow. The registry, the deploy tokens and the
+hourly timer are in that repository only. `scripts/deploy_plan.py` has no
+default registry and `scripts/tick.sh` no default urls, since neither has
+anything here to default to.
+
+What this changes for someone reading a merge:
+
+- **A green run on main means the poke was sent.** Whether the deploy
+  passed is a run in a repository the reader may not be able to see. That
+  is the price of the logs being private, which was the point.
+- **A red `notify deploy` is not a failed deploy.** The merge still deploys
+  on the private repository's next hourly run, because the plan's base is
+  what the app reports and not what was poked.
+- **This repository holds no Fly token.** Its `production` environment and
+  the `FLY_API_TOKEN` on it are unused and can be removed. What it holds
+  instead can only start a workflow.
+- **The hourly timer moved to a private repository.** GitHub documents the
+  60-day switch-off of scheduled workflows for public repositories; whether
+  it applies to a private one was not checked.
+
+The poke names the private repository's branch, not this commit. The
+workflow it starts resolves the commit to deploy from its own
+`operator.json`, so a poke cannot be used to deploy a commit of someone's
+choosing, only to ask "is there anything to do" sooner than the timer
+would.
+
+### Note on verification
+
+Measured: the hand run described above, read from its page by the owner;
+the fast tier, including a test that `ci.yml` no longer names `flyctl` or a
+Fly token; actionlint and shellcheck on what changed.
+
+Not measured when this was written: the poke itself. No `notify deploy` job
+has run, so that the token can start the workflow, and that a poked run
+finds the commit's checks already passed, are first tested by the merge
+that carries this amendment.
+
+## Amendment: the first apply, and a deploy token narrowed from the operator's
+
+The module's first run against the real services made a household's DNS
+record, Access application, Neon project, Fly app, volume and certificate,
+and turned up two things the design had wrong.
+
+**Neon will not make a project without an organization id.** `neon_org_id`
+was described as needed only for an account with several organizations. It
+is required, and the template now asks for it.
+
+**Fly will not issue a deploy token to an organization token.**
+`flyctl tokens create deploy` answered "Not authorized to access this
+createlimitedaccesstoken", after the app existed and before its settings
+were staged. Settings are now staged first. For the token, the script
+narrows the organization token itself: `flyctl tokens attenuate` adds
+caveats locally, with no request to Fly, and the copy may act on the one
+app, use WireGuard and the builder, and otherwise only read, for a year.
+The shape follows Fly's own account of a deploy token in
+`superfly/macaroon` (`IfPresent` over `Apps` and `FeatureSet`, else read).
+It is never narrowed without that app's own numeric id from Fly's listing:
+a copy narrowed to nothing would be the organization token under a
+household's name. If any of it fails, the run ends red naming the command
+to make a deploy token by hand and the secret to store it as.
+
+The cost is that such a token is revoked with the organization token, so
+replacing `FLY_ORG_TOKEN` means deleting each household's secret and
+applying again. A personal Fly login token in its place would have let Fly
+issue real deploy tokens, and was rejected: it can do anything on the
+account.
+
+### Note on verification
+
+Measured: the refusal, and that an apply succeeds once a hand-made deploy
+token is stored. Read from source, not run: the caveat format, and that the
+pinned `flyctl` prints an app's numeric id as `InternalNumericID`. Not
+measured at all: that Fly accepts the narrowed token for `flyctl deploy`,
+in particular for the remote builder.
+
+## Amendment: the app's numeric id comes from Fly's Machines API
+
+The first run of the narrowed-token path stopped where it was built to:
+`flyctl apps list --json` carries no numeric id. The pinned `flyctl` builds
+that listing from a struct it fills with a name and a status, so
+`InternalNumericID` is always 0, and the script refused to narrow a token to
+no app. The amendment above read the field's name from source and missed
+that nothing sets it.
+
+`fly_household.sh` now asks `GET /v1/apps/<app>` on Fly's Machines API,
+whose answer has `internal_numeric_id`, and narrows only when the answer
+names this app and the id is a whole number above zero. The organization
+token reaches `curl` as a config line on stdin, never as an argument.
+
+### Note on verification
+
+Measured: the listing gives no id, and the run ended red with the by-hand
+instructions and stored nothing. Read from source, not run: that the
+Machines API returns `internal_numeric_id` (`fly-go`'s `flaps.App`), and
+that it accepts an organization token in an `Authorization` header as
+`flyctl` sends it. Still not measured: that Fly accepts the narrowed token
+for a deploy.
+
+## Amendment: a household can be deployed by name, and an apply says what it did
+
+Two gaps the throwaway household showed. The planner deploys a household
+only when it is behind, so there was no way to deploy one that is up to
+date: to apply staged settings through the pipeline, or to find out whether
+a new deploy token works. And a successful apply said nothing about what
+`fly_household.sh` did, because Terraform suppresses a provisioner's output
+when a value handed to it is ephemeral; whether the deploy token had been
+narrowed or issued could only be inferred.
+
+The deploy workflow takes a `household` input and passes it to the planner
+as `--force`. A household named there is deployed whatever commit it
+reports, through `deploy_household.sh` like any other; the rest are still
+deployed only if behind. CI must still have passed, a commit that the
+branch has left behind is still not deployed, and a timer or a name not in
+the registry is refused. Both provisioning scripts write each outcome line
+to the run's summary as well as the log.
+
+### Note on verification
+
+Measured: the apply's suppressed output, and that the narrowed token was
+stored (the secret appeared after an apply with none present and Fly
+refusing to issue one). Not run against GitHub: the workflow input and the
+summary lines.
+
+## Amendment: Fly accepts the narrowed deploy token
+
+The two amendments above left one thing unmeasured: whether a deploy token
+this repository narrows itself from an organization token is one Fly will
+deploy with. It is.
+
+The merge that added the `household` input changed `scripts/deploy_plan.py`,
+which is image-relevant, so the operator's deploy run redeployed every
+household. The throwaway household's job ran `deploy_household.sh` with the
+secret `fly_household.sh` had stored: the narrowed token, with no token
+made by hand present. `flyctl deploy --remote-only` built on the remote
+builder and the job passed, which it does only when `/healthz` then reports
+`kb_mounted`, `transcripts: ready` and the commit it was sent.
+
+So the narrowed token is the path, and the by-hand `fly tokens create
+deploy` is what the script's error message offers when narrowing cannot be
+done. The caveats stand as written: the copy dies with the organization
+token, and after a year.
+
+### Note on verification
+
+Measured: one deploy of one app in one organization, on the remote builder,
+with the caveat set in `fly_household.sh` as merged. Also measured in the
+same run: the existing household deployed on a deploy token Fly issued, read
+from a secret named for the household. Not measured: staging a secret with
+the narrowed token (the throwaway household has no `TYPESAFE_API_KEY_<NAME>`
+set), and a deploy once the token is near its year.
+
+## Amendment: taking a household down is a script, run by hand
+
+The third amendment left removal to dashboards: take the household out of
+the Terraform state, then delete the Fly app, the Neon project, the DNS
+record and the Access application by hand. Removing the throwaway household
+showed the cost. It was six places and a local Terraform install, and
+nothing checked that the thing deleted was the thing meant, in a Neon
+console where production's project sits beside it.
+
+**Removal is `deploy/bin/remove_household.sh`, run by a `remove household`
+workflow that only a person starts.** What the earlier rule protected is
+kept: an apply still never destroys anything, and `prevent_destroy` stays.
+
+- It refuses a household, or a Fly app, the registry still lists. Removing
+  the entry is the first step and a person's, and it is what stops
+  production being named here by mistake.
+- It deletes nothing unless the confirmation reads `remove <name>`. Without
+  it the run lists what it found.
+- It finds each thing by the name the module gave it (`memory-agent-<name>`,
+  `memory-agent <name>`, and the DNS record by the app it points at), never
+  by an id someone typed. So it needs no Terraform state, and a near name
+  is not a match.
+- A listing that fails, comes back empty-handed in another shape, or spans
+  more than one page is a failure and not "already gone": for a script that
+  deletes, the wrong reading is harmless, but reporting a household gone
+  that is still billed is not.
+- A failed step does not stop the rest. The run ends red naming what is
+  left, and the household stays in the Terraform state until everything
+  else has gone.
+
+It costs what any deleting script does: the operator's tokens could always
+delete these things, and now one form does it. Nothing keeps a copy of the
+wiki first.
+
+### Note on verification
+
+Measured with stubs only: what it refuses, what it deletes and in what
+order, and what a failure leaves. Not run against Fly, Neon or Cloudflare:
+the API paths and `flyctl apps destroy --yes` are from memory of those
+services' documentation, which this session could not open, and whether
+each operator token may delete is unknown.
+
+## Amendment: the removal script has taken a real household down
+
+The throwaway household that proved the module was removed with
+`deploy/bin/remove_household.sh`, through the template's `remove household`
+workflow, in two runs.
+
+The first, with no confirmation, listed one Fly app, one Neon project, one
+Access application, one Access policy, one DNS record and the deploy-token
+secret, and nothing else. Every id it printed was the id the apply that made
+the household had printed, so the look-up by name finds what the module made
+and only that. The second, with `remove <name>`, deleted each of them and
+ended green. The production household, listed in the registry beside it, was
+not touched and could not have been named.
+
+So the API paths and the `flyctl` flag written from memory were right, and
+the operator's Fly, Neon, Cloudflare and GitHub tokens, as the template's
+README asks for them, may delete what they made.
+
+### Note on verification
+
+Measured: the two runs above, read from the summaries the script wrote.
+That each thing is gone is the script's report of each delete succeeding;
+no listing was read afterwards from here, which holds none of those tokens.
+Not exercised: the script's `terraform state rm`, because the household had
+been taken out of the state by hand before the script existed; the
+service-token step, because that household had no `/mcp` token; and any
+failure path against a real service, since nothing failed.
+
+## Amendment: the existing household is under Terraform, and its import changed what the module assumed
+
+The household made by hand before the module existed has been imported:
+its Neon project, DNS record, Access application, both policies and its
+service token. A plan with the import blocks still present then read "No
+changes", the blocks were removed, and the plan read the same. That was the
+last step of the order of work.
+
+**The first plan was not safe to apply, and the plan is what said so.** The
+module described a household it had made itself, and Terraform reads a
+setting the configuration leaves out as one to clear. Four things came out
+of reading it, each now in the module:
+
+1. **Names.** A hand-made household's wiki database and its owner are not
+   `kb` and `kb_owner`, and its conversations may live in the same database.
+   `infra.neon_database`, `neon_role` and `sessions_database` say so; equal
+   names mean no second database is made, and the one that is made carries
+   `prevent_destroy`.
+2. **Dashboard settings.** The plan would have switched Managed OAuth off
+   and cleared the list of identity providers. Those, auto-redirect, the
+   cookie setting and a policy's `connection_rules` are `ignore_changes`.
+   Only those: any other setting changed in the dashboard is still cleared.
+3. **The pooled host.** The household had always reached its database
+   through Neon's pooler and the module staged the direct host.
+   `infra.neon_pooled` keeps it. The reason the module gave for direct was
+   half wrong: `kb.claim_schedule` takes a transaction-level advisory lock,
+   which a transaction pooler keeps. The mount role's own URL stays direct.
+4. **The service token's version.** The provider defaults
+   `client_secret_version` to 1 and never reads it back, so an imported
+   token's first plan sets it and no lifecycle setting stops that. A secret
+   is replaced when the number goes up. It was applied on the operator's
+   word that the token had never been rotated.
+
+**What an import still does that a plan does not show.** The first apply
+creates `terraform_data.fly`, so it stages the app's settings again. Fly's
+digest of a secret is a function of its value alone (the same value showed
+the same digest on two apps), so an unchanged digest after the apply is an
+unchanged value, and that was the check before the deploy. Every setting
+matched but the two database URLs: Neon's spelling of the URL is not the
+string the household ran on, and what differs was not found (issue #127).
+The running value was staged back by hand before the deploy.
+
+That hand step went wrong once, and the lesson is general. A command that
+read the value from the machine and staged it ran while the machine was
+suspended, read nothing, and staged an empty URL. Nothing was deployed on
+it. A command that copies a secret must refuse an empty one.
+
+### Consequences
+
+- Removing the household's registry entry now fails the plan, as for any
+  other. Its names (`memory-agent <name>`) are the ones
+  `remove_household.sh` finds things by, so that script can now take
+  production down, behind the registry check and the typed confirmation.
+- A later apply that replaces `terraform_data.fly` stages Neon's spelling
+  of the database URLs again. Until #127 is settled the digests are
+  compared after such an apply and before the deploy.
+- Managed OAuth is left as the dashboard has it and no household gets it
+  from config (issue #124).
+- Production mounts with the restricted role. An earlier paragraph of
+  CLAUDE.md said the role did not exist there; it had been made by SQL, a
+  member of nothing, before the import, and the module's script left its
+  password alone.
+
+### Note on verification
+
+Measured: both plans and the apply, read from the workflow's logs; the
+Fly digests before and after, pasted by the operator; that the renamed
+application still showed Managed OAuth on with its callback, the one
+identity provider and auto-redirect, from the operator's screenshots; that
+sign-in and the per-person `/mcp` login worked after the deploy, on the
+operator's report. Also measured, by the mistake above: waking a suspended
+machine does not apply staged secrets.
+
+Not measured: what differs between Neon's URL and the running one; whether
+the service token's secret was replaced (its caller was not tried);
+`mount_exposes` on production; whether a cold start, as opposed to a
+resume, applies staged secrets.

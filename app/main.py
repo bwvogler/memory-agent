@@ -362,7 +362,7 @@ async def healthz() -> JSONResponse:
             "busy": registry.any_running() or len(outbox) > 0 or schedule.due_now(),
             # What runs on a timer. `next_due` well in the past while the
             # machine is awake, or a `last_run` that stopped moving, means
-            # something is wrong here or with .github/workflows/tick.yml.
+            # something is wrong here or with the timer that wakes the machine.
             "schedules": schedule.status(),
             # Household tables: `off` with no second connection configured,
             # `refused` when that connection is not the narrow role it has to
@@ -374,10 +374,15 @@ async def healthz() -> JSONResponse:
             # prefixes the ledger's ids actually use (read at startup, after
             # the volume import; `null` if unread, `[]` if it is empty).
             # The deploy job fails unless every one of the second matches
-            # deploy/households.json, since ids that drift from the registry
+            # the operator's registry, since ids that drift from it
             # collide across households (docs/decisions/0023).
             "beads_prefix": config.beads_prefix,
             "ledger_prefixes": kb.ledger_prefixes(),
+            # The commit this image was built from, or `null` when the deploy
+            # did not say (one made by hand). The deploy plan diffs against
+            # it, per household, to decide whether a merge has anything to
+            # ship here.
+            "commit": config.app_commit or None,
             # The task ledger (docs/decisions/0024). `state` is the tables
             # (`ready`, `unavailable`, `unknown`); `import` is the one-shot
             # copy of the old volume ledgers: `done`, `none`, `blocked` (two

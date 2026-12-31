@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -317,16 +318,78 @@ FILE_IT = (
     '      --description "What needs doing, where, and why - written for '
     'someone with no memory of this session."\n\n'
     "About the APP or this image - a defect, a missing capability, anything "
-    "needing a deploy - goes to this repo's ledger, which is committed:\n\n"
-    '    bd create "Short, specific title" \\\n'
-    '      --description="..." --type=task --priority=2 --labels image\n'
-    "    bd update <id> --status deferred\n\n"
-    "Two commands for that one: `bd create --status` is not a flag on the "
-    "pinned bd, and passing it creates nothing at all.\n\n"
+    "needing a deploy - is a GitHub issue on this repository:\n\n"
+    '    gh issue create --title "Short, specific title" \\\n'
+    '      --body "What is wrong, where, and why." --label bug\n\n'
+    "That repository is public. Describe the defect; never quote the wiki, a "
+    "chat or a production row in an issue. This repo's bead ledger is "
+    "retired, so `bd create` files nothing anyone reads.\n\n"
     "Then finish your reply as normal. If there is genuinely no durable work "
     "here - you were describing what you just did, or the user said not to "
     "track it - say so in one line and stop. You will not be asked twice."
 )
+
+
+# App work is filed as a GitHub issue on this repository, which the shared
+# `guards._FILED` does not know: that pattern is the deployed agent's too, and
+# the deployed agent has no `gh`. So the laptop's own filing command is
+# recognised here. Only a command that creates an issue counts; listing or
+# reading issues files nothing.
+#
+# A shell line is judged one simple command at a time. Matched across the
+# whole line, `gh api .../pulls -f title=x && gh api ".../issues?state=open"`
+# read as an issue created, with nothing filed. Within one command, `gh api`
+# on the issues collection is a create when it sends a body: any field flag,
+# `--input`, or an explicit POST (gh itself switches to POST once a field is
+# given). How the field is quoted, or which line it sits on, is not looked at.
+_CONTINUATION = re.compile(r"\\\r?\n")
+_COMMAND_BREAK = re.compile(r"&&|\|\||[;|\n]")
+_GH_ISSUE_CREATE = re.compile(
+    r"\bgh\b(?:\s+-{1,2}[\w-]+(?:[=\s]\S+)?)*\s+issue\s+create\b"
+)
+_GH_API = re.compile(r"\bgh\b(?:\s+-{1,2}[\w-]+(?:[=\s]\S+)?)*\s+api\b")
+_ISSUES_COLLECTION = re.compile(r"\brepos/[^\s/'\"]+/[^\s/'\"]+/issues(?![/?\w])")
+_SENDS_A_BODY = re.compile(
+    r"(?:^|\s)(?:-[fF]|--field|--raw-field|--input)(?:[=\s]|$)"
+    r"|(?:^|\s)(?:-X|--method)[=\s]*POST\b",
+    re.IGNORECASE,
+)
+# An explicit method other than POST is not a create, whatever fields ride on
+# it: `gh api -X GET .../issues -f state=open` is how gh sends query
+# parameters, and it lists issues.
+_OTHER_METHOD = re.compile(
+    r"(?:^|\s)(?:-X|--method)[=\s]*(?!POST\b)[A-Za-z]+", re.IGNORECASE
+)
+
+
+def creates_an_issue(command: str) -> bool:
+    """Whether a shell line holds one command that creates a GitHub issue."""
+    for part in _COMMAND_BREAK.split(_CONTINUATION.sub(" ", command)):
+        if _GH_ISSUE_CREATE.search(part):
+            return True
+        if (
+            _GH_API.search(part)
+            and not _OTHER_METHOD.search(part)
+            and _ISSUES_COLLECTION.search(part)
+            and _SENDS_A_BODY.search(part)
+        ):
+            return True
+    return False
+
+
+def filed_an_issue(turn: list[dict[str, Any]]) -> bool:
+    """Whether these rows, one turn's, ran a command that creates a GitHub issue."""
+    for row in turn:
+        message = row.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        for block in message.get("content") or []:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            command = (block.get("input") or {}).get("command") or ""
+            if creates_an_issue(str(command)):
+                return True
+    return False
 
 
 def transcript_rows(path: str) -> list[dict[str, Any]]:
@@ -414,7 +477,12 @@ def handle_stop(data: dict[str, Any], repo: Path) -> dict[str, Any]:
 
     from app import guards  # noqa: PLC0415 - see module docstring on reuse
 
-    phrase = guards.unfiled_deferral(transcript_rows(path))
+    rows = transcript_rows(path)
+    # The same turn boundary the shared guard uses, so an issue filed for an
+    # earlier request does not excuse this one.
+    if filed_an_issue(guards._this_turn(rows)):  # noqa: SLF001
+        return {}
+    phrase = guards.unfiled_deferral(rows)
     if not phrase:
         return {}
     return {"decision": "block", "reason": FILE_IT.format(phrase=phrase)}

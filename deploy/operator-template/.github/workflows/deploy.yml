@@ -1,0 +1,167 @@
+name: deploy
+
+# Deploys the app to each household in households.json that is not already
+# running the commit operator.json names. Started two ways: by a poke from the
+# app repository's CI when a merge passes (if it is yours and you gave it a
+# token), and every hour, which is what catches a poke that never arrived.
+#
+# The hourly run is also the clock behind scheduled runs: it wakes each app
+# and holds it awake while it works (the app repository's scripts/tick.sh).
+#
+# Nothing here decides anything. Every step that matters is a script in the
+# app repository, checked out at the commit being deployed, so that a fix to
+# how a deploy is done reaches this repository without editing this file.
+on:
+  workflow_dispatch:
+    inputs:
+      household:
+        description: >-
+          Deploy this household even if it already runs the commit (its name
+          in households.json). Leave empty to deploy only what is behind.
+        required: false
+        default: ""
+  schedule:
+    # Just after the hour, when GitHub's queue is shorter than on it.
+    - cron: "7 * * * *"
+
+# One run at a time. A run holding an app awake is left to finish, and one
+# pending run waits behind it; a newer pending run replaces an older one,
+# which is safe because the plan asks each app what it is running.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      deploy: ${{ steps.plan.outputs.deploy }}
+      any: ${{ steps.plan.outputs.any }}
+      sha: ${{ steps.plan.outputs.sha }}
+      head_ref: ${{ steps.operator.outputs.head_ref }}
+      repo: ${{ steps.operator.outputs.repo }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read operator.json
+        id: operator
+        run: |
+          repo=$(jq -er '.app_repo' operator.json)
+          ref=$(jq -er '.app_ref' operator.json)
+          case "$ref" in
+            REPLACE*) echo "::error::Set app_ref in operator.json to a commit or a branch of $repo."; exit 1 ;;
+          esac
+          # A full commit id is a pin: nothing can move, so there is no head
+          # to re-check before deploying. Anything else is a branch.
+          if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then head_ref=""; else head_ref="$ref"; fi
+          own=$(jq -r '[(.manifest_prefixes // [])[] | "--own-prefix " + .] | join(" ")' operator.json)
+          region=$(jq -r '.fly_region // ""' operator.json)
+          {
+            echo "repo=$repo"
+            echo "ref=$ref"
+            echo "head_ref=$head_ref"
+            echo "own=$own"
+            echo "region=$region"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.operator.outputs.repo }}
+          ref: ${{ steps.operator.outputs.ref }}
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Deploys nothing unless the app repository's own CI passed for this
+      # commit, and nothing to a household already running it.
+      - name: Decide whether there is anything to deploy
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_REPO: ${{ steps.operator.outputs.repo }}
+          OWN: ${{ steps.operator.outputs.own }}
+          REGION: ${{ steps.operator.outputs.region }}
+          EVENT: ${{ github.event_name == 'schedule' && 'schedule' || 'dispatch' }}
+          # Empty on a poke and on the timer, which have no inputs.
+          FORCE: ${{ inputs.household }}
+        run: |
+          sha=$(git -C app rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          # shellcheck disable=SC2086 # OWN is a list of flags
+          python3 app/scripts/deploy_plan.py \
+            --registry households.json \
+            --app-dir app \
+            --repo "$APP_REPO" \
+            --sha "$sha" \
+            --main-head "$sha" \
+            --require-ci \
+            --event "$EVENT" \
+            --default-region "$REGION" \
+            --force "$FORCE" \
+            $OWN
+
+      # Last, and in this job rather than one of its own, because every job
+      # is billed at least a minute and this runs every hour. It fails if an
+      # app does not answer, which is what makes a dead one show up as a red
+      # run; the deploy below still goes ahead for the others.
+      - name: Wake each app and hold it awake while it works
+        if: github.event_name == 'schedule'
+        run: |
+          mapfile -t urls < <(jq -r '.households[].url' households.json)
+          app/scripts/tick.sh "${urls[@]}"
+
+  deploy:
+    name: fly deploy
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.any == 'true' }}
+    # One job per household with something to ship. fail-fast off: one
+    # household's failed deploy must not cancel another's.
+    strategy:
+      fail-fast: false
+      matrix:
+        household: ${{ fromJSON(needs.plan.outputs.deploy) }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-${{ matrix.household.fly_app }}
+      cancel-in-progress: false
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.plan.outputs.repo }}
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      # Pinned to the version the app repository's own CI uses.
+      - uses: superfly/flyctl-actions/setup-flyctl@1.5
+        with:
+          version: 0.5.31
+
+      # Each household's token is a repository secret named for it, because
+      # GitHub has no per-environment secrets in a private repository on the
+      # Free plan. The script fails, saying which secret, if it is missing.
+      - name: Deploy and verify
+        env:
+          FLY_APP: ${{ matrix.household.fly_app }}
+          APP_URL: ${{ matrix.household.url }}
+          BEADS_PREFIX: ${{ matrix.household.bead_prefix }}
+          APP_COMMIT: ${{ needs.plan.outputs.sha }}
+          FLY_REGION: ${{ matrix.household.fly_region }}
+          HEAD_REF: ${{ needs.plan.outputs.head_ref }}
+          # This repository can move as well as the app's: a re-run of an
+          # old run still holds the operator.json of its day.
+          CONFIG_REPO: ${{ github.repository }}
+          CONFIG_REF: ${{ github.ref_name }}
+          CONFIG_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          TOKEN_HINT: ${{ format('the repository secret FLY_API_TOKEN_{0}', matrix.household.secret_suffix) }}
+          FLY_API_TOKEN: ${{ secrets[format('FLY_API_TOKEN_{0}', matrix.household.secret_suffix)] }}
+          TYPESAFE_API_KEY: ${{ secrets[format('TYPESAFE_API_KEY_{0}', matrix.household.secret_suffix)] }}
+        run: deploy/bin/deploy_household.sh

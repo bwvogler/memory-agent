@@ -1,0 +1,13 @@
+{
+  "app_repo": "bwvogler/memory-agent",
+  "app_ref": "REPLACE-WITH-A-COMMIT-OR-BRANCH",
+  "manifest_prefixes": [],
+  "cloudflare_account_id": "REPLACE",
+  "cloudflare_zone_id": "REPLACE",
+  "zone": "example.org",
+  "access_team_domain": "yourteam.cloudflareaccess.com",
+  "fly_org": "personal",
+  "fly_region": "iad",
+  "neon_region": "aws-us-east-1",
+  "neon_org_id": "REPLACE"
+}

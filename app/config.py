@@ -48,7 +48,7 @@ JEV_PURPOSES = ("reflect", "search", "deferral", "effort")
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 
-# Shared with scripts/deploy_plan.py, which checks deploy/households.json
+# Shared with scripts/deploy_plan.py, which checks an operator's households.json
 # against the same rule before anything is deployed.
 # A household's part of a public site's address (publicsite/ uses the same rule).
 SITE_HANDLE_PATTERN = re.compile(r"[a-z][a-z0-9-]{1,29}")
@@ -239,8 +239,15 @@ class Config:
     # between a volume ledger and this repo's (scripts/beads-pull.sh,
     # docs/shipped-beads.jsonl), so each household's deployment needs its own
     # (docs/decisions/0023). Fixed when the ledger is first created: changing
-    # it later renames nothing. CI passes it from deploy/households.json.
+    # it later renames nothing. The deploy passes it from the registry.
     beads_prefix: str = os.environ.get("BEADS_PREFIX", "").strip() or "kb"
+
+    # The commit this image was built from, passed by the deploy with
+    # `flyctl deploy --env` and reported by /healthz as `commit`. It is what
+    # scripts/deploy_plan.py diffs against, so it has to be what is actually
+    # running. Empty for a deploy made by hand, which the next pipeline run
+    # then treats as "unknown" and deploys over.
+    app_commit: str = os.environ.get("APP_COMMIT", "").strip()
 
     # Attachments arrive base64-encoded inside a JSON body, which has no
     # natural size limit: without a cap, one large file is decoded into memory
