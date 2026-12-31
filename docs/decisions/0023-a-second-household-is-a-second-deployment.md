@@ -639,3 +639,45 @@ same run: the existing household deployed on a deploy token Fly issued, read
 from a secret named for the household. Not measured: staging a secret with
 the narrowed token (the throwaway household has no `TYPESAFE_API_KEY_<NAME>`
 set), and a deploy once the token is near its year.
+
+## Amendment: taking a household down is a script, run by hand
+
+The third amendment left removal to dashboards: take the household out of
+the Terraform state, then delete the Fly app, the Neon project, the DNS
+record and the Access application by hand. Removing the throwaway household
+showed the cost. It was six places and a local Terraform install, and
+nothing checked that the thing deleted was the thing meant, in a Neon
+console where production's project sits beside it.
+
+**Removal is `deploy/bin/remove_household.sh`, run by a `remove household`
+workflow that only a person starts.** What the earlier rule protected is
+kept: an apply still never destroys anything, and `prevent_destroy` stays.
+
+- It refuses a household, or a Fly app, the registry still lists. Removing
+  the entry is the first step and a person's, and it is what stops
+  production being named here by mistake.
+- It deletes nothing unless the confirmation reads `remove <name>`. Without
+  it the run lists what it found.
+- It finds each thing by the name the module gave it (`memory-agent-<name>`,
+  `memory-agent <name>`, and the DNS record by the app it points at), never
+  by an id someone typed. So it needs no Terraform state, and a near name
+  is not a match.
+- A listing that fails, comes back empty-handed in another shape, or spans
+  more than one page is a failure and not "already gone": for a script that
+  deletes, the wrong reading is harmless, but reporting a household gone
+  that is still billed is not.
+- A failed step does not stop the rest. The run ends red naming what is
+  left, and the household stays in the Terraform state until everything
+  else has gone.
+
+It costs what any deleting script does: the operator's tokens could always
+delete these things, and now one form does it. Nothing keeps a copy of the
+wiki first.
+
+### Note on verification
+
+Measured with stubs only: what it refuses, what it deletes and in what
+order, and what a failure leaves. Not run against Fly, Neon or Cloudflare:
+the API paths and `flyctl apps destroy --yes` are from memory of those
+services' documentation, which this session could not open, and whether
+each operator token may delete is unknown.

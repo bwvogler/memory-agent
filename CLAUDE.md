@@ -1987,7 +1987,14 @@ tested: inside an `if`, a listing that failed, a `jq` that is missing or
 output that is not the list expected all read as "not there", and what
 follows is a second volume, a second token or a changed password. Nothing is
 destroyed by an apply (`prevent_destroy` on the project and the Access
-application), so removing a registry entry fails the plan. A household's deploy
+application), so removing a registry entry fails the plan. Taking one down
+is `deploy/bin/remove_household.sh`, run by the template's `remove
+household` workflow and by hand only: it refuses a household or a Fly app
+the registry still lists, deletes nothing without the words `remove <name>`,
+and finds each thing by the name the module gave it, so it does not need
+the Terraform state. A listing that fails or comes back in another shape is
+a failure, never "already gone", and the state is left alone unless
+everything else went. A household's deploy
 token is not one Fly issued: Fly refuses an organization token that request
 (measured on the first real apply), so the script narrows the organization
 token itself to the one app, the builder and reads
@@ -2023,7 +2030,8 @@ household: Terraform and the scripts made it, the pipeline deployed it on a
 deploy token narrowed from the organization's, sign-in worked, and its
 operator reported it mounted on the restricted role (not read here). Not done yet: the existing household is
 imported last, only when its plan shows no changes. Not exercised: Managed
-OAuth, removing a household, and the `household` input run by hand.
+OAuth, `remove_household.sh` against Fly, Neon or Cloudflare, and the
+`household` input run by hand.
 
 **The work ledger is a table** (ADR 0024, accepted); see **Task state lives
 in a table** above. The KB database rather than the session one, because the
