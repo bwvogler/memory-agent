@@ -69,6 +69,9 @@ INFRA_KEYS = (
     "mount_role",
     "fly_region",
     "neon_region",
+    "neon_database",
+    "neon_role",
+    "sessions_database",
     "mcp_identity_email",
 )
 UNIQUE = ("name", "fly_app", "url", "bead_prefix", "environment")

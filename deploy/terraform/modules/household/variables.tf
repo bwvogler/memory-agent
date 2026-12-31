@@ -22,6 +22,14 @@ variable "household" {
       mount_role  = optional(bool, false)
       fly_region  = optional(string)
       neon_region = optional(string)
+      # The wiki's database and the role that owns it, and the database the
+      # conversations are kept in. The defaults are what a new household is
+      # made with. Set them only to bring in a household made by hand, to
+      # the names it already has; sessions_database equal to neon_database
+      # means one database holds both, and none is made for sessions.
+      neon_database     = optional(string, "kb")
+      neon_role         = optional(string, "kb_owner")
+      sessions_database = optional(string, "sessions")
       # Set to let a machine call /mcp: makes an Access service token, and
       # every call made with it acts as this member.
       mcp_identity_email = optional(string)

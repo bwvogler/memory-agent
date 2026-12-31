@@ -103,6 +103,12 @@ their own from the same template.
    read; it is not where people sign in. That is `<name>.<zone>`, or
    `infra.hostname` if you set one. `fly_app` must be free across all of Fly.
 
+   A household that was made by hand keeps the database names it has:
+   `infra.neon_database` and `infra.neon_role` name the wiki's database and
+   its owner (a new household gets `kb` and `kb_owner`), and
+   `infra.sessions_database` the one conversations are kept in (`sessions`).
+   Set the last to the same name as the first when one database holds both.
+
 2. Push. The `infra` run's summary shows the plan. Read it: a new household
    adds resources and changes none of another's.
 3. Run `infra` by hand with **apply** ticked. It makes the databases, the DNS
