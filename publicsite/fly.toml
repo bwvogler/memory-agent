@@ -1,27 +1,22 @@
 # The public sites app (docs/decisions/0032). A second Fly app, separate
 # from every household's: it holds no volume, no agent and no wiki, only one
-# narrow database credential per household (the SITE_DATABASES secret).
+# narrow database credential per household (a SITE_DATABASE_<HANDLE> secret).
 #
-# `app` is a placeholder. Create the app, put its name here and in
-# deploy/public-site.json, and the pipeline deploys it from then on:
+# Nothing an operator chooses is in this file. The app's name is passed to
+# every deploy with `-a`, and its address, the wikis allowed to frame a
+# preview and its secrets are staged on Fly by provisioning
+# (deploy/terraform/modules/public_site): PUBLIC_URL, PREVIEW_ANCESTORS,
+# SESSION_SECRET and one SITE_DATABASE_<HANDLE> per household. The Google
+# client's id and secret are the two a person sets, since Google has no API
+# for making one. deploy/operator-template/README.md has the steps.
 #
-#   fly apps create <name>
-#   fly secrets set -a <name> SITE_DATABASES='{"<handle>": "postgres://site_public:...@host/db"}' \
-#       GOOGLE_CLIENT_ID=... GOOGLE_CLIENT_SECRET=... SESSION_SECRET="$(openssl rand -hex 32)"
-#
-# By hand: `fly deploy publicsite` from the repository root.
+# The pipeline deploys it with deploy/bin/deploy_public_site.sh. By hand,
+# from the repository root: `fly deploy publicsite -a <app>`.
 app = "memory-agent-sites"
 primary_region = "iad"
 
 [build]
   dockerfile = "Dockerfile"
-
-[env]
-  # This app's own https address, with no trailing slash. The Google redirect
-  # address is built from it, so it must be the address visitors use.
-  PUBLIC_URL = "https://memory-agent-sites.fly.dev"
-  # The household apps allowed to show a preview in a frame, space-separated.
-  PREVIEW_ANCESTORS = ""
 
 [http_service]
   internal_port = 8080

@@ -282,6 +282,7 @@ async def healthz() -> dict[str, Any]:
     return {
         "ok": True,
         "configured": not config.problems(),
+        "commit": config.commit,
         "households": len(config.databases),
         "api_version": db.API_VERSION,
         "api": _health["api"],

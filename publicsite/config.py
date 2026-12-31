@@ -1,9 +1,18 @@
 """All configuration, read from the environment once.
 
-SITE_DATABASES is the whole registry: a JSON object from a household's handle
-to the connection string of its `site_public` role. A handle is the first
-part of every address here, so two households cannot collide and nothing
-central has to hand out names. It is a secret, since it holds credentials.
+Which households this app serves is the whole registry, and it is read from
+secrets: the connection string of a household's `site_public` role, under
+the household's handle. A handle is the first part of every address here, so
+two households cannot collide and nothing central has to hand out names.
+
+It can be given two ways. `SITE_DATABASE_<HANDLE>` is one secret per
+household, the handle in capitals with `-` as `_` (a handle cannot hold an
+underscore, so the name maps back to exactly one handle). That is the form
+provisioning writes (deploy/bin/table_roles.sh), because one household's
+credential can then be set without knowing any other's. `SITE_DATABASES` is
+one JSON object from handle to connection string, for a local run. A handle
+given both ways with different values is a configuration problem and not a
+silent choice between them.
 """
 
 from __future__ import annotations
@@ -22,7 +31,14 @@ MIN_SECRET_CHARS = 32
 RESERVED = frozenset({"auth", "static", "preview", "healthz", "api", "favicon"})
 
 
-def _databases() -> dict[str, str]:
+PER_HOUSEHOLD = "SITE_DATABASE_"
+
+
+def _usable(handle: str) -> bool:
+    return bool(HANDLE.fullmatch(handle)) and handle not in RESERVED
+
+
+def _from_json() -> dict[str, str]:
     raw = os.environ.get("SITE_DATABASES", "").strip()
     if not raw:
         return {}
@@ -35,8 +51,31 @@ def _databases() -> dict[str, str]:
     return {
         str(handle): str(dsn)
         for handle, dsn in data.items()
-        if HANDLE.fullmatch(str(handle)) and str(handle) not in RESERVED and dsn
+        if _usable(str(handle)) and dsn
     }
+
+
+def _per_household() -> dict[str, str]:
+    found: dict[str, str] = {}
+    for name, dsn in os.environ.items():
+        if not name.startswith(PER_HOUSEHOLD) or not dsn.strip():
+            continue
+        suffix = name[len(PER_HOUSEHOLD) :]
+        handle = suffix.lower().replace("_", "-")
+        # Only a name a handle could have produced: capitals, never a hyphen.
+        if suffix == handle.upper().replace("-", "_") and _usable(handle):
+            found[handle] = dsn.strip()
+    return found
+
+
+def _databases() -> dict[str, str]:
+    return {**_from_json(), **_per_household()}
+
+
+def _given_twice() -> list[str]:
+    """Handles whose two sources disagree."""
+    one, other = _from_json(), _per_household()
+    return sorted(h for h in one.keys() & other.keys() if one[h] != other[h])
 
 
 def _origins(name: str) -> tuple[str, ...]:
@@ -65,6 +104,10 @@ class Config:
     )
     # Off only for a local run over plain http.
     cookie_secure: bool = os.environ.get("COOKIE_SECURE", "1") != "0"
+    # The commit this build was deployed from, which the deploy passes in
+    # and /healthz reports so the next deploy can tell what is running.
+    commit: str = os.environ.get("APP_COMMIT", "")
+    given_twice: tuple[str, ...] = field(default_factory=lambda: tuple(_given_twice()))
 
     def problems(self) -> list[str]:
         out: list[str] = []
@@ -73,7 +116,15 @@ class Config:
         ):
             out.append("PUBLIC_URL must be this app's https:// address")
         if not self.databases:
-            out.append("SITE_DATABASES names no household, so every page is a 404")
+            out.append(
+                "no SITE_DATABASE_<HANDLE> or SITE_DATABASES names a household, "
+                "so every page is a 404"
+            )
+        if self.given_twice:
+            out.append(
+                "given in SITE_DATABASES and as SITE_DATABASE_<HANDLE> with "
+                f"different values: {', '.join(self.given_twice)}"
+            )
         if not (self.google_client_id and self.google_client_secret):
             out.append("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are not both set")
         if len(self.session_secret) < MIN_SECRET_CHARS:

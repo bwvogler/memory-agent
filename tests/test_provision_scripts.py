@@ -1,4 +1,5 @@
-"""deploy/bin/fly_household.sh and mount_role.sh: what Terraform runs on Fly.
+"""deploy/bin/fly_household.sh, mount_role.sh and table_roles.sh: what
+Terraform runs on Fly.
 
 Neither can be tried against Fly from a test, so `flyctl` and `gh` are stubs
 that answer from files and record what they were asked. That proves the part
@@ -6,10 +7,10 @@ that matters most about a provisioning script - it adds what is missing and
 leaves alone what is there - and not that Fly accepts the commands, whose
 flags were checked by hand against the pinned flyctl's own --help.
 
-mount_role.sh is different: its work is SQL, so it runs against a real
-Postgres. One is started for the test when `initdb` is installed and the test
-is not root (which `initdb` refuses), or `TEST_POSTGRES_URL` names one to use;
-otherwise the test is skipped.
+mount_role.sh and table_roles.sh are different: their work is SQL, so they
+run against a real Postgres. One is started for the test when `initdb` is
+installed and the test is not root (which `initdb` refuses), or
+`TEST_POSTGRES_URL` names one to use; otherwise the test is skipped.
 """
 
 from __future__ import annotations
@@ -29,6 +30,9 @@ REPO = Path(__file__).resolve().parent.parent
 FLY = REPO / "deploy" / "bin" / "fly_household.sh"
 MOUNT = REPO / "deploy" / "bin" / "mount_role.sh"
 GRANTS = REPO / "scripts" / "kb-mount-role.sql"
+TABLES = REPO / "deploy" / "bin" / "table_roles.sh"
+HOUSEHOLD_GRANTS = REPO / "scripts" / "household-roles.sql"
+SITE_GRANTS = REPO / "scripts" / "site-public-role.sql"
 
 # Answers `<noun> list` from $STATE/<noun>.json, so a test decides what
 # already exists, and records every call and whatever it was sent on stdin.
@@ -332,6 +336,51 @@ def test_a_household_with_no_hostname_or_deploy_repo_gets_neither(fly):
     assert fly.calls("flyctl secrets") == []
 
 
+def test_an_app_that_keeps_nothing_on_disk_gets_no_volume(fly):
+    # The public sites app: an app, a certificate and a token, nothing else.
+    note = "Nothing else is needed for it."
+    result = fly.run(VOLUME_GB="0", CERT_NOTE=note)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert fly.calls("flyctl volumes") == []
+    assert len(fly.calls("flyctl apps create")) == 1
+    assert len(fly.calls("flyctl certs add")) == 1
+    # A household is told to switch the proxy on; this app has no use for it.
+    assert note in result.stdout
+    assert "proxied" not in result.stdout
+
+
+def _once(fly, **env: str):
+    return fly.run(APP_SECRETS="", APP_SECRETS_ONCE="SESSION_SECRET=s3cret-one", **env)
+
+
+def test_a_value_staged_once_is_staged_for_an_app_that_holds_none(fly):
+    result = _once(fly)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (fly.state / "staged").read_text() == "SESSION_SECRET=s3cret-one\n"
+    assert "s3cret-one" not in result.stdout + result.stderr
+    assert "s3cret-one" not in "\n".join(fly.calls())
+
+
+def test_a_value_the_app_already_holds_is_never_replaced(fly):
+    # Each run is handed a new one. Staged again, every visitor is signed out.
+    fly.has("secrets", {"Name": "SESSION_SECRET"}, {"Name": "PUBLIC_URL"})
+    result = _once(fly)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert fly.calls("flyctl secrets import") == []
+    assert "left alone" in result.stdout
+
+
+@pytest.mark.parametrize("listing", [None, "NAME  DIGEST\nSESSION_SECRET  abc\n", ""])
+def test_secrets_that_cannot_be_listed_replace_nothing(fly, listing):
+    if listing is None:
+        (fly.state / "secrets-list-fails").touch()
+    else:
+        (fly.state / "secrets.json").write_text(listing)
+    result = _once(fly)
+    assert result.returncode != 0
+    assert fly.calls("flyctl secrets import") == []
+
+
 # --- mount_role.sh, against a real Postgres ----------------------------------
 
 
@@ -564,3 +613,313 @@ def test_secrets_that_cannot_be_listed_touch_no_role(mount):
     assert result.returncode != 0
     assert mount.staged() == ""
     assert _psql(url, "SELECT current_user").stdout.strip() == "kb_mount"
+
+
+# --- table_roles.sh, against a real Postgres -----------------------------------
+
+# Two apps are handed a connection string here, so this stand-in keeps each
+# app's secrets apart: $STATE/secrets-<app>.json is what `secrets list`
+# answers, $STATE/staged-<app> what was last staged, and
+# $STATE/import-fails-<app> makes staging on that app fail.
+FLYCTL_PER_APP = """#!/bin/sh
+echo "flyctl $*" >> "$CALLS"
+app=""; prev=""
+for arg in "$@"; do [ "$prev" = "-a" ] && app="$arg"; prev="$arg"; done
+case "$1 $2" in
+  "secrets list")
+    [ -e "$STATE/secrets-list-fails" ] && exit 1
+    if [ -e "$STATE/secrets-$app.json" ]; then cat "$STATE/secrets-$app.json"
+    else echo "[]"; fi
+    ;;
+  "secrets import")
+    if [ -e "$STATE/import-fails-$app" ]; then cat > /dev/null; exit 1; fi
+    cat > "$STATE/staged-$app"
+    name=$(head -n 1 "$STATE/staged-$app" | cut -d= -f1)
+    printf '[{"Name": "%s"}]' "$name" > "$STATE/secrets-$app.json"
+    ;;
+esac
+exit 0
+"""
+
+ROLES = ("site_public", "household_agent", "household_site")
+
+
+class Tables:
+    AGENT_PASSWORD = "agent pw %40 & /"  # noqa: S105 - every character a URL must escape
+    SITE_PASSWORD = "site pw ? # :"  # noqa: S105
+    APP = "app-smiths"
+    SITES = "sites-app"
+    SECRET = "SITE_DATABASE_THE_SMITHS"  # noqa: S105 - a name, not a secret
+
+    def __init__(self, server: str, tmp_path: Path) -> None:
+        name = f"t{uuid.uuid4().hex[:12]}"
+        made = _psql(server, f"CREATE DATABASE {name}")
+        assert made.returncode == 0, made.stderr
+        self.server = server
+        self.url = _with_database(server, name)
+        self.state = tmp_path
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "flyctl"
+        stub.write_text(FLYCTL_PER_APP)
+        stub.chmod(0o755)
+        self.env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "CALLS": str(tmp_path / "calls"),
+            "STATE": str(tmp_path),
+            "KB_OWNER_URL": self.url,
+            "AGENT_ROLE_PASSWORD": self.AGENT_PASSWORD,
+            "HOUSEHOLD_GRANTS_SQL": str(HOUSEHOLD_GRANTS),
+            "FLY_APP": self.APP,
+            "SITE_FLY_APP": self.SITES,
+            "SITE_HANDLE": "the-smiths",
+            "SITE_ROLE_PASSWORD": self.SITE_PASSWORD,
+            "SITE_GRANTS_SQL": str(SITE_GRANTS),
+            "PGCONNECT_TIMEOUT": "5",
+        }
+
+    def run(self, **env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(TABLES)],
+            env={**self.env, **env},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def staged(self, app: str) -> tuple[str, str]:
+        """The name and value last staged on an app, or two empty strings."""
+        path = self.state / f"staged-{app}"
+        if not path.exists():
+            return "", ""
+        name, _, value = path.read_text().strip().partition("=")
+        return name, value
+
+    def forget(self, app: str) -> None:
+        (self.state / f"staged-{app}").unlink(missing_ok=True)
+
+    def roles(self) -> list[str]:
+        found = _psql(self.url, "SELECT rolname FROM pg_roles ORDER BY 1")
+        return [r for r in found.stdout.split() if r in ROLES]
+
+    def calls(self, prefix: str = "") -> list[str]:
+        path = self.state / "calls"
+        lines = path.read_text().splitlines() if path.exists() else []
+        return [c for c in lines if c.startswith(prefix)]
+
+
+@pytest.fixture
+def tables(server, tmp_path):
+    t = Tables(server, tmp_path)
+    yield t
+    # Roles are per server and cannot be dropped while they own a schema, so
+    # the database goes first.
+    _psql(server, f"DROP DATABASE {urlsplit(t.url).path.lstrip('/')} WITH (FORCE)")
+    for role in ROLES:
+        _psql(server, f"DROP ROLE IF EXISTS {role}")
+
+
+def _the_app_has_started(t: Tables) -> None:
+    """The wiki, an app table, and the tables the app keeps its record in."""
+    made = _psql(
+        t.url,
+        "CREATE SCHEMA tigerfs",
+        "CREATE TABLE tigerfs.memory (id int, body text)",
+        "CREATE VIEW public.memory AS SELECT * FROM tigerfs.memory",
+        "CREATE TABLE public.kb_chunks (id int)",
+        "CREATE TABLE public.table_changes (id int)",
+        "CREATE TABLE public.sites (name text)",
+    )
+    assert made.returncode == 0, made.stderr
+
+
+def test_a_household_gets_its_table_role_and_its_site_role(tables):
+    _the_app_has_started(tables)
+    result = tables.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert tables.roles() == sorted(ROLES)
+
+    name, agent = tables.staged(Tables.APP)
+    assert name == "KB_TABLES_DATABASE_URL"
+    made = _psql(
+        agent,
+        "SELECT current_user",
+        "CREATE TABLE things (id int primary key, name text)",
+        "INSERT INTO things VALUES (1, 'ladder')",
+        "SELECT schemaname FROM pg_tables WHERE tablename = 'things'",
+    )
+    # Unqualified names are the household's tables.
+    assert made.stdout.split() == ["household_agent", "household"], made.stderr
+    # The role is the control: the wiki and the app's own tables are closed.
+    for closed in ("public.memory", "public.kb_chunks", "public.table_changes"):
+        assert "permission denied" in _psql(agent, f"TABLE {closed}").stderr
+    assert "permission denied" in _psql(agent, "SET ROLE household_site").stderr
+
+    name, public = tables.staged(Tables.SITES)
+    assert name == Tables.SECRET
+    assert _psql(public, "SELECT current_user").stdout.strip() == "site_public"
+    # No table is the public role's to read, in any schema.
+    for closed in ("household.things", "public.memory", "public.sites"):
+        assert "permission denied" in _psql(public, f"TABLE {closed}").stderr
+    assert "permission denied" in _psql(public, "SET ROLE household_site").stderr
+
+    # Neither password was printed, and neither is the owner's.
+    out = result.stdout + result.stderr
+    assert Tables.AGENT_PASSWORD not in out
+    assert Tables.SITE_PASSWORD not in out
+    assert "ownerpw" not in agent + public
+
+
+def test_what_the_python_apps_open_carries_no_parameter_their_driver_refuses(tables):
+    # Measured: asyncpg sends a parameter it does not know to the server as
+    # a setting, and the server refuses the connection. Neon's own strings
+    # can carry channel_binding, which only libpq acts on.
+    result = tables.run(KB_OWNER_URL=tables.url + "&channel_binding=prefer")
+    assert result.returncode == 0, result.stdout + result.stderr
+    for app in (Tables.APP, Tables.SITES):
+        _, url = tables.staged(app)
+        assert urlsplit(url).query == "sslmode=disable"
+
+
+def test_tables_need_no_public_site(tables):
+    result = tables.run(SITE_FLY_APP="")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert tables.roles() == ["household_agent", "household_site"]
+    assert tables.staged(Tables.APP)[0] == "KB_TABLES_DATABASE_URL"
+    assert tables.calls(f"flyctl secrets list -a {Tables.SITES}") == []
+    assert tables.staged(Tables.SITES) == ("", "")
+
+
+def test_a_public_site_added_later_leaves_the_table_role_alone(tables):
+    assert tables.run(SITE_FLY_APP="").returncode == 0
+    _, agent = tables.staged(Tables.APP)
+    tables.forget(Tables.APP)
+    result = tables.run(AGENT_ROLE_PASSWORD="a-different-one")  # noqa: S106
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert tables.staged(Tables.APP) == ("", "")
+    assert _psql(agent, "SELECT current_user").stdout.strip() == "household_agent"
+    assert tables.staged(Tables.SITES)[0] == Tables.SECRET
+
+
+def test_a_second_run_of_the_table_roles_changes_and_stages_nothing(tables):
+    assert tables.run().returncode == 0
+    _, agent = tables.staged(Tables.APP)
+    _, public = tables.staged(Tables.SITES)
+    tables.forget(Tables.APP)
+    tables.forget(Tables.SITES)
+    result = tables.run(
+        AGENT_ROLE_PASSWORD="a-different-one",  # noqa: S106
+        SITE_ROLE_PASSWORD="another",  # noqa: S106
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert tables.calls("flyctl secrets import")[2:] == []
+    # Both running apps still hold their first URL, and both still work.
+    assert _psql(agent, "SELECT current_user").stdout.strip() == "household_agent"
+    assert _psql(public, "SELECT current_user").stdout.strip() == "site_public"
+
+
+def test_a_run_that_could_not_hand_the_site_role_over_is_finished_by_the_next(tables):
+    (tables.state / f"import-fails-{Tables.SITES}").touch()
+    assert tables.run().returncode != 0
+    _, agent = tables.staged(Tables.APP)
+    assert tables.staged(Tables.SITES) == ("", "")
+    (tables.state / f"import-fails-{Tables.SITES}").unlink()
+    tables.forget(Tables.APP)
+    result = tables.run(
+        AGENT_ROLE_PASSWORD="a-different-one",  # noqa: S106
+        SITE_ROLE_PASSWORD="the-retry's-own",  # noqa: S106
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    # The household's app was given its string the first time; it is not
+    # locked out by the retry.
+    assert tables.staged(Tables.APP) == ("", "")
+    assert _psql(agent, "SELECT current_user").stdout.strip() == "household_agent"
+    name, public = tables.staged(Tables.SITES)
+    assert name == Tables.SECRET
+    assert _psql(public, "SELECT current_user").stdout.strip() == "site_public"
+    assert "the-retry's-own" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("role", ["household_agent", "household_site", "site_public"])
+def test_a_table_or_site_role_that_inherited_something_is_refused(tables, role):
+    login = "NOLOGIN" if role == "household_site" else "LOGIN PASSWORD 'x'"
+    made = _psql(tables.url, f"CREATE ROLE {role} {login} IN ROLE pg_read_all_data")
+    assert made.returncode == 0, made.stderr
+    result = tables.run()
+    assert result.returncode == 1
+    assert f"{role} is a member of: pg_read_all_data" in result.stdout
+    # Nothing was handed the role that reaches too far.
+    owner = Tables.SITES if role == "site_public" else Tables.APP
+    assert tables.staged(owner) == ("", "")
+
+
+def test_a_site_role_somebody_could_log_in_as_is_refused(tables):
+    made = _psql(tables.url, "CREATE ROLE household_site LOGIN PASSWORD 'x'")
+    assert made.returncode == 0, made.stderr
+    result = tables.run()
+    assert result.returncode == 1
+    assert "household_site can log in" in result.stdout
+    assert tables.staged(Tables.APP) == ("", "")
+
+
+def test_a_table_role_that_can_read_the_change_record_is_refused(tables):
+    # The check the app makes before it trusts the connection.
+    _the_app_has_started(tables)
+    made = _psql(
+        tables.url,
+        "CREATE ROLE household_agent LOGIN PASSWORD 'x'",
+        "GRANT SELECT ON public.table_changes TO household_agent",
+    )
+    assert made.returncode == 0, made.stderr
+    result = tables.run()
+    assert result.returncode == 1
+    assert "public.table_changes" in result.stdout
+    assert tables.staged(Tables.APP) == ("", "")
+
+
+@pytest.mark.parametrize("handle", ["The Smiths", "a", "9lives", "smiths_house", ""])
+def test_a_handle_the_public_app_would_not_serve_touches_nothing(tables, handle):
+    result = tables.run(SITE_HANDLE=handle)
+    assert result.returncode != 0
+    assert tables.roles() == []
+    assert tables.calls("flyctl") == []
+
+
+@pytest.mark.parametrize(
+    "listing", [None, "NAME  DIGEST\nKB_TABLES_DATABASE_URL  abc\n", "{}", ""]
+)
+@pytest.mark.parametrize("app", [Tables.APP, Tables.SITES])
+def test_secrets_that_cannot_be_read_touch_no_role(tables, app, listing):
+    # "Does the app hold the connection string" decides whether a password
+    # may change, so not knowing is a stop - and both apps are asked before
+    # anything is made.
+    assert tables.run().returncode == 0
+    _, agent = tables.staged(Tables.APP)
+    _, public = tables.staged(Tables.SITES)
+    tables.forget(Tables.APP)
+    tables.forget(Tables.SITES)
+    if listing is None:
+        (tables.state / "secrets-list-fails").touch()
+    else:
+        (tables.state / f"secrets-{app}.json").write_text(listing)
+    result = tables.run(
+        AGENT_ROLE_PASSWORD="a-different-one",  # noqa: S106
+        SITE_ROLE_PASSWORD="another",  # noqa: S106
+    )
+    assert result.returncode != 0
+    assert tables.staged(Tables.APP) == ("", "")
+    assert tables.staged(Tables.SITES) == ("", "")
+    assert _psql(agent, "SELECT current_user").stdout.strip() == "household_agent"
+    assert _psql(public, "SELECT current_user").stdout.strip() == "site_public"
+
+
+def test_a_run_says_what_it_did_on_the_summary_page_and_no_password(tables):
+    summary = tables.state / "summary.md"
+    result = tables.run(GITHUB_STEP_SUMMARY=str(summary))
+    assert result.returncode == 0, result.stdout + result.stderr
+    text = summary.read_text()
+    assert "Staged KB_TABLES_DATABASE_URL on app-smiths" in text
+    assert f"Staged {Tables.SECRET} on sites-app" in text
+    assert Tables.AGENT_PASSWORD not in text
+    assert Tables.SITE_PASSWORD not in text

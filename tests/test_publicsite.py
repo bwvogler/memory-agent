@@ -9,6 +9,7 @@ headers that confine a page the household's agent wrote.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import time
 from typing import Any
@@ -444,6 +445,15 @@ def test_healthz_counts_households_and_names_none(client, fake):
     assert "ourhouse" not in json.dumps(body)
 
 
+def test_healthz_says_which_commit_is_running(client, fake, monkeypatch):
+    # What the deploy planner diffs against (scripts/deploy_plan.py).
+    assert client.get("/healthz").json()["commit"] == ""
+    monkeypatch.setattr(
+        main, "config", dataclasses.replace(main.config, commit="abc123")
+    )
+    assert client.get("/healthz").json()["commit"] == "abc123"
+
+
 # --- the page templates -----------------------------------------------------
 
 
@@ -725,6 +735,60 @@ def test_the_registry_drops_what_could_shadow_a_route_or_is_not_a_handle(monkeyp
 
     monkeypatch.setenv("SITE_DATABASES", "not json")
     assert site_config._databases() == {}
+
+
+def test_each_household_can_be_its_own_secret(monkeypatch):
+    # What provisioning writes: one household's credential is set without
+    # knowing any other's (deploy/bin/table_roles.sh).
+    monkeypatch.delenv("SITE_DATABASES", raising=False)
+    monkeypatch.setenv("SITE_DATABASE_THE_SMITHS", "postgresql://a")
+    monkeypatch.setenv("SITE_DATABASE_OURHOUSE", " postgresql://b ")
+    assert site_config._databases() == {
+        "the-smiths": "postgresql://a",
+        "ourhouse": "postgresql://b",
+    }
+    assert site_config._given_twice() == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "SITE_DATABASE_AUTH",  # would shadow a route
+        "SITE_DATABASE_the_smiths",  # not the spelling a handle produces
+        "SITE_DATABASE_A",  # too short to be a handle
+        "SITE_DATABASE_",
+        "SITE_DATABASE_9LIVES",
+    ],
+)
+def test_a_secret_no_handle_could_have_produced_names_no_household(monkeypatch, name):
+    monkeypatch.delenv("SITE_DATABASES", raising=False)
+    monkeypatch.setenv(name, "postgresql://a")
+    assert site_config._databases() == {}
+
+
+def test_an_empty_per_household_secret_names_no_household(monkeypatch):
+    monkeypatch.delenv("SITE_DATABASES", raising=False)
+    monkeypatch.setenv("SITE_DATABASE_OURHOUSE", "  ")
+    assert site_config._databases() == {}
+
+
+def test_a_handle_given_both_ways_is_a_problem_unless_they_agree(monkeypatch):
+    monkeypatch.setenv("SITE_DATABASES", json.dumps({"ourhouse": "postgresql://a"}))
+    monkeypatch.setenv("SITE_DATABASE_OURHOUSE", "postgresql://a")
+    assert site_config._given_twice() == []
+
+    monkeypatch.setenv("SITE_DATABASE_OURHOUSE", "postgresql://b")
+    assert site_config._given_twice() == ["ourhouse"]
+    problems = site_config.Config(
+        public_url="https://sites.example",
+        databases=site_config._databases(),
+        google_client_id="id",
+        google_client_secret="secret",  # noqa: S106 - a test value
+        session_secret="x" * 40,
+        given_twice=tuple(site_config._given_twice()),
+    ).problems()
+    assert len(problems) == 1
+    assert "ourhouse" in problems[0]
 
 
 def test_an_incomplete_configuration_is_named_not_guessed_at():

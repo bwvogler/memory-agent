@@ -77,7 +77,7 @@ jobs:
           OWN: ${{ steps.operator.outputs.own }}
         run: |
           # shellcheck disable=SC2086 # OWN is a list of flags
-          python3 app/scripts/deploy_plan.py --check --registry households.json --app-dir app $OWN
+          python3 app/scripts/deploy_plan.py --check --registry households.json --operator operator.json --app-dir app $OWN
 
       - uses: hashicorp/setup-terraform@v3
         with:
