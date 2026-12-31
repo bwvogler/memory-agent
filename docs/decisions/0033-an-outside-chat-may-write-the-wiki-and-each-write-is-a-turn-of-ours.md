@@ -130,6 +130,20 @@ plugin.** The address, three hooks (`SessionStart`, `UserPromptSubmit`,
 `Stop`) and nothing else. Instructions, the skill listing and every tool
 description come from the server, so they ship with a deploy.
 
+**Hooks are an addition, and the server's own instructions are the
+mechanism.** Whether a plugin's hooks run turned out to depend on the Claude
+account (see the note on verification), and the account they did not run on
+is the kind a household would use. So nothing may depend on a hook. The MCP
+server's `instructions`, which a client hands the model when it connects,
+say to call `session_context` before the first wiki tool and `log_turn`
+with the reply at the end of a turn that used one; `session_context`
+repeats the second. Where hooks run they do both without being asked, and
+`log_turn` takes the same turn twice without logging it twice. Where they
+do not, a turn the model forgets to log is missing from the record, and a
+write turn it forgets to close ends on the idle bound, which is what that
+bound is for. On such an account the plugin adds nothing a connector
+pointed at `/mcp/chat` would not, and that is a supported way to use it.
+
 **Versions, three rules.**
 
 - *The server only adds.* A tool or an argument at `/mcp/chat` is never
@@ -214,6 +228,17 @@ The same page says chat ignores plugin hooks "except in the unified Claude
 experience", which the owner's test contradicts or falls under. Whether
 people on a personal plan may upload a plugin is inferred from the page
 naming no restriction.
+
+Tried by the owner on 2026-12-31 with a canary plugin whose hooks only
+report that they fired. On an organisation's account its hooks ran in the
+desktop app and on a phone. On a personal account they did not run at all,
+in a new chat, for the plugin installed from a repository or from an
+uploaded zip, and the same account's chats loaded the plugin's skill both
+times. So a marketplace at a repository's root naming a plugin in a folder
+beside it is accepted, and hooks follow the account, not the app or the
+way the plugin was installed. Not tried: a repository-installed plugin's
+hooks on the account where hooks run, a push reaching an installed plugin,
+and anything through `instructions`.
 
 ## Amendments
 
