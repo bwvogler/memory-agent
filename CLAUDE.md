@@ -2151,15 +2151,13 @@ checks. Deterministic leak checks and Jev run before the card and can only
 hold a draft back, never clear one, because the text they read is what an
 injection would shape.
 
-**Proposed, not built: a Claude Code session as the agent.** ADR 0032 would
-let a subscription session (claude.ai/code or a laptop) do the thinking while
-the app still does every read and write: one more MCP server, `/bridge/mcp`,
-whose tools are the wiki, the ledger and chat search, and whose other tools
-are called by the session's hooks (`mcp_tool` hooks, so no client script) to
-log the message, open the turn and close it. A turn holds the instance from
-its first write, not its prompt. It records turns and never starts a
-reflection. Whether a cloud session can authenticate to it is not yet
-tested, and is the first thing to try.
+**Proposed, not built: an outside chat that writes.** ADR 0033 would add
+write tools to `/mcp` (`wiki_write`, `wiki_edit`, the task ledger's three)
+for a person signed in as themselves, on top of the reads and logging of
+ADR 0032 (on `brian/outside-chats-over-mcp`). The first write in an outside
+chat takes a turn here, with a savepoint and a `conversation_turns` row, so
+Revert names it; the turn ends at that chat's logged reply or after a few
+idle minutes. No `turn_outcomes` row and no reflection.
 
 **One page, three panes: tree, renderer, chat.** `/`, `/kb` and
 `/kb/{path:path}` now serve the same `static/index.html`; the old
