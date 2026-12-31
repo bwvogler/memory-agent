@@ -240,15 +240,75 @@ def _url(name: str) -> str:
     return f"https://{name}.example"
 
 
-def _plan(households, sha, running, main_head=None, event="dispatch"):
+def _plan(households, sha, running, main_head=None, event="dispatch", force=()):
     targets, notes = dp.plan(
         households,
         sha,
         main_head or sha,
         fetch=_fetch({_url(name): commit for name, commit in running.items()}),
         event=event,
+        force=frozenset(force),
     )
     return [h["name"] for h in targets], notes
+
+
+def test_a_household_asked_for_by_name_is_deployed_though_up_to_date(repo):
+    sha = repo("app/a.py")
+    households = [_household("one"), _household("two")]
+    running = {"one": sha, "two": sha}
+    assert _plan(households, sha, running)[0] == []
+    names, notes = _plan(households, sha, running, force=["two"])
+    # Only the one named: the other is still left alone.
+    assert names == ["two"]
+    assert "because it was asked for" in notes[1]
+    assert "already deployed" in notes[0]
+
+
+def test_asking_by_name_does_not_deploy_a_commit_main_has_left_behind(repo):
+    old = repo("app/a.py")
+    new = repo("app/b.py")
+    names, _ = _plan(
+        [_household("one")], old, {"one": old}, main_head=new, force=["one"]
+    )
+    assert names == []
+
+
+def _registry(tmp_path, *names):
+    path = tmp_path / "households.json"
+    path.write_text(json.dumps({"households": [_household(n) for n in names]}))
+    return path
+
+
+def test_an_unknown_name_or_a_timer_asking_by_name_is_refused(tmp_path, capsys):
+    registry = _registry(tmp_path, "one")
+    base = ["--registry", str(registry), "--sha", "a" * 40, "--main-head", "a" * 40]
+    assert dp.main([*base, "--force", "onee"]) == 1
+    assert "No household named onee" in capsys.readouterr().out
+    assert dp.main([*base, "--force", "one", "--event", "schedule"]) == 1
+    assert "timer" in capsys.readouterr().out
+
+
+def test_an_empty_name_asks_for_nothing(tmp_path, capsys, monkeypatch):
+    # What a poke and the timer pass: the workflow has no input to give.
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.setattr(dp, "plan", lambda *_a, **kw: ([], [repr(kw["force"])]))
+    registry = _registry(tmp_path, "one")
+    code = dp.main(
+        [
+            "--registry",
+            str(registry),
+            "--sha",
+            "a" * 40,
+            "--main-head",
+            "a" * 40,
+            "--force",
+            "",
+            "--event",
+            "schedule",
+        ]
+    )
+    assert code == 0
+    assert "frozenset()" in capsys.readouterr().out
 
 
 def test_each_household_is_diffed_against_the_commit_it_runs(repo):

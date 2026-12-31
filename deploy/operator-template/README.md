@@ -162,6 +162,13 @@ does not expose and is switched on in the dashboard.
 - **A deploy that fails** is tried again the next hour, for as long as the
   app is up and behind. An app that does not answer at all is not deployed by
   the timer; the run goes red, and a deploy by hand is the retry.
+- **To deploy a household that is already up to date**, run `deploy` by hand
+  and give its name in the `household` box. It deploys the same commit
+  again, which applies staged settings and tries the deploy token. Only that
+  household; the others are deployed only if they are behind.
+- **What an apply did** is on the run's summary page, under the plan: one
+  line per step, including how the deploy token was made. Terraform keeps
+  those lines out of the log.
 - **Changing members** stages the new list. It reaches the running app at its
   next deploy. To apply it now: `fly secrets deploy -a <app>`.
 - **The household's deploy token** lasts a year, and stops working sooner
