@@ -99,12 +99,25 @@ resource "cloudflare_zero_trust_access_policy" "members" {
   name       = "memory-agent ${local.name}: members"
   decision   = "allow"
   include    = [for email in sort(keys(local.infra.members)) : { email = { email = email } }]
+
+  lifecycle {
+    # Not set here, and Cloudflare fills it in on a policy made in its
+    # dashboard. See the application below.
+    ignore_changes = [connection_rules]
+  }
 }
 
 resource "cloudflare_zero_trust_access_service_token" "mcp" {
   count      = local.infra.mcp_identity_email == null ? 0 : 1
   account_id = var.operator.cloudflare_account_id
   name       = "memory-agent ${local.name}: mcp"
+
+  lifecycle {
+    # Changing the version is how the provider is asked for a new secret. A
+    # token brought in from outside has none recorded, and giving it one
+    # must not replace the secret its caller holds.
+    ignore_changes = [client_secret_version]
+  }
 }
 
 # Its own policy, and first: Access evaluates Service Auth before the identity
@@ -116,6 +129,10 @@ resource "cloudflare_zero_trust_access_policy" "mcp" {
   name       = "memory-agent ${local.name}: mcp"
   decision   = "non_identity"
   include    = [{ service_token = { token_id = cloudflare_zero_trust_access_service_token.mcp[0].id } }]
+
+  lifecycle {
+    ignore_changes = [connection_rules]
+  }
 }
 
 resource "cloudflare_zero_trust_access_application" "app" {
@@ -133,6 +150,17 @@ resource "cloudflare_zero_trust_access_application" "app" {
   lifecycle {
     # Its AUD tag is what the app checks every request against.
     prevent_destroy = true
+    # What this module does not set is the operator's, chosen in Cloudflare's
+    # dashboard, and an apply must not put it back: Terraform reads a setting
+    # the configuration does not mention as one to clear. Managed OAuth is
+    # how a person's own login reaches /mcp (docs/decisions/0014), and the
+    # list of identity providers is who may sign in at all.
+    ignore_changes = [
+      oauth_configuration,
+      allowed_idps,
+      auto_redirect_to_identity,
+      http_only_cookie_attribute,
+    ]
   }
 }
 

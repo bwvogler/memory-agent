@@ -2010,6 +2010,14 @@ household's Fly region travels to the deploy (`deploy_plan.region_of`,
 `--primary-region`): a first deploy creates the machine, and in `fly.toml`'s
 region it would find no volume and make a second one away from its database.
 
+The module owns an Access application's name, hostname, session length
+and policies, and nothing else on it: Managed OAuth, the identity providers
+allowed, auto-redirect and the cookie setting are `ignore_changes`, because
+Terraform reads a setting the configuration leaves out as one to clear. The
+first plan against a household made by hand would have switched Managed
+OAuth off. A service token's `client_secret_version` is ignored for the
+same reason: it is how the provider is asked for a new secret.
+
 The registry check refuses an unknown key inside `infra`
 (`deploy_plan.INFRA_KEYS`, held to the module's `variables.tf` by a test),
 because Terraform does not: converting to the module's object type drops a
