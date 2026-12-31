@@ -264,3 +264,11 @@ SaaS/OIDC Application was the wrong mechanism, and Managed OAuth on the
 existing Application the right one, was likewise discovered by trying the
 former against the real dashboard and reading Cloudflare's own docs for the
 latter — not planned in advance.
+
+## Amendment: tools that are not turns
+
+"Every tool runs a real turn" was true of the four tools here and is not of
+the seven ADR 0032 adds. Six read rows this app already serves to a browser,
+and `log_turn` writes a chat that happened elsewhere. None starts an agent,
+takes a savepoint or waits for the instance. The three that touch chats need
+a person rather than a service token.

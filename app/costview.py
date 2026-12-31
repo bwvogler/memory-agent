@@ -659,6 +659,44 @@ def checks(rows: Sequence[Row], name_of: Callable[[str], str]) -> list[dict[str,
     ]
 
 
+# --- turns that ran somewhere else --------------------------------------------
+
+
+def outside(rows: Sequence[Row]) -> list[dict[str, Any]]:
+    """Turns logged from other Claude apps, by app and account, most first.
+
+    Beside the ledger and in none of its sums. They were not paid for here,
+    nothing reported what they cost, and counting them would put turns with no
+    figure into every "N of M costed" above. So there is no cost key to read
+    as zero: a caller has the count, and what each app said about its model.
+    """
+    grouped: dict[tuple[str, str | None], list[Row]] = defaultdict(list)
+    for row in rows:
+        grouped[row["source"], row.get("account")].append(row)
+
+    def tally(group: Sequence[Row], name: str) -> list[dict[str, Any]]:
+        counts: dict[str, int] = defaultdict(int)
+        for row in group:
+            counts[row.get(name) or "not reported"] += 1
+        ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        return [{"value": value, "turns": turns} for value, turns in ordered]
+
+    return [
+        {
+            "source": source,
+            "account": account,
+            "turns": len(group),
+            "unanswered": sum(1 for r in group if not r.get("replied")),
+            "chats": len({r["conversation_id"] for r in group}),
+            "models": tally(group, "model"),
+            "efforts": tally(group, "effort"),
+        }
+        for (source, account), group in sorted(
+            grouped.items(), key=lambda kv: (-len(kv[1]), kv[0][0], kv[0][1] or "")
+        )
+    ]
+
+
 # --- the whole view ----------------------------------------------------------
 
 

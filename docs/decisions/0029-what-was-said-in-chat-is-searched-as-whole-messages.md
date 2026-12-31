@@ -289,3 +289,15 @@ that.
 
 Measured: the fast tier only. Not measured: a real turn in which the
 consultant calls either tool.
+
+## Amendment: a person over `/mcp` may search the chats, and a machine still may not
+
+This record kept both tools from every `/mcp` call, on the reasoning that a
+machine caller was given the wiki and not what people said in passing. ADR
+0032 adds `chats_search` and `chats_read` to `/mcp` for a member signed in as
+themselves (ADR 0014's amendment), who can open every one of these chats in a
+browser. A service token is refused, told apart by its subject. The turns
+`/mcp` runs, and the reflections they start, get neither tool, as before.
+
+The index now also holds chats logged from other Claude apps. Their replies
+are credited to Claude on that app and never to "you (the agent)".

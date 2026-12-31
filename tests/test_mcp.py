@@ -168,10 +168,23 @@ def test_mcp_reports_on_when_a_caller_could_authenticate(monkeypatch):
 # --- the tools --------------------------------------------------------------
 
 
-def test_all_four_capabilities_are_exposed():
+TURNS = {"ingest", "query", "lint", "reflect"}
+# None of these runs a turn (docs/decisions/0032).
+DIRECT = {
+    "wiki_search",
+    "wiki_read",
+    "wiki_list",
+    "tasks_list",
+    "chats_search",
+    "chats_read",
+    "log_turn",
+}
+
+
+def test_every_capability_is_exposed_and_nothing_else():
     tools = asyncio.run(mcp_server.mcp.list_tools())
 
-    assert {t.name for t in tools} == {"ingest", "query", "lint", "reflect"}
+    assert {t.name for t in tools} == TURNS | DIRECT
 
 
 def test_every_tool_says_what_it_is_for():
@@ -401,7 +414,7 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
                     return {t["name"] for t in payload["result"]["tools"]}
             pytest.fail(f"no data frame in the response: {listed.text[:300]}")
 
-    assert asyncio.run(scenario()) == {"ingest", "query", "lint", "reflect"}
+    assert asyncio.run(scenario()) == TURNS | DIRECT
 
 
 # --- the cookie is deliberately not accepted here ---------------------------

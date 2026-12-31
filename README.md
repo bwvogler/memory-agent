@@ -213,6 +213,36 @@ fly secrets set MCP_OAUTH_EMAILS=alice@example.com,bob@example.com
 See `docs/decisions/0014`'s amendment for what this does and does not change
 about identity.
 
+**Reading the wiki from Claude, and logging chats held there.** A person
+connected this way also gets direct tools: search and read the wiki, the task
+list and earlier chats, and log a chat from claude.ai or Claude Code beside
+the ones held here. A logged chat is attributed to whoever signed in, whatever
+account they use at the other end, and **everyone in the household can read
+it**. For Claude Code, give the sign-in a fixed port and add its callback to
+the same Allowed redirect URIs:
+
+```bash
+claude mcp add --transport http --callback-port 8765 \
+  memory-agent https://app.yourdomain.com/mcp
+# Allowed redirect URI: http://localhost:8765/callback
+```
+
+Add it inside one project and it is offered only there. Logging is done by
+two `mcp_tool` hooks, on `UserPromptSubmit` and `Stop`, that call `log_turn`:
+
+```json
+{"type": "mcp_tool", "server": "memory-agent", "tool": "log_turn", "input": {
+  "source": "claude-code", "account": "personal",
+  "chat": "${session_id}", "turn": "${prompt_id}", "message": "${prompt}"}}
+{"type": "mcp_tool", "server": "memory-agent", "tool": "log_turn", "input": {
+  "source": "claude-code", "account": "personal",
+  "chat": "${session_id}", "turn": "${prompt_id}",
+  "reply": "${last_assistant_message}",
+  "model": "${model}", "effort": "${effort.level}"}}
+```
+
+See `docs/decisions/0032`.
+
 **Why there is no tunnel here.** Cloudflare's own advice is to enforce Access at
 a tunnel ingress as well as at the application. That advice does not survive
 this `fly.toml`: the tunnel would run *inside* the machine,

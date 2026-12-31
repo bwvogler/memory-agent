@@ -531,6 +531,42 @@ function costChecks(data, h) {
   return section;
 }
 
+// Turns people took in other Claude apps, logged here (docs/decisions/0032).
+// A count and never a price: nothing reports one, and an estimate from the
+// visible text would leave out most of what a turn is made of.
+const COST_SOURCES = new Map([['claude.ai', 'claude.ai'], ['claude-code', 'Claude Code']]);
+
+function costTally(rows) {
+  return rows.map((row) => kbFmt(row.value) + (rows.length > 1 ? ' (' + costCount(row.turns) + ')' : '')).join(', ');
+}
+
+function costOutside(data) {
+  if (Array.isArray(data.outside) && !data.outside.length) return null;
+  const section = kbEl('section', 'costs-section');
+  section.appendChild(kbEl('h2', '', 'In other Claude apps'));
+  if (!Array.isArray(data.outside)) {
+    section.appendChild(kbEl('div', 'kbview-warning', 'These turns could not be read.'));
+    return section;
+  }
+  section.appendChild(kbEl('p', 'costs-note',
+    'Turns logged from elsewhere in this period, in none of the figures above. Their cost is not reported, so it is not shown. The filters do not apply.'));
+  if (data.outside_truncated) section.appendChild(kbEl('div', 'kbview-warning', 'There are more than could be counted.'));
+  const tiles = kbEl('div', 'costs-tiles');
+  for (const group of data.outside) {
+    const name = COST_SOURCES.get(group.source) || kbFmt(group.source);
+    const sub = [
+      costCount(group.chats) + (group.chats === 1 ? ' chat' : ' chats'),
+      'Model: ' + costTally(group.models),
+      'Effort: ' + costTally(group.efforts),
+    ];
+    if (group.unanswered) sub.push(costCount(group.unanswered) + ' with no reply logged');
+    tiles.appendChild(costTile(group.account ? name + ' · ' + kbFmt(group.account) : name,
+      costCount(group.turns) + (group.turns === 1 ? ' turn' : ' turns'), sub.join('. ') + '.'));
+  }
+  section.appendChild(tiles);
+  return section;
+}
+
 function costExtras(data) {
   const section = kbEl('section', 'costs-section');
   section.appendChild(kbEl('h2', '', 'Not counted above'));
@@ -563,6 +599,8 @@ function renderCostsView(data, container, h) {
   root.appendChild(costBreakdown(data, h));
   root.appendChild(costTopTurns(data, h));
   root.appendChild(costChecks(data, h));
+  const elsewhere = costOutside(data);
+  if (elsewhere) root.appendChild(elsewhere);
   root.appendChild(costExtras(data));
   container.textContent = '';
   container.appendChild(root);
