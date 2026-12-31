@@ -60,6 +60,13 @@ resource "neon_database" "sessions" {
   branch_id  = neon_project.this.branch.id
   name       = local.infra.sessions_database
   owner_name = neon_project.this.database_user
+
+  lifecycle {
+    # The conversations. Its name and whether it exists are registry values,
+    # so an edit to sessions_database on a household that has one must fail
+    # here, not delete it.
+    prevent_destroy = true
+  }
 }
 
 # The direct connection, not the pooled one: TigerFS holds a session, and
