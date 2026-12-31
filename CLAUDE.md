@@ -2151,6 +2151,16 @@ checks. Deterministic leak checks and Jev run before the card and can only
 hold a draft back, never clear one, because the text they read is what an
 injection would shape.
 
+**Proposed, not built: a Claude Code session as the agent.** ADR 0032 would
+let a subscription session (claude.ai/code or a laptop) do the thinking while
+the app still does every read and write: one more MCP server, `/bridge/mcp`,
+whose tools are the wiki, the ledger and chat search, and whose other tools
+are called by the session's hooks (`mcp_tool` hooks, so no client script) to
+log the message, open the turn and close it. A turn holds the instance from
+its first write, not its prompt. It records turns and never starts a
+reflection. Whether a cloud session can authenticate to it is not yet
+tested, and is the first thing to try.
+
 **One page, three panes: tree, renderer, chat.** `/`, `/kb` and
 `/kb/{path:path}` now serve the same `static/index.html`; the old
 `static/kb.html` navigated away from the chat entirely, which lost the
