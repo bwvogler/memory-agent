@@ -937,9 +937,7 @@ WHERE s.id = $1
 """
 
 
-async def mint_preview(
-    name: str, *, by: str = "", allow: bool = False
-) -> dict[str, Any]:
+async def mint_preview(name: str, *, by: str = "", allow: str = "") -> dict[str, Any]:
     """A short-lived address that shows a site's newest draft.
 
     A preview runs the draft's reads on real rows, and the agent saves a
@@ -947,8 +945,10 @@ async def mint_preview(
     when those statements are the published ones, or ones a person already
     let a preview run. Otherwise this returns `needs_click` and the names of
     the reads, and makes nothing, until it is called with `allow`: a
-    person's press on the site's page. The address made is good for those
-    statements only (`site_api.statement_for`).
+    person's press on the site's page. `allow` is the `draft` that answer
+    carried, so a press allows the statements the person was shown; a draft
+    saved in between is asked about again. The address made is good for
+    those statements only (`site_api.statement_for`).
     """
     site = await get(name)
     token = secrets.token_urlsafe(32)
@@ -962,8 +962,12 @@ async def mint_preview(
             or facts["empty"]
             or draft in (facts["published"], facts["allowed"])
         )
-        if not known and not allow:
-            return {"needs_click": True, "reads": list(facts["reads"] or [])}
+        if not known and allow != draft:
+            return {
+                "needs_click": True,
+                "reads": list(facts["reads"] or []),
+                "draft": draft,
+            }
         if not known:
             await conn.execute(
                 "UPDATE public.sites SET preview_reads = $2 WHERE id = $1",

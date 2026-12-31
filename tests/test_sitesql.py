@@ -227,3 +227,46 @@ def test_a_function_that_reads_whatever_its_text_names_is_refused(sql):
 def test_only_the_visitor_itself_ties_a_write_to_who_is_signed_in(sql, tied):
     spec = sitesql.compile_statement("w", "write", sql, {"id": "integer"})
     assert spec["visitor"] is tied
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Runs its text as a query, and is not spelled `_to_xml`.
+        "SELECT word, ndoc FROM ts_stat(:q)",
+        "SELECT ts_rewrite('a'::tsquery, :q)",
+        # The refused name, spelled so the text does not contain it.
+        "SELECT U&\"query\\005Fto\\005Fxml\"(:q, true, false, '')::text AS x",
+        'SELECT "ts_stat"(:q)',
+        "SELECT pg_catalog.ts_stat (:q)",
+        "SELECT some_function_nobody_checked(:q)",
+    ],
+)
+def test_a_statement_may_call_only_functions_known_to_read_nothing(sql):
+    with pytest.raises(SiteError):
+        sitesql.compile_statement("peek", "read", sql, {"q": "text"})
+
+
+@pytest.mark.parametrize(
+    ("kind", "sql"),
+    [
+        ("read", "SELECT count(*), coalesce(max(price), 0)::numeric(8,2) FROM things"),
+        (
+            "read",
+            "SELECT lower(name) AS n FROM things WHERE id IN (SELECT thing FROM loans)",
+        ),
+        ("read", "SELECT t.a FROM (VALUES (1), (2)) AS t(a) WHERE EXISTS (SELECT 1)"),
+        (
+            "read",
+            "SELECT name, row_number() OVER (PARTITION BY who ORDER BY id) FROM things",
+        ),
+        ("read", "SELECT 'ts_stat(x)' AS label, name FROM things -- ts_stat(q)"),
+        ("write", "INSERT INTO loans (thing, who) VALUES (:id, :visitor)"),
+        ("write", "INSERT INTO household.loans (thing, at) VALUES (:id, now())"),
+        ("write", "UPDATE things SET who = :visitor WHERE id = :id AND (who IS NULL)"),
+    ],
+)
+def test_ordinary_statements_are_not_taken_for_a_refused_call(kind, sql):
+    sitesql.compile_statement(
+        "ok", kind, sql, {"id": "integer"} if ":id" in sql else {}
+    )

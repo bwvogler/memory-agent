@@ -2690,7 +2690,8 @@ async def sites_preview(
     The draft is the agent's HTML, so it is never served from this app: the
     address is on the public app, which confines it (publicsite/pages.py).
 
-    `allow` is a person pressing "Show preview". Without it, a draft whose
+    `allow` is a person pressing "Show preview", and names the draft they
+    were shown (`draft` in the answer below). Without it, a draft whose
     statements nobody has seen run answers `needs_click` and no address:
     the page opens a site's preview by itself when the agent changes it.
     """
@@ -2699,13 +2700,18 @@ async def sites_preview(
         body = await request.json()
     except ValueError:
         body = {}
-    allow = isinstance(body, dict) and body.get("allow") is True
+    allow = body.get("allow") if isinstance(body, dict) else ""
+    allow = allow if isinstance(allow, str) and len(allow) <= 64 else ""  # noqa: PLR2004 - a hash
     try:
         minted = await sitestore.mint_preview(name, by=identity.email, allow=allow)
     except Exception as exc:
         raise _site_error(exc) from exc
     if minted.get("needs_click"):
-        return {"needs_click": True, "reads": minted["reads"]}
+        return {
+            "needs_click": True,
+            "reads": minted["reads"],
+            "draft": minted.get("draft") or "",
+        }
     return {"url": minted["url"], "expires_at": minted["expires_at"].isoformat()}
 
 

@@ -2283,7 +2283,10 @@ one table. Parameters are named (`:id`), and `sitesql.compile_statement`
 turns each into a typed lookup in the statement's single JSON argument, so
 no value a page sends is ever concatenated into SQL. `:visitor`,
 `:visitor_name` and `:visitor_email` cannot be declared: the server fills
-them from who signed in, over anything the page sent.
+them from who signed in, over anything the page sent. A statement may call
+only the functions in `sitesql._FUNCTIONS`: one that runs query text
+(`query_to_xml`, `ts_stat`) reads tables the plan cannot show, and a list of
+refused names kept missing one.
 
 The public app will connect as `site_public`, which may execute the
 functions in schema `site_api` and nothing else (`scripts/site-public-role.sql`).

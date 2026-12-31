@@ -65,6 +65,11 @@ It is the reference for what a page can and cannot do.
 - Do not return `:visitor_email` or a stored email in a read unless the
   person asked for visitors to see each other's addresses.
 
+- A statement may call only ordinary functions: counting and summing,
+  text, numbers, dates, arrays, JSON building, text search. One it does not
+  know is refused by name; write the statement without it, and do not
+  quote a function's name to get round that.
+
 A statement the database will not accept is refused at once with the reason.
 One that names anything outside the household's tables is always refused.
 

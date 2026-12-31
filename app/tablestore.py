@@ -140,6 +140,9 @@ async def _get_pool() -> asyncpg.Pool:
             init=_init,
             command_timeout=COMMAND_TIMEOUT_SECONDS,
             timeout=CONNECT_TIMEOUT_SECONDS,
+            # No cached plans: tables here change shape between statements,
+            # and a cached `RETURNING *` then fails on its next use.
+            statement_cache_size=0,
             server_settings={"search_path": SCHEMA},
         )
     elif now - _last_used > IDLE_EXPIRE_SECONDS:

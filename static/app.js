@@ -2205,8 +2205,6 @@ async function openTables(name, row, opts) {
 
 let sitesNavState = { state: 'unknown', sites: [] };
 // site name -> { url, at }: a preview address is good for half an hour.
-const sitePreviews = new Map();
-const SITE_PREVIEW_REUSE_MS = 20 * 60 * 1000;
 // publish id -> its chat card. Reset per conversation.
 let siteCards = new Map();
 
@@ -2240,27 +2238,33 @@ async function loadSitesNav() {
 // `allow` is a person's press. Without it the server makes no address for a
 // draft whose statements nobody has let a preview run: it answers the names
 // of the reads, and this returns `{ needsClick, reads }` in place of a URL.
-async function sitePreviewUrl(name, fresh, allow) {
-  const had = sitePreviews.get(name);
-  if (!fresh && !allow && had && Date.now() - had.at < SITE_PREVIEW_REUSE_MS) return had.url;
-  const minted = await tablesSend('POST', '/api/sites/' + encodeURIComponent(name) + '/preview', { allow: allow === true });
+//
+// The server is asked every time, and no address is kept here: an address is
+// good only for the statements it was made for, and only the server knows
+// whether the agent has changed them since. `allow` is the `draft` the
+// server named when it asked, so a press allows what was on screen.
+async function sitePreviewUrl(name, allow) {
+  const minted = await tablesSend('POST', '/api/sites/' + encodeURIComponent(name) + '/preview',
+    { allow: typeof allow === 'string' ? allow : '' });
   if (minted.needs_click) {
-    sitePreviews.delete(name);
-    return { needsClick: true, reads: Array.isArray(minted.reads) ? minted.reads : [] };
+    return {
+      needsClick: true,
+      reads: Array.isArray(minted.reads) ? minted.reads : [],
+      draft: typeof minted.draft === 'string' ? minted.draft : '',
+    };
   }
   // Only ever a web address: it becomes a frame's src.
   if (!/^https?:\/\//.test(String(minted.url))) throw new Error('the preview address was not a web address');
-  sitePreviews.set(name, { url: minted.url, at: Date.now() });
   return minted.url;
 }
 
 // The draft, in a frame onto the public app. That app serves our wrapper
 // page, which confines the agent's page in a second, sandboxed frame; this
 // frame adds that it cannot navigate this window.
-async function mountSitePreview(slot, name, fresh, allow) {
+async function mountSitePreview(slot, name, allow) {
   if (!slot) return;
   let url;
-  try { url = await sitePreviewUrl(name, fresh, allow); }
+  try { url = await sitePreviewUrl(name, allow); }
   catch (e) {
     slot.replaceChildren(kbEl('p', 'verdict', 'The preview could not be made: ' + ((e && e.message) || 'failed')));
     return;
@@ -2274,7 +2278,7 @@ async function mountSitePreview(slot, name, fresh, allow) {
       'This draft reads your tables in a way nobody has looked at yet'
       + (reads ? ' (' + reads + ')' : '')
       + '. The statements are listed below. Showing the preview runs them.');
-    const show = tableButton('text-btn', 'Show preview', () => mountSitePreview(slot, name, true, true));
+    const show = tableButton('text-btn', 'Show preview', () => mountSitePreview(slot, name, url.draft));
     slot.replaceChildren(why, show);
     return;
   }
@@ -2317,7 +2321,7 @@ const siteHandlers = {
     if (/^https?:\/\//.test(String(address))) window.open(String(address), '_blank', 'noopener,noreferrer');
   },
   onReloadPreview: () => {
-    if (siteSlots && currentPane) mountSitePreview(siteSlots.previewSlot, currentPane.siteName, false);
+    if (siteSlots && currentPane) mountSitePreview(siteSlots.previewSlot, currentPane.siteName);
   },
   onOpenPreview: async () => {
     if (!currentPane || !currentPane.siteName) return;
@@ -2326,9 +2330,9 @@ const siteHandlers = {
     try {
       // Pressed by a person, but "open in a tab" is not "run the new
       // statements": a draft that needs the press gets it in the pane.
-      const url = await sitePreviewUrl(currentPane.siteName, true);
+      const url = await sitePreviewUrl(currentPane.siteName);
       if (typeof url === 'string') window.open(url, '_blank', 'noopener,noreferrer');
-      else if (siteSlots) mountSitePreview(siteSlots.previewSlot, currentPane.siteName, true);
+      else if (siteSlots) mountSitePreview(siteSlots.previewSlot, currentPane.siteName);
     } catch {}
   },
   onDecide: async (review, decision, buttons, note) => {
@@ -2408,7 +2412,7 @@ async function loadSitesPane() {
   siteSlots = renderSiteView(data, body, siteHandlers);
   if (wasPhone) siteSlots.previewSlot.classList.add('is-phone');
   if (review) siteSlots.reviewSlot.appendChild(siteReview(review, siteHandlers));
-  if (data.draft && data.draft.has_page) mountSitePreview(siteSlots.previewSlot, name, false);
+  if (data.draft && data.draft.has_page) mountSitePreview(siteSlots.previewSlot, name);
 }
 
 async function openSites(name, opts) {

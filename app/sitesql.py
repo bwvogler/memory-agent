@@ -58,6 +58,217 @@ _WRITE_LEADS = ("insert", "update", "delete")
 # reads whatever its text argument names, which the plan cannot show, so a
 # statement using one read tables its review said it did not.
 _FORBIDDEN = ("site_api", "household_undo", "pg_advisory", "_to_xml")
+# A name list cannot be the rule for functions: `ts_stat` runs its text as a
+# query too, and there will be another. So a statement may call only the
+# functions named here, none of which runs SQL or reads a table it is not
+# given. One that is missing is refused by name, and the fix is to add it
+# here after checking what it does, or to write the statement without it.
+_FUNCTIONS = frozenset(
+    [
+        "count",
+        "sum",
+        "avg",
+        "min",
+        "max",
+        "bool_and",
+        "bool_or",
+        "every",
+        "string_agg",
+        "array_agg",
+        "jsonb_agg",
+        "json_agg",
+        "jsonb_object_agg",
+        "json_object_agg",
+        "row_number",
+        "rank",
+        "dense_rank",
+        "ntile",
+        "lag",
+        "lead",
+        "first_value",
+        "last_value",
+        "coalesce",
+        "nullif",
+        "greatest",
+        "least",
+        "lower",
+        "upper",
+        "initcap",
+        "trim",
+        "btrim",
+        "ltrim",
+        "rtrim",
+        "length",
+        "char_length",
+        "substring",
+        "substr",
+        "left",
+        "right",
+        "replace",
+        "concat",
+        "concat_ws",
+        "position",
+        "strpos",
+        "split_part",
+        "starts_with",
+        "lpad",
+        "rpad",
+        "repeat",
+        "reverse",
+        "format",
+        "regexp_replace",
+        "regexp_match",
+        "array_length",
+        "cardinality",
+        "unnest",
+        "array_to_string",
+        "string_to_array",
+        "array_position",
+        "array_remove",
+        "array_append",
+        "round",
+        "floor",
+        "ceil",
+        "ceiling",
+        "abs",
+        "mod",
+        "trunc",
+        "sign",
+        "power",
+        "sqrt",
+        "random",
+        "now",
+        "date_trunc",
+        "date_part",
+        "extract",
+        "age",
+        "to_char",
+        "to_date",
+        "to_timestamp",
+        "make_date",
+        "make_interval",
+        "generate_series",
+        "gen_random_uuid",
+        "jsonb_build_object",
+        "json_build_object",
+        "jsonb_build_array",
+        "json_build_array",
+        "to_jsonb",
+        "to_json",
+        "jsonb_array_elements",
+        "jsonb_array_elements_text",
+        "jsonb_array_length",
+        "to_tsvector",
+        "to_tsquery",
+        "plainto_tsquery",
+        "websearch_to_tsquery",
+        "ts_rank",
+    ]
+)
+# Words that take a parenthesis without being a call, and types written
+# with a length.
+_NOT_CALLS = frozenset(
+    [
+        "select",
+        "from",
+        "where",
+        "and",
+        "or",
+        "not",
+        "in",
+        "exists",
+        "any",
+        "all",
+        "some",
+        "values",
+        "as",
+        "on",
+        "using",
+        "when",
+        "then",
+        "else",
+        "case",
+        "by",
+        "over",
+        "filter",
+        "having",
+        "union",
+        "intersect",
+        "except",
+        "join",
+        "into",
+        "set",
+        "returning",
+        "with",
+        "distinct",
+        "array",
+        "row",
+        "limit",
+        "offset",
+        "between",
+        "like",
+        "ilike",
+        "is",
+        "group",
+        "order",
+        "partition",
+        "within",
+        "cast",
+        "interval",
+        "numeric",
+        "decimal",
+        "varchar",
+        "char",
+        "character",
+        "varying",
+        "time",
+        "timestamp",
+        "timestamptz",
+        "bit",
+        "float",
+    ]
+)
+_CALL = re.compile(r"([a-z_][a-z0-9_]*)\s*\(")
+# A table's column list, and an alias's, are a name and a parenthesis too.
+_COLUMN_LIST = re.compile(r"(?:\binsert\s+into|\bas)\s+(?:[a-z_][a-z0-9_]*\s*\.\s*)?$")
+# Stands where a quoted name was, so `"any name"(...)` is seen as a call.
+_QUOTED = "\x00"
+
+
+def _refuse_calls(name: str, source: str) -> None:
+    """Refuse a call to any function outside `_FUNCTIONS`.
+
+    The plan lists the tables a statement touches, and the review is worded
+    from that. A function that runs query text reads tables the plan cannot
+    show, so "reads no table" was a line a visitor could make untrue.
+    """
+    if re.search(r"\bU&\s*[\"']", source, re.IGNORECASE):
+        msg = f"Statement `{name}`: write names and text plainly, not as `U&`."
+        raise SiteError(msg)
+    code = "".join(
+        text.lower() if is_code else (_QUOTED if text.startswith('"') else " '' ")
+        for is_code, text in _segments(source)
+    )
+    if re.search(_QUOTED + r"\s*\(", code):
+        msg = (
+            f"Statement `{name}` calls a function by a quoted name. Write "
+            "the function's name plainly."
+        )
+        raise SiteError(msg)
+    for match in _CALL.finditer(code):
+        word = match.group(1)
+        if word in _FUNCTIONS or word in _NOT_CALLS:
+            continue
+        if _COLUMN_LIST.search(code[: match.start()]):
+            continue
+        msg = (
+            f"Statement `{name}` calls `{word}`, which a site statement may "
+            "not: only functions known to read nothing but what they are "
+            "given. Write it without that function."
+        )
+        raise SiteError(msg)
+
+
 # The argument, as `site_api.run` passes it and as a check stands in for it.
 ARG = "$1::jsonb"
 CHECK_ARG = "'{}'::jsonb"
@@ -184,6 +395,7 @@ def compile_statement(
         if word in source.lower():
             msg = f"Statement `{name}` may not name `{word}`."
             raise SiteError(msg)
+    _refuse_calls(name, source)
     if "$" in code:
         msg = (
             f"Statement `{name}`: write parameters as `:name`, not `$1`, so "

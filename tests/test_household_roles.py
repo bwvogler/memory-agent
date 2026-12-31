@@ -265,6 +265,19 @@ async def main():
             "SELECT count(*) FROM public.table_changes WHERE state <> 'done'"
         )
 
+        # The same text, before and after its table changes shape. A plan
+        # kept from the first run fails the second.
+        again = "INSERT INTO things (name) VALUES ('again') RETURNING *"
+        await ts.run(again, summary="first", actor="probe")
+        await ts.run(
+            "ALTER TABLE things ADD COLUMN extra text", summary="shape", actor="probe",
+        )
+        try:
+            await ts.run(again, summary="second", actor="probe")
+            out["same_text_after_a_reshape"] = "ran"
+        except TableError as exc:
+            out["same_text_after_a_reshape"] = str(exc)
+
         # Two presses on one Undo are one undo.
         twice = await ts.run(
             "INSERT INTO things (name) VALUES ('pressed twice')",
@@ -408,3 +421,7 @@ def test_a_list_column_does_not_stop_the_checks(household):
 
 def test_two_presses_on_one_undo_are_one_undo(household):
     assert household["undo_pressed_twice"] == ["ConflictError", "undone"]
+
+
+def test_a_statement_runs_again_after_its_table_changes_shape(household):
+    assert household["same_text_after_a_reshape"] == "ran"

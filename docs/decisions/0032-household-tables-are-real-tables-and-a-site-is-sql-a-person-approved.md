@@ -440,3 +440,28 @@ taken out. The role script ran as an owner that is not a superuser, twice.
 Not run: the first-start check as such an owner after the fix, and the new
 "Show preview" button in a browser.
 
+## Amendment: the second review
+
+The fixes above were reviewed again and four findings stood, none high.
+
+- **A site statement may call only the functions in `sitesql._FUNCTIONS`.**
+  Refusing `_to_xml` by name was a list, and `ts_stat` runs its text as a
+  query too. Names cannot be the rule, so it is turned round: a call to
+  anything not on the list is refused by name, as is a function called by a
+  quoted name or anything spelled with `U&`. The cost is a correct statement
+  refused for using a function nobody has checked; adding one is a reviewed
+  change to that list.
+- **The page keeps no preview address.** It kept one for twenty minutes,
+  which the tie between an address and its statements made wrong: after the
+  agent changed a draft's statements the pane showed the old address, every
+  read failed, and the button was never drawn. The server is asked on every
+  mount.
+- **A press names the draft it was shown** (`draft` in the `needs_click`
+  answer, sent back as `allow`), so a draft the agent saved in between is
+  asked about again, not allowed unseen.
+- **The tables pool caches no plans** (`statement_cache_size=0`), since a
+  kept `RETURNING *` failed once its table changed shape.
+
+Verification: both probes run against a local Postgres 16 with a check for
+each. Still not looked at in a browser.
+

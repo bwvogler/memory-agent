@@ -201,8 +201,12 @@ async def main():
         unasked = await sitestore.mint_preview("library", by="probe")
         out["preview_unasked"] = [unasked.get("needs_click"), unasked.get("reads"),
                                   "url" in unasked]
+        # A press names the draft it was shown. One that names another, as
+        # when the agent saved again in between, is asked about afresh.
+        out["press_for_another_draft"] = (await sitestore.mint_preview(
+            "library", by="probe", allow="some other draft")).get("needs_click")
         token = (await sitestore.mint_preview(
-            "library", by="probe", allow=True))["url"].rsplit("/", 1)[1]
+            "library", by="probe", allow=unasked["draft"]))["url"].rsplit("/", 1)[1]
         # Once a person has, the same statements need no second press.
         out["preview_after_a_press"] = "url" in await sitestore.mint_preview(
             "library", by="probe")
@@ -681,5 +685,6 @@ def test_a_draft_nobody_has_looked_at_is_not_run_until_someone_asks(site):
     # The agent saves statements without asking, and the page opens a
     # preview by itself: together that ran unapproved reads on real rows.
     assert site["preview_unasked"] == [True, ["items"], False]
+    assert site["press_for_another_draft"] is True
     assert site["preview_after_a_press"] is True
     assert site["preview_of_other_statements"] == "preview_stale"
