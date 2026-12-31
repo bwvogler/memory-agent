@@ -109,10 +109,21 @@ a household's members are then given access to their own and no other, and
 the layout is the plain one, a marketplace at the root naming a plugin
 beside it. An uploaded zip stays possible and is nobody's routine.
 
-Private by default, which on claude.ai means the Claude GitHub App
-installed on it. Public is the operator's choice per household: what it
-publishes is the hostname, which is useless without a sign-in on
-`MCP_OAUTH_EMAILS`.
+Public by default. A private one was the first choice and does not work as
+well: to add a private repository on claude.ai, the person adding it
+connects their own GitHub account and gives the Claude GitHub App access to
+the repository, so every member of a household would need a GitHub account
+with access to it. What a public one publishes is the hostname, which is
+useless without a sign-in on `MCP_OAUTH_EMAILS`, and nothing else: the
+build puts no name, email or wiki text in it, and a test holds that.
+Private stays the operator's choice per household, for one whose members
+all have GitHub.
+
+**The app says how to install it.** The deploy passes the repository's
+address as `PLUGIN_REPO`, as it passes `APP_COMMIT`, and the page offers
+"Use from Claude": the address with a copy button and the three steps
+(Customize, Plugins, Add marketplace). Not a link that installs: no such
+link is documented. Unset, the entry is not drawn.
 
 **The plugin holds as little as possible, so most changes need no new
 plugin.** The address, three hooks (`SessionStart`, `UserPromptSubmit`,
@@ -194,6 +205,11 @@ organisation's sync and not for a marketplace a person adds on claude.ai;
 which is why the plugin repository's layout is the simplest one, and it is
 still to be tried there;
 that `userConfig` prompts only in Claude Code; and how versions are compared.
+That adding a private repository needs the adder's own GitHub account is
+the overview page's wording; that a member without one therefore cannot is
+inferred from it. No price is stated for the Claude GitHub App. Whether
+Terraform can add a repository to an App installation on a personal account
+was not confirmed, and a public repository does not need it.
 The same page says chat ignores plugin hooks "except in the unified Claude
 experience", which the owner's test contradicts or falls under. Whether
 people on a personal plan may upload a plugin is inferred from the page
