@@ -10,7 +10,7 @@ terraform {
   required_providers {
     cloudflare = {
       source  = "cloudflare/cloudflare"
-      version = "~> 5.13"
+      version = "~> 5.30"
     }
     neon = {
       source  = "neondatabase/neon"

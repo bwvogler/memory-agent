@@ -5,7 +5,7 @@ terraform {
   required_providers {
     cloudflare = {
       source  = "cloudflare/cloudflare"
-      version = "~> 5.13"
+      version = "~> 5.30"
     }
     # Neon's own provider, which continues kislerdm/neon. Still a beta, and
     # Terraform installs a beta only when it is pinned exactly.
