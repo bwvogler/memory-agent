@@ -100,6 +100,32 @@ ephemeral "neon_connection_uri" "sessions" {
   role       = neon_project.this.database_user
 }
 
+# What the app is handed. Neon's API and Neon's console spell the same URL
+# with its two parameters in opposite orders (measured: the API gives
+# channel_binding first), and a household made by hand runs on the console's.
+# Staging the API's would change nothing the database sees, but it changes
+# the secret, so an operator could no longer tell "the same URL" from "a
+# different one" by Fly's digest. sslmode is put first, the console's order,
+# and every other parameter is kept as given. A URL in any other shape is
+# passed through untouched.
+locals {
+  given_uris = {
+    kb       = local.infra.neon_pooled ? ephemeral.neon_connection_uri.kb.uri_pooler : ephemeral.neon_connection_uri.kb.uri
+    sessions = local.infra.neon_pooled ? ephemeral.neon_connection_uri.sessions.uri_pooler : ephemeral.neon_connection_uri.sessions.uri
+  }
+  app_uris = {
+    for k, u in local.given_uris : k => (
+      length(split("?", u)) != 2 ? u : join("?", [
+        split("?", u)[0],
+        join("&", concat(
+          [for p in split("&", split("?", u)[1]) : p if startswith(p, "sslmode=")],
+          [for p in split("&", split("?", u)[1]) : p if !startswith(p, "sslmode=")],
+        )),
+      ])
+    )
+  }
+}
+
 # --- Hostname and who may sign in ----------------------------------------------
 
 resource "cloudflare_dns_record" "app" {
@@ -212,8 +238,8 @@ resource "terraform_data" "fly" {
       APP_SECRETS = join("\n", concat(
         [for key in sort(keys(local.settings)) : "${key}=${local.settings[key]}"],
         [
-          "KB_DATABASE_URL=${local.infra.neon_pooled ? ephemeral.neon_connection_uri.kb.uri_pooler : ephemeral.neon_connection_uri.kb.uri}",
-          "SESSION_DATABASE_URL=${local.infra.neon_pooled ? ephemeral.neon_connection_uri.sessions.uri_pooler : ephemeral.neon_connection_uri.sessions.uri}",
+          "KB_DATABASE_URL=${local.app_uris.kb}",
+          "SESSION_DATABASE_URL=${local.app_uris.sessions}",
         ],
       ))
     }
