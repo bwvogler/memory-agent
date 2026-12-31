@@ -32,9 +32,19 @@
 --
 -- tests/test_household_roles.py runs this file. Idempotent.
 
+-- An owner that is not a superuser (a managed database's is not) is given a
+-- role it creates with ADMIN and nothing else, and making a schema that
+-- belongs to another role needs the right to become it. SET without
+-- INHERIT: the owner can act as household_agent for the lines below and
+-- gains none of its reach otherwise.
+GRANT household_agent TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
+
 CREATE SCHEMA IF NOT EXISTS household AUTHORIZATION household_agent;
 -- A copy of every table as it was before each change, for Undo.
 CREATE SCHEMA IF NOT EXISTS household_undo AUTHORIZATION household_agent;
+
+-- As the schemas' owner: only an owner may change who can use one.
+SET ROLE household_agent;
 
 REVOKE ALL ON SCHEMA household FROM PUBLIC;
 REVOKE ALL ON SCHEMA household_undo FROM PUBLIC;
@@ -42,6 +52,8 @@ REVOKE ALL ON SCHEMA household_undo FROM PUBLIC;
 GRANT USAGE ON SCHEMA household TO household_site;
 ALTER DEFAULT PRIVILEGES FOR ROLE household_agent IN SCHEMA household
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO household_site;
+
+RESET ROLE;
 
 -- Unqualified names resolve to the household's tables, so the agent writes
 -- `things`, and a restored link between tables reads back the same.

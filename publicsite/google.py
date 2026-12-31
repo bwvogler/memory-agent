@@ -142,5 +142,6 @@ async def finish(code: str, remembered: dict[str, str]) -> dict[str, str]:
     return {
         "sub": str(claims["sub"]),
         "email": str(claims["email"]).lower(),
-        "name": str(claims.get("name") or claims["email"]).strip()[:200],
+        # Never the address: the name is what a page and other visitors see.
+        "name": str(claims.get("name") or "Guest").strip()[:200] or "Guest",
     }

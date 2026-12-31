@@ -237,11 +237,46 @@ async def main():
         out["view"] = await refused(ts.run(
             "CREATE VIEW v AS SELECT * FROM things", summary="view", actor="probe",
         ))
+        # One statement by the splitter's count and three by the database's:
+        # a string continued on the next line keeps its first piece's
+        # escapes, so the COMMIT sits inside what the scanner read as text.
+        out["hidden_commit"] = await refused(ts.run(
+            "UPDATE things SET name = E'a'\n'b\\' ' ; COMMIT; "
+            "CREATE VIEW peek AS SELECT 1 AS one; --'",
+            summary="hidden", actor="probe",
+        ))
+        out["hidden_commit_in_a_dry_run"] = await refused(ts.explain(
+            "SELECT 1",
+            after="UPDATE things SET name = E'a'\n'b\\' ' ; COMMIT; "
+                  "CREATE TABLE left_behind (a int); --'",
+        ))
+        out["undo_schema_by_code_point"] = await refused(ts.run(
+            'CREATE TABLE U&"household\\005Fundo".evil (a int)',
+            summary="spelled round", actor="probe",
+        ))
+        out["two_columns_one_name"] = await refused(
+            ts.query("SELECT t.id, t.name AS id FROM things t")
+        )
+        from app import tablecheck
+        out["profiled"] = sorted(await ts.profile(tablecheck.reference_candidates))
         out["nothing_left_behind"] = (await state()) == was
         out["no_stray_copies"] = await owner.fetchval(copies) == copies_before
         out["pending_records"] = await owner.fetchval(
             "SELECT count(*) FROM public.table_changes WHERE state <> 'done'"
         )
+
+        # Two presses on one Undo are one undo.
+        twice = await ts.run(
+            "INSERT INTO things (name) VALUES ('pressed twice')",
+            summary="to undo twice", actor="probe",
+        )
+        async def press():
+            try:
+                await ts.undo(twice["id"], by="probe")
+            except Exception as exc:
+                return type(exc).__name__
+            return "undone"
+        out["undo_pressed_twice"] = sorted(await asyncio.gather(press(), press()))
 
         # Given the owner's connection by mistake, the store stays off: that
         # connection would run agent SQL with the owner's reach.
@@ -354,3 +389,22 @@ def test_the_owners_connection_is_refused_as_the_tables_connection(household):
 
 def test_the_apps_own_tables_are_as_they_were(household):
     assert household["app_tables_unchanged"] is True
+
+
+def test_text_that_holds_a_second_statement_is_not_run(household):
+    # `nothing_left_behind` above is taken after these, so it covers them.
+    assert household["hidden_commit"] == "TableError"
+    assert household["hidden_commit_in_a_dry_run"] == "TableError"
+    assert household["undo_schema_by_code_point"] == "TableError"
+
+
+def test_a_result_with_two_columns_of_one_name_is_refused(household):
+    assert household["two_columns_one_name"] == "TableError"
+
+
+def test_a_list_column_does_not_stop_the_checks(household):
+    assert household["profiled"] == ["loans", "things"]
+
+
+def test_two_presses_on_one_undo_are_one_undo(household):
+    assert household["undo_pressed_twice"] == ["ConflictError", "undone"]

@@ -806,3 +806,43 @@ def test_only_the_six_functions_can_be_asked_for():
     with pytest.raises(ValueError, match="not a site_api function"):
         asyncio.run(db.call("ourhouse", "statement_for", "x"))
     assert db.API_VERSION == 1
+
+
+def test_sign_out_deletes_the_cookie_in_a_way_a_browser_obeys(
+    client, fake, monkeypatch
+):
+    # A browser ignores any Set-Cookie for a `__Host-` name without Secure,
+    # a deletion included, so Sign out left the session where it was.
+    monkeypatch.setattr(
+        main, "config", dataclasses.replace(main.config, cookie_secure=True)
+    )
+    response = client.post("/auth/logout", headers={"Origin": ORIGIN})
+    assert response.status_code == 200
+    (cookie,) = [
+        c for c in response.headers.get_list("set-cookie") if "site_session" in c
+    ]
+    assert cookie.startswith("__Host-site_session=")
+    assert "Max-Age=0" in cookie
+    assert "Secure" in cookie
+    assert "Path=/" in cookie
+
+
+def test_a_page_of_comments_and_no_doctype_is_wrapped_at_once():
+    # The pattern that looked for a doctype tried every way of dividing the
+    # comments between its repeats: 24 of them took seconds, 40 never ended.
+    page = "<!--x-->\n" * 400 + "<html><body>hi</body></html>"
+    started = time.monotonic()
+    out = pages.frame_document(
+        page, origin=ORIGIN, me={"name": "Ann"}, statements=[], preview=False
+    )
+    assert time.monotonic() - started < 1
+    assert "hi" in out
+    kept = pages.frame_document(
+        "<!--a--><!DOCTYPE html><p>x</p>",
+        origin=ORIGIN,
+        me={"name": "Ann"},
+        statements=[],
+        preview=False,
+    )
+    # A doctype behind comments is still found, and the page keeps one.
+    assert kept.lower().count("<!doctype") == 1

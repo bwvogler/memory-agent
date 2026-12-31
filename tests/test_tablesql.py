@@ -219,3 +219,17 @@ def test_what_a_copy_could_not_put_back_is_refused_after_the_fact(shape):
 def test_identifiers_are_quoted_whatever_they_hold():
     assert tablesql.quote_ident('a"b') == '"a""b"'
     assert tablesql.qualified("things") == '"household"."things"'
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'CREATE TABLE U&"household\\005Fundo".evil (a int)',
+        "INSERT INTO things (name) VALUES (u&'\\0061')",
+        "CREATE TABLE pg_temp.scratch (a int)",
+    ],
+)
+def test_a_name_spelled_by_code_point_and_a_temporary_table_are_refused(sql):
+    # The first names the undo schema without containing its name.
+    with pytest.raises(TableError):
+        tablesql.check_run(sql)

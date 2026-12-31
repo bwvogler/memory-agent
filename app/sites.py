@@ -677,7 +677,9 @@ async def proposal_view(publish_id: str) -> dict[str, Any]:
     asked = await sitestore.proposal(publish_id)
     site = await sitestore.get(asked["site"])
     version = await sitestore.version(asked["site"], asked["version"])
-    found = sitecheck.check(site, version)
+    # As it would be published: a chosen address is guessable for `link`
+    # and not for named emails, whatever the site is today.
+    found = sitecheck.check({**site, "audience": asked["audience"]}, version)
     statements = (version or {}).get("statements") or {}
     return {
         "publish_id": asked["publish_id"],

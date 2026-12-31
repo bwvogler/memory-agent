@@ -390,3 +390,53 @@ itself `SET` on a role it created (the script says so if not), what
 Neon's connection strings carry beyond `sslmode`, and whether a Fly
 certificate is issued for the public app's hostname as it is for a
 household's.
+
+## Amendment: what the first review of the pull request changed
+
+Three reviewers took one area each and a fourth pass tried to break each
+finding (#131). Twenty stood. Two changed something this record says.
+
+- **A preview no longer runs a draft's reads unasked.** The risk above
+  bounds the `RTCPeerConnection` gap by "what the page's approved reads
+  return". For a preview that was wrong: it ran the newest draft's
+  statements, which the agent saves without asking, and the page opened the
+  preview by itself. One steered turn could have read any household table
+  into a page running in a member's browser. Now a preview address is made
+  unasked only for statements that are the published ones or that a person
+  has already let a preview run (`sites.preview_reads`); otherwise the pane
+  names the reads and shows a button. The address is good for those
+  statements only (`site_previews.reads`, checked in
+  `site_api.statement_for`), so a draft saved afterwards is not run through
+  a page already open. Changing only the page's HTML needs no press, which
+  keeps "change this little thing and watch it" as it was.
+- **Each statement of the agent's is sent over the extended protocol**
+  (`tablestore._one`). `conn.execute` with no arguments runs every command
+  in its text, and a string continued across a newline made
+  `tablesql.split` count three statements as one, so a `COMMIT` ended the
+  change's transaction ahead of every check in it: the error said nothing
+  was changed, the change stood, and it had no record and no Undo.
+
+The rest, briefly. The owner-URL check ran before the table it reads
+existed, so it passed on a first start: the table is made first, and an
+owner is also known by reading the wiki or being able to create a schema.
+`scripts/household-roles.sql` could not be run by an owner that is not a
+superuser, which is every managed database: it now grants the owner `SET`
+on `household_agent` without `INHERIT` and does the schema's grants as
+that role. A `text[]` column stopped every table check. A query result
+with two columns of one name is refused. Sign out did not delete a
+`__Host-` cookie. `query_to_xml` and its kin are refused in a site
+statement, since a plan shows no table for them. A key cell is not edited
+by hand. Two presses on one Undo are one undo. `site_events` older than
+180 days are removed at startup. A visitor with no name is "Guest", never
+their address.
+
+Left open, as issues: undo does not put back index names, constraint
+names or a table's comment (#132), and a change cancelled while it commits
+can stand unrecorded (#133).
+
+Verification: the two container probes were run against a local Postgres
+16 with the new checks, and the hidden-`COMMIT` check fails with the fix
+taken out. The role script ran as an owner that is not a superuser, twice.
+Not run: the first-start check as such an owner after the fix, and the new
+"Show preview" button in a browser.
+

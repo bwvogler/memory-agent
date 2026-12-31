@@ -642,6 +642,8 @@ exit 0
 """
 
 ROLES = ("site_public", "household_agent", "household_site")
+# An owner as a managed database has one: it may make roles, and that is all.
+PLAIN_OWNER = "plain_owner"
 
 
 class Tables:
@@ -716,7 +718,7 @@ def tables(server, tmp_path):
     # Roles are per server and cannot be dropped while they own a schema, so
     # the database goes first.
     _psql(server, f"DROP DATABASE {urlsplit(t.url).path.lstrip('/')} WITH (FORCE)")
-    for role in ROLES:
+    for role in (*ROLES, PLAIN_OWNER):
         _psql(server, f"DROP ROLE IF EXISTS {role}")
 
 
@@ -923,3 +925,43 @@ def test_a_run_says_what_it_did_on_the_summary_page_and_no_password(tables):
     assert f"Staged {Tables.SECRET} on sites-app" in text
     assert Tables.AGENT_PASSWORD not in text
     assert Tables.SITE_PASSWORD not in text
+
+
+def test_an_owner_that_is_no_superuser_can_provision_tables_and_a_site(tables):
+    # A managed database's owner is not a superuser. It is given a role it
+    # creates with ADMIN and nothing else, so `CREATE SCHEMA ... AUTHORIZATION`
+    # was refused and tables could not be provisioned there at all. Every
+    # other test here runs as the cluster's superuser, which cannot see it.
+    database = urlsplit(tables.url).path.lstrip("/")
+    made = _psql(
+        tables.server,
+        f"CREATE ROLE {PLAIN_OWNER} LOGIN CREATEROLE PASSWORD 'plainpw'",
+        f"ALTER DATABASE {database} OWNER TO {PLAIN_OWNER}",
+    )
+    assert made.returncode == 0, made.stderr
+    parts = urlsplit(tables.url)
+    host = parts.hostname + (f":{parts.port}" if parts.port else "")
+    owner = urlunsplit(parts._replace(netloc=f"{PLAIN_OWNER}:plainpw@{host}"))
+    assert _psql(owner, "SHOW is_superuser").stdout.strip() == "off"
+
+    for _ in range(2):  # and again, as every later apply does
+        result = tables.run(KB_OWNER_URL=owner)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    _, agent = tables.staged(Tables.APP)
+    made = _psql(
+        agent,
+        "CREATE TABLE things (id int primary key, name text)",
+        "SELECT schemaname FROM pg_tables WHERE tablename = 'things'",
+    )
+    assert made.stdout.split() == ["household"], made.stderr
+    # The owner may act as the tables role to make its schemas, and gains
+    # nothing of it otherwise: the app tells the two apart by this.
+    reach = _psql(owner, "SELECT has_schema_privilege('household', 'CREATE')")
+    assert reach.stdout.strip() == "f", reach.stderr
+    assert "permission denied" in _psql(owner, "TABLE household.things").stderr
+    # What the site's one function needs, which the owner could not grant.
+    site = _psql(
+        owner, "SELECT has_schema_privilege('household_site', 'household', 'USAGE')"
+    )
+    assert site.stdout.strip() == "t"

@@ -54,7 +54,10 @@ _READ_LEADS = ("select", "with", "table", "values")
 _WRITE_LEADS = ("insert", "update", "delete")
 # Refused wherever they appear: the functions that are the public surface,
 # the undo copies, and advisory locks (kb.claim_schedule uses one).
-_FORBIDDEN = ("site_api", "household_undo", "pg_advisory")
+# `_to_xml` is `query_to_xml`, `table_to_xml` and their kin: each runs or
+# reads whatever its text argument names, which the plan cannot show, so a
+# statement using one read tables its review said it did not.
+_FORBIDDEN = ("site_api", "household_undo", "pg_advisory", "_to_xml")
 # The argument, as `site_api.run` passes it and as a check stands in for it.
 ARG = "$1::jsonb"
 CHECK_ARG = "'{}'::jsonb"
@@ -235,8 +238,22 @@ def compile_statement(
         "sql": compiled,
         "check_sql": check_sql,
         "params": declared,
-        "visitor": any(p in used for p in VISITOR_PARAMS),
+        "visitor": _limits_to_visitor(source, used),
     }
+
+
+_VISITOR_ID = re.compile(r":visitor\b(?!_)")
+
+
+def _limits_to_visitor(source: str, used: list[str]) -> bool:
+    """Whether a statement uses who is signed in: `:visitor` itself.
+
+    The name and the email are text a row may share with someone else, so a
+    statement that only stores one of them is tied to nobody. Where the
+    parameter sits is not judged: `SET who = :visitor WHERE who IS NULL` is
+    a claim, and the SQL is on the card for a person to read.
+    """
+    return "visitor" in used and bool(_VISITOR_ID.search(source))
 
 
 def compile_all(statements: Any) -> dict[str, dict[str, Any]]:

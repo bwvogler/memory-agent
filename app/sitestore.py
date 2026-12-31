@@ -55,6 +55,7 @@ log = logging.getLogger(__name__)
 
 API_VERSION = 1
 PREVIEW_MINUTES = 30
+EVENTS_KEPT_DAYS = 180
 SLUG_CHARS = 12
 VERSIONS_KEPT = 200
 # Writes one visitor may make to one site in an hour, and everyone in a day.
@@ -135,6 +136,14 @@ CREATE TABLE IF NOT EXISTS public.site_previews (
     created_by text NOT NULL DEFAULT '',
     expires_at timestamptz NOT NULL
 );
+-- A preview runs a draft's reads on real rows, and nobody approved a draft.
+-- So a preview is tied to the statements it was made for (`reads`, their
+-- hash), and one is made without a person's click only for statements that
+-- are the published ones or that a person already let a preview run
+-- (`sites.preview_reads`). A draft whose statements changed since shows
+-- nothing until someone presses the button on the site's page.
+ALTER TABLE public.site_previews ADD COLUMN IF NOT EXISTS reads text;
+ALTER TABLE public.sites ADD COLUMN IF NOT EXISTS preview_reads text;
 -- The primary key is what makes one approval publish once.
 CREATE TABLE IF NOT EXISTS public.site_publications (
     publish_id text PRIMARY KEY,
@@ -294,6 +303,13 @@ BEGIN
         END IF;
         SELECT * INTO ver FROM public.site_versions
         WHERE site_id = s.id ORDER BY n DESC LIMIT 1;
+        -- The statements this preview was made for, and no later draft's.
+        IF NOT EXISTS (
+            SELECT 1 FROM public.site_previews p
+            WHERE p.token_hash = encode(sha256(convert_to(p_preview, 'UTF8')), 'hex')
+              AND p.reads = md5(ver.statements::text)) THEN
+            RETURN jsonb_build_object('ok', false, 'error', 'preview_stale');
+        END IF;
     ELSE
         SELECT * INTO s FROM public.sites
         WHERE slug = p_slug AND state = 'published'
@@ -471,6 +487,15 @@ async def ensure() -> None:
     """Create the tables and the functions. Idempotent; raises on failure."""
     async with kb.ledger_conn() as conn:
         await conn.execute(_SCHEMA, timeout=kb.KB_COMMAND_TIMEOUT_SECONDS)
+        # A page open and a refused call each leave a row, and nothing else
+        # removes one. The write cap reads a day of them and the site's
+        # page a summary, so half a year is more than either needs.
+        await conn.execute(
+            "DELETE FROM public.site_events "
+            "WHERE at < now() - make_interval(days => $1)",
+            EVENTS_KEPT_DAYS,
+            timeout=kb.KB_COMMAND_TIMEOUT_SECONDS,
+        )
         await conn.execute(_API, timeout=kb.KB_COMMAND_TIMEOUT_SECONDS)
         # `run` has to belong to household_site. The right to create in the
         # schema is lent for the length of this transaction and taken back.
@@ -896,21 +921,65 @@ async def restore(name: str, n: int, *, by: str = "") -> dict[str, Any]:
     )
 
 
-async def mint_preview(name: str, *, by: str = "") -> dict[str, Any]:
-    """A short-lived address that shows a site's newest draft."""
+_PREVIEW_FACTS = """
+SELECT md5(d.statements::text) AS draft,
+       d.statements = '{}'::jsonb AS empty,
+       (SELECT md5(p.statements::text) FROM public.site_versions p
+         WHERE p.site_id = s.id AND p.n = s.published_version) AS published,
+       s.preview_reads AS allowed,
+       ARRAY(SELECT k FROM jsonb_each(d.statements) AS e(k, v)
+              WHERE v->>'kind' = 'read' ORDER BY k) AS reads
+FROM public.sites s
+LEFT JOIN LATERAL (
+    SELECT statements FROM public.site_versions
+    WHERE site_id = s.id ORDER BY n DESC LIMIT 1) d ON true
+WHERE s.id = $1
+"""
+
+
+async def mint_preview(
+    name: str, *, by: str = "", allow: bool = False
+) -> dict[str, Any]:
+    """A short-lived address that shows a site's newest draft.
+
+    A preview runs the draft's reads on real rows, and the agent saves a
+    draft's statements without asking anyone. So one is made unasked only
+    when those statements are the published ones, or ones a person already
+    let a preview run. Otherwise this returns `needs_click` and the names of
+    the reads, and makes nothing, until it is called with `allow`: a
+    person's press on the site's page. The address made is good for those
+    statements only (`site_api.statement_for`).
+    """
     site = await get(name)
     token = secrets.token_urlsafe(32)
     digest = hashlib.sha256(token.encode()).hexdigest()
     expires = datetime.now(UTC) + timedelta(minutes=PREVIEW_MINUTES)
     async with kb.ledger_conn() as conn:
+        facts = await conn.fetchrow(_PREVIEW_FACTS, site["id"])
+        draft = facts["draft"] if facts else None
+        known = bool(facts) and (
+            draft is None
+            or facts["empty"]
+            or draft in (facts["published"], facts["allowed"])
+        )
+        if not known and not allow:
+            return {"needs_click": True, "reads": list(facts["reads"] or [])}
+        if not known:
+            await conn.execute(
+                "UPDATE public.sites SET preview_reads = $2 WHERE id = $1",
+                site["id"],
+                draft,
+            )
         await conn.execute("DELETE FROM public.site_previews WHERE expires_at < now()")
         await conn.execute(
             "INSERT INTO public.site_previews "
-            "(token_hash, site_id, created_by, expires_at) VALUES ($1, $2, $3, $4)",
+            "(token_hash, site_id, created_by, expires_at, reads) "
+            "VALUES ($1, $2, $3, $4, $5)",
             digest,
             site["id"],
             by,
             expires,
+            draft,
         )
     return {"url": preview_address(token), "expires_at": expires}
 

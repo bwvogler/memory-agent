@@ -167,6 +167,13 @@ writable folder on the mount. The apply makes two database roles by SQL and
 stages `KB_TABLES_DATABASE_URL` on the app. It takes effect at the next
 deploy; `/healthz` then reports `"tables": {"state": "ready"}`.
 
+When you already have a public sites app, the same apply stages this
+household's connection string on it, and **the public app does not pick it
+up by itself**: it is redeployed only when its own code changes. Run
+`deploy` with `household` set to `public-site` afterwards, or
+`fly secrets deploy -a <public app>`. Until then the household's addresses
+there answer "not found".
+
 **The public sites app, once.**
 
 1. Add to `operator.json`:
@@ -204,14 +211,27 @@ deploy; `/healthz` then reports `"tables": {"state": "ready"}`.
    fly secrets set --stage GOOGLE_CLIENT_ID=<id> GOOGLE_CLIENT_SECRET=<secret> -a <fly_app>
    ```
 
-5. Run `deploy` by hand. It deploys the public app when it is behind, and
-   each household whose settings changed needs a deploy too
-   (`household` input, or `fly secrets deploy -a <app>`). The public app's
-   deploy fails, saying so, until step 4 is done.
+5. Run `deploy` by hand with `household` set to `public-site`. By name,
+   because the plain run deploys the public app only when it is behind,
+   and an app that an earlier run already tried is not behind: what you
+   staged in step 4 would sit unapplied. Each household whose settings
+   changed needs a deploy too (`household` input, or
+   `fly secrets deploy -a <app>`). The public app's deploy fails, saying
+   so, until step 4 is done.
+
+The same holds for anything staged on the public app later (a household
+gaining tables, a wiki added to the previews it may show): ask for
+`public-site` by name.
 
 A household's handle is the first part of its addresses there:
 `https://<hostname>/<handle>/<site>`. It is the household's name unless
 `infra.site_handle` says otherwise, and the registry check refuses two alike.
+**Choose it before the first site is published and do not change it.** The
+connection string is stored under the handle, so a new handle looks like a
+household the public app has never met: the apply sets a new password, the
+app is still running on the old one, and that household's published sites
+stop answering until the public app is deployed again. Every address
+already given out changes too.
 
 A household Terraform does not make can use the same scripts by hand
 (`app/deploy/bin/table_roles.sh`; its header lists what it reads). List its

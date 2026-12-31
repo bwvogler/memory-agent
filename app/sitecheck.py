@@ -33,7 +33,7 @@ CODES: dict[str, str] = {
     "site-statement-broken": "Every approved statement still works",
     "site-unknown-statement": "The page only calls statements that exist",
     "site-unused-statement": "Every approved statement is used by the page",
-    "site-open-write": "A visitor can only change rows that are theirs",
+    "site-open-write": "Every write uses who is signed in",
     "site-unsafe-html": "Row text is never put into the page as markup",
     "site-outside-address": "The page loads and links to nothing the sandbox blocks",
     "site-guessable-address": "The address cannot be guessed by a stranger",
@@ -189,8 +189,8 @@ def _statement_findings(
             continue
         if _UPDATES.match(str(spec.get("source") or "")):
             detail = (
-                f"`{statement}` changes or deletes rows without `:visitor` in its "
-                "conditions, so any visitor can change any row it can match, "
+                f"`{statement}` changes or deletes rows without using `:visitor`, "
+                "so any visitor can change any row it can match, "
                 "including other people's."
             )
             fix = (

@@ -2682,17 +2682,30 @@ async def sites_read(name: str) -> dict[str, Any]:
 
 
 @app.post("/api/sites/{name}/preview")
-async def sites_preview(name: str, identity: CurrentUser) -> dict[str, Any]:
+async def sites_preview(
+    name: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
     """A short-lived address showing the newest draft, for this page to frame.
 
     The draft is the agent's HTML, so it is never served from this app: the
     address is on the public app, which confines it (publicsite/pages.py).
+
+    `allow` is a person pressing "Show preview". Without it, a draft whose
+    statements nobody has seen run answers `needs_click` and no address:
+    the page opens a site's preview by itself when the agent changes it.
     """
     _require_sites()
     try:
-        minted = await sitestore.mint_preview(name, by=identity.email)
+        body = await request.json()
+    except ValueError:
+        body = {}
+    allow = isinstance(body, dict) and body.get("allow") is True
+    try:
+        minted = await sitestore.mint_preview(name, by=identity.email, allow=allow)
     except Exception as exc:
         raise _site_error(exc) from exc
+    if minted.get("needs_click"):
+        return {"needs_click": True, "reads": minted["reads"]}
     return {"url": minted["url"], "expires_at": minted["expires_at"].isoformat()}
 
 

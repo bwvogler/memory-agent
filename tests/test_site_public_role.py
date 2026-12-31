@@ -197,7 +197,15 @@ async def main():
         out["random_slug_ok"] = bool(sitesql.SLUG.fullmatch(slug))
         await sitestore.save_version(
             "library", html="<h1>Library</h1>", statements=checked, by="probe")
-        token = (await sitestore.mint_preview("library", by="probe"))["url"].rsplit("/", 1)[1]
+        # Nobody has seen these statements run, so nothing is made unasked.
+        unasked = await sitestore.mint_preview("library", by="probe")
+        out["preview_unasked"] = [unasked.get("needs_click"), unasked.get("reads"),
+                                  "url" in unasked]
+        token = (await sitestore.mint_preview(
+            "library", by="probe", allow=True))["url"].rsplit("/", 1)[1]
+        # Once a person has, the same statements need no second press.
+        out["preview_after_a_press"] = "url" in await sitestore.mint_preview(
+            "library", by="probe")
 
         public = await asyncpg.connect(url("site_public"))
         try:
@@ -235,6 +243,18 @@ async def main():
                     await run(public, "other-slug", None, "items", preview=token)
                 ).get("error"),
             }
+
+            # A preview is good for the statements it was made for. A draft
+            # saved since, with other statements, is not run through it.
+            kept = await owner.fetch("SELECT token_hash, reads FROM public.site_previews")
+            await owner.execute("UPDATE public.site_previews SET reads = 'a later draft'")
+            out["preview_of_other_statements"] = (
+                await run(public, slug, None, "items", preview=token)
+            ).get("error")
+            for row in kept:
+                await owner.execute(
+                    "UPDATE public.site_previews SET reads = $2 WHERE token_hash = $1",
+                    row["token_hash"], row["reads"])
 
             # Two clicks on one approval publish once.
             first, second = await asyncio.gather(
@@ -655,3 +675,11 @@ def test_a_table_change_that_fails_publishes_nothing_and_leaves_the_request(site
     assert site["failed_change_left_open"] is True
     assert site["version_after_failed"] is True
     assert site["broken_now"] == {}
+
+
+def test_a_draft_nobody_has_looked_at_is_not_run_until_someone_asks(site):
+    # The agent saves statements without asking, and the page opens a
+    # preview by itself: together that ran unapproved reads on real rows.
+    assert site["preview_unasked"] == [True, ["items"], False]
+    assert site["preview_after_a_press"] is True
+    assert site["preview_of_other_statements"] == "preview_stale"

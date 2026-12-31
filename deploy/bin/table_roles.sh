@@ -66,12 +66,12 @@ site_held=""
 if [ -n "$site_secret" ]; then
   holds "$SITE_FLY_APP" "$site_secret"
   site_held=$HELD
-  # `GRANT ... WITH INHERIT FALSE, SET TRUE` in the site grants needs it.
-  version=$(ask "SHOW server_version_num")
-  if [ "$version" -lt 160000 ]; then
-    error "Public sites need PostgreSQL 16 or later; this database is $(ask 'SHOW server_version')."
-    exit 1
-  fi
+fi
+# `GRANT ... WITH INHERIT FALSE, SET TRUE` in both grants files needs it.
+version=$(ask "SHOW server_version_num")
+if [ "$version" -lt 160000 ]; then
+  error "Household tables need PostgreSQL 16 or later; this database is $(ask 'SHOW server_version')."
+  exit 1
 fi
 
 # --- Tables ------------------------------------------------------------------

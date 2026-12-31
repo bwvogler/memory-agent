@@ -195,3 +195,35 @@ def test_allowed_emails_are_lowercased_and_deduplicated():
     ):
         with pytest.raises(SiteError):
             sitesql.clean_emails(bad)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT query_to_xml(:q, true, false, '')",
+        "SELECT name, table_to_xml('money', true, false, '') FROM things",
+        "SELECT Schema_To_Xml('household', true, false, '')",
+    ],
+)
+def test_a_function_that_reads_whatever_its_text_names_is_refused(sql):
+    # The plan shows no table for these, so the review said "reads no table".
+    with pytest.raises(SiteError):
+        sitesql.compile_statement(
+            "peek", "read", sql, {"q": "text"} if ":q" in sql else {}
+        )
+
+
+@pytest.mark.parametrize(
+    ("sql", "tied"),
+    [
+        ("UPDATE things SET who = :visitor WHERE id = :id AND who IS NULL", True),
+        ("DELETE FROM loans WHERE id = :id AND who = :visitor", True),
+        # A name is text another row may hold; it ties the write to nobody.
+        ("UPDATE things SET note = :visitor_name WHERE id = :id", False),
+        ("UPDATE things SET mail = :visitor_email WHERE id = :id", False),
+        ("UPDATE things SET note = 'x' WHERE id = :id", False),
+    ],
+)
+def test_only_the_visitor_itself_ties_a_write_to_who_is_signed_in(sql, tied):
+    spec = sitesql.compile_statement("w", "write", sql, {"id": "integer"})
+    assert spec["visitor"] is tied

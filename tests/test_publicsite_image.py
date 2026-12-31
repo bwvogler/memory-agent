@@ -100,7 +100,7 @@ async def main():
     await sitestore.publish("pub-1", "library", 1, by="probe")
     await sitestore.save_version(
         "library", html=PAGE.replace("Library", "Library draft"), by="probe")
-    preview = await sitestore.mint_preview("library", by="probe")
+    preview = await sitestore.mint_preview("library", by="probe", allow=True)
     sitestore.stop(); await ts.close(); await kb.close_pool()
     print("PROBE " + json.dumps({"preview": preview["url"]}))
 

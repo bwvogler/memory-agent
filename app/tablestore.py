@@ -71,6 +71,13 @@ class ConflictError(TableError):
 
 _TEXT_TYPES = ("text", "character varying", "character")
 
+
+def _is_text(type_name: object) -> bool:
+    """Whether a catalog type is text itself: `text[]` starts the same way."""
+    name = str(type_name)
+    return not name.endswith("]") and name.startswith(_TEXT_TYPES)
+
+
 _pool: asyncpg.Pool | None = None
 _last_used = 0.0
 # What /healthz reports: `off` (no connection configured), `ready`,
@@ -176,7 +183,9 @@ async def close() -> None:
 # Whether this connection is the narrow role it has to be. The change record
 # is readable by the owning role and nobody else, so a connection that can
 # read it is the owner's URL under the tables name - which would hand the
-# agent's SQL the wiki. Refused, not warned about.
+# agent's SQL the wiki. Refused, not warned about. Two more signs of an
+# owner that do not wait on a table this app creates: it can read the wiki,
+# or it can make a schema in this database.
 _ROLE_CHECK = f"""
 SELECT current_user AS role,
        (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS super,
@@ -185,7 +194,10 @@ SELECT current_user AS role,
        to_regnamespace('{UNDO_SCHEMA}') IS NOT NULL
            AND has_schema_privilege('{UNDO_SCHEMA}', 'CREATE') AS owns_undo,
        COALESCE(has_table_privilege(
-           to_regclass('public.table_changes'), 'SELECT'), false) AS reads_app
+           to_regclass('public.table_changes'), 'SELECT'), false)
+           OR COALESCE(has_table_privilege(
+               to_regclass('public.memory'), 'SELECT'), false)
+           OR has_database_privilege(current_database(), 'CREATE') AS reads_app
 """  # noqa: S608 - module constants
 
 
@@ -196,6 +208,10 @@ async def start() -> bool:
         _state["state"] = "off"
         return False
     try:
+        # Before the check, not after it: the check asks whether this
+        # connection can read the change record, and on a first start there
+        # was none yet, so the owner's URL passed until the next restart.
+        recorded = await kb.ensure_table_changes()
         async with _conn() as conn:
             row = await conn.fetchrow(_ROLE_CHECK)
         if row["super"] or row["reads_app"]:
@@ -217,7 +233,7 @@ async def start() -> bool:
             )
             _state.update(state="unavailable", role=row["role"])
             return False
-        if not await kb.ensure_table_changes():
+        if not recorded:
             _state.update(state="unavailable", role=row["role"])
             return False
         _state.update(state="ready", role=row["role"])
@@ -410,7 +426,7 @@ async def profile(
             for i, column in enumerate(table["columns"]):
                 ident = quote_ident(column["name"])
                 parts.append(f"count({ident}) AS f{i}")
-                if str(column["type"]).startswith(_TEXT_TYPES):
+                if _is_text(column["type"]):
                     parts.append(f"count(*) FILTER (WHERE {ident} ~ {number}) AS n{i}")
                     parts.append(f"count(*) FILTER (WHERE {ident} ~ {date}) AS d{i}")
                     parts.append(
@@ -706,6 +722,19 @@ def _is_fault(exc: BaseException) -> bool:
 # --- the agent's SQL ------------------------------------------------------------
 
 
+async def _one(conn: asyncpg.Connection, statement: str) -> None:
+    """Run exactly one statement of the agent's.
+
+    Over the extended protocol, which refuses text holding more than one
+    command. `conn.execute` with no arguments uses the simple protocol, which
+    runs them all, and `tablesql.split` can be made to miscount: a string
+    continued across a newline keeps its first piece's escape rules, so a
+    COMMIT can sit inside what the scanner read as one literal. That COMMIT
+    ended the change's transaction ahead of every check in it.
+    """
+    await conn.fetch(statement)
+
+
 async def explain(sql: str, *, after: str = "") -> Any:
     """The database's plan for one statement, as the tables role. Nothing runs.
 
@@ -722,7 +751,7 @@ async def explain(sql: str, *, after: str = "") -> Any:
         await tx.start()
         try:
             for statement in ahead:
-                await conn.execute(statement)
+                await _one(conn, statement)
             plan = await conn.fetchval("EXPLAIN (VERBOSE, FORMAT JSON) " + sql)
         except asyncpg.PostgresError as exc:
             if _is_fault(exc):
@@ -742,6 +771,16 @@ async def query(sql: str, *, limit: int = QUERY_ROW_LIMIT) -> dict[str, Any]:
         async with _conn() as conn, conn.transaction(readonly=True):
             prepared = await conn.prepare(statement)
             columns = [a.name for a in prepared.get_attributes()]
+            twice = sorted({c for c in columns if columns.count(c) > 1})
+            if twice:
+                # Rows come back as one JSON object each, which holds one
+                # value per name: the second `id` would replace the first.
+                msg = (
+                    f"Two columns of this result are both named "
+                    f"{', '.join(f'`{c}`' for c in twice)}, so one value would "
+                    "be shown for both. Give each its own name with AS."
+                )
+                raise TableError(msg)
             rows = [r["r"] for r in await conn.fetch(wrapped)]
     except asyncpg.PostgresError as exc:
         if _is_fault(exc):
@@ -803,7 +842,7 @@ async def _run(
             await kb.finish_pending_detail(change_id, {"snapshot": snapshot})
             for number, statement in enumerate(statements, 1):
                 try:
-                    await conn.execute(statement)
+                    await _one(conn, statement)
                 except asyncpg.PostgresError as exc:
                     if _is_fault(exc):
                         raise
@@ -914,7 +953,7 @@ def _as_parameter(column: Mapping[str, Any], value: Any) -> str | None:
         text = json.dumps(value)
     else:
         text = str(value)
-    if text == "" and not str(column["type"]).startswith(_TEXT_TYPES):
+    if text == "" and not _is_text(column["type"]):
         return None
     return text
 
@@ -950,6 +989,15 @@ async def update_cell(
         async with _conn() as conn, conn.transaction():
             table = await _table(conn, name)
             col = _writable(table, column)
+            if column == _key_of(table):
+                # The key is the row's address: the change record, its Undo
+                # and every link to the row are written against it.
+                msg = (
+                    f"`{column}` is the key of `{name}` and is not edited "
+                    "here. Ask the agent to change it, or add the row again "
+                    "under the new key."
+                )
+                raise TableError(msg)
             before = await _row(conn, table, key_value)
             if before is None:
                 msg = f"`{name}` has no row {key_value}."
@@ -1064,6 +1112,8 @@ async def delete_row(
 # their rows, and they cannot be asked.
 visitor_wrote_since: Callable[[Any], Awaitable[bool]] | None = None
 
+_undo_lock = asyncio.Lock()
+
 
 async def undo(change_id: int, *, by: str) -> dict[str, Any]:
     """Put one change back. Returns `{id, summary, tables, undo_id}`.
@@ -1072,6 +1122,13 @@ async def undo(change_id: int, *, by: str) -> dict[str, Any]:
     it back would lose something: it was already undone, later changes still
     stand, its copies are gone, or the row no longer holds what it left.
     """
+    # One undo at a time, and the change is read inside the lock: two
+    # requests for the same change otherwise both passed "not undone yet".
+    async with _undo_lock:
+        return await _undo(change_id, by)
+
+
+async def _undo(change_id: int, by: str) -> dict[str, Any]:
     change = await kb.get_table_change(change_id)
     if change is None or change["state"] != "done":
         msg = "There is no such change."

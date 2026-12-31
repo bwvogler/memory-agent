@@ -65,6 +65,8 @@ _STATUS = {
     "not_allowed": 403,
     "unknown_statement": 400,
     "preview_reads_only": 403,
+    # The draft's statements changed after this preview was made.
+    "preview_stale": 409,
     "too_large": 413,
     "rate_limited": 429,
     "failed": 422,
@@ -72,6 +74,18 @@ _STATUS = {
 
 _held: dict[tuple[str, str, int], tuple[dict[str, Any], float]] = {}
 _health: dict[str, Any] = {"at": 0.0, "api": None}
+
+
+def _forget(response: Response, name: str) -> None:
+    """Delete one of our cookies, with the attributes it was set with.
+
+    Starlette's `delete_cookie` leaves `Secure` off unless told, and a
+    browser ignores any `Set-Cookie` for a `__Host-` name without it, a
+    deletion included: Sign out then left the session in place.
+    """
+    response.delete_cookie(
+        name, path="/", secure=config.cookie_secure, httponly=True, samesite="lax"
+    )
 
 
 def _secure_names() -> tuple[str, str]:
@@ -350,7 +364,7 @@ async def callback(request: Request, code: str = "", state: str = "") -> Respons
         "Go back to the page you were opening and try again.",
         400,
     )
-    failed.delete_cookie(names[1], path="/")
+    _forget(failed, names[1])
     if (
         not remembered
         or not code
@@ -367,7 +381,7 @@ async def callback(request: Request, code: str = "", state: str = "") -> Respons
         log.warning("sign-in refused: %s", exc)
         return failed
     response = RedirectResponse(_safe_next(remembered["next"]), status_code=303)
-    response.delete_cookie(names[1], path="/")
+    _forget(response, names[1])
     response.set_cookie(
         names[0],
         session.sign(config.session_secret, "session", who),
@@ -385,7 +399,7 @@ async def logout(request: Request) -> Response:
     if not _same_origin(request):
         return _message("Not signed out", "That request did not come from here.", 403)
     response = _message("Signed out", "You can close this tab.", 200)
-    response.delete_cookie(_secure_names()[0], path="/")
+    _forget(response, _secure_names()[0])
     return response
 
 

@@ -174,14 +174,26 @@ _DDL_OBJECTS = {
 }
 # Named anywhere, quoted or not. An advisory lock outlives a statement and
 # `kb.claim_schedule` depends on one; the undo copies are not the agent's to
-# edit, since Undo trusts them.
-_REFUSED_NAMES = ("pg_advisory", UNDO_SCHEMA)
+# edit, since Undo trusts them; a temporary table outlives the change on a
+# pooled connection and no copy holds it.
+_REFUSED_NAMES = ("pg_advisory", "pg_temp", UNDO_SCHEMA)
 
 _HOW_TO_READ = "Use mcp__tables__query for a read."
 
 
+# `U&"..."` and `U&'...'` spell a name or a string by code point, so
+# `U&"household\005Fundo"` names the undo schema without containing its name.
+_UNICODE_ESCAPED = re.compile(r"\bU&\s*[\"']", re.IGNORECASE)
+
+
 def _refuse_names(sql: str) -> None:
     lowered = sql.lower()
+    if _UNICODE_ESCAPED.search(sql):
+        msg = (
+            "Refused: a statement may not use a Unicode-escaped name or "
+            'string (U&"..."). Write the name itself.'
+        )
+        raise TableError(msg)
     for name in _REFUSED_NAMES:
         if name in lowered:
             msg = f"Refused: a statement may not name `{name}`."

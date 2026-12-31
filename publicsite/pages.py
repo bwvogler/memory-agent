@@ -114,7 +114,7 @@ _BRIDGE = """(() => {
 })();"""
 
 _DOCTYPE = re.compile(
-    r"^\s*(?:<!--.*?-->\s*)*<!doctype[^>]*>", re.IGNORECASE | re.DOTALL
+    r"^\s*(?:<!--(?:(?!-->).)*-->\s*)*<!doctype[^>]*>", re.IGNORECASE | re.DOTALL
 )
 
 

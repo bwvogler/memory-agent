@@ -2201,13 +2201,17 @@ other grant (`scripts/household-roles.sql`); `tests/test_household_roles.py`
 shows the wiki, the ledgers and `SET ROLE` refused by the database.
 `app/tablesql.py` then keeps the schema to plain tables, before the
 statement by its leading keyword and after it by reading the catalog, so a
-serial column or a view cannot commit. That half is tidiness: it is what
+serial column or a view cannot commit. Each statement is sent by
+`tablestore._one`, over the extended protocol, **never `conn.execute`**:
+that runs every command in its text, and a string continued across a
+newline once hid a `COMMIT` from the splitter, ending the transaction
+ahead of every check in it. That half is tidiness: it is what
 makes a copy able to put everything back. And every change is undone alone.
 
 Four rules to keep. **`KB_TABLES_DATABASE_URL` never falls back to
 `KB_DATABASE_URL`**, and `tablestore.start` checks rather than trusts: a
-connection that is a superuser or can read `public.table_changes` is the
-owner's, and tables stay off (`/healthz` `tables.state` is `refused`).
+connection that is a superuser, can read `public.table_changes` or the
+wiki, or can create a schema is the owner's, and tables stay off (`/healthz` `tables.state` is `refused`).
 **The owning role never reads or writes `household.*`** - everything there
 was written by the agent, and that is the one way something in it could run
 as the owner. So the change record is the other way round: `table_changes`
@@ -2303,7 +2307,12 @@ visitor's write**, since the copy it restores does not hold their row
 (`tablestore.visitor_wrote_since`). `publish` takes a `publish_id` that is
 a primary key in `site_publications`, which is what makes two clicks one
 publication. A preview token shows the newest draft and its reads, and
-never writes. `SITE_PUBLIC_URL` and `SITE_HANDLE` turn it on; `/healthz`
+never writes. **It is made unasked only for statements a person has seen
+run**: the published ones, or ones a preview was already allowed for
+(`sites.preview_reads`). The agent saves a draft's statements without
+asking and the pane opens a preview by itself, so otherwise
+`mint_preview` answers `needs_click` and the pane shows a button; and the
+token is good for those statements only (`site_previews.reads`). `SITE_PUBLIC_URL` and `SITE_HANDLE` turn it on; `/healthz`
 reports `sites`.
 
 `tests/test_site_public_role.py` is the acceptance test, container tier:
