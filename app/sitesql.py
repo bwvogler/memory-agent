@@ -215,6 +215,13 @@ _NOT_CALLS = frozenset(
         "within",
         "cast",
         "interval",
+        "conflict",
+        "lateral",
+        "rollup",
+        "cube",
+        "sets",
+        "overlaps",
+        "to",
         "numeric",
         "decimal",
         "varchar",
@@ -231,6 +238,13 @@ _NOT_CALLS = frozenset(
 _CALL = re.compile(r"([a-z_][a-z0-9_]*)\s*\(")
 # A table's column list, and an alias's, are a name and a parenthesis too.
 _COLUMN_LIST = re.compile(r"(?:\binsert\s+into|\bas)\s+(?:[a-z_][a-z0-9_]*\s*\.\s*)?$")
+_QUOTED_TABLE = re.compile(r"\binsert\s+into\s+(?:[a-z_][a-z0-9_]*\s*\.\s*)?$")
+_PLAIN_ONLY = (
+    ("--", "a comment (`--`)"),
+    ("/*", "a comment (`/*`)"),
+    ("\\", "a backslash"),
+    ("$", "a `$`: write parameters as `:name`"),
+)
 # Stands where a quoted name was, so `"any name"(...)` is seen as a call.
 _QUOTED = "\x00"
 
@@ -245,11 +259,24 @@ def _refuse_calls(name: str, source: str) -> None:
     if re.search(r"\bU&\s*[\"']", source, re.IGNORECASE):
         msg = f"Statement `{name}`: write names and text plainly, not as `U&`."
         raise SiteError(msg)
+    # This check reads the statement its own way and Postgres reads it
+    # another, and each place the two can disagree hid a call: a comment
+    # between a name and its bracket, a backslash in an `E''` string
+    # continued on the next line, a `$` in a name read as a dollar quote.
+    # So a site statement has none of them. What is left is `'text'` and
+    # `"name"`, each ended by its own quote, which both readers agree on.
+    for mark, what in _PLAIN_ONLY:
+        if mark in source:
+            msg = f"Statement `{name}` may not hold {what}."
+            raise SiteError(msg)
     code = "".join(
         text.lower() if is_code else (_QUOTED if text.startswith('"') else " '' ")
         for is_code, text in _segments(source)
     )
-    if re.search(_QUOTED + r"\s*\(", code):
+    for match in re.finditer(_QUOTED + r"\s*\(", code):
+        # A quoted table's column list is not a call.
+        if _QUOTED_TABLE.search(code[: match.start()]):
+            continue
         msg = (
             f"Statement `{name}` calls a function by a quoted name. Write "
             "the function's name plainly."

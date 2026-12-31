@@ -69,6 +69,8 @@ It is the reference for what a page can and cannot do.
   text, numbers, dates, arrays, JSON building, text search. One it does not
   know is refused by name; write the statement without it, and do not
   quote a function's name to get round that.
+- No comments, no backslashes and no `$` in a statement. Put what a
+  statement is for in its name.
 
 A statement the database will not accept is refused at once with the reason.
 One that names anything outside the household's tables is always refused.

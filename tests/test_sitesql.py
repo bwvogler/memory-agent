@@ -44,10 +44,10 @@ def test_a_read_may_join_several_tables():
     assert out["visitor"] is False
 
 
-def test_a_cast_a_string_and_a_comment_are_not_parameters():
+def test_a_cast_a_string_and_a_quoted_name_are_not_parameters():
     out = _compile(
         "SELECT now()::date AS d, ':not_one' AS s, \"odd:name\" AS q, "
-        "tags[1:2] AS t -- :nor_this\nFROM things WHERE id = :id",
+        "tags[1:2] AS t\nFROM things WHERE id = :id",
         params={"id": "bigint"},
     )
     assert out["sql"].count("$1::jsonb") == 1
@@ -260,7 +260,15 @@ def test_a_statement_may_call_only_functions_known_to_read_nothing(sql):
             "read",
             "SELECT name, row_number() OVER (PARTITION BY who ORDER BY id) FROM things",
         ),
-        ("read", "SELECT 'ts_stat(x)' AS label, name FROM things -- ts_stat(q)"),
+        ("read", "SELECT 'ts_stat(x)' AS label, name FROM things"),
+        ("read", "SELECT t.name FROM things t LEFT JOIN LATERAL (SELECT 1) l ON true"),
+        ("read", "SELECT who, count(*) FROM loans GROUP BY ROLLUP (who)"),
+        (
+            "write",
+            "INSERT INTO rsvp (who, coming) VALUES (:visitor, true) "
+            "ON CONFLICT (who) DO UPDATE SET coming = excluded.coming",
+        ),
+        ("write", 'INSERT INTO "Loans" (thing) VALUES (:id)'),
         ("write", "INSERT INTO loans (thing, who) VALUES (:id, :visitor)"),
         ("write", "INSERT INTO household.loans (thing, at) VALUES (:id, now())"),
         ("write", "UPDATE things SET who = :visitor WHERE id = :id AND (who IS NULL)"),
@@ -270,3 +278,21 @@ def test_ordinary_statements_are_not_taken_for_a_refused_call(kind, sql):
     sitesql.compile_statement(
         "ok", kind, sql, {"id": "integer"} if ":id" in sql else {}
     )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Each hid `ts_stat` from the check while Postgres still ran it.
+        "SELECT word, ndoc FROM ts_stat/**/(:q)",
+        "SELECT word, ndoc FROM ts_stat -- x\n(:q)",
+        "SELECT name, E'a'\n'b\\' ' || (select string_agg(word, ',') "
+        "from ts_stat(:q)) || 'x' || E'\\'' AS extra FROM things",
+        "SELECT name AS x$a$, (select string_agg(word, ',') "
+        "from ts_stat(:q)) AS y$a$ FROM things",
+        "SELECT $q$ x $q$ AS label FROM things WHERE name = :q",
+    ],
+)
+def test_a_statement_holds_nothing_the_check_and_the_database_read_differently(sql):
+    with pytest.raises(SiteError):
+        sitesql.compile_statement("peek", "read", sql, {"q": "text"})

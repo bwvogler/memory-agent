@@ -465,3 +465,21 @@ The fixes above were reviewed again and four findings stood, none high.
 Verification: both probes run against a local Postgres 16 with a check for
 each. Still not looked at in a browser.
 
+## Amendment: the third review
+
+The function list was read off a copy of the statement in which comments
+and strings had been replaced, and Postgres reads the original. Three
+spellings hid `ts_stat` from it: a comment between the name and its
+bracket, a backslash in an `E''` string continued on the next line, and a
+`$` in a name. A scanner disagreeing with the database's own reader is
+what each of the three reviews found, so the places they can disagree are
+removed: **a site statement holds no comment, no backslash and no `$`**.
+What is left is `'text'` and `"name"`, each ended by its own quote.
+
+That is still a rule in the app and not in the database. The control that
+needs no scanner is to run a statement as a role granted only the tables
+its plan named; it is not built (#134).
+
+The list also took `ON CONFLICT (...)`, `JOIN LATERAL (...)` and a quoted
+table's column list for calls. Those are let through.
+
