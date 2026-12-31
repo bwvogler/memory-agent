@@ -69,8 +69,10 @@ resource "neon_database" "sessions" {
   }
 }
 
-# The direct connection, not the pooled one: TigerFS holds a session, and
-# kb.claim_schedule takes an advisory lock, which a transaction pooler loses.
+# The app's pools get the direct connection unless infra.neon_pooled asks
+# for Neon's pooler, which is there for a household made by hand that has
+# always run on it. The mount is always given the direct one (KB_OWNER_URL
+# below): TigerFS holds a session, which a transaction pooler does not keep.
 ephemeral "neon_connection_uri" "kb" {
   project_id = neon_project.this.id
   database   = neon_project.this.database_name
@@ -194,8 +196,8 @@ resource "terraform_data" "fly" {
       APP_SECRETS = join("\n", concat(
         [for key in sort(keys(local.settings)) : "${key}=${local.settings[key]}"],
         [
-          "KB_DATABASE_URL=${ephemeral.neon_connection_uri.kb.uri}",
-          "SESSION_DATABASE_URL=${ephemeral.neon_connection_uri.sessions.uri}",
+          "KB_DATABASE_URL=${local.infra.neon_pooled ? ephemeral.neon_connection_uri.kb.uri_pooler : ephemeral.neon_connection_uri.kb.uri}",
+          "SESSION_DATABASE_URL=${local.infra.neon_pooled ? ephemeral.neon_connection_uri.sessions.uri_pooler : ephemeral.neon_connection_uri.sessions.uri}",
         ],
       ))
     }

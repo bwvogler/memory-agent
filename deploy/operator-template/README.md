@@ -108,6 +108,8 @@ their own from the same template.
    its owner (a new household gets `kb` and `kb_owner`), and
    `infra.sessions_database` the one conversations are kept in (`sessions`).
    Set the last to the same name as the first when one database holds both.
+   `infra.neon_pooled: true` gives the app Neon's pooled host, for a
+   household that has always connected through it; leave it out otherwise.
 
 2. Push. The `infra` run's summary shows the plan. Read it: a new household
    adds resources and changes none of another's.
