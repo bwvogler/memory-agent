@@ -13,6 +13,13 @@ name: deploy
 # how a deploy is done reaches this repository without editing this file.
 on:
   workflow_dispatch:
+    inputs:
+      household:
+        description: >-
+          Deploy this household even if it already runs the commit (its name
+          in households.json). Leave empty to deploy only what is behind.
+        required: false
+        default: ""
   schedule:
     # Just after the hour, when GitHub's queue is shorter than on it.
     - cron: "7 * * * *"
@@ -82,6 +89,8 @@ jobs:
           OWN: ${{ steps.operator.outputs.own }}
           REGION: ${{ steps.operator.outputs.region }}
           EVENT: ${{ github.event_name == 'schedule' && 'schedule' || 'dispatch' }}
+          # Empty on a poke and on the timer, which have no inputs.
+          FORCE: ${{ inputs.household }}
         run: |
           sha=$(git -C app rev-parse HEAD)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
@@ -95,6 +104,7 @@ jobs:
             --require-ci \
             --event "$EVENT" \
             --default-region "$REGION" \
+            --force "$FORCE" \
             $OWN
 
       # Last, and in this job rather than one of its own, because every job

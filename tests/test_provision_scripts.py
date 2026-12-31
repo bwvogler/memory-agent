@@ -291,6 +291,20 @@ def test_a_token_that_cannot_be_narrowed_says_how_to_make_one(fly):
     assert len(fly.calls("flyctl tokens create")) == 1
 
 
+def test_a_run_says_what_it_did_on_the_summary_page(fly):
+    # Terraform hides this script's output on a successful apply.
+    (fly.state / "token-refused").touch()
+    fly.described(name="app-smiths", internal_numeric_id=555)
+    summary = fly.state / "summary.md"
+    result = fly.run(GITHUB_STEP_SUMMARY=str(summary))
+    assert result.returncode == 0, result.stdout + result.stderr
+    text = summary.read_text()
+    assert "narrowed from the organization token" in text
+    assert "FLY_API_TOKEN_SMITHS" in text
+    assert "narrowed-token" not in text
+    assert "s3cret" not in text
+
+
 def test_nothing_is_ever_deleted(fly):
     fly.has("apps", {"Name": "app-smiths"})
     fly.run()

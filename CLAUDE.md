@@ -1994,7 +1994,9 @@ token itself to the one app, the builder and reads
 (`flyctl tokens attenuate`, no request to Fly), and never without that
 app's own numeric id, which comes from Fly's Machines API because
 `flyctl apps list --json` always prints it as 0 (measured). That copy is
-revoked with the organization token.
+revoked with the organization token. Terraform hides a provisioner's output when it was
+handed an ephemeral value, so both provisioning scripts also write each
+outcome line to the run's summary (`say`), never a secret.
 Whether Fly accepts it for a deploy is not measured. And a provisioned
 household's Fly region travels to the deploy (`deploy_plan.region_of`,
 `--primary-region`): a first deploy creates the machine, and in `fly.toml`'s
@@ -2503,7 +2505,10 @@ same workflow runs every hour, which is the backstop for a lost poke and the
 clock behind scheduled runs. A hand deploy passes no `APP_COMMIT`, so the
 app then reports no commit and the next run deploys it again; do not run one
 while a pipeline deploy is in flight, since two deploys restart the one
-machine twice.
+machine twice. The way to redeploy a household that is already on the
+commit is the workflow's `household` input, which the planner takes as
+`--force`: that one household is deployed anyway, through the same script,
+and a timer or an unknown name asking is refused.
 
 Two tokens, in two places. The poke's is `DEPLOY_DISPATCH_TOKEN` on this
 repository's `deploy-notify` environment, which only `main` may use: a

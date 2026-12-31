@@ -30,6 +30,16 @@ ROLE="kb_mount"   # the name the grants file is written for
 
 error() { echo "::error::$*"; }
 
+# What this run did, on the run's summary page as well as in the log:
+# Terraform hides a provisioner's output when a value it was handed is
+# ephemeral, so a successful apply otherwise says nothing. Never a secret.
+say() {
+  echo "$*"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo "- $*" >> "$GITHUB_STEP_SUMMARY" || true
+  fi
+}
+
 # libpq reads its connection from the environment, so neither password is
 # ever an argument. psql does not take a whole URL that way, so the owner's is
 # split into the variables it does read. A parameter this does not know is
@@ -111,16 +121,16 @@ exists=$(ask "SELECT 1 FROM pg_roles WHERE rolname = '$ROLE'")
 if [ -z "$exists" ]; then
   set_password CREATE
   stage=1
-  echo "Created role $ROLE."
+  say "Created role $ROLE."
 elif [ -n "$held" ]; then
-  echo "Role $ROLE exists and $FLY_APP holds its connection string; its password is left alone."
+  say "Role $ROLE exists and $FLY_APP holds its connection string; its password is left alone."
 else
   # An earlier run made the role and stopped before the app was given its
   # connection string. That password is gone, and no app holds it, which is
   # the one time changing it locks nobody out.
   set_password ALTER
   stage=1
-  echo "Role $ROLE exists but $FLY_APP was never given its connection string; set a new password."
+  say "Role $ROLE exists but $FLY_APP was never given its connection string; set a new password."
 fi
 
 sql -f "$GRANTS_SQL"
@@ -132,7 +142,7 @@ if [ -n "$members" ]; then
 fi
 
 if [ -z "$stage" ]; then
-  echo "Grants are in place. Nothing to stage."
+  say "Grants are in place. Nothing to stage."
   exit 0
 fi
 
@@ -150,4 +160,4 @@ if url.port:
 login = f"kb_mount:{quote(os.environ['MOUNT_ROLE_PASSWORD'], safe='')}"
 print("KB_MOUNT_DATABASE_URL=" + urlunsplit(url._replace(netloc=f"{login}@{host}")))
 PY
-echo "Staged KB_MOUNT_DATABASE_URL on $FLY_APP; it applies at the next deploy. /healthz then reports mount_exposes: []."
+say "Staged KB_MOUNT_DATABASE_URL on $FLY_APP; it applies at the next deploy. /healthz then reports mount_exposes: []."

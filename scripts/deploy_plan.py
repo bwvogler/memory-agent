@@ -384,8 +384,14 @@ def plan(  # noqa: PLR0913
     *,
     event: str = "dispatch",
     default_region: str = "",
+    force: frozenset[str] = frozenset(),
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """The households to deploy to, and one line of reasoning per household."""
+    """The households to deploy to, and one line of reasoning per household.
+
+    A household named in `force` is deployed whatever it reports running: a
+    person asked for it by name. That is how a household already on this
+    commit is redeployed, to apply staged settings or to try a new token.
+    """
     if main_head != sha:
         # Covered by the newer run's diff, which is against what each
         # household runs too. The deploy job repeats this check, because a
@@ -398,6 +404,8 @@ def plan(  # noqa: PLR0913
     for h in households:
         reachable, base = deployed(h["url"], fetch)
         ship, why = decide(h, sha, base, git, reachable=reachable, event=event)
+        if h["name"] in force and not ship:
+            ship, why = True, f"{h['name']}: deploying {sha} because it was asked for."
         notes.append(why)
         if ship:
             entry = {k: v for k, v in h.items() if k != INFRA}
@@ -448,6 +456,14 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
         help="the Fly region of a provisioned household that names none",
     )
     parser.add_argument(
+        "--force",
+        action="append",
+        default=[],
+        metavar="HOUSEHOLD",
+        help="deploy this household even if it already runs --sha (repeatable; "
+        "empty is ignored). Refused from a timer and for an unknown name",
+    )
+    parser.add_argument(
         "--check", action="store_true", help="validate the registry only"
     )
     args = parser.parse_args(argv)
@@ -463,6 +479,15 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
         return 0
     if not args.sha or not args.main_head:
         parser.error("--sha and --main-head are required unless --check")
+
+    force = frozenset(name for name in args.force if name)
+    unknown = sorted(force - {h["name"] for h in households})
+    if unknown:
+        print(f"::error::No household named {', '.join(unknown)} in the registry.")
+        return 1
+    if force and args.event == "schedule":
+        print("::error::A timer cannot ask for a household by name.")
+        return 1
 
     notes: list[str] = []
     targets: list[dict[str, Any]] = []
@@ -480,6 +505,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
             git=git_in(args.app_dir),
             event=args.event,
             default_region=args.default_region,
+            force=force,
         )
         notes += more
     for note in notes:

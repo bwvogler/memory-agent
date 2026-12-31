@@ -586,3 +586,28 @@ Machines API returns `internal_numeric_id` (`fly-go`'s `flaps.App`), and
 that it accepts an organization token in an `Authorization` header as
 `flyctl` sends it. Still not measured: that Fly accepts the narrowed token
 for a deploy.
+
+## Amendment: a household can be deployed by name, and an apply says what it did
+
+Two gaps the throwaway household showed. The planner deploys a household
+only when it is behind, so there was no way to deploy one that is up to
+date: to apply staged settings through the pipeline, or to find out whether
+a new deploy token works. And a successful apply said nothing about what
+`fly_household.sh` did, because Terraform suppresses a provisioner's output
+when a value handed to it is ephemeral; whether the deploy token had been
+narrowed or issued could only be inferred.
+
+The deploy workflow takes a `household` input and passes it to the planner
+as `--force`. A household named there is deployed whatever commit it
+reports, through `deploy_household.sh` like any other; the rest are still
+deployed only if behind. CI must still have passed, a commit that the
+branch has left behind is still not deployed, and a timer or a name not in
+the registry is refused. Both provisioning scripts write each outcome line
+to the run's summary as well as the log.
+
+### Note on verification
+
+Measured: the apply's suppressed output, and that the narrowed token was
+stored (the secret appeared after an apply with none present and Fly
+refusing to issue one). Not run against GitHub: the workflow input and the
+summary lines.

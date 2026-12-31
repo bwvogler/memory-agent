@@ -24,6 +24,17 @@
 set -euo pipefail
 
 : "${FLY_APP:?}" "${FLY_ORG:?}" "${FLY_REGION:?}"
+
+# What this run did, on the run's summary page as well as in the log:
+# Terraform hides a provisioner's output when a value it was handed is
+# ephemeral, so a successful apply otherwise says nothing. Never a secret.
+say() {
+  echo "$*"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo "- $*" >> "$GITHUB_STEP_SUMMARY" || true
+  fi
+}
+
 VOLUME="memory_agent_work"   # the name fly.toml's [mounts] expects
 VOLUME_GB="${VOLUME_GB:-5}"
 
@@ -52,7 +63,7 @@ present() {  # present <key> <value>, reading a JSON list on stdin
 listing=$(flyctl apps list --org "$FLY_ORG" --json)
 found=$(present Name "$FLY_APP" <<<"$listing")
 if [ "$found" = "true" ]; then
-  echo "App $FLY_APP exists."
+  say "App $FLY_APP exists."
 else
   flyctl apps create "$FLY_APP" --org "$FLY_ORG"
 fi
@@ -62,7 +73,7 @@ fi
 listing=$(flyctl volumes list -a "$FLY_APP" --json)
 found=$(present Name "$VOLUME" <<<"$listing")
 if [ "$found" = "true" ]; then
-  echo "Volume $VOLUME exists."
+  say "Volume $VOLUME exists."
 else
   flyctl volumes create "$VOLUME" --size "$VOLUME_GB" --region "$FLY_REGION" --yes -a "$FLY_APP"
 fi
@@ -71,10 +82,10 @@ if [ -n "${APP_HOSTNAME:-}" ]; then
   listing=$(flyctl certs list -a "$FLY_APP" --json)
   found=$(present Hostname "$APP_HOSTNAME" <<<"$listing")
   if [ "$found" = "true" ]; then
-    echo "Certificate for $APP_HOSTNAME exists."
+    say "Certificate for $APP_HOSTNAME exists."
   else
     flyctl certs add "$APP_HOSTNAME" -a "$FLY_APP"
-    echo "Fly issues the certificate once the DNS record resolves. When 'fly certs check $APP_HOSTNAME -a $FLY_APP' says Issued, set this household's \"proxied\": true."
+    say "Fly issues the certificate once the DNS record resolves. When 'fly certs check $APP_HOSTNAME -a $FLY_APP' says Issued, set this household's \"proxied\": true."
   fi
 fi
 
@@ -84,7 +95,7 @@ fi
 # restarts it and is the operator's call.
 if [ -n "${APP_SECRETS:-}" ]; then
   printf '%s\n' "$APP_SECRETS" | flyctl secrets import --stage -a "$FLY_APP"
-  echo "Staged $(printf '%s\n' "$APP_SECRETS" | grep -c '=') settings on $FLY_APP; they apply at its next deploy."
+  say "Staged $(printf '%s\n' "$APP_SECRETS" | grep -c '=') settings on $FLY_APP; they apply at its next deploy."
 fi
 
 # Last, because it is the step a token may be refused: the settings above
@@ -97,7 +108,7 @@ if [ -n "${DEPLOY_REPO:-}" ] && [ -n "${SECRET_SUFFIX:-}" ]; then
   # not read as "no such secret" and mint a second token.
   secrets=$(gh secret list --repo "$DEPLOY_REPO" --json name --jq '.[].name')
   if grep -qx "$secret" <<<"$secrets"; then
-    echo "Secret $secret exists on $DEPLOY_REPO."
+    say "Secret $secret exists on $DEPLOY_REPO."
   else
     # An organization token may not ask Fly for a token ("Not authorized to
     # access this createlimitedaccesstoken"), but it can be narrowed where it
@@ -149,6 +160,6 @@ if [ -n "${DEPLOY_REPO:-}" ] && [ -n "${SECRET_SUFFIX:-}" ]; then
     fi
     printf '%s' "$token" | gh secret set "$secret" --repo "$DEPLOY_REPO"
     unset token
-    echo "Stored a deploy token for $FLY_APP as $secret on $DEPLOY_REPO ($how). It expires in a year."
+    say "Stored a deploy token for $FLY_APP as $secret on $DEPLOY_REPO ($how). It expires in a year."
   fi
 fi
