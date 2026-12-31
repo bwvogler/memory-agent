@@ -17,6 +17,9 @@ locals {
   suffix   = upper(replace(local.name, "-", "_"))
   bin      = abspath("${path.module}/../../../bin")
   grants   = abspath("${path.module}/../../../../scripts/kb-mount-role.sql")
+  # A household made by hand may keep its conversations in the wiki's own
+  # database. Then there is no second database to make.
+  shared = local.infra.sessions_database == local.infra.neon_database
 
   # What the app reads that is not a password. Hashed into the trigger below,
   # so changing who may sign in stages the new list on Fly.
@@ -40,8 +43,8 @@ resource "neon_project" "this" {
   name                      = "memory-agent-${local.name}"
   org_id                    = var.operator.neon_org_id
   region_id                 = coalesce(local.infra.neon_region, var.operator.neon_region)
-  database_name             = "kb"
-  database_user             = "kb_owner"
+  database_name             = local.infra.neon_database
+  database_user             = local.infra.neon_role
   history_retention_seconds = var.operator.neon_history_retention_seconds
 
   lifecycle {
@@ -52,9 +55,10 @@ resource "neon_project" "this" {
 }
 
 resource "neon_database" "sessions" {
+  count      = local.shared ? 0 : 1
   project_id = neon_project.this.id
   branch_id  = neon_project.this.branch.id
-  name       = "sessions"
+  name       = local.infra.sessions_database
   owner_name = neon_project.this.database_user
 }
 
@@ -68,7 +72,7 @@ ephemeral "neon_connection_uri" "kb" {
 
 ephemeral "neon_connection_uri" "sessions" {
   project_id = neon_project.this.id
-  database   = neon_database.sessions.name
+  database   = local.shared ? neon_project.this.database_name : neon_database.sessions[0].name
   role       = neon_project.this.database_user
 }
 
@@ -136,7 +140,7 @@ resource "terraform_data" "fly" {
     region   = coalesce(local.infra.fly_region, var.operator.fly_region)
     hostname = local.hostname
     project  = neon_project.this.id
-    sessions = neon_database.sessions.id
+    sessions = local.shared ? neon_project.this.id : neon_database.sessions[0].id
     settings = sha256(jsonencode(local.settings))
     script   = filesha256("${local.bin}/fly_household.sh")
   }
