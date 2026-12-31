@@ -111,13 +111,12 @@ resource "cloudflare_zero_trust_access_service_token" "mcp" {
   count      = local.infra.mcp_identity_email == null ? 0 : 1
   account_id = var.operator.cloudflare_account_id
   name       = "memory-agent ${local.name}: mcp"
-
-  lifecycle {
-    # Changing the version is how the provider is asked for a new secret. A
-    # token brought in from outside has none recorded, and giving it one
-    # must not replace the secret its caller holds.
-    ignore_changes = [client_secret_version]
-  }
+  # client_secret_version is left to the provider, whose default is 1. A
+  # token imported from outside has no version in the state, so its first
+  # plan shows `+ client_secret_version = 1` and no lifecycle setting stops
+  # that. A secret is replaced when the version goes UP, and a token that
+  # was never rotated is at 1: read the token's version before applying an
+  # import, and do not apply one whose version is higher.
 }
 
 # Its own policy, and first: Access evaluates Service Auth before the identity
@@ -150,11 +149,13 @@ resource "cloudflare_zero_trust_access_application" "app" {
   lifecycle {
     # Its AUD tag is what the app checks every request against.
     prevent_destroy = true
-    # What this module does not set is the operator's, chosen in Cloudflare's
-    # dashboard, and an apply must not put it back: Terraform reads a setting
-    # the configuration does not mention as one to clear. Managed OAuth is
-    # how a person's own login reaches /mcp (docs/decisions/0014), and the
-    # list of identity providers is who may sign in at all.
+    # These four are the operator's, chosen in Cloudflare's dashboard, and
+    # an apply must not put them back: Terraform reads a setting the
+    # configuration does not mention as one to clear. Managed OAuth is how a
+    # person's own login reaches /mcp (docs/decisions/0014), and the list of
+    # identity providers is who may sign in at all. Only these four: any
+    # other setting changed in the dashboard is still cleared by an apply,
+    # and the plan says so.
     ignore_changes = [
       oauth_configuration,
       allowed_idps,
