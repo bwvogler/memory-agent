@@ -2286,7 +2286,11 @@ no value a page sends is ever concatenated into SQL. `:visitor`,
 them from who signed in, over anything the page sent. A statement may call
 only the functions in `sitesql._FUNCTIONS`: one that runs query text
 (`query_to_xml`, `ts_stat`) reads tables the plan cannot show, and a list of
-refused names kept missing one.
+refused names kept missing one. The statement also holds no comment, no
+backslash, no `$` and no `(x).name`, each a way a call was hidden from that
+list. **The list is tidiness, not a control**: four reviews found four ways
+round it, and holding a statement to its plan's tables in the database is
+not built (#134).
 
 The public app will connect as `site_public`, which may execute the
 functions in schema `site_api` and nothing else (`scripts/site-public-role.sql`).

@@ -483,3 +483,21 @@ its plan named; it is not built (#134).
 The list also took `ON CONFLICT (...)`, `JOIN LATERAL (...)` and a quoted
 table's column list for calls. Those are let through.
 
+## Amendment: the fourth review, and what the function list is not
+
+A fourth spelling: Postgres calls a one-argument function written as a
+field, `(x).ts_stat`, with no bracket after the name, so the list was never
+consulted. This one is not a scanner reading text differently from the
+database. A field taken from a bracketed value is now refused, at the cost
+of `(row).column`.
+
+Four reviews, four ways round. So, stated plainly: **the function list is
+tidiness, like the rules in `tablesql.py`, and not a control.** What holds
+a site statement today is that a person reads its SQL before publishing,
+and that `household_site` can reach household tables and nothing else. What
+the list cannot be trusted to hold is the review's line about *which*
+household tables a statement reads. Until the database holds a statement
+to its plan's tables (#134), a household that keeps a table it would not
+want any visitor to read should not publish a site whose statements take
+text from the page.
+

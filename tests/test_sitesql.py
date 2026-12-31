@@ -284,15 +284,32 @@ def test_ordinary_statements_are_not_taken_for_a_refused_call(kind, sql):
     "sql",
     [
         # Each hid `ts_stat` from the check while Postgres still ran it.
-        "SELECT word, ndoc FROM ts_stat/**/(:q)",
-        "SELECT word, ndoc FROM ts_stat -- x\n(:q)",
+        # Written with a literal and no parameter, so nothing but the rule
+        # on comments, backslashes and `$` refuses them.
+        "SELECT word, ndoc FROM ts_stat/**/('select 1')",
+        "SELECT word, ndoc FROM ts_stat -- x\n('select 1')",
         "SELECT name, E'a'\n'b\\' ' || (select string_agg(word, ',') "
-        "from ts_stat(:q)) || 'x' || E'\\'' AS extra FROM things",
+        "from ts_stat('select 1')) || 'x' || E'\\'' AS extra FROM things",
         "SELECT name AS x$a$, (select string_agg(word, ',') "
-        "from ts_stat(:q)) AS y$a$ FROM things",
-        "SELECT $q$ x $q$ AS label FROM things WHERE name = :q",
+        "from ts_stat('select 1')) AS y$a$ FROM things",
+        "SELECT $q$ x $q$ AS label FROM things",
     ],
 )
 def test_a_statement_holds_nothing_the_check_and_the_database_read_differently(sql):
     with pytest.raises(SiteError):
+        sitesql.compile_statement("peek", "read", sql, {})
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # `(x).f` calls `f(x)`, with no bracket after the name.
+        "SELECT name, ((:q).ts_stat).word AS extra FROM things",
+        'SELECT ((:q)."ts_stat").word AS word',
+        "SELECT (ARRAY[:q])[1].ts_stat",
+        "SELECT :q.ts_stat",
+    ],
+)
+def test_a_function_called_as_a_field_is_refused(sql):
+    with pytest.raises(SiteError, match="field of a bracketed value"):
         sitesql.compile_statement("peek", "read", sql, {"q": "text"})

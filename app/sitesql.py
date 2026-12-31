@@ -238,6 +238,7 @@ _NOT_CALLS = frozenset(
 _CALL = re.compile(r"([a-z_][a-z0-9_]*)\s*\(")
 # A table's column list, and an alias's, are a name and a parenthesis too.
 _COLUMN_LIST = re.compile(r"(?:\binsert\s+into|\bas)\s+(?:[a-z_][a-z0-9_]*\s*\.\s*)?$")
+_FIELD_CALL = re.compile(r"[)\]]\s*\.|:[a-z_][a-z0-9_]*\s*\.")
 _QUOTED_TABLE = re.compile(r"\binsert\s+into\s+(?:[a-z_][a-z0-9_]*\s*\.\s*)?$")
 _PLAIN_ONLY = (
     ("--", "a comment (`--`)"),
@@ -280,6 +281,15 @@ def _refuse_calls(name: str, source: str) -> None:
         msg = (
             f"Statement `{name}` calls a function by a quoted name. Write "
             "the function's name plainly."
+        )
+        raise SiteError(msg)
+    # `(x).f` is `f(x)` to Postgres: a call with no bracket after the name.
+    # The cost is `(row).column`, which a statement can write as a join.
+    if _FIELD_CALL.search(code):
+        msg = (
+            f"Statement `{name}` takes a field of a bracketed value, "
+            "`(x).name`, which is also how a function is called. Write it "
+            "without that."
         )
         raise SiteError(msg)
     for match in _CALL.finditer(code):
