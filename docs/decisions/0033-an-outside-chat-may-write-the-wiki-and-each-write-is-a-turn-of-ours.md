@@ -24,10 +24,27 @@ decide is writing.
 
 ## Decision
 
-**Add write tools to `/mcp`, for a person signed in as themselves, and make
-the app take a turn of its own around them.**
+**Add write tools for a person signed in as themselves, make the app take a
+turn of its own around them, and serve them with 0032's tools from an
+endpoint of their own, which a plugin built per household points at.**
 
-**The tools.** `wiki_write` (a whole file), `wiki_edit` (a replacement in
+**A second endpoint, `/mcp/chat`.** `/mcp` keeps `ingest`, `query`, `lint`
+and `reflect`, each of which starts a deployed turn on the key. A chat model
+that can see those will sometimes call them, and a plugin cannot hide tools
+on a server it connects to, so the split is made here: `/mcp/chat` carries
+0032's reads and `log_turn`, the tools below, and none of the four. That
+moves 0032's tools off `/mcp`, which is cheaper before its branch merges
+than after. The gate is unchanged: `MCP_OAUTH_EMAILS` and the person's own
+sign-in. A server cannot tell a plugin from any other client, so "only in
+the plugin" means "only at this path".
+
+**The tools mirror the deployed agent's.** Same job, and the same argument
+names where one exists, so a skill's instructions read the same from either
+side: `wiki_read`, `wiki_list` and `wiki_grep` for `Read`, `Glob` and
+`Grep`; `wiki_search` for `mcp__wiki__search`; the `tasks_*` and `chats_*`
+tools for theirs.
+
+**The write tools.** `wiki_write` (a whole file), `wiki_edit` (a replacement in
 one, done here as read, modify, write), and `tasks_add`, `tasks_update` and
 `tasks_note`. Paths go through `kb.resolve_kb_path`. No delete and no move:
 the deployed agent has neither without a permission card. A service token
@@ -64,7 +81,52 @@ guides are, the ledger rule. Hook context is capped at 10,000 characters, so
 it points at `wiki_read` for anything longer. `wiki_read` also reads an image
 skill's files, which are not in the wiki.
 
+**The plugin is source here and built per household.** `plugin/` in this
+repository holds the manifest, `hooks/hooks.json` and `.mcp.json` with a
+placeholder where the server's address goes. `scripts/build_plugin.py` takes
+a household's URL and writes a zip with the address and the version filled
+in. It cannot be one public plugin that asks for the address: the format has
+`userConfig` for that, and it is a Claude Code feature. Chat ignores an MCP
+server whose URL holds `${user_config.*}`, and Cowork does not prompt. So an
+operator builds one per household, from their private repository's
+`households.json`, and a person installs it by uploading the zip (chat and
+Cowork accept one) or from that repository added as a marketplace. No second
+public repository: nothing generic enough to publish would work in chat.
+
+**The plugin holds as little as possible, so most changes need no new
+plugin.** The address, three hooks (`SessionStart`, `UserPromptSubmit`,
+`Stop`) and nothing else. Instructions, the skill listing and every tool
+description come from the server, so they ship with a deploy.
+
+**Versions, three rules.**
+
+- *The server only adds.* A tool or an argument at `/mcp/chat` is never
+  renamed or removed in place; a change of meaning is a new tool. An old
+  plugin keeps working against a new server, which is the direction that
+  happens by itself, since a merge deploys and nobody re-uploads a zip.
+- *The plugin says which contract it was built for.* The build writes an
+  integer, `PLUGIN_CONTRACT`, as a literal into each hook's input, and
+  `session_context` and `log_turn` take it. It is not the manifest's
+  `version`: a marketplace added from claude.ai uses the version claude.ai
+  records and does not read the manifest. Below the server's minimum,
+  `session_context` says to update the plugin, in the context the model
+  reads, and the tools still answer. A call with no number at all is a model
+  calling the tool itself, and is served.
+- *A test holds the two together.* The fast tier reads `plugin/hooks/
+  hooks.json` and fails if a hook names a tool `/mcp/chat` does not serve or
+  an input the tool does not take, as `REQUIRED_CHECKS` is held to `ci.yml`.
+  The manifest's `version` is the app's commit, written by the build, so
+  Claude Code sees a new build as an update.
+
 ## Consequences
+
+A household's plugin carries its hostname, so it is kept where the registry
+is, in the operator's private repository, and is no more secret than that:
+the address is useless without a sign-in on `MCP_OAUTH_EMAILS`.
+
+Adding the plugin does not connect it. On claude.ai a plugin's remote server
+works once it is connected under Connectors, and on a work account an owner
+decides whether members may add plugins at all.
 
 Hand-written guards do less here than for a deployed turn. There is no shell,
 so ADR 0007's append hazard cannot arise, and the deferred-work check has no
@@ -101,6 +163,17 @@ says: whether a claude.ai hook may call a connector, which decides whether
 `session_context` and `log_turn` run by themselves there or the model has to
 be asked to call them. Read from the documentation only: that `SessionStart`
 accepts an `mcp_tool` hook, and the 10,000-character cap.
+
+Also read from the documentation only, on 2026-12-31, and none of it tried:
+that chat and Cowork install a plugin from an uploaded zip or a git
+repository added as a marketplace; that a marketplace may list a plugin by a
+relative path or a `git-subdir` source, stated for Claude Code and for an
+organisation's sync and not for a marketplace a person adds on claude.ai;
+that `userConfig` prompts only in Claude Code; and how versions are compared.
+The same page says chat ignores plugin hooks "except in the unified Claude
+experience", which the owner's test contradicts or falls under. Whether
+people on a personal plan may upload a plugin is inferred from the page
+naming no restriction.
 
 ## Amendments
 

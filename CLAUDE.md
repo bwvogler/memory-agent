@@ -2157,7 +2157,9 @@ for a person signed in as themselves, on top of the reads and logging of
 ADR 0032 (on `brian/outside-chats-over-mcp`). The first write in an outside
 chat takes a turn here, with a savepoint and a `conversation_turns` row, so
 Revert names it; the turn ends at that chat's logged reply or after a few
-idle minutes. No `turn_outcomes` row and no reflection.
+idle minutes. No `turn_outcomes` row and no reflection. All of it would be
+served at `/mcp/chat`, apart from the four tools on `/mcp` that start a paid
+turn, and reached through a plugin built per household from `plugin/`.
 
 **One page, three panes: tree, renderer, chat.** `/`, `/kb` and
 `/kb/{path:path}` now serve the same `static/index.html`; the old
