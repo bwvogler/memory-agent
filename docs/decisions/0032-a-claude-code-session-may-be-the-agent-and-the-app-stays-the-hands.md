@@ -55,9 +55,12 @@ surface, the bridge, and it is off until a caller is configured for it.
 **One MCP server carries both the tools and the hooks.** `/bridge/mcp` is a
 second streamable-HTTP server beside `/mcp`, authenticated the same way
 (header only, never the cookie). Because a hook can be an `mcp_tool` call,
-the client needs no script and no second credential: a workspace is two
-files, `.mcp.json` naming the server and `.claude/settings.json` wiring four
-hooks to tools on it.
+the client needs no script and no second credential. It is packaged as a
+**plugin**: a `hooks.json` wiring four hooks to tools on the server, and the
+server's own entry. A plugin synced to an account reaches plain claude.ai
+chat, where its hooks fire as well (below), so no repository or workspace is
+needed and a phone works. The same two files in a repository's `.claude/`
+are the fallback for a session that loads no account plugins.
 
 | Hook | Tool | What the app does |
 | --- | --- | --- |
@@ -162,4 +165,22 @@ before anything is built.
 
 ## Amendments
 
-_None yet._
+### Plugin hooks fire in plain chat, so the client is a plugin
+
+Reported by the owner after this was written, from a test in a claude.ai
+chat with a plugin whose five `command` hooks only record that they ran
+(`SessionStart`, `UserPromptSubmit`, `Stop`, and `PreToolUse` and
+`PostToolUse` on `Bash`). Not observed from this repository, and which of
+the five fired there was not said.
+
+It moves the client from a repository's settings to a plugin, as the
+Decision now reads, and makes chat the main surface instead of a cloud
+coding session. What it does not settle, for chat: whether an `mcp_tool`
+hook runs, whether a plugin's bundled MCP server connects or a claude.ai
+connector must be named instead, and whether a `command` hook there can
+reach this app over HTTPS, which is the fallback if the first two fail. A
+plugin's server registers as `plugin:<plugin>:<server>` and its tools as
+`mcp__plugin_<plugin>_<server>__<tool>`, so the hooks and the instructions
+name those. If a connector is what works in chat, Managed OAuth
+(`MCP_OAUTH_EMAILS`, ADR 0014) already gives each person their own identity
+there and `BRIDGE_CLIENTS` is only for sessions that cannot use it.
