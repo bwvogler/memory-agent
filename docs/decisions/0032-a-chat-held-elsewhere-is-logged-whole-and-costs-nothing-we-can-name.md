@@ -115,5 +115,4 @@ a logged chat, the Costs section, and an `<img onerror>` as an account and a
 model name.
 
 Not verified: a claude.ai chat. Whether its hooks may call a connector is not
-documented. Nor has any model called the read tools, and the container tier
-has not been run on this change by its author.
+documented. Nor has any model called the read tools.

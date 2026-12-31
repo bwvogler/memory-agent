@@ -25,6 +25,7 @@ import pytest
 from app import interact, kb
 
 from .conftest import REPO_ROOT, USER_SLUG, app_exec, ledger, ledger_ids
+from .test_mcp import DIRECT, TURNS
 
 pytestmark = pytest.mark.container
 
@@ -1792,7 +1793,7 @@ def test_the_machine_surface_answers_a_real_mcp_handshake(stack):
         timeout=30,
     )
     assert listed.status_code == 200, listed.text
-    assert _mcp_tools(listed.text) == {"ingest", "query", "lint", "reflect"}
+    assert _mcp_tools(listed.text) == DIRECT | TURNS
 
 
 def _mcp_tools(body: str) -> set[str]:
