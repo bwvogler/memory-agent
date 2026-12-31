@@ -710,3 +710,80 @@ been taken out of the state by hand before the script existed; the
 service-token step, because that household had no `/mcp` token; and any
 failure path against a real service, since nothing failed.
 
+## Amendment: the existing household is under Terraform, and its import changed what the module assumed
+
+The household made by hand before the module existed has been imported:
+its Neon project, DNS record, Access application, both policies and its
+service token. A plan with the import blocks still present then read "No
+changes", the blocks were removed, and the plan read the same. That was the
+last step of the order of work.
+
+**The first plan was not safe to apply, and the plan is what said so.** The
+module described a household it had made itself, and Terraform reads a
+setting the configuration leaves out as one to clear. Four things came out
+of reading it, each now in the module:
+
+1. **Names.** A hand-made household's wiki database and its owner are not
+   `kb` and `kb_owner`, and its conversations may live in the same database.
+   `infra.neon_database`, `neon_role` and `sessions_database` say so; equal
+   names mean no second database is made, and the one that is made carries
+   `prevent_destroy`.
+2. **Dashboard settings.** The plan would have switched Managed OAuth off
+   and cleared the list of identity providers. Those, auto-redirect, the
+   cookie setting and a policy's `connection_rules` are `ignore_changes`.
+   Only those: any other setting changed in the dashboard is still cleared.
+3. **The pooled host.** The household had always reached its database
+   through Neon's pooler and the module staged the direct host.
+   `infra.neon_pooled` keeps it. The reason the module gave for direct was
+   half wrong: `kb.claim_schedule` takes a transaction-level advisory lock,
+   which a transaction pooler keeps. The mount role's own URL stays direct.
+4. **The service token's version.** The provider defaults
+   `client_secret_version` to 1 and never reads it back, so an imported
+   token's first plan sets it and no lifecycle setting stops that. A secret
+   is replaced when the number goes up. It was applied on the operator's
+   word that the token had never been rotated.
+
+**What an import still does that a plan does not show.** The first apply
+creates `terraform_data.fly`, so it stages the app's settings again. Fly's
+digest of a secret is a function of its value alone (the same value showed
+the same digest on two apps), so an unchanged digest after the apply is an
+unchanged value, and that was the check before the deploy. Every setting
+matched but the two database URLs: Neon's spelling of the URL is not the
+string the household ran on, and what differs was not found (issue #127).
+The running value was staged back by hand before the deploy.
+
+That hand step went wrong once, and the lesson is general. A command that
+read the value from the machine and staged it ran while the machine was
+suspended, read nothing, and staged an empty URL. Nothing was deployed on
+it. A command that copies a secret must refuse an empty one.
+
+### Consequences
+
+- Removing the household's registry entry now fails the plan, as for any
+  other. Its names (`memory-agent <name>`) are the ones
+  `remove_household.sh` finds things by, so that script can now take
+  production down, behind the registry check and the typed confirmation.
+- A later apply that replaces `terraform_data.fly` stages Neon's spelling
+  of the database URLs again. Until #127 is settled the digests are
+  compared after such an apply and before the deploy.
+- Managed OAuth is left as the dashboard has it and no household gets it
+  from config (issue #124).
+- Production mounts with the restricted role. An earlier paragraph of
+  CLAUDE.md said the role did not exist there; it had been made by SQL, a
+  member of nothing, before the import, and the module's script left its
+  password alone.
+
+### Note on verification
+
+Measured: both plans and the apply, read from the workflow's logs; the
+Fly digests before and after, pasted by the operator; that the renamed
+application still showed Managed OAuth on with its callback, the one
+identity provider and auto-redirect, from the operator's screenshots; that
+sign-in and the per-person `/mcp` login worked after the deploy, on the
+operator's report. Also measured, by the mistake above: waking a suspended
+machine does not apply staged secrets.
+
+Not measured: what differs between Neon's URL and the running one; whether
+the service token's secret was replaced (its caller was not tried);
+`mount_exposes` on production; whether a cold start, as opposed to a
+resume, applies staged secrets.
