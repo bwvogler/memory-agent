@@ -69,10 +69,12 @@ resource "neon_database" "sessions" {
   }
 }
 
-# The app's pools get the direct connection unless infra.neon_pooled asks
-# for Neon's pooler, which is there for a household made by hand that has
-# always run on it. The mount is always given the direct one (KB_OWNER_URL
-# below): TigerFS holds a session, which a transaction pooler does not keep.
+# The app gets the direct connection unless infra.neon_pooled asks for
+# Neon's pooler, which is there for a household made by hand that has always
+# run on it. The mount follows the app's URL until the mount role exists
+# (entrypoint.sh falls back to KB_DATABASE_URL), so with neon_pooled and no
+# mount_role it goes through the pooler too. The mount role's own URL is
+# always the direct one (KB_OWNER_URL below).
 ephemeral "neon_connection_uri" "kb" {
   project_id = neon_project.this.id
   database   = neon_project.this.database_name
@@ -180,6 +182,7 @@ resource "terraform_data" "fly" {
     project  = neon_project.this.id
     sessions = local.shared ? neon_project.this.id : neon_database.sessions[0].id
     settings = sha256(jsonencode(local.settings))
+    pooled   = local.infra.neon_pooled
     script   = filesha256("${local.bin}/fly_household.sh")
   }
 
