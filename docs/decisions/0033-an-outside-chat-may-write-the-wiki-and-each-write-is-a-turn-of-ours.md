@@ -70,6 +70,12 @@ a write and its reply. Holding from the first write to the reply would wedge
 the household behind a tab someone left open, so the idle bound is minutes,
 and a write after it opens a second turn with its own savepoint.
 
+The host suspends the machine when no request has come for a while, and a
+call to `/mcp/chat` wakes it as any request does. A suspended machine ticks
+no timer, so the idle bound is read off the wall clock and checked when the
+next request arrives, as the pools' idle expiry is, and not left to a sleep
+that froze with the machine.
+
 **No row in `turn_outcomes`, and no reflection.** As in 0032: nobody here saw
 how the turn went, and a reflection is a deployed turn on the key. A person's
 Revert files its bead as any revert does.
