@@ -2039,8 +2039,14 @@ answered "already deployed", and this repository's deploy jobs, its
 ADR 0023). The module has been proven on a throwaway
 household: Terraform and the scripts made it, the pipeline deployed it on a
 deploy token narrowed from the organization's, sign-in worked, and its
-operator reported it mounted on the restricted role (not read here). Not done yet: the existing household is
-imported last, only when its plan shows no changes. The throwaway
+operator reported it mounted on the restricted role (not read here). The existing household
+has since been imported (the last amendment in ADR 0023): its first plan
+would have switched Managed OAuth off, which is where the `ignore_changes`
+above and `infra.neon_database`, `neon_role`, `sessions_database` and
+`neon_pooled` come from. An import's first apply stages the app's settings
+again, so compare `fly secrets list` digests with the deployed ones before
+the deploy: Neon's spelling of the database URL is not the one a hand-made
+household runs on (#127). The throwaway
 household was then taken down by `remove_household.sh`: a listing run, then
 the real one, which deleted the Fly app, the Neon project, the Access
 application and policy, the DNS record and the token secret (as the run
@@ -2080,8 +2086,9 @@ writes, renames and deletes, the root shows only `memory`, and DROP and
 workspace creation are refused by the database. One grant names
 `public.memory`, because a workspace is a `tigerfs` table presented through a
 view in `public` - "rights on the `tigerfs` schema only" does not mount a
-wiki. What is not yet done is production: the role does not exist there, and
-the app has never *booted* on a restricted mount, only been probed beside one.
+wiki. Production mounts with such a role (`KB_MOUNT_DATABASE_URL` is set
+there, and the role is a member of nothing, on its operator's report);
+`mount_exposes` there has not been read from this repository.
 `/healthz` reports `mount_exposes` - the names beside `memory/` at the mount
 root - so `[]` is how you know it worked.
 
