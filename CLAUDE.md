@@ -1997,7 +1997,8 @@ app's own numeric id, which comes from Fly's Machines API because
 revoked with the organization token. Terraform hides a provisioner's output when it was
 handed an ephemeral value, so both provisioning scripts also write each
 outcome line to the run's summary (`say`), never a secret.
-Whether Fly accepts it for a deploy is not measured. And a provisioned
+Fly accepts it for a deploy: the throwaway household's first pipeline
+deploy after its apply ran on one (measured). And a provisioned
 household's Fly region travels to the deploy (`deploy_plan.region_of`,
 `--primary-region`): a first deploy creates the machine, and in `fly.toml`'s
 region it would find no volume and make a second one away from its database.
@@ -2017,10 +2018,12 @@ shipped work.
 Done: the owner's private repository ran by hand against production and
 answered "already deployed", and this repository's deploy jobs, its
 `deploy/households.json` and `tick.yml` are gone (the fourth amendment in
-ADR 0023). Not done yet, in order: the module is proven on a throwaway
-household; the existing household is imported last, only when its plan shows
-no changes. The module and the provisioning scripts have not run against
-Fly, Neon, Cloudflare or HCP Terraform.
+ADR 0023). The module has been proven on a throwaway
+household: Terraform and the scripts made it, the pipeline deployed it on a
+deploy token narrowed from the organization's, sign-in worked, and its
+operator reported it mounted on the restricted role (not read here). Not done yet: the existing household is
+imported last, only when its plan shows no changes. Not exercised: Managed
+OAuth, removing a household, and the `household` input run by hand.
 
 **The work ledger is a table** (ADR 0024, accepted); see **Task state lives
 in a table** above. The KB database rather than the session one, because the
