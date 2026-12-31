@@ -787,3 +787,41 @@ Not measured: what differs between Neon's URL and the running one; whether
 the service token's secret was replaced (its caller was not tried);
 `mount_exposes` on production; whether a cold start, as opposed to a
 resume, applies staged secrets.
+
+## Amendment: the database URL an apply stages is spelled as Neon's console spells it
+
+The last amendment left one thing unfound: an import staged database URLs
+whose Fly digest was not the running one's, though scheme, role, host and
+database matched. It is the order of the two parameters. Neon's API returns
+`?channel_binding=require&sslmode=require` and its console shows
+`?sslmode=require&channel_binding=require`; a household made by hand was
+given the console's. The two strings are the same length and mean the same
+thing to the database.
+
+**The module now puts `sslmode` first and keeps every other parameter as
+given** (`local.app_uris`), for the app's two URLs. Not because the order
+matters to Postgres, but because the digest is the only check an operator
+has that an apply staged what the app already runs on, and a spelling
+difference made that check fail for a reason that was not a difference. A
+URL with no query string, or with a `?` anywhere else, is passed through
+untouched. The mount role's URL is left as the API gives it: it is staged
+once, when the role is made, and never compared.
+
+### Consequences
+
+- An apply that replaces `terraform_data.fly` on the imported household
+  should now leave the database digests as they are. The hand step of
+  staging the running value back is no longer expected to be needed, and
+  the digest comparison stays as the check that says so.
+- It rests on Neon's console keeping its order. If that moves, the digests
+  differ again and the comparison catches it before a deploy does.
+
+### Note on verification
+
+Measured: both of Neon's spellings and their lengths, from a temporary
+probe in the operator's repository that wrote the URL to a run summary
+with the password masked; the running URL's parameters, read by its
+operator. The reordering expression was run on six sample URLs, including
+both spellings, in a scratch configuration. Not measured: an apply with
+this change against the imported household, so that its digests stay
+equal is still to be seen.
