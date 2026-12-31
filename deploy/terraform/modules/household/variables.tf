@@ -30,6 +30,10 @@ variable "household" {
       neon_database     = optional(string, "kb")
       neon_role         = optional(string, "kb_owner")
       sessions_database = optional(string, "sessions")
+      # true hands the app Neon's pooled host for both databases. Only for a
+      # household that already runs on it. The mount goes through it too
+      # until mount_role gives it a URL of its own, which is direct.
+      neon_pooled = optional(bool, false)
       # Set to let a machine call /mcp: makes an Access service token, and
       # every call made with it acts as this member.
       mcp_identity_email = optional(string)
