@@ -681,3 +681,32 @@ order, and what a failure leaves. Not run against Fly, Neon or Cloudflare:
 the API paths and `flyctl apps destroy --yes` are from memory of those
 services' documentation, which this session could not open, and whether
 each operator token may delete is unknown.
+
+## Amendment: the removal script has taken a real household down
+
+The throwaway household that proved the module was removed with
+`deploy/bin/remove_household.sh`, through the template's `remove household`
+workflow, in two runs.
+
+The first, with no confirmation, listed one Fly app, one Neon project, one
+Access application, one Access policy, one DNS record and the deploy-token
+secret, and nothing else. Every id it printed was the id the apply that made
+the household had printed, so the look-up by name finds what the module made
+and only that. The second, with `remove <name>`, deleted each of them and
+ended green. The production household, listed in the registry beside it, was
+not touched and could not have been named.
+
+So the API paths and the `flyctl` flag written from memory were right, and
+the operator's Fly, Neon, Cloudflare and GitHub tokens, as the template's
+README asks for them, may delete what they made.
+
+### Note on verification
+
+Measured: the two runs above, read from the summaries the script wrote.
+That each thing is gone is the script's report of each delete succeeding;
+no listing was read afterwards from here, which holds none of those tokens.
+Not exercised: the script's `terraform state rm`, because the household had
+been taken out of the state by hand before the script existed; the
+service-token step, because that household had no `/mcp` token; and any
+failure path against a real service, since nothing failed.
+

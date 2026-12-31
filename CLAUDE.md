@@ -2029,9 +2029,14 @@ ADR 0023). The module has been proven on a throwaway
 household: Terraform and the scripts made it, the pipeline deployed it on a
 deploy token narrowed from the organization's, sign-in worked, and its
 operator reported it mounted on the restricted role (not read here). Not done yet: the existing household is
-imported last, only when its plan shows no changes. Not exercised: Managed
-OAuth, `remove_household.sh` against Fly, Neon or Cloudflare, and the
-`household` input run by hand.
+imported last, only when its plan shows no changes. The throwaway
+household was then taken down by `remove_household.sh`: a listing run, then
+the real one, which deleted the Fly app, the Neon project, the Access
+application and policy, the DNS record and the token secret (as the run
+reported; not read here). Not exercised: Managed OAuth, the script's own
+`terraform state rm` and its service-token step (that household had been
+taken out of the state by hand and had no token), and the `household` input
+run by hand.
 
 **The work ledger is a table** (ADR 0024, accepted); see **Task state lives
 in a table** above. The KB database rather than the session one, because the
