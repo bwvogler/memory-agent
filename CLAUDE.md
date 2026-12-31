@@ -2159,7 +2159,8 @@ chat takes a turn here, with a savepoint and a `conversation_turns` row, so
 Revert names it; the turn ends at that chat's logged reply or after a few
 idle minutes. No `turn_outcomes` row and no reflection. All of it would be
 served at `/mcp/chat`, apart from the four tools on `/mcp` that start a paid
-turn, and reached through a plugin built per household from `plugin/`.
+turn, and reached through a plugin built from `plugin/` and pushed by the deploy to
+a repository per household.
 
 **One page, three panes: tree, renderer, chat.** `/`, `/kb` and
 `/kb/{path:path}` now serve the same `static/index.html`; the old

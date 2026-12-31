@@ -87,17 +87,32 @@ guides are, the ledger rule. Hook context is capped at 10,000 characters, so
 it points at `wiki_read` for anything longer. `wiki_read` also reads an image
 skill's files, which are not in the wiki.
 
-**The plugin is source here and built per household.** `plugin/` in this
-repository holds the manifest, `hooks/hooks.json` and `.mcp.json` with a
-placeholder where the server's address goes. `scripts/build_plugin.py` takes
-a household's URL and writes a zip with the address and the version filled
-in. It cannot be one public plugin that asks for the address: the format has
-`userConfig` for that, and it is a Claude Code feature. Chat ignores an MCP
-server whose URL holds `${user_config.*}`, and Cowork does not prompt. So an
-operator builds one per household, from their private repository's
-`households.json`, and a person installs it by uploading the zip (chat and
-Cowork accept one) or from that repository added as a marketplace. No second
-public repository: nothing generic enough to publish would work in chat.
+**The plugin is source here, and each household gets a repository of its
+own that the deploy keeps current.** `plugin/` in this repository holds the
+manifest, `hooks/hooks.json` and `.mcp.json` with a placeholder where the
+server's address goes. `scripts/build_plugin.py` takes a household's URL and
+writes the plugin with the address and the version filled in. It cannot be
+one public plugin that asks for the address: the format has `userConfig`
+for that, and it is a Claude Code feature. Chat ignores an MCP server whose
+URL holds `${user_config.*}`, and Cowork does not prompt.
+
+So the built plugin is pushed to a repository per household, which is a
+marketplace holding that one plugin, and a person adds that repository once.
+After that an update is a push: a marketplace added from claude.ai follows
+its source. `deploy/bin/deploy_household.sh` builds and pushes after the
+app's own deploy has passed its health check, and only when the output
+differs from what the repository holds, so the plugin never runs ahead of
+the server it calls. The household module creates the repository, as it
+creates everything else a household has, and removing a household removes
+it. One repository per household and not one per operator listing several:
+a household's members are then given access to their own and no other, and
+the layout is the plain one, a marketplace at the root naming a plugin
+beside it. An uploaded zip stays possible and is nobody's routine.
+
+Private by default, which on claude.ai means the Claude GitHub App
+installed on it. Public is the operator's choice per household: what it
+publishes is the hostname, which is useless without a sign-in on
+`MCP_OAUTH_EMAILS`.
 
 **The plugin holds as little as possible, so most changes need no new
 plugin.** The address, three hooks (`SessionStart`, `UserPromptSubmit`,
@@ -126,9 +141,10 @@ description come from the server, so they ship with a deploy.
 
 ## Consequences
 
-A household's plugin carries its hostname, so it is kept where the registry
-is, in the operator's private repository, and is no more secret than that:
-the address is useless without a sign-in on `MCP_OAUTH_EMAILS`.
+The operator's repository gains a credential that can push to each
+household's plugin repository, and the deploy a step that can fail after
+the app is already up. That step failing fails the run and leaves the old
+plugin in place, which the server still serves, by the first version rule.
 
 Adding the plugin does not connect it. On claude.ai a plugin's remote server
 works once it is connected under Connectors, and on a work account an owner
@@ -175,6 +191,8 @@ that chat and Cowork install a plugin from an uploaded zip or a git
 repository added as a marketplace; that a marketplace may list a plugin by a
 relative path or a `git-subdir` source, stated for Claude Code and for an
 organisation's sync and not for a marketplace a person adds on claude.ai;
+which is why the plugin repository's layout is the simplest one, and it is
+still to be tried there;
 that `userConfig` prompts only in Claude Code; and how versions are compared.
 The same page says chat ignores plugin hooks "except in the unified Claude
 experience", which the owner's test contradicts or falls under. Whether
