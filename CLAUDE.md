@@ -2045,8 +2045,11 @@ would have switched Managed OAuth off, which is where the `ignore_changes`
 above and `infra.neon_database`, `neon_role`, `sessions_database` and
 `neon_pooled` come from. An import's first apply stages the app's settings
 again, so compare `fly secrets list` digests with the deployed ones before
-the deploy: Neon's spelling of the database URL is not the one a hand-made
-household runs on (#127). The throwaway
+the deploy. The one that differed was the database URL, and only by the
+order of its two parameters: Neon's API gives `channel_binding` first and
+its console `sslmode` first (measured). The module now stages the console's
+order (`local.app_uris`), so a URL copied from the console and the one an
+apply stages are the same secret. The throwaway
 household was then taken down by `remove_household.sh`: a listing run, then
 the real one, which deleted the Fly app, the Neon project, the Access
 application and policy, the DNS record and the token secret (as the run
