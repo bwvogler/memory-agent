@@ -2048,8 +2048,9 @@ again, so compare `fly secrets list` digests with the deployed ones before
 the deploy. The one that differed was the database URL, and only by the
 order of its two parameters: Neon's API gives `channel_binding` first and
 its console `sslmode` first (measured). The module now stages the console's
-order (`local.app_uris`), so a URL copied from the console and the one an
-apply stages are the same secret. The throwaway
+order (`local.app_uris`), so that a URL copied from the console and the one
+an apply stages are the same secret. Not yet seen on an apply: keep
+comparing digests until one has shown it. The throwaway
 household was then taken down by `remove_household.sh`: a listing run, then
 the real one, which deleted the Fly app, the Neon project, the Access
 application and policy, the DNS record and the token secret (as the run
