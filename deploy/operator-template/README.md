@@ -191,12 +191,33 @@ household's name in capitals with `-` as `_`.
 
 ## Taking a household down
 
-Not from here, on purpose. Removing an entry from `households.json` makes the
-plan fail: the Neon project and the Access application refuse to be
-destroyed, so a slip in a JSON file cannot delete a wiki. To remove one, take
-it out of the Terraform state (`terraform state rm 'module.household["<name>"]'`),
-remove the entry, and delete the Fly app, the Neon project, the DNS record
-and the Access application by hand.
+Never by an apply. Removing an entry from `households.json` makes the plan
+fail while Terraform still has the household: the Neon project and the
+Access application refuse to be destroyed, so a slip in a JSON file cannot
+delete a wiki.
+
+To remove one:
+
+1. Remove its entry from `households.json` and push. The `infra` run on that
+   push fails; that is the refusal above, and the next step clears it.
+2. Run the `remove household` workflow with the household's name and its Fly
+   app, and the confirmation left empty. Its summary lists what it found and
+   deletes nothing.
+3. Run it again with the confirmation `remove <name>`. It deletes the Fly app
+   (and its volume and certificate), the Neon project, the Access
+   application, its policies and service token, the DNS record and the
+   deploy token's secret, then takes the household out of the Terraform
+   state.
+
+**This deletes the wiki.** Nothing here keeps a copy. A step that fails does
+not stop the others, the run ends red naming what is left, and running it
+again picks up there. It finds things by the names this module gave them, so
+it also clears a household Terraform has already forgotten, and it refuses a
+household, or a Fly app, the registry still lists.
+
+Left for you: any `TYPESAFE_API_KEY_<NAME>` secret, and a deploy token
+narrowed from the organization's, which cannot be revoked alone and can act
+only on an app that no longer exists.
 
 ## What is kept where
 
