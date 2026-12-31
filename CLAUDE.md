@@ -79,8 +79,9 @@ the TigerFS workspace.
 - `app/config.py` — all config read from environment variables
 - `deploy/` — how a household is made and deployed, run by an operator's
   private repository as well as this one's CI: `bin/` (the deploy and
-  provisioning scripts), `terraform/modules/household`, and
-  `operator-template/`, what such a repository starts from
+  provisioning scripts), `terraform/modules/household`,
+  `terraform/modules/public_site` (the one public sites app an operator
+  has), and `operator-template/`, what such a repository starts from
   (third amendment to `docs/decisions/0023`)
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
 - `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one, sites) plus example wiki folders; editable in the KB
@@ -2040,6 +2041,39 @@ because Terraform does not: converting to the module's object type drops a
 key the type does not name, so `region` for `fly_region` made the household
 in the default region without a word.
 
+**Tables and public sites are provisioned the same way, and one step is
+left to a person.** `infra.tables` runs `deploy/bin/table_roles.sh`, which
+makes `household_agent`, `household_site` and `site_public` by SQL, runs the
+two grants files, and stages `KB_TABLES_DATABASE_URL` on the household's app
+and `SITE_DATABASE_<HANDLE>` on the public app. The module refuses `tables`
+without `mount_role`. A `public_site` object in `operator.json` makes the
+public app through `deploy/terraform/modules/public_site`: no Access
+application, no volume (`VOLUME_GB=0`), and a `SESSION_SECRET` staged only
+when the app holds none (`APP_SECRETS_ONCE`), since a new one signs every
+visitor out. What a person still does is make the Google sign-in client,
+which Google has no API for, and set its id and secret on Fly.
+
+Four things to keep there. The role scripts share `deploy/bin/roles_lib.sh`,
+and its rule is per secret: a role whose connection string an app already
+holds keeps its password, and both apps' secrets are listed before any role
+is made. **A connection string a Python app opens leaves `channel_binding`
+out** (`stage_role_url ... asyncpg`): asyncpg sends a parameter it does not
+know to the server as a setting and the connection is refused, measured.
+The mount's string is passed whole, since TigerFS opens it. The root module
+works out each household's sign-in origin itself for `PREVIEW_ANCESTORS`
+rather than reading the household module's output, because that module
+reads the public site's: the other way is a cycle. And `public-site` is the
+name the app is deployed by and its token stored under, so the registry
+check refuses a household that name when there is such an app, and two
+households the same handle (`check_handles`, `load_site`; `SITE_KEYS` is
+held to the module's `variables.tf` by a test, as `INFRA_KEYS` is). An
+operator's workflows only plan the public app once they pass
+`--operator operator.json`, so an existing copy of the template is
+unaffected until it is copied again. None of this has run against Fly, Neon,
+Cloudflare or Google, and removing a household does not yet take its
+credential off the public app (#129). See the last amendments in
+`docs/decisions/0032` and `0023`.
+
 A bead prefix must also not be one `docs/shipped-beads.jsonl` names, unless
 the registry claims it (`manifest_prefixes`, `--own-prefix`): the manifest
 closes ids in every deployment running the image, so another operator's
@@ -2280,10 +2314,14 @@ always the signed-in one.
 **The public app is a second program in this repository, and it holds
 nothing but narrow credentials.** `publicsite/` imports nothing from `app/`
 and has its own `Dockerfile`, `requirements.txt` and `fly.toml`: no agent,
-no volume, no wiki. Its `SITE_DATABASES` secret maps a household's handle to
-that household's `site_public` connection string, so the handle in an
-address (`/<handle>/<slug>`) is the whole registry and two households cannot
-collide. Every statement it sends is `SELECT site_api.<one of six names>(...)`
+no volume, no wiki. Its secrets map a household's handle to that household's
+`site_public` connection string, so the handle in an address
+(`/<handle>/<slug>`) is the whole registry and two households cannot
+collide. One secret per household, `SITE_DATABASE_<HANDLE>` (capitals, `-`
+as `_`; a handle cannot hold an underscore, so the name maps back to one
+handle), which is what provisioning writes; `SITE_DATABASES`, one JSON
+object, is still read for a local run, and a handle given both ways with
+different values makes the app report itself not configured. Every statement it sends is `SELECT site_api.<one of six names>(...)`
 (`publicsite/db.py`).
 
 Sign-in is Google's OpenID Connect code flow (`publicsite/google.py`) with
@@ -2338,16 +2376,16 @@ A write is logged before it runs, so the cap counts attempts, and
 changed a row counts as a visitor having written
 (`sitestore.wrote_since`).
 
-It deploys by its own job, `site deploy`, against its own environment
-(`deploy/public-site.json`, read by `scripts/deploy_plan.py` as a second
-target with its own path list). It is not a row in `deploy/households.json`:
-changing it must not restart a wiki, a shared environment would hide one
-program's undeployed changes behind the other's history, and the hourly tick
-must not wake it. **An empty `fly_app` there means not set up**: the plan
-says so and the job is skipped, not failed. `tests/test_publicsite.py` is
-the fast tier (database and Google stubbed); `tests/test_publicsite_image.py`
-builds the real image in the container tier and takes a visitor's click
-through to a row. No real Google sign-in has run, and the app has never been
+It is deployed by the operator's workflow, like a household, and is not a
+household: `scripts/deploy_plan.py` plans it from the commit it reports at
+`/healthz` and against `publicsite/` alone (`SITE_RELEVANT`), so changing it
+restarts no wiki and changing the wiki app does not rebuild it, and the
+hourly tick does not hold it awake. `deploy/bin/deploy_public_site.sh` is
+the steps; it fails until a person has set the Google client, saying so.
+Nothing an operator chooses is in `publicsite/fly.toml`.
+`tests/test_publicsite.py` is the fast tier (database and Google stubbed);
+`tests/test_publicsite_image.py` builds the real image in the container
+tier and takes a visitor's click through to a row. No real Google sign-in has run, and the app has never been
 deployed.
 
 **The agent designs a site and cannot publish one.** `app/sites.py` is
@@ -2779,10 +2817,11 @@ role's URL; the app checks and stays off, and `/healthz` reports `tables`
 public app's address and this household's handle there. They need tables.
 Unset (the default) means no site tool and no Sites group; `/healthz`
 reports `sites`. The public app's own variables are in `publicsite/config.py`
-and are not read here: `SITE_DATABASES` (handle to the `site_public`
-connection string), `PUBLIC_URL`, `SESSION_SECRET`, `GOOGLE_CLIENT_ID`,
-`GOOGLE_CLIENT_SECRET`, and `PREVIEW_ANCESTORS`, the wiki origins allowed to
-frame a preview.
+and are not read here: `SITE_DATABASE_<HANDLE>` per household (or
+`SITE_DATABASES`, one JSON object), `PUBLIC_URL`, `SESSION_SECRET`,
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `PREVIEW_ANCESTORS`, the wiki
+origins allowed to frame a preview. Provisioning stages all of them but the
+two Google ones (below, under the Terraform paragraphs).
 
 `TYPESAFE_API_KEY` enables `app/decide.py`; unset (the default) means no
 request is ever made. `JEV_PURPOSES` (default `reflect,search,deferral,effort`; set

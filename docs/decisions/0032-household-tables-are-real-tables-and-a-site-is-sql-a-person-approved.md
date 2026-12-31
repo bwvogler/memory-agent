@@ -311,3 +311,82 @@ Stages 2 to 4, in the same kind of session:
 
 Still unknown: whether a Fly deploy token for a second app needs anything
 new, and Google's consent-screen requirements for a public sign-in.
+
+## Amendment: provisioning does the steps that were a person's, all but one
+
+Turning this on took six steps only the owner could do: switch the mount to
+its restricted role, create three database roles and run two grants files,
+set three variables on the wiki app, create the public Fly app with its
+token, set its secrets, and make the Google client and a hostname. The
+owner asked whether the Terraform that makes a household (ADR 0023) could
+do them. It now does all but the Google client.
+
+- **The roles are made by a script Terraform runs**, as the mount role is,
+  and for its reason: a role made through Neon's API joins
+  `neon_superuser`. `deploy/bin/table_roles.sh` creates `household_agent`,
+  `household_site` and `site_public` by SQL, runs
+  `scripts/household-roles.sql` and `scripts/site-public-role.sql`, and
+  stops unless each role is a member of nothing, `household_site` cannot
+  log in, `household_agent` cannot read the change record, and the owner
+  can `SET ROLE household_site` (without which the app cannot create
+  `site_api.run`). It stages `KB_TABLES_DATABASE_URL` on the household's app
+  and the household's credential on the public app. It shares
+  `deploy/bin/roles_lib.sh` with `mount_role.sh` and keeps that script's
+  rule per secret: each password is made fresh for the run and kept
+  nowhere, so one an app already holds is never changed.
+- **`infra.tables` in the registry asks for it**, and the module refuses it
+  without `mount_role`. That is the prerequisite in **Consequences**, held
+  by a validation and no longer by a sentence.
+- **The public app is its own module, one per operator**
+  (`deploy/terraform/modules/public_site`, asked for by a `public_site`
+  object in `operator.json`): a DNS record with no Access application, the
+  Fly app with no volume, its certificate and deploy token, `PUBLIC_URL`,
+  `PREVIEW_ANCESTORS` worked out from the households' hostnames, and a
+  `SESSION_SECRET` staged only if the app holds none, since a new one signs
+  every visitor out.
+- **The public app reads one secret per household**,
+  `SITE_DATABASE_<HANDLE>`, beside the single JSON `SITE_DATABASES`. One
+  JSON secret could not be provisioned: nothing can rebuild it without every
+  household's password, and none is kept. A handle cannot hold an
+  underscore, so a secret's name maps back to exactly one handle. Given
+  both ways with different values, the app reports itself not configured.
+- **It is deployed by the operator's workflow**, planned from the commit it
+  reports at `/healthz` and against `publicsite/` alone
+  (`scripts/deploy_plan.py`, `deploy/bin/deploy_public_site.sh`). The
+  `site deploy` job, `deploy/public-site.json` and the planner's second
+  target that this record's stage 3 added to this repository are gone,
+  with this repository's other deploy jobs. Nothing an operator chooses is
+  in `publicsite/fly.toml` any more.
+
+**What stays a person's.** The Google sign-in client and its consent
+screen: Google's guidance for a custom client is its console, and the one
+API that created OAuth clients, for its Identity-Aware Proxy only, was
+deprecated in January 2025. Its id and secret are set on Fly by
+hand once, as the model key is. The operator's README has the steps.
+
+**One thing was measured on the way.** asyncpg sends a connection
+parameter it does not know to the server as a setting, and the server
+refuses the connection: `channel_binding=require`, which only libpq acts
+on, fails with "unrecognized configuration parameter". So a connection
+string staged for the Python apps leaves `channel_binding` and
+`sslrootcert` out and keeps `sslmode`. The mount's string is still passed
+whole, since TigerFS opens that one.
+
+**Not done.** Taking a household down leaves its credential on the public
+app (#129). The role probes in `tests/test_household_roles.py` and
+`tests/test_site_public_role.py` still make their own roles; the new tests
+assert the same refusals against roles the script made, in the fast tier.
+
+**Verification.** The scripts ran against a real Postgres 16 with password
+authentication and stand-ins for `flyctl`: the three roles made and
+confined, a second run changing nothing, a failed hand-over finished by
+the next run without touching the other app's role, each refusal, and each
+guard removed in turn to see a test fail. `terraform validate` passes for
+the template with and without a public site, and a plan with invented
+credentials listed the ten resources of one household with tables plus the
+public app. **Nothing has run against Fly, Neon, Cloudflare or Google.**
+Not known in particular: whether the owning role Neon makes may grant
+itself `SET` on a role it created (the script says so if not), what
+Neon's connection strings carry beyond `sslmode`, and whether a Fly
+certificate is issued for the public app's hostname as it is for a
+household's.
