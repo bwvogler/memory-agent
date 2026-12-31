@@ -611,3 +611,31 @@ Measured: the apply's suppressed output, and that the narrowed token was
 stored (the secret appeared after an apply with none present and Fly
 refusing to issue one). Not run against GitHub: the workflow input and the
 summary lines.
+
+## Amendment: Fly accepts the narrowed deploy token
+
+The two amendments above left one thing unmeasured: whether a deploy token
+this repository narrows itself from an organization token is one Fly will
+deploy with. It is.
+
+The merge that added the `household` input changed `scripts/deploy_plan.py`,
+which is image-relevant, so the operator's deploy run redeployed every
+household. The throwaway household's job ran `deploy_household.sh` with the
+secret `fly_household.sh` had stored: the narrowed token, with no token
+made by hand present. `flyctl deploy --remote-only` built on the remote
+builder and the job passed, which it does only when `/healthz` then reports
+`kb_mounted`, `transcripts: ready` and the commit it was sent.
+
+So the narrowed token is the path, and the by-hand `fly tokens create
+deploy` is what the script's error message offers when narrowing cannot be
+done. The caveats stand as written: the copy dies with the organization
+token, and after a year.
+
+### Note on verification
+
+Measured: one deploy of one app in one organization, on the remote builder,
+with the caveat set in `fly_household.sh` as merged. Also measured in the
+same run: the existing household deployed on a deploy token Fly issued, read
+from a secret named for the household. Not measured: staging a secret with
+the narrowed token (the throwaway household has no `TYPESAFE_API_KEY_<NAME>`
+set), and a deploy once the token is near its year.
