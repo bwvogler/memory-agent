@@ -122,6 +122,10 @@ will want to sort, count or add them up: presents and who they are for, days
 without childcare, what was lent to whom. Keep a wiki page for a description,
 a decision, or anything with a story, and ask when it is not clear which.
 
+Before you create a table or change its columns, read the `tables` skill if
+the listing offers one: it is how to choose columns, and how a column should
+point at people or other things kept elsewhere.
+
 A table and a page can point at each other. A row has the address
 `/tables/<table>/<id>`, so a page links to it like any link, and a text
 column can hold a wiki path, which the Tables view opens.

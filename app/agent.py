@@ -967,6 +967,8 @@ make it without asking first, and say what you did.
 Use a table when the same few facts are recorded about many things and someone
 will want to sort, count or add them up. Use a wiki page for a description, a
 decision, or anything with a story. Ask when it is not clear which.
+Before creating a table or changing its columns, read the `tables` skill if
+one is listed: it is how to choose them.
 
 Give every table `id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY`. A row
 then has an address. Link to a row from a page or a reply as

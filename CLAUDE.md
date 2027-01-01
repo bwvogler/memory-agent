@@ -95,7 +95,7 @@ the TigerFS workspace.
   to their household), and `operator-template/`, what such a repository starts from
   (third amendment to `docs/decisions/0023`)
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
-- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one, sites) plus example wiki folders; editable in the KB
+- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one, sites, tables) plus example wiki folders; editable in the KB
 - `static/` — web UI (chat at `/`, wiki view at `/kb`); `view.js` is the
   directory-index renderer, kept pure so a browser check can call it directly
 
@@ -571,7 +571,7 @@ this whole mechanism exists to end, so `tests/test_skill_listing.py` asserts
 every shipped skill actually offers one.
 
 **Bootstrap skills.** `bootstrap/skills/` contains example skills (ingest, lint,
-reflect, views, ideas, one-on-one, sites) seeded into `memory/skills/` at startup. They live in the KB so
+reflect, views, ideas, one-on-one, sites, tables) seeded into `memory/skills/` at startup. They live in the KB so
 the human can edit and improve them over time. `app/mcp_server.py` and the
 `kb-lint` subagent also name them by path directly, which is the same mechanism
 applied to one caller rather than to the prompt.
@@ -2444,6 +2444,13 @@ What a row says is data: a query's result is quoted line by line under a
 header saying so, and rows are never indexed by search or offered as related
 pages. That is a prompt, not a guard. The `table_change` event carries which
 tables and columns changed and how many rows, never the rows.
+
+How to choose a table's columns is the seeded `tables` skill, not the
+prompt: types, fixed lists as a `CHECK`, and the rule that a column naming a
+person or a thing refers to a row of that thing's own table, whose `page`
+column holds its wiki path. It exists because the first real table put two
+names in one text cell. The view draws a link table as a table of its own,
+so "several per row" is clumsy to edit until that is built.
 
 Two things not done. On a mount that uses the owning role, a household
 table is a writable directory on the mount (the amendments in ADR 0024), so
