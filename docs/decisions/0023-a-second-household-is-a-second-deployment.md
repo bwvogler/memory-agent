@@ -943,11 +943,19 @@ Access team and the team's session issues the household's token.
 
 - The operator's Cloudflare token needs Workers Scripts: Edit.
 - A household that used to be served at the entry address left a service
-  worker in its members' browsers, which would go on serving the cached
-  page there. A browser does not follow a redirect for a service worker's
-  script, so the Worker answers `/sw.js` in place with one that clears the
-  caches, unregisters itself and reloads the page. An installed app from
-  the old address has to be installed again from the household's.
+  worker and its cache in its members' browsers. That worker passes page
+  loads through, so the redirect works with it there, but nothing would
+  ever remove it: a browser does not follow a redirect for a service
+  worker's script. So the Worker answers `/sw.js` in place with one that
+  clears the caches and unregisters itself. An installed app from the old
+  address has to be installed again from the household's.
+- No household may be named `entry` beside an entry address. Its Access
+  application and policy would carry the names this module uses, and
+  `deploy/bin/remove_household.sh` deletes by name. The registry check
+  refuses it (`ENTRY_NAME`), and the removal script refuses the name
+  `entry` while `operator.json` has an entry address.
+- A household's hostname is lowercased on its way into the table, since
+  the Worker sends nobody to a host that is not lowercase.
 - The four dashboard settings the household module leaves alone are per
   application. An operator who chose identity providers or instant sign-in
   for a household has to choose them for the entry application too; the

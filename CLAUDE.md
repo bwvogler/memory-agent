@@ -2099,15 +2099,16 @@ nothing. The table must fit one secret, and the module refuses one over
 registry values**, and only households with `infra` are in either. And
 **`/sw.js` is answered in place**, with a service worker that removes
 itself, because a household that used to live at the address left one in
-its members' browsers and a browser will not follow a redirect to replace
-it.
+its members' browsers. That one does not stop the redirect, but a browser
+will not follow a redirect to replace it, so nothing else would remove it.
 
 `worker.mjs` is one file with no dependencies, so it is uploaded as it is;
 `worker.test.mjs` runs it under Node and `tests/entry.tftest.hcl` checks
 what the module computes against a stand-in provider, both in `deploy
 checks`. `deploy_plan.py --check --operator` holds `entry`'s keys to the
 module (`ENTRY_KEYS`) and refuses an entry address that is a household's
-own. Nothing has run against Cloudflare: that a person is not asked to sign
+own, and a household named `entry` beside one, since both would be
+"memory-agent entry" at Cloudflare and a household is taken down by name. Nothing has run against Cloudflare: that a person is not asked to sign
 in twice is read from its documentation. See the entry-address amendment in
 `docs/decisions/0023`.
 

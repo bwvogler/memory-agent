@@ -46,7 +46,7 @@ module "entry" {
   source = "../app/deploy/terraform/modules/entry"
   # One or none, as above. Removing "entry" from operator.json removes the
   # address and touches no household.
-  for_each = can(local.operator.entry) ? { entry = local.operator.entry } : {}
+  for_each = try(local.operator.entry, null) == null ? {} : { entry = local.operator.entry }
 
   entry    = each.value
   operator = local.operator

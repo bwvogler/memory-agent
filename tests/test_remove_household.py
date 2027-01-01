@@ -270,6 +270,29 @@ def test_a_household_or_an_app_the_registry_still_lists_is_refused(
     assert "still in the registry" in result.stderr
 
 
+def _with_entry(world: World, entry: object) -> None:
+    path = Path(world.env["OPERATOR"])
+    path.write_text(json.dumps({**json.loads(path.read_text()), "entry": entry}))
+
+
+def test_the_entry_address_is_not_a_household_to_remove(world: World) -> None:
+    # Its Access application and policy are named as a household called
+    # `entry` would be, and everything here is found by name.
+    _with_entry(world, {})
+
+    result = world.run(HOUSEHOLD="entry", FLY_APP="app-entry", CONFIRM="remove entry")
+
+    assert result.returncode == 1
+    assert world.calls == []
+    assert "operator.json" in result.stderr
+
+
+def test_without_an_entry_address_the_name_is_a_households(world: World) -> None:
+    result = world.run(HOUSEHOLD="entry", FLY_APP="app-entry", CONFIRM="remove entry")
+
+    assert "not a household" not in result.stderr
+
+
 @pytest.mark.parametrize("registry", ["", "[]", '{"households": null}', "not json"])
 def test_a_registry_that_cannot_be_read_deletes_nothing(
     world: World, registry: str

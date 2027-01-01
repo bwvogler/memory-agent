@@ -100,6 +100,11 @@ RESERVED_HANDLES = frozenset({"auth", "static", "preview", "healthz", "api", "fa
 # INFRA_KEYS are, and held to that module's variables.tf by a test.
 ENTRY = "entry"
 ENTRY_KEYS = ("hostname",)
+# What its Access application and policy are named after ("memory-agent
+# entry"), as a household's are after the household. A household of this
+# name would share both names, and deploy/bin/remove_household.sh deletes by
+# name, so no household may have it when there is an entry address.
+ENTRY_NAME = "entry"
 HOSTNAME = re.compile(
     r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
 )
@@ -292,8 +297,15 @@ def load_entry(path: Path, households: list[dict[str, Any]]) -> str | None:
             f"{where}: no household has an {INFRA!r} object, and only those "
             "have members it could send anywhere"
         )
+    for h in households:
+        if h["name"] == ENTRY_NAME:
+            raise RegistryError(
+                f"{where}: a household is named {ENTRY_NAME!r}, which is the "
+                "name the entry address's Access application is made under"
+            )
     for h in provisioned:
-        if (h[INFRA].get("hostname") or f"{h['name']}.{zone}") == hostname:
+        own = h[INFRA].get("hostname") or f"{h['name']}.{zone}"
+        if str(own).lower() == hostname:
             raise RegistryError(
                 f"{where}: {hostname!r} is household {h['name']!r}'s own "
                 "address; give one of them another hostname"

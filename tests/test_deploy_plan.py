@@ -601,6 +601,27 @@ def test_an_entry_address_that_is_a_households_own_is_refused(tmp_path):
             dp.load_entry(operator, households)
 
 
+def test_an_entry_address_that_differs_only_in_case_is_refused(tmp_path):
+    households = dp.load(_write(tmp_path, [_members(hostname="App.Example.org")]))
+    operator = _operator(tmp_path, zone="example.org", entry={})
+    with pytest.raises(dp.RegistryError, match="own address"):
+        dp.load_entry(operator, households)
+
+
+def test_a_household_named_entry_is_refused_beside_an_entry_address(tmp_path):
+    # Both would be "memory-agent entry" at Cloudflare, and a household is
+    # taken down by that name. With or without an infra object: the removal
+    # script asks only for a name.
+    operator = _operator(tmp_path, zone="example.org", entry={})
+    for extra in ([], [_household("entry")]), ([_members("entry")], []):
+        households = dp.load(_write(tmp_path, [_members(), *extra[0], *extra[1]]))
+        with pytest.raises(dp.RegistryError, match="named 'entry'"):
+            dp.load_entry(operator, households)
+    # Without an entry address the name is anyone's.
+    households = dp.load(_write(tmp_path, [_members("entry")]))
+    assert dp.load_entry(_operator(tmp_path, zone="example.org"), households) is None
+
+
 def test_an_entry_address_needs_a_household_with_members(tmp_path):
     households = dp.load(_write(tmp_path, [_household("one")]))
     operator = _operator(tmp_path, zone="example.org", entry={})

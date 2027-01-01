@@ -11,6 +11,10 @@
 locals {
   hostname = coalesce(var.entry.hostname, "app.${var.operator.zone}")
   names    = sort(keys(var.households))
+  # Lowercased, as the Worker only sends anyone to a lowercase host: a name
+  # typed with a capital in the registry would otherwise be a row it skips,
+  # and that household's members would be told they belong to none.
+  hosts = { for name, h in var.households : name => lower(h.hostname) }
 
   # Who may sign in here: everyone who may sign in anywhere. Lowercased, as
   # the Worker lowercases the address it is given.
@@ -22,7 +26,7 @@ locals {
   # a hostname is written once, however many members it has: the whole
   # table has to fit in one secret.
   table = jsonencode({
-    households = [for name in local.names : [name, var.households[name].hostname]]
+    households = [for name in local.names : [name, local.hosts[name]]]
     members = {
       for email in local.members : email => [
         for i, name in local.names : i
@@ -106,7 +110,7 @@ resource "cloudflare_workers_script" "entry" {
       error_message = "The table of members is larger than one Worker secret holds (5 KB). See docs/decisions/0023, the entry-address amendment."
     }
     precondition {
-      condition     = !contains([for h in values(var.households) : h.hostname], local.hostname)
+      condition     = !contains(values(local.hosts), local.hostname)
       error_message = "The entry address is also a household's own address. Give one of them another hostname."
     }
   }

@@ -33,10 +33,11 @@ export default {
 export async function handle(request, env, fetcher = fetch, now = Date.now) {
   const url = new URL(request.url);
 
-  // A household that used to live at this address left a service worker in
-  // its members' browsers, serving its cached page here. A browser will not
-  // follow a redirect for a service worker's script, so this one is answered
-  // in place, with a worker that removes itself.
+  // A household that used to live at this address left a service worker
+  // and its cache in its members' browsers. It passes page loads through,
+  // so the redirect works with it there, but nothing would ever remove it:
+  // a browser will not follow a redirect for a service worker's script. So
+  // this one is answered in place, with a worker that removes itself.
   if (url.pathname === '/sw.js') return retiringServiceWorker();
 
   if (request.method !== 'GET' && request.method !== 'HEAD') {

@@ -73,6 +73,40 @@ run "the_table_maps_each_address_to_its_households" {
   }
 }
 
+run "a_household_hostname_is_lowercased_for_the_worker" {
+  command = plan
+
+  variables {
+    households = {
+      smiths = {
+        hostname = "Smiths.Example.org"
+        members  = ["alex@example.org"]
+      }
+    }
+  }
+
+  assert {
+    condition     = jsondecode(local.table).households == [["smiths", "smiths.example.org"]]
+    error_message = "The Worker skips a host that is not lowercase."
+  }
+}
+
+run "an_address_that_differs_from_a_households_only_in_case_is_refused" {
+  command = plan
+
+  variables {
+    entry = { hostname = "smiths.example.org" }
+    households = {
+      smiths = {
+        hostname = "Smiths.Example.org"
+        members  = ["alex@example.org"]
+      }
+    }
+  }
+
+  expect_failures = [cloudflare_workers_script.entry]
+}
+
 run "the_address_can_be_set" {
   command = plan
 
