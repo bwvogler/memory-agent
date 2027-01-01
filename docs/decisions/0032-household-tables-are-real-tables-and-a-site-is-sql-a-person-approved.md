@@ -554,6 +554,32 @@ built-in function). The function list still stands in front of those and
 is still not a control. The earlier amendment's advice about a table no
 visitor should read no longer applies.
 
+Nor is a foreign key's own action held: it runs as the table's owner and
+skips the policies. A delete approved for one table cascades into a table
+that refers to it `ON DELETE CASCADE`, and the plan, and so the review,
+does not show that. An insert likewise learns whether the key it names
+exists. Measured on PostgreSQL 16. It is the schema doing what it was
+told, so it is recorded and not prevented.
+
 `scripts/household-roles.sql` takes back the default grant an earlier
 version set; existing tables are put right at the app's next start. Not
 run on Neon, and not on a PostgreSQL other than 16.
+
+The policies made one thing matter that had only been cosmetic: the list
+of tables saved with a statement. The dry run that produces it wrote the
+statement's argument in as the constant `'{}'::jsonb`, so the planner
+folded each parameter to NULL, proved a condition such as `id = :id`
+empty, and returned a plan naming no table. Such a statement was saved as
+reading nothing, and under the guard returned no rows to anyone. A review
+of this change found it before it merged. The stand-in is now a subquery
+(`(SELECT '{}'::jsonb)`), which the planner cannot evaluate, and the
+container test saves a read and a write with a parameter in their
+conditions through `check` and runs them. A statement saved before this
+is put right by saving it again; no site had been published.
+
+Rolling back to an image from before this amendment leaves the policies
+on the tables while that image's `statement_for` records nothing, so
+every site reads empty until the newer image is deployed again. That
+image also counts the guard's policies as ones a change left behind, so
+it refuses every table change while a guarded table exists. Nothing is
+lost, and only a household with sites switched on has the policies.

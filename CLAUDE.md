@@ -2323,6 +2323,20 @@ an error), changes none, and an insert is refused. Five things to keep:
 What this does not hold: what a statement may do that is not a table
 (a temporary table, a large object, any function PUBLIC may execute). The
 function list is still what keeps those out, and it is still not a control.
+Nor a link between tables: a foreign key's own action runs as the table's
+owner, past the policies, so a delete approved for one table still cascades
+into a table that refers to it `ON DELETE CASCADE`, and an insert learns
+whether the key it names exists. That is the schema doing what it says.
+
+The list the policies hold a statement to is only as good as the plan it
+came from, so **the dry run's argument is a subquery, never a constant**
+(`sitesql.CHECK_ARG`). Given `'{}'::jsonb` the planner folded every
+parameter to NULL, proved `id = :id` empty and named no table: the
+statement was saved as reading nothing and, once guarded, returned nothing.
+A statement saved before that fix is put right by saving it again. And an
+image from before the guard does not record what is running, so rolled
+back onto guarded tables, every site reads empty, and every table change is
+refused for leaving a row-level policy, until it is deployed forward again.
 
 The public app will connect as `site_public`, which may execute the
 functions in schema `site_api` and nothing else (`scripts/site-public-role.sql`).

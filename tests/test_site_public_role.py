@@ -453,10 +453,26 @@ async def main():
             # published version, as if a fifth way had been found, each
             # recorded as approved for less than it reaches.
             shed = await sitestore.create("shed", title="Shed", by="probe")
-            plain = await sitestore.check(sitesql.compile_all(
-                [{"name": "x", "kind": "read", "sql": "SELECT id FROM things"}]))
+            # First, saved the ordinary way: a parameter in a condition. Given
+            # a constant for it, the planner proves the answer empty and the
+            # plan names no table, so the statement would be held to none.
+            plain = await sitestore.check(sitesql.compile_all([
+                {"name": "x", "kind": "read", "sql": "SELECT id FROM things"},
+                {"name": "one", "kind": "read", "params": {"id": "bigint"},
+                 "sql": "SELECT id FROM things WHERE id = :id"},
+                {"name": "touch", "kind": "write", "params": {"id": "bigint"},
+                 "sql": "UPDATE things SET label = label WHERE id = :id AND "
+                        "(SELECT count(*) FROM secrets WHERE :id > 0) > 0"},
+            ]))
             await sitestore.save_version("shed", html=HTML, statements=plain, by="probe")
             await sitestore.publish("pub-shed", "shed", 1, by="probe")
+            out["by_parameter"] = {
+                "saved_as": {n: [plain[n]["reads"], plain[n]["writes"]]
+                             for n in ("one", "touch")},
+                "read": await run(public, shed["slug"], ann, "one", {"id": 2}),
+                "write_looking_elsewhere": await run(
+                    public, shed["slug"], ann, "touch", {"id": 1}),
+            }
 
             async def forged(sql, kind="read", reads=(), writes=()):
                 def one(text, k, r, w):
@@ -797,6 +813,22 @@ def test_control_a_statement_reads_what_it_was_approved_for(site):
     assert held["control_when_approved_for_it"]["ok"] is True
     assert NOTE in json.dumps(held["control_when_approved_for_it"])
     assert held["control_a_write_to_its_own_table"] == {"ok": True, "changed": 1}
+
+
+def test_a_statement_with_a_parameter_in_its_condition_still_reads_its_tables(site):
+    """Saved through `check`, not forged: the plan must name the tables.
+
+    Planned with a constant in the parameter's place, `id = :id` was proven
+    empty, the plan named nothing, and the guard then gave the statement
+    nothing: an approved, published read that returned no rows to anyone.
+    """
+    by = site["by_parameter"]
+    assert by["saved_as"] == {
+        "one": [["things"], []],
+        "touch": [["secrets"], ["things"]],
+    }
+    assert by["read"] == {"ok": True, "rows": [{"id": 2}]}
+    assert by["write_looking_elsewhere"] == {"ok": True, "changed": 1}
 
 
 def test_a_statement_reaches_no_table_outside_its_plan_through_a_function(site):
