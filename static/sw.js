@@ -11,7 +11,7 @@
 // request.mode === 'navigate' is always passed straight through - this is
 // the one line that matters most, since it guarantees this worker never
 // intercepts the Cloudflare Access login redirect chain.
-const CACHE_NAME = 'memory-agent-shell-v35';
+const CACHE_NAME = 'memory-agent-shell-v36';
 // Not listed, on purpose: /static/vendor/material-symbols.json, the icon set
 // behind folder icons. It is megabytes, it is asked for by a `?v=<hash>` URL
 // the server answers `immutable`, and the browser's own cache keeps it. A

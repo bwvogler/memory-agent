@@ -70,7 +70,10 @@ the TigerFS workspace.
 - `app/conversations.py` — the durable, household-shared event log a
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
-- `app/mcp_server.py` — the four capabilities as MCP tools, for a machine caller
+- `app/mcp_server.py` — the `/mcp` tools: four capabilities that each run a
+  turn, and seven direct ones that do not (`docs/decisions/0032`)
+- `app/outside.py` — chats that happened in another Claude app, logged beside
+  the household's own (`docs/decisions/0032`)
 - `app/mcp_catalog.py` — the opposite direction: outbound MCP servers the agent
   may connect to, defined in the image and credentialed from the environment
 - `app/decide.py` — the one door to TypeSafe's Jev: typed yes/no decisions that
@@ -513,7 +516,7 @@ guard. A turn that a revert of an *earlier* turn took with it is `ok` in
 `turn_outcomes` and stays so, since that table is the denominator for
 per-skill rates; the revert route passes those turns to
 `chat_search.note_undone` and the note comes from `conversation_turns_undone`
-instead. A NUL or lone surrogate is dropped from a passage (`_storable`),
+instead. A NUL or lone surrogate is dropped from a passage (`storable`),
 because one refused insert used to hold a chat's mark for good; a pass the
 database still refuses as data is written row by row, skipping the bad one
 (`_store_passages`), and a lost connection is never handled that way. The tables are created by `chat_search.start`, outside
@@ -1211,6 +1214,25 @@ household member's address. With one graph per household (ADR 0024), a
 synthetic one no longer hides `lint`'s findings from anyone, but it does
 attribute them to nobody (`tasks.filed_by`).
 See `docs/decisions/0014`.
+
+**Seven more tools there run no turn, and a chat held elsewhere can be
+logged.** `wiki_search`, `wiki_read`, `wiki_list`, `tasks_list`,
+`chats_search` and `chats_read` read rows this app already serves; `log_turn`
+(`app/outside.py`) writes a turn from claude.ai or Claude Code into the chat
+log. The three that touch chats refuse a service token (`_is_person`, by the
+token's subject, since the mapped email can equal a member's).
+
+Four things to keep. **A turn is written whole**: the message is held in
+`outside_turns` until its reply comes, because a `user_message` with no
+terminal event is drawn as still working everywhere. **It has no row in
+`conversation_turns`**, or every revert would list it as something it undoes,
+**and none in `turn_outcomes`**, which is the failure-rate denominator and
+the cost ledger. The Costs view shows such turns under their own heading with
+no cost, because nothing reports one; do not add an estimate. **The author is
+the verified email** and is part of the chat's derived id. And **an outside
+chat is told by its id**: ours are UUID version 4, these version 5
+(`outside.is_outside`), so `post_message` refuses one without a query. Not
+verified from a claude.ai chat. See `docs/decisions/0032`.
 
 **A second, real-per-person path reaches the same surface, and does not
 collapse.** Cloudflare Access's Managed OAuth toggle — on the *same*

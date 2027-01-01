@@ -46,6 +46,7 @@ from . import (
     kbview,
     mcp_catalog,
     mcp_server,
+    outside,
     plans,
     questions,
     related,
@@ -252,6 +253,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     conversations.attach_store(store)
     # Never raises: a failure turns chat search off and /healthz says so.
     await chat_search.start(store)
+    outside.attach_store(store)
     await _relabel_search_reads()
     await _repair_session_costs()
     # Before the first request, while no turn can be running.
@@ -261,6 +263,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         log.warning("dropped %d message(s) queued before a restart", len(dropped))
     if cleared := await conversations.delete_empty():
         log.info("deleted %d conversation(s) nothing was ever said in", cleared)
+    if settled := await outside.settle_stale():
+        log.info("logged %d message(s) whose reply never came", settled)
     conversations.start_flusher()
     # After the orphans above are closed, so their turns have ended and can
     # be read. On the first deploy this is the whole backfill.
@@ -704,6 +708,11 @@ async def post_message(
         raise HTTPException(400, "message is required")
     decoded = _decode_attachments(files)
     viewer_context = _resolve_viewer_context(body.get("context"))
+
+    # A chat logged from claude.ai is a record. The agent was not in it and has
+    # no session to resume, so an answer here would look like it had read it.
+    if outside.is_outside(conversation_id):
+        raise HTTPException(409, outside.read_only_reason())
 
     conv = await conversations.get_or_load(conversation_id)
     await _ensure_saved(conv, identity.email)
@@ -2195,6 +2204,16 @@ async def cost_explore(request: Request) -> dict[str, Any]:
         log.warning("cost view: extras unavailable: %s", exc)
         view.setdefault("side_calls", None)
         view.setdefault("decisions", None)
+    # Its own try: null here must mean this could not be read, not the above.
+    try:
+        logged = await store.outside_turn_rows(
+            params.start, params.end, COST_VIEW_MAX_ROWS
+        )
+        view["outside"] = costview.outside(logged[:COST_VIEW_MAX_ROWS])
+        view["outside_truncated"] = len(logged) > COST_VIEW_MAX_ROWS
+    except Exception as exc:  # noqa: BLE001 - nor this
+        log.warning("cost view: turns from other apps unavailable: %s", exc)
+        view["outside"] = None
     return view
 
 

@@ -177,6 +177,13 @@ CREATE TABLE IF NOT EXISTS conversations (
 -- (app/schedule.py). Each device compares it with when it last opened the chat.
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS news_at TIMESTAMPTZ;
 
+-- Set on a chat that happened in another Claude app and was logged here
+-- (app/outside.py, docs/decisions/0032): which app, and which of the person's
+-- accounts there. Both are what the caller said, a label and not proof. NULL
+-- on every chat held here.
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS source TEXT;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS source_account TEXT;
+
 CREATE TABLE IF NOT EXISTS conversation_events (
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     seq BIGINT NOT NULL,
@@ -217,6 +224,32 @@ ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS kind TEXT;
 
 CREATE INDEX IF NOT EXISTS conversation_turns_conv_idx
     ON conversation_turns (conversation_id);
+
+-- Turns that ran in another Claude app (app/outside.py). NOT in
+-- conversation_turns: a revert lists every row there with no savepoint as
+-- something it would undo, and a chat on claude.ai is not. NOT in
+-- turn_outcomes: those rows are the denominator for failure rates and the
+-- cost ledger, and nobody here saw how such a turn ended or what it cost.
+-- There is no cost or token column on purpose: nothing reports either.
+--
+-- `message` holds a message whose reply has not arrived, and is cleared when
+-- the turn is written to conversation_events, which is where its text lives.
+CREATE TABLE IF NOT EXISTS outside_turns (
+    turn_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    actor_email TEXT NOT NULL,
+    source TEXT NOT NULL,
+    account TEXT,
+    message TEXT,
+    model TEXT,
+    effort TEXT,
+    replied BOOLEAN,
+    received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    logged_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS outside_turns_waiting_idx
+    ON outside_turns (conversation_id) WHERE logged_at IS NULL;
+CREATE INDEX IF NOT EXISTS outside_turns_logged_idx ON outside_turns (logged_at);
 """
 
 
@@ -311,7 +344,7 @@ ranked AS (
     FROM   matched m
 )
 SELECT r.conversation_id, r.seq, r.part, r.turn_id, r.role, r.actor,
-       r.said_at, r.has_all, r.score, c.title, o.outcome,
+       r.said_at, r.has_all, r.score, c.title, c.source, o.outcome,
        (u.turn_id IS NOT NULL) AS undone,
        ts_headline('english', r.content, q.any_term,
            'MaxFragments=2, MinWords=8, MaxWords=30, '
@@ -1308,6 +1341,118 @@ class PostgresSessionStore:
                 title,
             )
 
+    # -- chats that happened in another app (app/outside.py) -----------------
+
+    async def create_outside_conversation(
+        self,
+        conversation_id: str,
+        created_by: str,
+        *,
+        title: str,
+        source: str,
+        account: str | None,
+    ) -> None:
+        """Write the chat's row if it has none. A title it already has stays:
+        the first message names it, and a person may have renamed it since."""
+        async with self._conn() as conn:
+            await conn.execute(
+                "INSERT INTO conversations "
+                "(id, created_by, title, source, source_account) "
+                "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING",
+                conversation_id,
+                created_by,
+                title,
+                source,
+                account,
+            )
+
+    @_retry_read
+    async def outside_turn(self, turn_id: str) -> dict | None:
+        async with self._conn() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM outside_turns WHERE turn_id = $1", turn_id
+            )
+        return dict(row) if row else None
+
+    async def hold_outside_message(
+        self,
+        turn_id: str,
+        conversation_id: str,
+        actor_email: str,
+        *,
+        source: str,
+        account: str | None,
+        message: str,
+    ) -> None:
+        """Keep a message until its reply arrives. The first copy wins."""
+        async with self._conn() as conn:
+            await conn.execute(
+                "INSERT INTO outside_turns (turn_id, conversation_id, "
+                "actor_email, source, account, message) "
+                "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (turn_id) DO NOTHING",
+                turn_id,
+                conversation_id,
+                actor_email,
+                source,
+                account,
+                message,
+            )
+
+    @_retry_read
+    async def outside_turns_waiting(
+        self, conversation_id: str | None = None, *, older_than_seconds: float = 0
+    ) -> list[dict]:
+        """Turns with a message and no reply yet, oldest first."""
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM outside_turns WHERE logged_at IS NULL "
+                "AND ($1::text IS NULL OR conversation_id = $1) "
+                "AND received_at <= now() - make_interval(secs => $2) "
+                "ORDER BY received_at, turn_id",
+                conversation_id,
+                float(older_than_seconds),
+            )
+        return [dict(r) for r in rows]
+
+    async def finish_outside_turn(
+        self,
+        turn_id: str,
+        *,
+        replied: bool,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> None:
+        """The turn is in the event log: drop the held copy of its message."""
+        async with self._conn() as conn:
+            await conn.execute(
+                "UPDATE outside_turns SET message = NULL, logged_at = now(), "
+                "replied = $2, model = $3, effort = $4 "
+                "WHERE turn_id = $1 AND logged_at IS NULL",
+                turn_id,
+                replied,
+                model,
+                effort,
+            )
+
+    @_retry_read
+    async def outside_turn_rows(
+        self, start: datetime | None, end: datetime, limit: int
+    ) -> list[dict]:
+        """One row per logged turn in [start, end), for the Costs view's line
+        about turns nothing here paid for. `limit + 1`, as `cost_rows` does."""
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                "SELECT conversation_id, source, account, model, effort, replied "
+                "FROM outside_turns WHERE logged_at IS NOT NULL "
+                "AND ($1::timestamptz IS NULL OR received_at >= $1) "
+                "AND received_at < $2 ORDER BY received_at DESC, turn_id "
+                "LIMIT $3 + 1",
+                start,
+                end,
+                limit,
+            )
+        return [dict(r) for r in rows]
+
     async def delete_empty_conversations(self) -> int:
         """Delete every conversation holding nothing at all; returns how many.
         A title or an agent session counts as something."""
@@ -1329,28 +1474,39 @@ class PostgresSessionStore:
     async def list_conversations(self, *, limit: int = 100) -> list[dict]:
         """Newest first. `last_actor` is whoever started the most recent turn.
 
-        `unattended` is a chat a scheduled run spoke in last, with nobody in
-        it since: the page does not open one by itself. A chat with news and
-        no turn at all holds only a note that a run was skipped.
+        `unattended` is a chat the page does not open by itself: one a
+        scheduled run spoke in last, with nobody in it since, or one that
+        happened in another app (`source`). A chat with news and no turn at
+        all holds only a note that a run was skipped.
+
+        `limit` is counted separately for chats held here and chats logged
+        from elsewhere, so a week of the second does not push the household's
+        own chats off the list.
         """
         async with self._conn() as conn:
             rows = await conn.fetch(
                 """
+                WITH listed AS (
+                    SELECT c.*, row_number() OVER (
+                               PARTITION BY c.source IS NULL
+                               ORDER BY c.updated_at DESC, c.id) AS place
+                    FROM conversations c
+                    WHERE NOT c.archived
+                )
                 SELECT c.id, c.title, c.created_by, c.created_at, c.updated_at,
-                       c.archived, c.news_at,
+                       c.archived, c.news_at, c.source, c.source_account,
                        (SELECT t.actor_email FROM conversation_turns t
                         WHERE t.conversation_id = c.id
                         ORDER BY t.started_at DESC LIMIT 1) AS last_actor,
-                       coalesce(
+                       c.source IS NOT NULL OR coalesce(
                            (SELECT coalesce(t.kind, 'chat') = 'scheduled'
                             FROM conversation_turns t
                             WHERE t.conversation_id = c.id
                             ORDER BY t.started_at DESC LIMIT 1),
                            c.news_at IS NOT NULL) AS unattended
-                FROM conversations c
-                WHERE NOT c.archived
+                FROM listed c
+                WHERE c.place <= $1
                 ORDER BY c.updated_at DESC
-                LIMIT $1
                 """,
                 limit,
             )
@@ -1925,7 +2081,7 @@ class PostgresSessionStore:
         oldest first."""
         async with self._conn() as conn:
             chat = await conn.fetchrow(
-                "SELECT id, title, created_at FROM conversations WHERE id = $1",
+                "SELECT id, title, source, created_at FROM conversations WHERE id = $1",
                 conversation_id,
             )
             if chat is None:
