@@ -860,3 +860,121 @@ operator's repository keeps.
 
 Not measured: any of it against a real account. The first apply with
 `public_site` set, and the first with `tables`, are the test.
+
+## Amendment: one address sends each person to their household, and serves none (#115)
+
+An operator with several households had several addresses to hand out, and
+each person had to be told theirs. `operator.json` may now hold an `entry`
+object. With it, `app.<zone>` (or `entry.hostname`) is the one address
+everyone is given: a person signs in there and is redirected to their own
+household's address.
+
+**It is an entry point, not a tenant layer.** Each household keeps its own
+hostname, its own Access application and its own deployment, and the
+hostname is still the tenant key. The entry address answers with a
+redirect, a short page or a refusal, and forwards nothing.
+
+### Decision
+
+`deploy/terraform/modules/entry` makes four things, all Cloudflare's: a
+Worker (`worker.mjs`, one file, no dependencies, no build step), a custom
+domain that puts it on the hostname, an Access application in front of it,
+and that application's one policy. The template's `main.tf` instantiates it
+once when `operator.json` has `entry`, handing it each provisioned
+household's hostname and member addresses.
+
+- **A member of one household** gets a 302 to that household's host with
+  the path and query they asked for. Any path, so that a link made for a
+  household that used to live at this address still lands. The host comes
+  from the table and never from the request, and the result is checked to
+  be on it.
+- **A member of several** gets a page listing theirs by name, each a link
+  carrying the same path. It is built from that person's row alone.
+- **Anyone else** gets a 403 with one sentence. A missing token, a bad one
+  and an address in no household read the same.
+- **`/mcp`** answers 404. A connector's service token or login belongs to
+  one household's Access application.
+
+**The Worker verifies the Access token itself**: RS256 against the team's
+published keys, then issuer, audience (its own application's), expiry, and
+that there is an email at all, which a service token's JWT lacks. Access
+has already turned a stranger away, so this is the second check, and it is
+what makes a request that arrives some other way a stranger too. The
+Worker is kept off `workers.dev` as well.
+
+**The policy is the union of every household's members**, computed from
+the same registry values as the table, so adding a member stays one edit.
+Only households with an `infra` object are in either: those are the ones
+whose members the registry holds.
+
+**Where the addresses are.** The table of address to households is a
+`secret_text` binding on the Worker, written by Terraform. It is not in the
+Worker's source, which is public, and Cloudflare does not show a secret
+again once written. This adds no new holder: Cloudflare already has each
+address in a household's Access policy, and the Terraform state already has
+them. The Worker logs nothing (`observability` is off), since a log line
+there would be about who signed in. One secret holds 5 KB, so the module
+refuses a larger table at plan time; a table cut short would refuse some
+members without saying which.
+
+**No second sign-in** is expected, because both applications are in one
+Access team and the team's session issues the household's token.
+
+### Rejected
+
+- **One hostname for every household**, forwarding each request. One
+  Access application would leave each app's `ALLOWED_EMAILS` as the only
+  boundary between households; browser storage, the service worker's cache
+  and an installed app would be shared on one origin; and streaming, `/mcp`
+  and uploads would all have to work through a forwarder.
+- **A small extra Fly app.** It needs a third provisioning script, a third
+  deploy path and another token, and puts a cold start on the one address
+  everyone is given. The Worker needs one more permission on a token the
+  operator already has.
+- **Cloudflare's App Launcher**, which already shows a person only the
+  applications they may enter and needs no code. It is on the team's domain
+  and not the operator's, never redirects a person with one household, and
+  lists every other Access application in the account.
+- **Keeping the path only for `/` and `/1on1`**, as the issue proposed. The
+  host is fixed by the table, so the path cannot send anyone elsewhere, and
+  keeping it is what makes old links work.
+
+### Consequences
+
+- The operator's Cloudflare token needs Workers Scripts: Edit.
+- A household that used to be served at the entry address left a service
+  worker in its members' browsers, which would go on serving the cached
+  page there. A browser does not follow a redirect for a service worker's
+  script, so the Worker answers `/sw.js` in place with one that clears the
+  caches, unregisters itself and reloads the page. An installed app from
+  the old address has to be installed again from the household's.
+- The four dashboard settings the household module leaves alone are per
+  application. An operator who chose identity providers or instant sign-in
+  for a household has to choose them for the entry application too; the
+  module leaves those as set. Managed OAuth is not among them here, since
+  nothing at this address takes a connector.
+- Removing `entry` from `operator.json` destroys the four resources and
+  changes no household. Nothing here has `prevent_destroy`.
+- A household's name is now shown to its own members, on the chooser.
+- `deploy_plan.py --check --operator operator.json` checks `entry`'s keys
+  (`ENTRY_KEYS`, held to the module's `variables.tf` by a test) and refuses
+  an entry address that is a household's own. An operator's copy of the
+  workflows runs that check only once it passes `--operator`.
+
+### Note on verification
+
+Measured: the Worker's behaviour under Node, which has the same `Request`,
+`Response` and WebCrypto, with tokens signed by a key made in the test
+(`worker.test.mjs`: redirects, the chooser, every refusal, key rotation,
+paths that try to leave the host). The module against the Cloudflare
+provider's 5.30.0 schema (`terraform validate`), and what it computes from
+a registry against a stand-in provider (`terraform test`: the table, the
+policy's members, both refusals). Both run in `deploy checks`.
+
+Not measured: anything against Cloudflare. That the provider uploads
+`content` with `main_module` as an ES module, that a custom domain on a
+Worker sits behind an Access application on the same hostname, that a
+person is not asked to sign in a second time at the household's address,
+and that the retiring service worker replaces the old one, are each read
+from documentation or reasoned. The first apply with `entry` set is the
+test.

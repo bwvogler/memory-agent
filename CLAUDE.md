@@ -81,7 +81,8 @@ the TigerFS workspace.
   private repository as well as this one's CI: `bin/` (the deploy and
   provisioning scripts), `terraform/modules/household`,
   `terraform/modules/public_site` (the one public sites app an operator
-  has), and `operator-template/`, what such a repository starts from
+  has), `terraform/modules/entry` (the one address that sends each person
+  to their household), and `operator-template/`, what such a repository starts from
   (third amendment to `docs/decisions/0023`)
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
 - `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one, sites) plus example wiki folders; editable in the KB
@@ -2074,6 +2075,42 @@ Cloudflare or Google, and removing a household does not yet take its
 credential off the public app (#129). See the last amendments in
 `docs/decisions/0032` and `0023`.
 
+**One address can send each person to their household, and it serves
+none of them.** An `entry` object in `operator.json` makes `app.<zone>` (or
+`entry.hostname`) the address everyone is given:
+`deploy/terraform/modules/entry` puts a Cloudflare Worker there behind its
+own Access application. A member of one household is redirected to its
+address with the path and query they asked for; a member of several gets a
+page naming theirs and nobody else's; anyone else gets one sentence. It is
+an entry point, not a tenant layer: the hostname is still the tenant key,
+nothing is forwarded, and `/mcp` there is a 404 because a connector belongs
+to one household's Access application. No Fly app, no script, no deploy.
+
+Five things to keep. **The Worker checks the Access token itself**
+(signature against the team's keys, issuer, its own application's audience,
+expiry, and that there is an email, which a service token lacks), so a
+request that reached it any other way is a stranger. **The host of a
+redirect comes from the table, never the request**, and the result is
+checked to be on it; that is why any path may be kept. **Members' addresses
+are a `secret_text` binding**, never the Worker's source, which is public;
+Cloudflare and the Terraform state already held them, and the Worker logs
+nothing. The table must fit one secret, and the module refuses one over
+5 KB at plan time. **The policy and the table are worked out from the same
+registry values**, and only households with `infra` are in either. And
+**`/sw.js` is answered in place**, with a service worker that removes
+itself, because a household that used to live at the address left one in
+its members' browsers and a browser will not follow a redirect to replace
+it.
+
+`worker.mjs` is one file with no dependencies, so it is uploaded as it is;
+`worker.test.mjs` runs it under Node and `tests/entry.tftest.hcl` checks
+what the module computes against a stand-in provider, both in `deploy
+checks`. `deploy_plan.py --check --operator` holds `entry`'s keys to the
+module (`ENTRY_KEYS`) and refuses an entry address that is a household's
+own. Nothing has run against Cloudflare: that a person is not asked to sign
+in twice is read from its documentation. See the entry-address amendment in
+`docs/decisions/0023`.
+
 A bead prefix must also not be one `docs/shipped-beads.jsonl` names, unless
 the registry claims it (`manifest_prefixes`, `--own-prefix`): the manifest
 closes ids in every deployment running the image, so another operator's
@@ -2745,9 +2782,10 @@ unrelated PR red, which is how a team learns to ignore CI. The commit hook is no
 a third place, because it reads the pins out of `requirements-dev.txt`.
 
 CI runs five jobs on every push: ruff, ty, the fast pytest tier,
-`pytest --container`, and `deploy checks` (shellcheck, actionlint, and
-`terraform fmt` and `validate` over `deploy/`, none of which the Python jobs
-read). A push to `main` adds `notify deploy`,
+`pytest --container`, and `deploy checks` (shellcheck, actionlint,
+`terraform fmt` and `validate` over `deploy/`, and the entry module's
+`terraform test` and its Worker's tests under Node, none of which the
+Python jobs read). A push to `main` adds `notify deploy`,
 which needs all five (see **Deploying**). The commit hook deliberately runs only the static checks —
 a commit hook that stands up Docker and Postgres gets bypassed with
 `--no-verify` until it may as well not be installed. `dev-checks` has the

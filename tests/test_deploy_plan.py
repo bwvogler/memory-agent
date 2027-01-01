@@ -536,6 +536,88 @@ def test_the_site_keys_are_the_ones_the_module_reads():
     assert sorted(set(declared) - {"type"}) == sorted(dp.SITE_KEYS)
 
 
+def test_the_entry_keys_are_the_ones_the_module_reads():
+    variables = ROOT / "deploy" / "terraform" / "modules" / "entry" / "variables.tf"
+    text = variables.read_text()
+    block = text[text.index('variable "entry"') :]
+    block = block[block.index("type = object({") : block.index("  })")]
+    declared = re.findall(r"^\s+(\w+)\s+=", block, flags=re.MULTILINE)
+    assert sorted(set(declared) - {"type"}) == sorted(dp.ENTRY_KEYS)
+
+
+def _members(name: str = "one", **infra: object) -> dict[str, object]:
+    return _household(name, infra={"members": {"a@example.org": "A"}, **infra})
+
+
+def test_an_operator_with_no_entry_address_has_none(tmp_path):
+    assert dp.load_entry(_operator(tmp_path, zone="example.org"), []) is None
+
+
+def test_the_entry_address_defaults_to_app_on_the_zone(tmp_path):
+    households = dp.load(_write(tmp_path, [_members()]))
+    operator = _operator(tmp_path, zone="example.org", entry={})
+    assert dp.load_entry(operator, households) == "app.example.org"
+
+
+def test_the_entry_address_can_be_named(tmp_path):
+    households = dp.load(_write(tmp_path, [_members()]))
+    operator = _operator(
+        tmp_path, zone="example.org", entry={"hostname": "start.example.net"}
+    )
+    assert dp.load_entry(operator, households) == "start.example.net"
+
+
+def test_an_unknown_key_in_entry_is_refused(tmp_path):
+    households = dp.load(_write(tmp_path, [_members()]))
+    operator = _operator(tmp_path, zone="example.org", entry={"host": "x.example.org"})
+    with pytest.raises(dp.RegistryError, match="host"):
+        dp.load_entry(operator, households)
+
+
+@pytest.mark.parametrize(
+    "hostname",
+    ["https://app.example.org", "app.example.org/x", "App.example.org", "app", 3, ""],
+)
+def test_an_entry_address_that_is_not_a_hostname_is_refused(tmp_path, hostname):
+    households = dp.load(_write(tmp_path, [_members()]))
+    operator = _operator(tmp_path, zone="example.org", entry={"hostname": hostname})
+    with pytest.raises(dp.RegistryError, match="hostname"):
+        dp.load_entry(operator, households)
+
+
+def test_an_entry_address_with_no_zone_to_default_from_is_refused(tmp_path):
+    households = dp.load(_write(tmp_path, [_members()]))
+    with pytest.raises(dp.RegistryError, match="hostname"):
+        dp.load_entry(_operator(tmp_path, entry={}), households)
+
+
+def test_an_entry_address_that_is_a_households_own_is_refused(tmp_path):
+    # A household named `app` signs in at app.<zone>, which is the default
+    # entry address; and one may be given any hostname.
+    operator = _operator(tmp_path, zone="example.org", entry={})
+    for household in (_members("app"), _members(hostname="app.example.org")):
+        households = dp.load(_write(tmp_path, [household]))
+        with pytest.raises(dp.RegistryError, match="own address"):
+            dp.load_entry(operator, households)
+
+
+def test_an_entry_address_needs_a_household_with_members(tmp_path):
+    households = dp.load(_write(tmp_path, [_household("one")]))
+    operator = _operator(tmp_path, zone="example.org", entry={})
+    with pytest.raises(dp.RegistryError, match="infra"):
+        dp.load_entry(operator, households)
+
+
+def test_the_check_names_the_entry_address_and_nobody_in_it(tmp_path, capsys):
+    registry = _write(tmp_path, [_members()])
+    operator = _operator(tmp_path, zone="example.org", entry={})
+    args = ["--check", "--registry", str(registry), "--operator", str(operator)]
+    assert dp.main([*args, "--app-dir", str(ROOT)]) == 0
+    out = capsys.readouterr().out
+    assert "entry address: app.example.org" in out
+    assert "@" not in out
+
+
 def test_a_handle_means_the_same_to_the_planner_and_the_public_app():
     from publicsite import config as site_config  # noqa: PLC0415 - one test's
 

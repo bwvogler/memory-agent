@@ -118,6 +118,19 @@ jobs:
           cd deploy/operator-template/terraform
           terraform init -backend=false -input=false
           terraform validate
+      # The entry address (deploy/terraform/modules/entry): what the module
+      # works out from a registry, against a stand-in provider, and the
+      # Worker itself under Node. Neither reaches an account.
+      - name: terraform test (entry)
+        working-directory: deploy/terraform/modules/entry
+        run: |
+          terraform init -backend=false -input=false
+          terraform test
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: node --test (entry)
+        run: node --test deploy/terraform/modules/entry/worker.test.mjs
 
   notify-deploy:
     name: notify deploy

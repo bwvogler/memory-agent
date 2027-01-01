@@ -7,6 +7,9 @@
 #
 # And, if operator.json has a "public_site" object, the one public sites app
 # every household with "tables": true is served from.
+#
+# And, if operator.json has an "entry" object, the one address that sends
+# each person who signs in there to their own household.
 
 variable "deploy_repo" {
   description = "owner/name of this repository. The infra workflow passes it."
@@ -39,6 +42,25 @@ module "public_site" {
   preview_origins = concat(local.origins, try(local.site.preview_origins, []))
 }
 
+module "entry" {
+  source = "../app/deploy/terraform/modules/entry"
+  # One or none, as above. Removing "entry" from operator.json removes the
+  # address and touches no household.
+  for_each = can(local.operator.entry) ? { entry = local.operator.entry } : {}
+
+  entry    = each.value
+  operator = local.operator
+  # Hostnames are worked out here, as `origins` is, and not read from the
+  # household module: the address has no need to wait for a household's
+  # databases or its Fly app.
+  households = {
+    for name, h in local.managed : name => {
+      hostname = coalesce(try(h.infra.hostname, null), "${name}.${local.operator.zone}")
+      members  = keys(h.infra.members)
+    }
+  }
+}
+
 module "household" {
   source   = "../app/deploy/terraform/modules/household"
   for_each = local.managed
@@ -69,6 +91,16 @@ output "public_site" {
       hostname            = s.hostname
       google_redirect     = s.google_redirect
       deploy_token_secret = s.deploy_token_secret
+    }
+  ])
+}
+
+output "entry" {
+  description = "The one address to give everyone, and the households it sends people to. Null without one."
+  value = one([
+    for e in values(module.entry) : {
+      hostname   = e.hostname
+      households = e.households
     }
   ])
 }
