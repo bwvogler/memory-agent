@@ -2111,9 +2111,14 @@ what the module computes against a stand-in provider, both in `deploy
 checks`. `deploy_plan.py --check --operator` holds `entry`'s keys to the
 module (`ENTRY_KEYS`) and refuses an entry address that is a household's
 own, and a household named `entry` beside one, since both would be
-"memory-agent entry" at Cloudflare and a household is taken down by name. Nothing has run against Cloudflare: that a person is not asked to sign
-in twice is read from its documentation. See the entry-address amendment in
-`docs/decisions/0023`.
+"memory-agent entry" at Cloudflare and a household is taken down by name. It has run
+against Cloudflare once, for one operator with one household: the apply
+made all five resources with `Workers Scripts: Edit` added to the token,
+and the operator reported landing on the household with no second sign-in,
+and a `/1on1` link keeping its path. The chooser, the refusal and the
+retiring service worker have only been seen in tests, and whether the secret binding shows a
+change on a later plan is not known. See the two entry-address amendments
+in `docs/decisions/0023`.
 
 A bead prefix must also not be one `docs/shipped-beads.jsonl` names, unless
 the registry claims it (`manifest_prefixes`, `--own-prefix`): the manifest

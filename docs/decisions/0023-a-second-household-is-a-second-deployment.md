@@ -986,3 +986,38 @@ person is not asked to sign in a second time at the household's address,
 and that the retiring service worker replaces the old one, are each read
 from documentation or reasoned. The first apply with `entry` set is the
 test.
+
+## Amendment: the entry address has run against Cloudflare (#115)
+
+The amendment above ended with four things read from documentation and a
+first apply as the test. That apply has run, on the one operator with one
+household, and the address works.
+
+### Note on verification
+
+Measured, from the apply's own log: all five resources were created in one
+run, by a token that had been given `Account / Workers Scripts / Edit` and
+nothing else new. `Zone / Workers Routes / Edit`, which the template's
+README offers as a fallback, was not needed for the custom domain. The plan
+before it showed five to add and nothing to change on the household, and
+printed the members' table as `(sensitive value)`.
+
+Reported by the operator, not read here (the address is not reachable from
+where this was written): signing in at the entry address landed on the
+household's own address, with no second sign-in, and a link to `/1on1`
+there opened `/1on1` on the household. That settles three of the four: the provider uploads `content` with `main_module` as a module that
+runs, Access sits in front of a Worker's custom domain, and one sign-in
+serves both applications in a team.
+
+Still not measured:
+
+- The chooser and the refusal. There is one household, so nobody belongs to
+  two, and no address outside it has tried.
+- `/mcp` answering 404 against the real Worker, and a link with a query
+  string keeping it. Both are in `worker.test.mjs` only.
+- The retiring service worker replacing the one the household left at this
+  address.
+- Whether a later plan shows a change on the `secret_text` binding, since
+  Cloudflare does not return a secret's text on read. The next plan with no
+  registry change is the test; a change there every time would be noise,
+  not a fault.
