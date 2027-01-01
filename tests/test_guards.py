@@ -52,9 +52,7 @@ def test_python_append_mode_is_refused():
 
 def test_the_exact_command_shape_that_destroyed_the_memory_file():
     """Regression, in the user's own terms: 233 bytes of notes became zeroes."""
-    assert denied(
-        f"printf '%s\\n' '- Lizzy (born June 3, 2022)' >> {KB}/memory/CLAUDE.md"
-    )
+    assert denied(f"printf '%s\\n' '- Ada (born May 1, 2020)' >> {KB}/memory/CLAUDE.md")
 
 
 # --- must allow ------------------------------------------------------------
