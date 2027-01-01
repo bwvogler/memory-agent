@@ -265,6 +265,63 @@ Read from the documentation only, on 2026-12-31: that `userConfig` prompts
 only in Claude Code, how a private repository is added on claude.ai, and
 the 10,000-character cap on hook output.
 
-## Amendments
+## Amendment: the prompt hook's answer carries the related-pages note
 
-_None yet._
+Consequences said the related-pages note is not put in front of an outside
+message, and #147 listed it as not built. It is built, before the first
+deploy, because it is the omission most likely to change what such a chat
+writes: a model that is not shown the page the wiki already has writes a
+second one, and "search before you write" is the instruction `app/related.py`
+exists because a model skips.
+
+**The plugin's `UserPromptSubmit` hook already carries every message here to
+be logged, and its answer already carries text to the model, so the note
+rides on that answer.** `related.find_outside` runs the rule a turn of ours
+gets (`related.select`, unchanged), and `log_turn` puts the note in
+`additionalContext`, behind the session's instructions on a chat's first
+message. The two share the cap on a hook's output, and it is the
+instructions that give way (`context_for(limit=...)`), since the note is a
+few lines and the guide says where the rest of it is.
+
+What differs from a turn of ours, each for a reason:
+
+- **Paths are the ones `wiki_read` takes**, and the closing line names this
+  server's tools. That model has no mount, so an absolute path under the
+  workspace root is one nothing it holds can open.
+- **The event is kept with the held message** (`outside_turns.related`) and
+  logged with the turn, straight after its `user_message`, because an
+  outside turn is written whole. "Once per chat" is therefore read from the
+  log and from the chat's messages still waiting for a reply.
+- **It is written when the hook is answered.** For a turn of ours the event
+  waits until the message is handed to the model. Nothing tells this app
+  whether a hook's answer reached that model, so a hook that timed out on
+  its side uses the pages up without showing them.
+- **A message sent twice is searched for once.** The second lookup would
+  find its own pages used up and offer nothing in their place.
+- **Only a hook sending a message without its reply is answered with one.**
+  A model logging for itself did not ask for a note in a tool result, and a
+  turn sent whole is over.
+- **`GET /api/related` counts these lookups and not their reading.** Nothing
+  reports what that model read, so their pages are `unwatched`; counted as
+  offered and unread they would drag down the one figure that says the note
+  is used.
+
+What it costs. It exists only where hooks run, so the account that has
+none still depends on the model searching. With `VOYAGE_API_KEY` set, the
+text of a message typed in another Claude app is sent to Voyage to be
+embedded, as a message typed here already is: a third place that text goes,
+after that app and the household's log. And a note is in that app's
+transcript, not ours: after it compacts, the pages may be gone from the
+model's context and are still not offered again, as in a chat held here.
+
+Still not built, and still #147: the hand-edit note, and pausing a
+reflection for an outside write.
+
+**Measured** with Claude Code 2.1.358, the built plugin, a stand-in model
+and the real image with no embedding key: one session wrote a page; a second
+session's message sharing four words with it reached the model with the note
+naming that page and its folder's guide, the turn was logged with a
+`related` event marked `outside`, the chat drew in the web app as before,
+and `/api/related` counted the lookups as `unwatched`. **Not tried:** with
+embeddings on, from claude.ai, and whether a real model goes on to read the
+pages it is pointed at.

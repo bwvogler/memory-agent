@@ -377,6 +377,8 @@ answers are sent the same way and get none either) and a scheduled run, which
 nobody typed and which starts without `resume`, so its first run would use
 the pages up for every later one; an injected message
 gets its own in `agent._input_stream`; reflection and `/mcp` turns get none.
+A message sent in another Claude app gets one in its prompt hook's answer
+(`related.find_outside`; see the `/mcp/chat` paragraphs below).
 
 Four things to keep. **Pointers, never passages** - a path and a heading,
 bounded and stripped of bidi controls, because this is wiki text arriving
@@ -1298,6 +1300,24 @@ and not on a personal one), and without them the server's `instructions`
 and the plugin's skill send the model to `session_context`, writes still
 work and are revertable, and the chat is not logged. Nothing asks a
 hookless model to log itself: a record with holes reads as a record.
+
+**The prompt hook's answer also carries the related-pages note.** Every
+message reaches `log_turn` to be logged, so `outside.offer_related` runs
+`related.find_outside` on it and the note goes into `additionalContext`,
+behind the instructions on a first message; the two share the cap and the
+instructions give way (`context_for(limit=...)`). Five things to keep.
+Paths are the ones `wiki_read` takes, never absolute: that model has no
+mount. The `related` event is kept with the held message
+(`outside_turns.related`) and logged with the turn, so "once per chat" is
+read from the log *and* from messages still waiting. It is written when the
+hook is answered, since nothing says whether that model was shown the
+answer. Only a message heard for the first time is searched for
+(`log_turn`'s `new`), and only from a hook, with no reply beside it. And
+`related.summarise` counts such a lookup everywhere but in reading
+(`unwatched`), because nothing reports what that model read. With
+`VOYAGE_API_KEY` set this sends the text of a message typed in another
+Claude app to Voyage. A session without hooks gets no note. See the
+amendment in `docs/decisions/0034`.
 
 **Nothing at `/mcp/chat` may be renamed, removed or made required**, because
 an installed plugin calls it by name on its own schedule.

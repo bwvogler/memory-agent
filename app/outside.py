@@ -39,7 +39,7 @@ import re
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from . import chat_search
+from . import chat_search, related
 from .conversations import conversations
 from .interact import json_event
 from .turns import spawn
@@ -173,13 +173,16 @@ def _events(
     lines: list[tuple[str, str]] | None = None,
     wrote: bool = False,
     unlogged: bool = False,
+    offered: str | None = None,
 ) -> list[tuple[str, str]]:
     """A whole turn as the event log holds one. Pure.
 
     `lines` are the tool lines of what it wrote to the wiki, between the
     message and the reply as they happened. `wrote` is what leaves the Revert
     button on the turn; `unlogged` says the message is a stand-in, for writes
-    from a chat that logs nothing.
+    from a chat that logs nothing. `offered` is the `related` event of the
+    pages put in front of the message, straight after it as in a turn of
+    ours, and it is what stops those pages being offered to this chat again.
     """
     said = {
         "turn_id": row["turn_id"],
@@ -189,6 +192,8 @@ def _events(
     events = [
         ("user_message", json_event(text=message, actor=row["actor_email"], **said))
     ]
+    if offered:
+        events.append((related.EVENT, offered))
     events += lines or []
     if reply:
         events.append(("text", reply))
@@ -250,7 +255,14 @@ async def _write(
     # turn opened, and a message written off unanswered keeps none open.
     lines = await _written(turn_id) if _written else []
     wrote = bool(lines) or await store.outside_turn_wrote(turn_id)
-    events = _events(row, row["message"] or "", reply, lines=lines, wrote=wrote)
+    events = _events(
+        row,
+        row["message"] or "",
+        reply,
+        lines=lines,
+        wrote=wrote,
+        offered=row.get("related"),
+    )
     added = await append_turn(
         store, conversation_id, turn_id, row["actor_email"], events, touch=touch
     )
@@ -301,6 +313,38 @@ async def settle_stale() -> int:
     except Exception:
         log.exception("could not settle messages logged without a reply")
         return 0
+
+
+async def offer_related(logged: dict[str, Any], message: str) -> str:
+    """The related-pages note for a message just logged, or "".
+
+    `logged` is `log_turn`'s answer. Only for a message heard for the first
+    time: one sent twice already had its note, and a second lookup would find
+    its own pages used up and say nothing in their place. The event is kept
+    with the held message, so it is logged with the turn and the pages are
+    not offered to this chat again. If it cannot be kept there is no note:
+    a note with no event would be offered again with every message.
+    Never raises, and a failure is no note (app/related.py, rule 4).
+    """
+    store = _store
+    conversation_id, turn_id = logged.get("chat"), logged.get("turn")
+    if store is None or not (logged.get("new") and conversation_id and turn_id):
+        return ""
+
+    async def waiting() -> list[str]:
+        rows = await store.outside_turns_waiting(conversation_id)
+        return [row["related"] for row in rows if row.get("related")]
+
+    try:
+        found = await related.find_outside(
+            conversation_id, turn_id, _text(message), held=waiting
+        )
+        if found is None or not await store.keep_outside_related(turn_id, found.event):
+            return ""
+    except Exception:
+        log.exception("could not offer related pages to a chat held elsewhere")
+        return ""
+    return found.note
 
 
 def _key(value: str, name: str) -> str:
@@ -364,7 +408,9 @@ async def log_turn(
 
     Safe to send twice. Raises LogError for anything the caller can act on.
     `first` in the answer says this chat had never been heard from before,
-    which is when its session is told how to work with the wiki.
+    which is when its session is told how to work with the wiki. `new` says
+    this message had not, which is when it is searched for (`offer_related`),
+    and `turn` is our id for it.
     """
     if _store is None:
         msg = "This household keeps no chat log, so there is nowhere to log to."
@@ -378,6 +424,7 @@ async def log_turn(
     done: dict[str, Any] = {"ok": True, "chat": conversation_id, "status": "logged"}
     async with _lock:
         turn_id = await _turn_id(store, conversation_id, turn, said, answer)
+        done["turn"] = turn_id
         row = await store.outside_turn(turn_id)
         if row is not None and row["logged_at"] is not None:
             if answer and not row["replied"]:
@@ -389,6 +436,7 @@ async def log_turn(
                 msg = "No message was logged for this turn, so its reply has no place."
                 raise LogError(msg)
             label = _reported(account)
+            done["new"] = True
             done["first"] = not await store.outside_chat_known(conversation_id)
             await store.create_outside_conversation(
                 conversation_id,

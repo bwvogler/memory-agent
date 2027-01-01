@@ -39,6 +39,14 @@ A hook reads a tool's answer as hook output only when it is one JSON object,
 so a call that says which hook it is (`hook`) is answered in that shape and
 a call from the model in plain words.
 
+--- The pages the wiki already holds about a message ---
+
+The deployed agent is handed a `[Related pages]` note with each message
+(app/related.py), because a person thinking aloud does not make a model
+search. The prompt hook's `log_turn` call carries every message here, so
+its answer carries the same note, by the same rule, at no model round. Only
+a hook can: a session without hooks sends no message to search for.
+
 --- Nothing here may be renamed or removed ---
 
 A plugin installed in someone's app calls these tools by name with the
@@ -89,6 +97,9 @@ PLUGIN_CONTRACT = 1
 # a file path and a preview instead. The context is kept under that whole.
 CONTEXT_MAX_CHARS = 9_000
 GUIDE_MAX_CHARS = 3_500
+# The related-pages note is five paths and headings at most. A wiki with
+# very long paths could make it longer, and then it is cut, not the cap broken.
+NOTE_MAX_CHARS = 3_000
 SKILL_MAX_CHARS = 280
 
 MAX_PAGE_CHARS = 40_000
@@ -253,12 +264,15 @@ async def _guide() -> str:
     return (doc or {}).get("body") or ""
 
 
-async def context_for(source: str, chat: str = "", contract: int = 0) -> str:
+async def context_for(
+    source: str, chat: str = "", contract: int = 0, *, limit: int = CONTEXT_MAX_CHARS
+) -> str:
     """What a session elsewhere is told before it touches the wiki.
 
     `chat` is our id for the chat when it is being logged, which only a hook
     knows. Bounded as a whole, with the guide and the listing cut first and
     saying so: a context over the cap reaches the model as a file path.
+    `limit` is lower when something else shares the hook's answer.
     """
     how = _HOW.format(
         app=outside.source_name(source),
@@ -268,17 +282,17 @@ async def context_for(source: str, chat: str = "", contract: int = 0) -> str:
         how += _OUTDATED
     guide = _clip(
         await _guide(),
-        GUIDE_MAX_CHARS,
+        max(min(GUIDE_MAX_CHARS, limit - len(how) - 200), 0),
         "the guide goes on: read AGENT_GUIDE.md with wiki_read",
     )
     parts = [how.strip()]
     if guide:
         parts.append(f"--- The household's guide (AGENT_GUIDE.md) ---\n\n{guide}")
     if skills := _skill_listing():
-        room = CONTEXT_MAX_CHARS - sum(len(p) + 2 for p in parts) - 40
+        room = limit - sum(len(p) + 2 for p in parts) - 40
         listing = _clip(skills, max(room, 0), "more skills: wiki_list skills")
         parts.append(f"--- Skills ---\n\n{listing}")
-    return "\n\n".join(parts)[:CONTEXT_MAX_CHARS]
+    return "\n\n".join(parts)[:limit]
 
 
 def _hook_output(event: str, context: str = "", warning: str = "") -> dict[str, Any]:
@@ -688,10 +702,20 @@ async def log_turn(
     # household's record.
     if error:
         return _hook_output(hook, warning=f"This turn was not logged: {error}")
-    context = ""
+    # The pages the wiki already holds about what was just said, as the
+    # deployed agent is handed them. Behind the session's instructions on a
+    # chat's first message, and the two share the cap on a hook's output:
+    # the note is a few lines, so it is the instructions that give way.
+    note = ""
+    if message and not reply:
+        note = (await outside.offer_related(result, message))[:NOTE_MAX_CHARS]
+    parts = []
     if result.get("first") and message:
-        context = await context_for(source, result["chat"], contract)
-    return _hook_output(hook, context)
+        room = CONTEXT_MAX_CHARS - (len(note) + 2 if note else 0)
+        parts.append(await context_for(source, result["chat"], contract, limit=room))
+    if note:
+        parts.append(note)
+    return _hook_output(hook, "\n\n".join(parts))
 
 
 @contextlib.asynccontextmanager

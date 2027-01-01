@@ -17,8 +17,9 @@ from typing import Any
 
 import pytest
 
-from app import kb, mcp_chat, mcp_server, outside, outside_writes, search
+from app import kb, mcp_chat, mcp_server, outside, outside_writes, related, search
 from app.auth import Identity
+from app.search import Candidate
 from app.turns import Registry, TurnState
 
 from .test_outside import ANA, BEN, WEB, ledger  # noqa: F401 - a fixture
@@ -595,6 +596,217 @@ def test_a_hook_is_answered_in_the_shape_a_hook_reads(household, monkeypatch):
     # Once per chat: it stays in the transcript, and is tokens on every turn.
     assert later == {}
     assert by_model["ok"] is True
+
+
+# --- the pages the wiki already holds about a message ------------------------
+
+MESSAGE = "I have been thinking about redoing the back deck"
+
+
+@pytest.fixture
+def searched(monkeypatch):
+    """Fake the search and the guide lookup, as tests/test_related.py does."""
+    state: dict[str, Any] = {
+        "candidates": [
+            Candidate(
+                path="wiki/projects/patio.md",
+                heading="Patio rebuild",
+                score=0.03,
+                dense_rank=1,
+                lexical_rank=1,
+                distance=0.4,
+                matched=3,
+                terms=6,
+            )
+        ],
+        "queries": [],
+    }
+
+    async def candidates(text: str, *, never: str = "") -> list[Candidate]:
+        state["queries"].append(text)
+        if isinstance(state["candidates"], Exception):
+            raise state["candidates"]
+        return state["candidates"]
+
+    async def existing(_sql: str, _wanted: list[str]) -> list[dict[str, str]]:
+        return [{"path": "wiki/projects/GUIDE.md"}]
+
+    async def no_guide(_path: str) -> dict[str, Any]:
+        return {"body": "", "fields": {}}
+
+    # `_prompt` points the lookup at the log's registry; this puts it back.
+    monkeypatch.setattr(related, "conversations", related.conversations)
+    monkeypatch.setattr(related.search, "candidates", candidates)
+    monkeypatch.setattr(related.kb, "fetch", existing)
+    monkeypatch.setattr(mcp_chat.kb, "sql_read_document", no_guide)
+    monkeypatch.setattr(mcp_chat.agent, "skill_inventory", list)
+    monkeypatch.setattr(
+        related,
+        "config",
+        dataclasses.replace(
+            related.config, related_max_pages=5, related_max_distance=None
+        ),
+    )
+    return state
+
+
+async def _prompt(turn: str, message: str = MESSAGE, **more: Any) -> str:
+    """Send a message as the plugin's prompt hook does; the model's context."""
+    # In the app one registry serves both modules. `ledger` swaps it where
+    # the log is written, so the lookup is pointed at the same one.
+    related.conversations = outside.conversations
+    token = mcp_server._caller.set(PERSON)
+    try:
+        answer = await mcp_chat.log_turn(
+            WEB, "s1", turn, message=message, hook="UserPromptSubmit", **more
+        )
+    finally:
+        mcp_server._caller.reset(token)
+    return answer.get("hookSpecificOutput", {}).get("additionalContext", "")
+
+
+def test_a_message_sent_from_a_hook_is_answered_with_the_pages_about_it(
+    world, searched
+):
+    """The deployed agent is handed these with every message. A chat held
+    elsewhere gets them the only way it can: in the prompt hook's answer."""
+
+    async def scenario(store, _state):
+        conversation, turn_id = _ids()
+        first = await _prompt("p1")
+        before = await _events(store, conversation)
+        await _log(reply="Worth a look at the patio notes.")
+        return first, before, await _events(store, conversation), turn_id
+
+    first, before, after, turn_id = world(scenario)
+
+    # Behind the session's instructions, which a first message also carries.
+    assert first.startswith("Working with this household's wiki")
+    note = first[first.index("[Related pages]") :]
+    # As `wiki_read` takes them, and naming this server's tools, not ours.
+    assert "- wiki/projects/patio.md · Patio rebuild" in note
+    assert "- wiki/projects/GUIDE.md" in note
+    assert str(kb.workspace_root()) not in note
+    assert "`wiki_search`, `wiki_list` and `wiki_grep`" in note
+    assert "mcp__wiki__search" not in note
+    # Logged with the turn, straight after the message, as in a turn of ours.
+    assert before == []
+    assert [kind for kind, _ in after] == [
+        "user_message",
+        "related",
+        "text",
+        "turn_done",
+    ]
+    event = dict(after)["related"]
+    assert event["outside"] is True
+    assert event["turn_id"] == turn_id
+    assert [page["path"] for page in event["pages"]] == ["wiki/projects/patio.md"]
+    assert searched["queries"] == [MESSAGE]
+
+
+def test_a_page_is_offered_to_a_chat_held_elsewhere_once(world, searched):
+    """The note stays in that session's transcript. Once from the log, and
+    once from a message still waiting, whose event is in no log yet."""
+
+    async def scenario(store, _state):
+        await _prompt("p1")
+        waiting = await _prompt("p2", "and what did the back deck cost us last time")
+        await _log("p1", reply="One.")
+        await _log("p2", reply="Two.")
+        logged = await _prompt("p3", "so is the back deck worth doing this year")
+        return waiting, logged
+
+    waiting, logged = world(scenario)
+
+    assert "[Related pages]" not in waiting
+    assert "[Related pages]" not in logged
+    assert len(searched["queries"]) == 3
+
+
+def test_a_message_sent_twice_is_searched_for_once(world, searched):
+    """The first answer carried the note. A second lookup would find its own
+    pages used up, and must not put a second event on the turn."""
+
+    async def scenario(store, _state):
+        conversation, _ = _ids()
+        first = await _prompt("p1")
+        again = await _prompt("p1")
+        await _log(reply="Done.")
+        return first, again, await _events(store, conversation)
+
+    first, again, events = world(scenario)
+
+    assert "[Related pages]" in first
+    assert again == ""
+    assert searched["queries"] == [MESSAGE]
+    assert [kind for kind, _ in events].count("related") == 1
+
+
+def test_a_lookup_that_fails_is_no_note_and_the_message_is_still_logged(
+    world, searched
+):
+    searched["candidates"] = RuntimeError("the index is away")
+
+    async def scenario(store, _state):
+        conversation, _ = _ids()
+        await _prompt("p0", "hello there")  # so the next is not the first
+        await _log("p0", reply="Hello.")
+        told = await _prompt("p1")
+        await _log(reply="Done.")
+        return told, await _events(store, conversation)
+
+    told, events = world(scenario)
+
+    assert told == ""
+    kinds = [kind for kind, _ in events]
+    assert kinds[-4:] == ["user_message", "related", "text", "turn_done"]
+    failed = [data for kind, data in events if kind == "related"][-1]
+    assert (failed["status"], failed["pages"], failed["outside"]) == ("error", [], True)
+
+
+def test_only_a_hook_sending_a_message_is_searched_for(world, searched):
+    """A model that logs for itself has no use for a note in a tool result it
+    did not ask for, and a turn sent whole is already over."""
+
+    async def scenario(_store, _state):
+        related.conversations = outside.conversations
+        token = mcp_server._caller.set(PERSON)
+        try:
+            by_model = await mcp_chat.log_turn(WEB, "s1", "p1", message=MESSAGE)
+            whole = await mcp_chat.log_turn(
+                WEB, "s1", "p2", message=MESSAGE, reply="Yes.", hook="Stop"
+            )
+            short = await mcp_chat.log_turn(
+                WEB, "s1", "p3", message="thanks", hook="UserPromptSubmit"
+            )
+        finally:
+            mcp_server._caller.reset(token)
+        return by_model, whole, short
+
+    by_model, whole, short = world(scenario)
+
+    assert by_model["ok"] is True
+    assert "hookSpecificOutput" not in whole
+    assert "hookSpecificOutput" not in short
+    assert searched["queries"] == []
+
+
+def test_the_note_and_the_instructions_share_the_cap_on_hook_output(
+    world, searched, household
+):
+    """Together over 10,000 characters they reach the model as a file path,
+    which is both of them missing. The instructions give way, and say so."""
+
+    async def scenario(_store, _state):
+        return await _prompt("p1")
+
+    told = world(scenario)
+
+    assert len(told) <= mcp_chat.CONTEXT_MAX_CHARS < 10_000
+    assert told.startswith("Working with this household's wiki")
+    assert "read AGENT_GUIDE.md with wiki_read" in told
+    assert told.rstrip().endswith("find what it left out.")
+    assert "- wiki/projects/patio.md · Patio rebuild" in told
 
 
 def test_a_turn_a_hook_could_not_log_is_said_to_the_person(monkeypatch):

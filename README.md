@@ -241,13 +241,15 @@ redirect URIs. The repository can be public: the build writes your address
 into it and nothing else, and the address opens nothing without a sign-in on
 your allowlist.
 
-The plugin's hooks log each turn and hand the chat the household's guide and
-skills with its first message. **Whether a plugin's hooks run depends on the
-Claude account**: they did on an organisation's account and not on a
-personal one. Without them, or with a plain connector pointed at
-`https://app.yourdomain.com/mcp/chat` and no plugin, reading and writing
-still work and a write can still be reverted, but the chat is not logged:
-the household sees what was written and not what was said.
+The plugin's hooks log each turn, hand the chat the household's guide and
+skills with its first message, and put in front of each message the few
+wiki pages that may bear on it, as the app does for a message typed there.
+**Whether a plugin's hooks run depends on the Claude account**: they did on
+an organisation's account and not on a personal one. Without them, or with
+a plain connector pointed at `https://app.yourdomain.com/mcp/chat` and no
+plugin, reading and writing still work and a write can still be reverted,
+but the chat is not logged and no pages are offered: the household sees
+what was written and not what was said.
 
 `OUTSIDE_WRITE_IDLE_SECONDS` (120) is how long such a chat holds the wiki
 after its last write if its reply has not been logged; messages sent in the

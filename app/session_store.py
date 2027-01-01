@@ -236,6 +236,8 @@ CREATE INDEX IF NOT EXISTS conversation_turns_conv_idx
 --
 -- `message` holds a message whose reply has not arrived, and is cleared when
 -- the turn is written to conversation_events, which is where its text lives.
+-- `related` is the same for the `related` event of the pages offered with
+-- that message (app/related.py): it is logged with the turn.
 CREATE TABLE IF NOT EXISTS outside_turns (
     turn_id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -243,6 +245,7 @@ CREATE TABLE IF NOT EXISTS outside_turns (
     source TEXT NOT NULL,
     account TEXT,
     message TEXT,
+    related TEXT,
     model TEXT,
     effort TEXT,
     replied BOOLEAN,
@@ -1400,6 +1403,21 @@ class PostgresSessionStore:
                 message,
             )
 
+    async def keep_outside_related(self, turn_id: str, event: str) -> bool:
+        """Keep the `related` event of a message still waiting for its reply.
+
+        False if there was nothing to keep it with: the turn is logged
+        already, or it holds one. The first copy wins, as the message does.
+        """
+        async with self._conn() as conn:
+            done = await conn.execute(
+                "UPDATE outside_turns SET related = $2 "
+                "WHERE turn_id = $1 AND logged_at IS NULL AND related IS NULL",
+                turn_id,
+                event,
+            )
+        return done.endswith(" 1")
+
     @_retry_read
     async def outside_turns_waiting(
         self, conversation_id: str | None = None, *, older_than_seconds: float = 0
@@ -1487,8 +1505,8 @@ class PostgresSessionStore:
         """The turn is in the event log: drop the held copy of its message."""
         async with self._conn() as conn:
             await conn.execute(
-                "UPDATE outside_turns SET message = NULL, logged_at = now(), "
-                "replied = $2, model = $3, effort = $4 "
+                "UPDATE outside_turns SET message = NULL, related = NULL, "
+                "logged_at = now(), replied = $2, model = $3, effort = $4 "
                 "WHERE turn_id = $1 AND logged_at IS NULL",
                 turn_id,
                 replied,

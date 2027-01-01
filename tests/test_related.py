@@ -342,6 +342,21 @@ def test_the_note_gives_absolute_paths_and_says_it_is_a_ranking():
     assert "you have not read them" in note
 
 
+def test_a_note_for_a_chat_held_elsewhere_gives_the_paths_its_own_tools_take():
+    """That model has no file tools and no mount: an absolute path under the
+    workspace root is one nothing it holds can open."""
+    note = related.render_note(
+        [_page("wiki/projects/patio.md", "Patio rebuild")],
+        ["wiki/projects/GUIDE.md"],
+        outside=True,
+    )
+    assert "- wiki/projects/patio.md · Patio rebuild" in note
+    assert "- wiki/projects/GUIDE.md" in note
+    assert str(kb.workspace_root()) not in note
+    assert "`wiki_search`, `wiki_list` and `wiki_grep`" in note
+    assert "Glob" not in note
+
+
 def test_nothing_to_offer_is_no_note_at_all():
     assert related.render_note([], []) == ""
 
@@ -1183,12 +1198,14 @@ def test_a_page_counts_as_read_when_the_turn_went_on_to_read_it():
     assert offered["by_why"]["both"] == {
         "pages": 1,
         "read": 0,
+        "unwatched": 0,
         "distance": {"n": 1, "min": 0.31, "median": 0.31, "max": 0.31},
         "read_distance": {"n": 0},
     }
     assert offered["by_why"]["near"] == {
         "pages": 2,
         "read": 1,
+        "unwatched": 0,
         "distance": {"n": 2, "min": 0.52, "median": 0.55, "max": 0.58},
         "read_distance": {"n": 1, "min": 0.52, "median": 0.52, "max": 0.52},
     }
@@ -1244,6 +1261,31 @@ def test_an_event_from_before_the_timing_fields_is_counted_and_not_timed():
     out = related.summarise([_row({"mode": "hybrid", "pages": [], "guides": []})])
     assert out["outcomes"]["ok"] == 1
     assert out["ms"] == {"n": 0}
+
+
+def test_a_chat_held_elsewhere_is_counted_and_never_as_pages_nobody_read():
+    """Nothing reports what that model read. Counted as offered and unread,
+    those pages would drag down the one figure that says the note is used."""
+    page = {"path": "wiki/a.md", "why": "near", "distance": 0.5}
+    ours = _ok(pages=[page], guides=["wiki/GUIDE.md"])
+    theirs = _ok(outside=True, pages=[page], guides=["wiki/GUIDE.md"])
+    out = related.summarise(
+        [
+            _row(ours, _read("wiki/a.md")),
+            # Even a Read on the turn is not evidence: it is not that model's.
+            _row(theirs, _read("wiki/a.md"), at=1),
+        ]
+    )
+
+    assert out["lookups"] == 2
+    offered = out["offered"]
+    assert (offered["pages"], offered["read"], offered["unwatched"]) == (2, 1, 1)
+    assert (offered["guides"], offered["guides_unwatched"]) == (2, 1)
+    near = offered["by_why"]["near"]
+    assert (near["pages"], near["read"], near["unwatched"]) == (2, 1, 1)
+    # Its distances are still evidence about the ceiling.
+    assert near["distance"]["n"] == 2
+    assert near["read_distance"]["n"] == 1
 
 
 def test_an_unreadable_event_is_skipped_and_the_rest_are_summarised():
