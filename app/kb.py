@@ -328,11 +328,24 @@ async def check_savepoint_head() -> dict[str, Any]:
     file was fine, the object it named was zero bytes - so this asks for the
     object itself. A repository with no commits yet is not broken; it stays
     `unknown` until its first savepoint.
+
+    First it removes a lock an earlier process left. A git that was running
+    when the machine was stopped - a deploy, a suspend - leaves
+    `index.lock` on the volume, `_reap` only clears one after a git this
+    process killed, and every later savepoint and revert then failed on
+    "File exists" until someone deleted it by hand. Nothing can hold it now:
+    there is one machine, and this runs before the first request.
     """
     git = ["git", f"--git-dir={GIT_DIR}"]
     if not await asyncio.to_thread(Path(GIT_DIR).is_dir):
         _mark_broken(f"{GIT_DIR} does not exist")
         return savepoint_health()
+    if await asyncio.to_thread(_clear_stale_index_lock):
+        log.warning(
+            "removed %s/index.lock, left by a git an earlier process did not "
+            "finish; savepoints would have failed on it",
+            GIT_DIR,
+        )
     try:
         rc, _, _ = await _run(*git, "rev-parse", "-q", "--verify", "HEAD")
         if rc != 0:
@@ -394,6 +407,19 @@ async def create_savepoint(name: str) -> bool:
 
 def _clear_index_lock() -> None:
     Path(GIT_DIR, "index.lock").unlink(missing_ok=True)
+
+
+def _clear_stale_index_lock() -> bool:
+    """Remove the lock, saying whether there was one. Never raises."""
+    lock = Path(GIT_DIR, "index.lock")
+    try:
+        lock.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        log.exception("could not remove %s", lock)
+        return False
+    return True
 
 
 async def _savepoint_sha(name: str) -> str | None:

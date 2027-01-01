@@ -195,6 +195,36 @@ def test_startup_on_a_healthy_repository_vouches_for_nothing_yet(repo, caplog):
     assert "unusable" not in caplog.text
 
 
+def test_control_a_lock_left_behind_fails_every_savepoint(repo):
+    """Or the test below would pass for a lock git ignores."""
+    _savepoint("turn-a")
+    (repo / "index.lock").write_text("")
+    assert _savepoint("turn-b") is False
+    assert "index.lock" in kb.savepoint_health()["last_error"]
+    assert _savepoint("turn-c") is False
+
+
+def test_startup_removes_a_lock_an_earlier_process_left(repo, caplog):
+    """Issue 137: a git cut off by a restart leaves it, and nothing else clears it."""
+    _savepoint("turn-a")
+    lock = repo / "index.lock"
+    lock.write_text("")
+    with caplog.at_level(logging.WARNING, logger=kb.log.name):
+        health = asyncio.run(kb.check_savepoint_head())
+    assert not lock.exists()
+    assert "index.lock" in caplog.text
+    assert health["state"] != "broken"
+    assert _savepoint("turn-b") is True
+    assert kb.savepoint_health()["state"] == "ok"
+
+
+def test_startup_with_no_lock_says_nothing_about_one(repo, caplog):
+    _savepoint("turn-a")
+    with caplog.at_level(logging.WARNING, logger=kb.log.name):
+        asyncio.run(kb.check_savepoint_head())
+    assert "index.lock" not in caplog.text
+
+
 def test_a_repository_with_no_commits_yet_is_not_broken(repo):
     assert asyncio.run(kb.check_savepoint_head())["state"] == "unknown"
 

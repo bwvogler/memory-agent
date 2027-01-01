@@ -860,7 +860,10 @@ that starts it). `kb._run` kills its subprocess on timeout (120s; a revert's
 on cancel*, and waits only `REAP_SECONDS` for it to die: a git blocked in a
 FUSE call ignores SIGKILL until the call returns. SIGKILL cannot be trapped, so
 a killed git always leaves `index.lock`, which `_reap` removes — left in place
-it fails every later savepoint and revert, quietly. Every exit from a
+it fails every later savepoint and revert, quietly. A git cut off by the
+machine stopping leaves one too, which no `_reap` sees, so
+`kb.check_savepoint_head` removes any lock it finds at startup: production
+once came back from a deploy with savepoints failing on it (#137). Every exit from a
 conversation turn appends `turn_done`/`turn_failed`, because the client clears
 its working indicator on nothing else, and that includes a failure between
 `begin()` and spawning `run_turn` in `post_message`, where nothing else could
