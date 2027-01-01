@@ -252,6 +252,8 @@ CREATE TABLE IF NOT EXISTS outside_turns (
     received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     logged_at TIMESTAMPTZ
 );
+-- For a database made before the column was in the statement above.
+ALTER TABLE outside_turns ADD COLUMN IF NOT EXISTS related TEXT;
 CREATE INDEX IF NOT EXISTS outside_turns_waiting_idx
     ON outside_turns (conversation_id) WHERE logged_at IS NULL;
 CREATE INDEX IF NOT EXISTS outside_turns_logged_idx ON outside_turns (logged_at);
