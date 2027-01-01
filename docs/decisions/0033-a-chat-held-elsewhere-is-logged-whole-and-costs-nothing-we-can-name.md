@@ -116,3 +116,32 @@ model name.
 
 Not verified: a claude.ai chat. Whether its hooks may call a connector is not
 documented. Nor has any model called the read tools.
+
+## Amendment: the chat tools have an endpoint of their own, and a turn that wrote is the exception to "no row"
+
+Two things in the decision above changed when ADR 0034 let an outside chat
+write.
+
+**The seven tools are at `/mcp/chat`, not `/mcp`.** They were put beside
+`ingest`, `query`, `lint` and `reflect`, each of which starts an agent turn
+on the household's API key, and a chat model that can see a tool will
+sometimes call it. `/mcp` is back to those four. Nothing about who may call
+what changed. A connector or a hook set up against `/mcp` for these tools
+has to be pointed at the new path; this was moved before the first deploy of
+either, so there is none.
+
+**A turn that wrote to the wiki has a row in `conversation_turns`.** The
+rule was "no row, or every revert would list it as something it undoes". A
+turn that wrote is exactly what a revert must name, so it gets one, of kind
+`outside`, carrying its savepoint, and its `turn_done` carries `wrote`. A
+turn that only talked still has none. Neither has a row in `turn_outcomes`.
+
+Three smaller ones. `turn` is now optional on `log_turn`: an app that does
+not fill a turn id into its hooks has a reply matched to the message still
+waiting in that chat, and a reply with nothing waiting is refused rather
+than logged alone. `log_turn` reports `first` for the first message of a
+chat, which is how the plugin's hook knows to send the session its
+instructions. And `claude` is a third `source`, for a plugin that cannot
+know which Claude app it is running in.
+
+Measured: see the note on verification in ADR 0034.

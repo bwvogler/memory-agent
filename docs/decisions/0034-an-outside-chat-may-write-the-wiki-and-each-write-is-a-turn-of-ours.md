@@ -1,244 +1,267 @@
 # 0034 — An outside chat may write the wiki, and each stretch of writing is a turn of ours
 
-**Status:** proposed
+**Status:** accepted
 
 ## Context
 
-ADR 0033 (on `brian/outside-chats-over-mcp`, not yet merged) lets a chat held
-on claude.ai or in Claude Code read the wiki, the tasks and past chats over
-`/mcp`, and logs its turns here as a record. It writes nothing: the reads run
-no turn, and a logged chat has no Revert "since it wrote nothing here".
+ADR 0033 lets a chat held on claude.ai or in Claude Code read the wiki, the
+tasks and past chats, and logs its turns here as a record. It writes nothing:
+the reads run no turn, and a logged chat had no Revert "since it wrote nothing
+here".
 
 The wish behind it was wider: do the household's wiki work from a
 subscription chat, because every deployed turn is billed to
-`ANTHROPIC_API_KEY`. Reading and logging cover asking. They do not cover
-"add this to the recipes" or "file that", which still need a deployed turn
+`ANTHROPIC_API_KEY`. Reading and logging cover asking. They do not cover "add
+this to the recipes" or "file that", which still needed a deployed turn
 (`ingest`), on the key.
 
-This was first drafted as its own surface before that branch was seen: a
-second MCP server, service tokens per person, and its own record of turns.
-0033 settles each of those better and with measurements: one `/mcp`, the
-person's own sign-in through Managed OAuth, a derived chat id, `mcp_tool`
-hooks run end to end in Claude Code, and `outside_turns`. What is left to
-decide is writing.
+Three things found on the way shaped the answer.
+
+- **A chat model that can see a tool will sometimes call it.** 0033 put its
+  reads beside `ingest`, `query`, `lint` and `reflect`, each of which starts
+  a paid agent turn.
+- **Whether a plugin's hooks run depends on the Claude account.** A canary
+  plugin's hooks ran on an organisation's account, in the desktop app and on
+  a phone, and not at all on a personal one, which loaded the same plugin's
+  skill both times. The owner's decision: build on hooks, and accept a
+  fallback without them that does less.
+- **A plugin cannot ask for its server's address in a chat.** The plugin
+  format has `userConfig` for that and only Claude Code prompts for it.
 
 ## Decision
 
-**Add write tools for a person signed in as themselves, make the app take a
-turn of its own around them, and serve them with 0033's tools from an
-endpoint of their own, which a plugin built per household points at.**
+**A second MCP endpoint, `/mcp/chat`, carries everything a chat elsewhere
+needs and none of the four tools that start a paid turn. It adds write tools
+for a person signed in as themselves, and the app takes a turn of its own
+around each stretch of writing. A plugin, built per household from source in
+this repository, points at it and logs the chat with hooks.**
 
-**A second endpoint, `/mcp/chat`.** `/mcp` keeps `ingest`, `query`, `lint`
-and `reflect`, each of which starts a deployed turn on the key. A chat model
-that can see those will sometimes call them, and a plugin cannot hide tools
-on a server it connects to, so the split is made here: `/mcp/chat` carries
-0033's reads and `log_turn`, the tools below, and none of the four. That
-moves 0033's tools off `/mcp`, which is cheaper before its branch merges
-than after. The gate is unchanged: `MCP_OAUTH_EMAILS` and the person's own
-sign-in. A server cannot tell a plugin from any other client, so "only in
-the plugin" means "only at this path".
+**The endpoint.** `app/mcp_chat.py` is a second `FastMCP`, mounted ahead of
+`/mcp` because mounts match by prefix. 0033's reads and `log_turn` moved to
+it, so `/mcp` is back to `ingest`, `query`, `lint` and `reflect`. A plugin
+cannot hide a tool on a server it connects to and a server cannot tell a
+plugin from any other client, so the split is a path. The gate is unchanged:
+the same header, `MCP_OAUTH_EMAILS` and `MCP_CLIENT_IDS`.
 
-**The tools mirror the deployed agent's.** Same job, and the same argument
-names where one exists, so a skill's instructions read the same from either
-side: `wiki_read`, `wiki_list` and `wiki_grep` for `Read`, `Glob` and
-`Grep`; `wiki_search` for `mcp__wiki__search`; the `tasks_*` and `chats_*`
-tools for theirs.
+**The tools mirror the deployed agent's**, so a skill written for it reads
+nearly the same from outside: `wiki_read`, `wiki_list`, `wiki_grep` for
+`Read`, `Glob`, `Grep`; `wiki_write` and `wiki_edit` for `Write` and `Edit`;
+`wiki_search`, the `tasks_*` and `chats_*` tools for the in-process ones.
+`wiki_read` also reads an image skill's files under `image-skills/<name>/`,
+which are not in the wiki.
 
-**The write tools.** `wiki_write` (a whole file), `wiki_edit` (a replacement in
-one, done here as read, modify, write), and `tasks_add`, `tasks_update` and
-`tasks_note`. Paths go through `kb.resolve_kb_path`. No delete and no move:
-the deployed agent has neither without a permission card. A service token
-gets none of them, told apart by the token's subject as 0033 does for chats.
+**The write tools.** `wiki_write` (a whole page; an existing one needs
+`replace`), `wiki_edit` (an exact replacement, as `Edit`), and `tasks_add`,
+`tasks_update`, `tasks_note`. Markdown pages only, no path component starting
+with a dot, and the path resolved and checked for containment
+(`kb.resolve_kb_path`). No delete and no move. A service token gets none of
+them, told apart by the token's subject as 0033 does for chats. The task
+tools open no turn: the ledger is outside every savepoint, so there is
+nothing for a turn to make undoable.
 
-**A write opens a turn here, and that turn is what Revert undoes.** The
-first write in an outside chat calls `Registry.begin`, takes a savepoint and
-writes a `conversation_turns` row of kind `outside`. Later writes from the
-same chat join it. It ends when `log_turn` reports that chat's reply, or
-after `OUTSIDE_WRITE_IDLE_SECONDS` with no write, whichever is first, and
-then reindexes. A busy instance is a refusal naming who holds it, as `/mcp`
-answers today. Reads never wait.
+**A write opens a turn here, and that turn is what Revert undoes**
+(`app/outside_writes.py`). The first wiki write in a chat calls
+`Registry.begin`, takes a savepoint and writes a `conversation_turns` row of
+kind `outside`; later writes from the same person join it. Six rules:
+
+1. *No savepoint, no write.* A deployed turn answers anyway when its
+   savepoint fails. Here nothing else bounds the model, which this app did
+   not choose or prompt, so the write is refused.
+2. *Someone else's turn is not written into.* A busy instance is a refusal
+   naming who holds it. Savepoints are the whole workspace, so a write
+   during another turn would be undone with it.
+3. *The turn is the logged one.* Where hooks run, `UserPromptSubmit` has
+   already logged this turn's message, which `outside_turns` holds until the
+   reply. The write turn takes **that turn's id**, so the savepoint, the row
+   a revert reads and the logged events are one turn, and the reply's
+   `turn_done` carries `wrote` with the write's tool lines before it.
+4. *A write that would be refused opens nothing.* The path, the existing
+   page and the text to replace are checked before the instance is taken.
+5. *It ends at the reply, or by the wall clock.* `log_turn` with the reply
+   ends it. Otherwise `OUTSIDE_WRITE_IDLE_SECONDS` (120) after the last
+   write, compared against `time.time()` and not slept, because a suspended
+   machine ticks no timer and a chat left open must not hold the wiki.
+   More writing after that is a second turn with its own savepoint.
+6. *What was written is shown even when nothing was said.* A turn with no
+   logged message is written whole, when it ends, to a chat per person
+   titled "Written from Claude (chat not logged)", with its tool lines and a
+   Revert.
 
 This is the exception 0033 has to grow. It kept logged turns out of
 `conversation_turns` so a revert would not claim to undo what was said on
 claude.ai. A turn that wrote is exactly what a revert must name, so the row
-exists for those turns and only those, carrying the savepoint. The logged
-chat shows the write lines and a Revert on that turn; it is still not
-answerable from here.
+exists for those turns and only those. Still no row in `turn_outcomes`, no
+signal and no reflection: nobody here saw how the turn went, and a
+reflection is a paid turn. So Flag is refused on such a turn and a Revert of
+one files no signal bead.
 
-**The hold is short on purpose.** An outside chat can sit for an hour between
-a write and its reply. Holding from the first write to the reply would wedge
-the household behind a tab someone left open, so the idle bound is minutes,
-and a write after it opens a second turn with its own savepoint.
+**Hooks are the mechanism, and the fallback is inferior on purpose.**
 
-The host suspends the machine when no request has come for a while, and a
-call to `/mcp/chat` wakes it as any request does. A suspended machine ticks
-no timer, so the idle bound is read off the wall clock and checked when the
-next request arrives, as the pools' idle expiry is, and not left to a sleep
-that froze with the machine.
+| | with the plugin's hooks | without |
+|---|---|---|
+| the session's instructions | sent with the first message | the model is told to call `session_context` |
+| the chat | logged, every turn | not logged |
+| a write | shown on the message that asked for it | shown alone, in the "not logged" chat |
+| Revert | yes | yes |
 
-**No row in `turn_outcomes`, and no reflection.** As in 0033: nobody here saw
-how the turn went, and a reflection is a deployed turn on the key. A person's
-Revert files its bead as any revert does.
+On an account where hooks do not run, the plugin still installs the server
+and a skill whose description sends the model to `session_context`; a plain
+connector pointed at `/mcp/chat` gets the same from the server's
+`instructions`. Nothing asks a hookless model to log its own turns: it would
+log some and not others, and a record with holes reads as a record.
 
-**The instructions come with the session.** A `session_context` tool, called
-by a `SessionStart` hook where one runs and by the model otherwise, returns
-what a deployed turn is told: the guide, the skill listing, where folder
-guides are, the ledger rule. Hook context is capped at 10,000 characters, so
-it points at `wiki_read` for anything longer. `wiki_read` also reads an image
-skill's files, which are not in the wiki.
+**The instructions ride on the first message, not on `SessionStart`.**
+`session_context` returns what a deployed turn is told: how to read and
+write here, the household's guide, and the skill listing with the path
+`wiki_read` takes for each. It is kept under 9,000 characters, because hook
+context over 10,000 reaches the model as a file path. The obvious hook for
+it does not work: at launch `SessionStart` fires before a session's MCP
+servers are connected, and an `mcp_tool` hook there is an error on every
+start (measured, below). So `log_turn`, called by the `UserPromptSubmit`
+hook, answers a chat's **first** message with the context as
+`additionalContext`, and says nothing on later ones. The plugin keeps a
+`SessionStart` hook matched to `compact|clear` only, for when the first
+message's copy has just been dropped.
 
-**The plugin is source here, and each household gets a repository of its
-own that the deploy keeps current.** `plugin/` in this repository holds the
-manifest, `hooks/hooks.json` and `.mcp.json` with a placeholder where the
-server's address goes. `scripts/build_plugin.py` takes a household's URL and
-writes the plugin with the address and the version filled in. It cannot be
-one public plugin that asks for the address: the format has `userConfig`
-for that, and it is a Claude Code feature. Chat ignores an MCP server whose
-URL holds `${user_config.*}`, and Cowork does not prompt.
+A hook reads a tool's answer as hook output only when it is one JSON object.
+So a call that says which hook it is (`hook`) is answered in that shape,
+errors as a `systemMessage`, and a call from the model in plain words.
 
-So the built plugin is pushed to a repository per household, which is a
-marketplace holding that one plugin, and a person adds that repository once.
-After that an update is a push: a marketplace added from claude.ai follows
-its source. `deploy/bin/deploy_household.sh` builds and pushes after the
-app's own deploy has passed its health check, and only when the output
-differs from what the repository holds, so the plugin never runs ahead of
-the server it calls. The household module creates the repository, as it
-creates everything else a household has, and removing a household removes
-it. One repository per household and not one per operator listing several:
-a household's members are then given access to their own and no other, and
-the layout is the plain one, a marketplace at the root naming a plugin
-beside it. An uploaded zip stays possible and is nobody's routine.
+**The plugin is source here, built per household.** `plugin/` holds the
+manifest, `.mcp.json` with a placeholder address, three `mcp_tool` hooks and
+one skill. `scripts/build_plugin.py --url <address> --out <dir>` writes a
+household's copy as a marketplace at the root naming the plugin in a folder
+beside it, which is the layout claude.ai accepted for the canary. The
+address is the only thing about a household in it, and a test holds that:
+the repository it is pushed to is public, and the address opens nothing
+without a sign-in on that household's allowlist.
 
-Public by default. A private one was the first choice and does not work as
-well: to add a private repository on claude.ai, the person adding it
-connects their own GitHub account and gives the Claude GitHub App access to
-the repository, so every member of a household would need a GitHub account
-with access to it. What a public one publishes is the hostname, which is
-useless without a sign-in on `MCP_OAUTH_EMAILS`, and nothing else: the
-build puts no name, email or wiki text in it, and a test holds that.
-Private stays the operator's choice per household, for one whose members
-all have GitHub.
-
-**The app says how to install it.** The deploy passes the repository's
-address as `PLUGIN_REPO`, as it passes `APP_COMMIT`, and the page offers
-"Use from Claude": the address with a copy button and the three steps
-(Customize, Plugins, Add marketplace). Not a link that installs: no such
-link is documented. Unset, the entry is not drawn.
-
-**The plugin holds as little as possible, so most changes need no new
-plugin.** The address, three hooks (`SessionStart`, `UserPromptSubmit`,
-`Stop`) and nothing else. Instructions, the skill listing and every tool
-description come from the server, so they ship with a deploy.
-
-**Hooks are an addition, and the server's own instructions are the
-mechanism.** Whether a plugin's hooks run turned out to depend on the Claude
-account (see the note on verification), and the account they did not run on
-is the kind a household would use. So nothing may depend on a hook. The MCP
-server's `instructions`, which a client hands the model when it connects,
-say to call `session_context` before the first wiki tool and `log_turn`
-with the reply at the end of a turn that used one; `session_context`
-repeats the second. Where hooks run they do both without being asked, and
-`log_turn` takes the same turn twice without logging it twice. Where they
-do not, a turn the model forgets to log is missing from the record, and a
-write turn it forgets to close ends on the idle bound, which is what that
-bound is for. On such an account the plugin adds nothing a connector
-pointed at `/mcp/chat` would not, and that is a supported way to use it.
+The plugin says `source: "claude"`: one plugin is installed into every
+Claude app a person uses and a hook is not told which it is running in.
 
 **Versions, three rules.**
 
 - *The server only adds.* A tool or an argument at `/mcp/chat` is never
-  renamed or removed in place; a change of meaning is a new tool. An old
-  plugin keeps working against a new server, which is the direction that
-  happens by itself, since a merge deploys and nobody re-uploads a zip.
-- *The plugin says which contract it was built for.* The build writes an
-  integer, `PLUGIN_CONTRACT`, as a literal into each hook's input, and
-  `session_context` and `log_turn` take it. It is not the manifest's
-  `version`: a marketplace added from claude.ai uses the version claude.ai
-  records and does not read the manifest. Below the server's minimum,
-  `session_context` says to update the plugin, in the context the model
-  reads, and the tools still answer. A call with no number at all is a model
-  calling the tool itself, and is served.
-- *A test holds the two together.* The fast tier reads `plugin/hooks/
-  hooks.json` and fails if a hook names a tool `/mcp/chat` does not serve or
-  an input the tool does not take, as `REQUIRED_CHECKS` is held to `ci.yml`.
-  The manifest's `version` is the app's commit, written by the build, so
-  Claude Code sees a new build as an update.
+  renamed, removed or made required; a change of meaning is a new tool. An
+  old plugin keeps working against a new server, which is the direction
+  that happens by itself.
+- *The plugin says which contract it was built for.* Each hook sends
+  `contract`, an integer (`mcp_chat.PLUGIN_CONTRACT`). Below
+  `MIN_PLUGIN_CONTRACT` the session is told to update the plugin and the
+  tools still answer. It is not the manifest's `version`, which is the
+  app's commit so an installed copy sees a new build as an update.
+- *A test holds the two together.* `tests/test_plugin.py` reads
+  `plugin/hooks/hooks.json` and fails if a hook names a tool `/mcp/chat`
+  does not serve, sends an argument the tool does not take, or names the
+  server any way but `plugin:<plugin>:<server>`.
 
 ## Consequences
 
-The operator's repository gains a credential that can push to each
-household's plugin repository, and the deploy a step that can fail after
-the app is already up. That step failing fails the run and leaves the old
-plugin in place, which the server still serves, by the first version rule.
+A model this app did not choose writes to the household's wiki. Hand-written
+guards do less for it than for a deployed turn: there is no shell, so ADR
+0007's append hazard cannot arise, but the deferred-work check has no `Stop`
+to hang on, and the model may ignore a `GUIDE.md`. What bounds a bad write
+is the savepoint and the Revert, which is why rule 1 refuses without one and
+why this change also had to fix Revert (the amendment in ADR 0003).
 
-Adding the plugin does not connect it. On claude.ai a plugin's remote server
-works once it is connected under Connectors, and on a work account an owner
-decides whether members may add plugins at all.
+An outside write holds the instance for up to the idle bound after its last
+write. A message sent in the household's app during that time is queued
+behind it, as behind any turn, and is told who is writing from another
+Claude app.
 
-Hand-written guards do less here than for a deployed turn. There is no shell,
-so ADR 0007's append hazard cannot arise, and the deferred-work check has no
-`Stop` to hang on. The model outside is not one this app chose or prompted
-beyond `session_context`, and it may ignore a `GUIDE.md`. What bounds a bad
-write is the savepoint and the Revert.
+A busy instance refuses the write and the model has to say so and try again.
+A reflection is not paused for it, as it is for a message typed in the app.
 
-What a chat's reply said between its tool calls is still not logged: `Stop`
-reports the last message only.
+The related-pages note is not put in front of an outside message, and hand
+edits since the last message are not reported to it.
+
+A write is attributed to whoever signed in and lands in a wiki everyone
+reads. 0033's point about which account to install on applies with more
+weight once the chat can write.
 
 The plan card, the question card, `ask_user`, `locate_user`, schedules and
 the household's Google account stay with deployed turns.
 
-A write is attributed to whoever signed in, and lands in a wiki everyone
-reads. 0033's point about which account to install on applies with more
-weight once the chat can write.
+## Not built
+
+Each is an issue on this repository, named in the pull request:
+
+- a plugin repository per household, created with the household and pushed
+  by the deploy after its health check, so an update is a push and the
+  plugin never runs ahead of its server. Until then a built plugin is
+  pushed by hand or uploaded as a zip;
+- the app saying how to install it (the repository's address, a copy button
+  and the three steps), since no link that installs a plugin is documented;
+- delete and move tools;
+- pausing a reflection for an outside write.
 
 ## Rejected
 
 **A subscription token in the deployed Agent SDK.** One environment variable
-and no code. Anthropic's published position is that products on the Agent SDK
-use API keys, and this app serves a household.
+and no code. Anthropic's published position is that products on the Agent
+SDK use API keys, and this app serves a household.
 
-**Holding the instance from the prompt.** Simpler, and it wedges everyone
-behind an idle chat.
+**Holding the instance from the prompt to the reply.** Simpler, and it
+wedges everyone behind a chat someone left open.
+
+**One public plugin that asks for the address.** `userConfig` prompts only
+in Claude Code; chat ignores a server whose address uses it.
+
+**A private plugin repository.** To add one on claude.ai the person adding
+it connects their own GitHub account and gives the Claude GitHub App access
+to the repository, so every member of a household would need a GitHub
+account with access to it.
+
+**Asking a hookless model to log its own turns.** See above.
 
 ## Note on verification
 
-Nothing here is built or run. Taken from 0033's own measurements, not
-repeated: `mcp_tool` hooks on `UserPromptSubmit` and `Stop` in Claude Code
-2.1.358 reaching `/mcp`. Reported by the owner from a claude.ai chat: plugin
-`command` hooks fire there, all five kinds tried. Still unknown, as 0033
-says: whether a claude.ai hook may call a connector, which decides whether
-`session_context` and `log_turn` run by themselves there or the model has to
-be asked to call them. Read from the documentation only: that `SessionStart`
-accepts an `mcp_tool` hook, and the 10,000-character cap.
+**Run here, with Claude Code 2.1.358, the plugin built by
+`scripts/build_plugin.py`, a stand-in Messages API and the real image with
+its real Postgres and mount.** One prompt: the `UserPromptSubmit` hook
+logged the message and its answer reached the model as context (the guide,
+the skills and the chat's id were in the model's first request); the model
+called `wiki_write` with that id; the `Stop` hook logged the reply. In a
+headless browser the logged chat showed the message, one write step, the
+reply, "Logged from Claude" and a Revert button; clicking it removed the
+page. With no plugin and only the server connected, the server's
+`instructions` were in the model's request, the write held the instance,
+and eight seconds after it (the bound set short for the run) the turn ended
+and appeared in the "not logged" chat with a Revert.
 
-Also read from the documentation only, on 2026-12-31, and none of it tried:
-that chat and Cowork install a plugin from an uploaded zip or a git
-repository added as a marketplace; that a marketplace may list a plugin by a
-relative path or a `git-subdir` source, stated for Claude Code and for an
-organisation's sync and not for a marketplace a person adds on claude.ai;
-which is why the plugin repository's layout is the simplest one, and it is
-still to be tried there;
-that `userConfig` prompts only in Claude Code; and how versions are compared.
-That adding a private repository needs the adder's own GitHub account is
-the overview page's wording; that a member without one therefore cannot is
-inferred from it. No price is stated for the Claude GitHub App. Whether
-Terraform can add a repository to an App installation on a personal account
-was not confirmed, and a public repository does not need it.
-The same page says chat ignores plugin hooks "except in the unified Claude
-experience", which the owner's test contradicts or falls under. Whether
-people on a personal plan may upload a plugin is inferred from the page
-naming no restriction.
+**Measured in that run and not assumed:** a plugin's server is named
+`plugin:household-wiki:wiki` in a hook and its tools
+`mcp__plugin_household-wiki_wiki__*`; `${session_id}`, `${prompt_id}`,
+`${prompt}` and `${last_assistant_message}` are filled in; a JSON object
+returned as a tool's text is taken as hook output; and a `SessionStart`
+`mcp_tool` hook at startup fails with "mcp_tool hooks are not available for
+the 'SessionStart' hook event (no MCP client context)". Whether it runs
+after a compaction or a `/clear`, as the hooks reference says, was not
+tried.
 
-Tried by the owner on 2026-12-31 with a canary plugin whose hooks only
-report that they fired. On an organisation's account its hooks ran in the
-desktop app and on a phone. On a personal account they did not run at all,
-in a new chat, for the plugin installed from a repository or from an
-uploaded zip, and the same account's chats loaded the plugin's skill both
-times. So a marketplace at a repository's root naming a plugin in a folder
-beside it is accepted, and hooks follow the account, not the app or the
-way the plugin was installed. Not tried: a repository-installed plugin's
-hooks on the account where hooks run, a push reaching an installed plugin,
-and anything through `instructions`.
+**The first such run is how the Revert defect was found**: the page the
+reverted turn had created was still there.
+
+**Fast tier:** `tests/test_outside_writes.py` (real Postgres, a directory
+for the wiki) holds the six rules, and `tests/test_plugin.py` the plugin to
+the server.
+
+**Tried by the owner on 2026-12-31** with a canary plugin: hooks follow the
+account, as above, and a marketplace at a repository's root naming a plugin
+in a folder beside it is accepted by claude.ai.
+
+**Not tried, and each needs the owner's accounts after a deploy:** an
+`mcp_tool` hook calling this server from claude.ai, which is the whole of
+logging there; Managed OAuth discovery at the `/mcp/chat` path; whether
+claude.ai fills `${prompt_id}` (`log_turn` works without it, by matching a
+reply to the message still waiting); whether a push reaches an installed
+plugin; and whether a real model follows the server's `instructions`. The
+container tier was not run here, since this sandbox cannot build the image
+unmodified; CI runs it.
+
+Read from the documentation only, on 2026-12-31: that `userConfig` prompts
+only in Claude Code, how a private repository is added on claude.ai, and
+the 10,000-character cap on hook output.
 
 ## Amendments
 

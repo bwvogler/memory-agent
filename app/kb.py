@@ -488,11 +488,29 @@ async def file_at_savepoint(name: str, path: Path) -> str | None:
 
 
 async def undo_to_savepoint(name: str) -> bool:
-    """Roll the knowledge base back to a named savepoint via git reset."""
+    """Roll the knowledge base back to a named savepoint via git reset.
+
+    Everything is staged first, and that is what makes the reset take a page
+    created since the savepoint: `reset --hard` removes a file the index
+    knows and the target does not, and leaves one git has never been told
+    about. Without it, reverting the newest turn put back every page it
+    changed and kept every page it made - measured on the real stack, where
+    the page a reverted turn wrote was still in the tree. A turn further back
+    did not show it, because a later savepoint had staged its pages. If the
+    staging fails the reset still runs, and does what it did before.
+    """
     target = await _savepoint_sha(name)
     if not target:
         log.warning("savepoint %s not found in git history", name)
         return False
+    rc, _, err = await _run(*_git_args(), "add", "-A")
+    if rc != 0:
+        log.warning(
+            "could not stage the workspace before reverting to %s, so pages "
+            "created since then will be left in place: %s",
+            name,
+            err,
+        )
     rc2, _, err = await _run(
         *_git_args(), "reset", "--hard", target, timeout=RESET_TIMEOUT_SECONDS
     )

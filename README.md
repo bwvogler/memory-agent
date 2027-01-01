@@ -213,35 +213,45 @@ fly secrets set MCP_OAUTH_EMAILS=alice@example.com,bob@example.com
 See `docs/decisions/0014`'s amendment for what this does and does not change
 about identity.
 
-**Reading the wiki from Claude, and logging chats held there.** A person
-connected this way also gets direct tools: search and read the wiki, the task
-list and earlier chats, and log a chat from claude.ai or Claude Code beside
-the ones held here. A logged chat is attributed to whoever signed in, whatever
-account they use at the other end, and **everyone in the household can read
-it**. For Claude Code, give the sign-in a fixed port and add its callback to
-the same Allowed redirect URIs:
+**Working in the wiki from Claude, on your own subscription.** A person
+connected this way can also do the household's wiki work from a chat on
+claude.ai or in Claude Code, where no turn is billed to this app's API key.
+That has its own address, `/mcp/chat`: search and read the wiki, the task
+list and earlier chats, write and edit pages, file tasks, and have the chat
+logged beside the ones held here. It carries none of `ingest`, `query`,
+`lint` and `reflect`, which stay on `/mcp` and each start a paid turn.
+
+Everyone in the household can read a logged chat, and sees every page
+written this way in their app with a Revert button. A chat and a write are
+attributed to whoever signed in, whatever account they use at the other end.
+
+The way in is a plugin, built for your address:
 
 ```bash
-claude mcp add --transport http --callback-port 8765 \
-  memory-agent https://app.yourdomain.com/mcp
-# Allowed redirect URI: http://localhost:8765/callback
+scripts/build_plugin.py --url https://app.yourdomain.com --out ../wiki-plugin
 ```
 
-Add it inside one project and it is offered only there. Logging is done by
-two `mcp_tool` hooks, on `UserPromptSubmit` and `Stop`, that call `log_turn`:
+That directory is a marketplace holding one plugin. Push it to a repository
+and add the repository in Claude (Customize → Plugins → Add marketplace), or
+zip its `plugin/` folder and upload that. Then connect the plugin's server
+under Connectors and sign in. In Claude Code, `claude --plugin-dir
+../wiki-plugin/plugin` loads it directly; give the sign-in a fixed port and
+add its callback (`http://localhost:8765/callback`) to the same Allowed
+redirect URIs. The repository can be public: the build writes your address
+into it and nothing else, and the address opens nothing without a sign-in on
+your allowlist.
 
-```json
-{"type": "mcp_tool", "server": "memory-agent", "tool": "log_turn", "input": {
-  "source": "claude-code", "account": "personal",
-  "chat": "${session_id}", "turn": "${prompt_id}", "message": "${prompt}"}}
-{"type": "mcp_tool", "server": "memory-agent", "tool": "log_turn", "input": {
-  "source": "claude-code", "account": "personal",
-  "chat": "${session_id}", "turn": "${prompt_id}",
-  "reply": "${last_assistant_message}",
-  "model": "${model}", "effort": "${effort.level}"}}
-```
+The plugin's hooks log each turn and hand the chat the household's guide and
+skills with its first message. **Whether a plugin's hooks run depends on the
+Claude account**: they did on an organisation's account and not on a
+personal one. Without them, or with a plain connector pointed at
+`https://app.yourdomain.com/mcp/chat` and no plugin, reading and writing
+still work and a write can still be reverted, but the chat is not logged:
+the household sees what was written and not what was said.
 
-See `docs/decisions/0033`.
+`OUTSIDE_WRITE_IDLE_SECONDS` (120) is how long such a chat holds the wiki
+after its last write if its reply has not been logged; messages sent in the
+app wait for it. See `docs/decisions/0033` and `0034`.
 
 **Why there is no tunnel here.** Cloudflare's own advice is to enforce Access at
 a tunnel ingress as well as at the application. That advice does not survive
@@ -442,10 +452,14 @@ app/
   kb.py              Mount health, savepoints, undo, operation log
   turns.py           Detached turns with replayable event buffers
   mcp_catalog.py     Outbound MCP servers: defined in the image, keyed from env
+  mcp_chat.py        /mcp/chat: the wiki for a chat held in another Claude app
+  outside.py         Logging such a chat; outside_writes.py, its wiki writes
   session_store.py   Postgres transcript persistence
   main.py            HTTP surface
 static/index.html    Minimal chat UI, SSE, per-turn revert button
 skills/kb-curator/   Teaches the agent how to tend the knowledge base
+plugin/              The Claude plugin that connects to /mcp/chat, before its
+                     address is filled in by scripts/build_plugin.py
 scripts/             Operational tooling: mount-kb.sh, fly.sh, prod_query.py,
                      kb_guard_hook.py (the laptop-side guards), plus the
                      original Phase 0 de-risking spikes
