@@ -148,3 +148,64 @@ If hourly ticks are dropped at the same rate, the timer is the wrong one, and
 the Cloudflare Worker rejected above is the replacement: `scripts/tick.sh` holds
 all the logic, and only what starts it would change. What decides it is the
 workflow's own run history.
+
+## Amendment: the first run after a long sleep froze the app, and the mount was why
+
+On 30 December 2026 the timer woke the machine after about eight hours
+suspended and a schedule was due. From the moment its run started, `/healthz`
+timed out or answered 503 for about sixteen minutes, and then the app was well
+again. Anyone who opened it in that time was locked out.
+
+The host suspends the machine with its database connections open, and the
+database closes its end while it sleeps. The app's own pools were already
+built for that: a statement is given seconds, the connection is terminated
+and the read retried. TigerFS is not. A file operation on the mount is a query
+on one of its connections, and on a dead one it waited until the kernel gave
+up resending, which at Linux's default of 15 retries is about sixteen minutes.
+The first such operation a turn makes is `Path.exists()` in
+`agent.retire_memory_file`, and `_run_turn` called it on the event loop. So
+nothing else in the process ran: no request, no health check, and not the
+turn's own fifteen-minute timeout, which is a timer on that loop.
+
+Reproduced on the real image with a local Postgres, by dropping every packet
+on the connections that existed and letting new ones through. Unchanged code
+froze for 948 seconds; production's gap was between 955 and 1,009. A stack
+dump of the frozen process named that line. With the kernel's limit lowered
+the freeze was shorter in proportion, which is what says the length is the
+kernel's and not TigerFS's own thirty-second query timeout.
+
+A scheduled run met it first only because it is the one turn that starts the
+second the machine wakes. A person's first message after a long sleep went
+the same way.
+
+**Two changes, and each covers what the other cannot.**
+
+- **A turn's file operations on the mount run in threads.**
+  `retire_memory_file`, building the options (which reads the guide and every
+  skill's description), the reflection guard's reads, a ticked checkbox and
+  the check that the open page still exists. `/healthz` asks the mount through
+  `kb.mount_health`: in a thread, given two seconds, and one probe at a time,
+  so a mount that stays silent costs one thread. A silent mount is reported as
+  not mounted, which is a 503, and `scripts/tick.sh` already treats a failed
+  request as busy and asks again. `tests/test_mount_off_loop.py` reads every
+  `async def` in `app/` and fails on a direct call to a function that touches
+  the mount; its list of exceptions is the three calls to
+  `evolve.finalise_changes` and startup (issue #149).
+- **`entrypoint.sh` lowers `tcp_retries2` to 6 before it mounts,** about 25
+  seconds. Threads alone leave the app answering while the run itself waits
+  out sixteen minutes and then its timeout. `TCP_RETRIES2` overrides it and
+  empty leaves the kernel's value. `/healthz` reports `tcp_retries2`, because
+  a host may refuse the write and the app starts regardless.
+
+`tests/test_mount_stall.py` is the container-tier test: it stops every
+Postgres backend, which silences the connections the way a sleep does, sends
+a message and requires `/healthz` to keep answering for 25 seconds. On the
+code before this it fails, with the health check unanswered from 10 seconds
+on.
+
+Not measured: a real suspend on Fly, which the test and the reproduction
+stand in for. Whether Fly lets the entrypoint write `tcp_retries2` is not
+known; the compose stack does not, and says so in its log. And the two were
+not timed together at the production setting: lowered limit and threads
+together were run once, at 8 retries, where the message's turn started 120
+seconds after it was sent and the app answered throughout.

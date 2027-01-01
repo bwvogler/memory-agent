@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -141,8 +142,76 @@ def probe_control_surface() -> dict[str, bool]:
         found[MOUNT_PROBE] = (mount_root() / MOUNT_PROBE).exists()
     except OSError:
         found[MOUNT_PROBE] = False
-    found["git_savepoints"] = Path(GIT_DIR).is_dir()
+    found["git_savepoints"] = _git_dir_exists()
     return found
+
+
+# How long /healthz waits for the mount to say it is there.
+MOUNT_PROBE_SECONDS = 2.0
+
+# Held by the one probe that may be waiting on the mount. A lock and not a
+# task, because the wait is in a thread and a thread cannot be cancelled.
+_mount_probe = threading.Lock()
+
+
+def tcp_retries2() -> int | None:
+    """The kernel's resend limit for an unanswered connection, for /healthz.
+
+    `entrypoint.sh` lowers it so a database connection that died while the
+    machine was suspended is given up on in seconds and not sixteen minutes.
+    Reported because a host may refuse that write, and the only other sign
+    is a scheduled run that waits out its whole timeout.
+    """
+    try:
+        return int(Path("/proc/sys/net/ipv4/tcp_retries2").read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _git_dir_exists() -> bool:
+    return Path(GIT_DIR).is_dir()
+
+
+@dataclass(frozen=True)
+class MountHealth:
+    """What /healthz says about the mount."""
+
+    mounted: bool
+    control_surface: dict[str, bool]
+    exposes: list[str] | None
+
+
+async def mount_health(wait: float | None = None) -> MountHealth:
+    """Everything /healthz asks of the mount, off the event loop and bounded.
+
+    Each is a file operation on the FUSE mount, and one of those waits for as
+    long as TigerFS does. /healthz is what the host's check, the deploy and
+    the hourly timer all call, so it must answer whatever the mount is doing:
+    a mount that has not answered within `wait` is reported as not live, which
+    is what it is. At most one probe waits at a time, so a mount that stays
+    silent costs one thread and not one per request.
+    """
+    # The volume and a cached list: neither can wait on the mount.
+    silent = MountHealth(
+        mounted=False,
+        control_surface={MOUNT_PROBE: False, "git_savepoints": _git_dir_exists()},
+        exposes=_exposed,
+    )
+    if not _mount_probe.acquire(blocking=False):
+        return silent
+
+    def probe() -> MountHealth:
+        try:
+            return MountHealth(is_mounted(), probe_control_surface(), exposed_tables())
+        finally:
+            _mount_probe.release()
+
+    wait = MOUNT_PROBE_SECONDS if wait is None else wait
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(probe), wait)
+    except TimeoutError:
+        log.warning("the KB mount did not answer a probe within %.1fs", wait)
+        return silent
 
 
 # Every git and bd call here is bookkeeping that normally takes well under a

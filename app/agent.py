@@ -1598,8 +1598,14 @@ async def run_reflection(
                 prompt = f"{resume_note(kept or [])}\n\n{prompt}"
             async for message in query(
                 prompt=prompt,
-                options=_reflection_options(
-                    user_slug, turn, no_skill_failures, resume=resume
+                # In a thread, for the reason _run_turn gives: it reads the
+                # skills off the mount.
+                options=await asyncio.to_thread(
+                    _reflection_options,
+                    user_slug,
+                    turn,
+                    no_skill_failures,
+                    resume=resume,
                 ),
             ):
                 for kind, data in _render(message):
@@ -2772,7 +2778,13 @@ async def _run_turn(
                 )
 
             # Before the savepoint, so reverting this turn does not undo it.
-            retire_memory_file()
+            # In a thread, like every file operation on the mount from here
+            # on: this is the first one a turn makes, and after the host has
+            # suspended the machine it waits on a database connection that
+            # died in the meantime. On the event loop that wait froze the
+            # whole app for sixteen minutes (tests/test_mount_stall.py), and
+            # the timeout above could not end it.
+            await asyncio.to_thread(retire_memory_file)
             savepoint = f"turn-{turn.id}"
             if await kb.create_savepoint(savepoint):
                 turn.savepoint = savepoint
@@ -2823,8 +2835,14 @@ async def _run_turn(
 
             async for message in query(
                 prompt=_input_stream(turn, prompt, images, found),
-                options=_options(
-                    user_slug, resume, turn, effort=await _effort_for(turn, asked)
+                # In a thread: it reads the guide and every skill's
+                # description off the mount to build the system prompt.
+                options=await asyncio.to_thread(
+                    _options,
+                    user_slug,
+                    resume,
+                    turn,
+                    effort=await _effort_for(turn, asked),
                 ),
             ):
                 # Before _render: this frame is the first thing said after

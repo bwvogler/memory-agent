@@ -880,6 +880,27 @@ the inbox the moment the CLI takes it, and the CLI may answer it in the current
 run or a run of its own, so a pending prompt closes the stream only after a
 quiet `INPUT_IDLE_GRACE_SECONDS`. See `tests/test_stuck_turns.py`.
 
+**A file operation on the mount can wait sixteen minutes, so none may run on
+the event loop.** The host suspends the machine with its database connections
+open and the database closes its end. The app's pools notice in seconds;
+TigerFS waits until the kernel stops resending. `_run_turn` called
+`retire_memory_file()` on the loop, whose `Path.exists()` is the first thing a
+turn asks the mount, and the first scheduled run after a long sleep froze the
+whole app for that long: no request, no health check, and not the turn's own
+timeout, which is a timer on the loop. Reproduced locally at 948 seconds.
+Two things now, and both are needed. A turn's mount operations go through
+`asyncio.to_thread`, and `/healthz` asks the mount through `kb.mount_health`
+(a thread, two seconds, one probe at a time; a silent mount is a 503).
+`tests/test_mount_off_loop.py` reads every `async def` in `app/` and fails on
+a direct call to a function in its `MOUNT_CALLS`: **add a new function that
+touches the mount to that set.** Its exceptions are `evolve.finalise_changes`
+and startup (issue #149). And `entrypoint.sh` sets `tcp_retries2` to 6 before
+mounting, about 25 seconds, or the app would answer while the run itself
+waited out its timeout; `/healthz` reports the value, since a host may refuse
+the write. `tests/test_mount_stall.py` (container tier) stops every Postgres
+backend and requires `/healthz` to keep answering. Not seen on Fly. See the
+last amendment in `docs/decisions/0030`.
+
 That split decides how you reach each tier from a laptop. The KB mounts locally
 (`scripts/mount-kb.sh`, which now names the database and makes production
 opt-in). The volume, and the deployed task ledger, need `scripts/fly.sh` —
@@ -2895,6 +2916,10 @@ offered on meaning alone.
 `REVIEW_MAX_PER_DAY` (3) is how many turns that went well may be reviewed for
 a skill worth keeping per 24 hours; each is a whole agent turn, and 0 turns
 reviews off without touching reflection on failures.
+
+`TCP_RETRIES2` (6) is read by `entrypoint.sh`, not the app: how many times
+the kernel resends on a connection nobody answers, which is how long a read
+of the mount waits on a dead one. Empty leaves the kernel's 15.
 
 `SCHEDULE_MAX_RUNS_PER_DAY` (8) is how many scheduled runs may start per 24
 hours across every schedule; 0 turns the scheduler off.

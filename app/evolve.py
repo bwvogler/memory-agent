@@ -748,7 +748,8 @@ def write_guard_for(
 
             current: str | None
             try:
-                current = path.read_text(encoding="utf-8")
+                # In a thread: a read of the mount can wait on the database.
+                current = await asyncio.to_thread(path.read_text, encoding="utf-8")
             except FileNotFoundError:
                 current = None
             except OSError as exc:
@@ -779,7 +780,7 @@ def write_guard_for(
                 )
             reason = check_edit(path, current, proposed, wide=wide_remit(turn))
             if reason is None and current is None:
-                reason = _creation_refusal(path, skill)
+                reason = await asyncio.to_thread(_creation_refusal, path, skill)
             if reason:
                 hint = _allowed(path, wide=wide_remit(turn))
                 return _deny_write(turn, f"Refused: {reason}.\n\n{hint}")
