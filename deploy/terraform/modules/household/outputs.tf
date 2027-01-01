@@ -27,3 +27,8 @@ output "mcp_client_secret" {
   value       = one(cloudflare_zero_trust_access_service_token.mcp[*].client_secret)
   sensitive   = true
 }
+
+output "site_handle" {
+  description = "The household's handle on the public sites app. Null unless it has tables and the operator has such an app."
+  value       = local.sites ? local.handle : null
+}

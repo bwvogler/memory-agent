@@ -103,8 +103,8 @@ out in full; `REPO` below is the repository root.
    cd SCRATCH/pr-<pr>
    env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN \
      REPO/.venv/bin/python -m pytest -q tests/test_x.py   # or the whole fast tier
-   REPO/.venv/bin/ruff check app tests
-   REPO/.venv/bin/ty check app tests --python REPO/.venv
+   REPO/.venv/bin/ruff check app publicsite tests
+   REPO/.venv/bin/ty check app publicsite tests --python REPO/.venv
    ```
    The pinned tools in `.venv`, never a system `ruff`. No `.venv`: say so in
    `not_checked`; do not install one.

@@ -17,7 +17,8 @@ on:
       household:
         description: >-
           Deploy this household even if it already runs the commit (its name
-          in households.json). Leave empty to deploy only what is behind.
+          in households.json, or public-site for the public sites app).
+          Leave empty to deploy only what is behind.
         required: false
         default: ""
   schedule:
@@ -42,6 +43,8 @@ jobs:
     outputs:
       deploy: ${{ steps.plan.outputs.deploy }}
       any: ${{ steps.plan.outputs.any }}
+      site: ${{ steps.plan.outputs.site }}
+      site_any: ${{ steps.plan.outputs.site_any }}
       sha: ${{ steps.plan.outputs.sha }}
       head_ref: ${{ steps.operator.outputs.head_ref }}
       repo: ${{ steps.operator.outputs.repo }}
@@ -97,6 +100,7 @@ jobs:
           # shellcheck disable=SC2086 # OWN is a list of flags
           python3 app/scripts/deploy_plan.py \
             --registry households.json \
+            --operator operator.json \
             --app-dir app \
             --repo "$APP_REPO" \
             --sha "$sha" \
@@ -165,3 +169,41 @@ jobs:
           FLY_API_TOKEN: ${{ secrets[format('FLY_API_TOKEN_{0}', matrix.household.secret_suffix)] }}
           TYPESAFE_API_KEY: ${{ secrets[format('TYPESAFE_API_KEY_{0}', matrix.household.secret_suffix)] }}
         run: deploy/bin/deploy_household.sh
+
+  site:
+    name: site deploy
+    # The public sites app, if operator.json names one: a second program in
+    # the app repository (publicsite/), planned from the commit it reports
+    # and against its own paths, so that changing it restarts nobody's wiki.
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.outputs.site_any == 'true' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-public-site
+      cancel-in-progress: false
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.plan.outputs.repo }}
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - uses: superfly/flyctl-actions/setup-flyctl@1.5
+        with:
+          version: 0.5.31
+
+      - name: Deploy and verify
+        env:
+          FLY_APP: ${{ fromJSON(needs.plan.outputs.site).fly_app }}
+          APP_URL: ${{ fromJSON(needs.plan.outputs.site).url }}
+          FLY_REGION: ${{ fromJSON(needs.plan.outputs.site).fly_region }}
+          APP_COMMIT: ${{ needs.plan.outputs.sha }}
+          HEAD_REF: ${{ needs.plan.outputs.head_ref }}
+          CONFIG_REPO: ${{ github.repository }}
+          CONFIG_REF: ${{ github.ref_name }}
+          CONFIG_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          TOKEN_HINT: the repository secret FLY_API_TOKEN_PUBLIC_SITE
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_PUBLIC_SITE }}
+        run: deploy/bin/deploy_public_site.sh

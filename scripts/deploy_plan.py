@@ -74,8 +74,25 @@ INFRA_KEYS = (
     "sessions_database",
     "neon_pooled",
     "mcp_identity_email",
+    "tables",
+    "site_handle",
 )
 UNIQUE = ("name", "fly_app", "url", "bead_prefix", "environment")
+
+# The public sites app (publicsite/, docs/decisions/0032): one per operator,
+# named by a `public_site` object in operator.json. Its keys are checked here
+# for the reason INFRA_KEYS are, and held to the public_site module's
+# variables.tf by a test.
+SITE = "public_site"
+SITE_KEYS = ("fly_app", "hostname", "proxied", "fly_region", "preview_origins")
+# The name it is asked for by, and its deploy token is stored under
+# (FLY_API_TOKEN_PUBLIC_SITE), so no household may have it.
+SITE_NAME = "public-site"
+FLY_APP = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+# A household's handle on that app: the same rule as publicsite/config.py's
+# HANDLE and RESERVED, which a test holds these to.
+HANDLE = re.compile(r"[a-z][a-z0-9-]{1,29}")
+RESERVED_HANDLES = frozenset({"auth", "static", "preview", "healthz", "api", "favicon"})
 
 # The jobs .github/workflows/ci.yml runs on every push, by the names
 # GitHub shows. A caller outside that workflow has no `needs:` to wait on
@@ -98,6 +115,8 @@ IMAGE_RELEVANT = re.compile(
     r"^(app/|static/|skills/|bootstrap/|scripts/|entrypoint\.sh$|Dockerfile$"
     r"|fly\.toml$|requirements\.txt$|docs/shipped-beads\.jsonl$)"
 )
+# The public sites app is built from its own directory and nothing else.
+SITE_RELEVANT = re.compile(r"^publicsite/")
 
 
 class RegistryError(ValueError):
@@ -157,6 +176,90 @@ def load(path: Path) -> list[dict[str, Any]]:
                 raise RegistryError(f"{where}: {f} {h[f]!r} is used twice")
             values.add(h[f])
     return households
+
+
+def handle_of(household: dict[str, Any]) -> str | None:
+    """The household's handle on the public sites app, if it has tables."""
+    infra = household.get(INFRA)
+    if not isinstance(infra, dict) or infra.get("tables") is not True:
+        return None
+    return str(infra.get("site_handle") or household["name"])
+
+
+def check_handles(households: list[dict[str, Any]]) -> None:
+    """Refuse a handle the public app would not serve, or two alike.
+
+    A handle is the first part of every address a household has there, and
+    of the secret its credential is kept under. Terraform checks each
+    household's by itself; only the registry can see two that are the same.
+    """
+    seen: dict[str, str] = {}
+    for h in households:
+        handle = handle_of(h)
+        if handle is None:
+            continue
+        if not HANDLE.fullmatch(handle) or handle in RESERVED_HANDLES:
+            raise RegistryError(
+                f"household {h['name']!r}: site handle {handle!r} must be a "
+                "lowercase letter then 1-29 lowercase letters, digits or "
+                f"hyphens, and not one of {sorted(RESERVED_HANDLES)}; set "
+                f"{INFRA}.site_handle"
+            )
+        if handle in seen:
+            raise RegistryError(
+                f"household {h['name']!r}: site handle {handle!r} is "
+                f"{seen[handle]!r}'s too; set {INFRA}.site_handle on one"
+            )
+        seen[handle] = h["name"]
+
+
+def load_site(path: Path, households: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """operator.json's public sites app, or None if the operator has none."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise RegistryError(f"{path}: {e}") from e
+    site = data.get(SITE) if isinstance(data, dict) else None
+    if site is None:
+        return None
+    where = f"{path}: {SITE}"
+    if not isinstance(site, dict):
+        raise RegistryError(f"{where} must be an object")
+    unknown = sorted(set(site) - set(SITE_KEYS))
+    if unknown:
+        raise RegistryError(
+            f"{where} has unknown keys {unknown}; "
+            f"the ones it reads are {sorted(SITE_KEYS)}"
+        )
+    app = site.get("fly_app")
+    if not isinstance(app, str) or not FLY_APP.fullmatch(app):
+        raise RegistryError(f"{where}: fly_app must be a Fly app's name")
+    for h in households:
+        if h["fly_app"] == app:
+            raise RegistryError(
+                f"{where}: fly_app {app!r} is household {h['name']!r}'s"
+            )
+        if h["name"] == SITE_NAME:
+            raise RegistryError(
+                f"{where}: a household is named {SITE_NAME!r}, which is the "
+                "name the public sites app is deployed and its token stored under"
+            )
+    return site
+
+
+def site_target(site: dict[str, Any], default_region: str) -> dict[str, Any]:
+    """What the deploy job needs to know about the public sites app.
+
+    Its health is read at the app's own fly.dev address, which exists as soon
+    as the app does and does not wait for a certificate.
+    """
+    return {
+        "name": SITE_NAME,
+        "fly_app": site["fly_app"],
+        "url": f"https://{site['fly_app']}.fly.dev",
+        "fly_region": str(site.get("fly_region") or default_region or ""),
+        "secret_suffix": secret_suffix(SITE_NAME),
+    }
 
 
 def secret_suffix(name: str) -> str:
@@ -331,6 +434,7 @@ def decide(  # noqa: PLR0913 - one argument per fact the answer depends on
     *,
     reachable: bool = True,
     event: str = "dispatch",
+    relevant: re.Pattern[str] = IMAGE_RELEVANT,
 ) -> tuple[bool, str]:
     """Whether to deploy `sha` to this household, and why.
 
@@ -360,7 +464,7 @@ def decide(  # noqa: PLR0913 - one argument per fact the answer depends on
     if diff.returncode != 0:
         return True, f"{name}: could not diff {base}..{sha}; deploying."
     changed = [line for line in diff.stdout.splitlines() if line]
-    if any(IMAGE_RELEVANT.match(path) for path in changed):
+    if any(relevant.match(path) for path in changed):
         return True, f"{name}: image-relevant changes since {base}; deploying."
     return False, f"{name}: nothing image-relevant changed since {base}; skipping."
 
@@ -419,6 +523,42 @@ def plan(  # noqa: PLR0913
     return targets, notes
 
 
+def plan_site(  # noqa: PLR0913
+    site: dict[str, Any],
+    sha: str,
+    main_head: str,
+    fetch: Callable[[str], dict[str, Any] | None] | None = None,
+    git: Callable[..., subprocess.CompletedProcess[str]] = _git,
+    *,
+    event: str = "dispatch",
+    default_region: str = "",
+    force: frozenset[str] = frozenset(),
+) -> tuple[dict[str, Any] | None, str]:
+    """The public sites app as a deploy target, or None, and why.
+
+    Planned as a household is, from the commit the app itself reports, but
+    against its own paths: a change to the wiki app does not rebuild it, and
+    a change to it restarts nobody's wiki.
+    """
+    target = site_target(site, default_region)
+    if main_head != sha:
+        return None, f"{SITE_NAME}: main has moved on; that run deploys it."
+    reachable, base = deployed(target["url"], fetch)
+    ship, why = decide(
+        target,
+        sha,
+        base,
+        git,
+        reachable=reachable,
+        event=event,
+        relevant=SITE_RELEVANT,
+    )
+    if SITE_NAME in force and not ship:
+        ship, why = True, f"{SITE_NAME}: deploying {sha} because it was asked for."
+    why = why.replace("image-relevant", "relevant")
+    return (target if ship else None), why
+
+
 def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", help="owner/name of the app's repository")
@@ -468,6 +608,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
         "empty is ignored). Refused from a timer and for an unknown name",
     )
     parser.add_argument(
+        "--operator",
+        type=Path,
+        help="operator.json; with it, its public sites app is checked and planned too",
+    )
+    parser.add_argument(
         "--check", action="store_true", help="validate the registry only"
     )
     args = parser.parse_args(argv)
@@ -475,17 +620,22 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
     try:
         households = load(args.registry)
         check_prefixes(households, args.app_dir / MANIFEST, set(args.own_prefix))
+        check_handles(households)
+        site = load_site(args.operator, households) if args.operator else None
     except RegistryError as e:
         print(f"::error::{e}")
         return 1
     if args.check:
         print(f"{len(households)} household(s): {[h['name'] for h in households]}")
+        if site:
+            print(f"public sites app: {site['fly_app']}")
         return 0
     if not args.sha or not args.main_head:
         parser.error("--sha and --main-head are required unless --check")
 
     force = frozenset(name for name in args.force if name)
-    unknown = sorted(force - {h["name"] for h in households})
+    known = {h["name"] for h in households} | ({SITE_NAME} if site else set())
+    unknown = sorted(force - known)
     if unknown:
         print(f"::error::No household named {', '.join(unknown)} in the registry.")
         return 1
@@ -512,10 +662,26 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
             force=force,
         )
         notes += more
+    site_target_: dict[str, Any] | None = None
+    if green and site:
+        site_target_, why = plan_site(
+            site,
+            args.sha,
+            args.main_head,
+            git=git_in(args.app_dir),
+            event=args.event,
+            default_region=args.default_region,
+            force=force,
+        )
+        notes.append(why)
     for note in notes:
         print(f"::notice::{note}")
     out = os.environ.get("GITHUB_OUTPUT")
     lines = f"deploy={json.dumps(targets)}\nany={'true' if targets else 'false'}\n"
+    # Always an object, so a workflow can read a field of it without first
+    # asking whether there is one.
+    lines += f"site={json.dumps(site_target_ or {})}\n"
+    lines += f"site_any={'true' if site_target_ else 'false'}\n"
     if out:
         with Path(out).open("a") as f:
             f.write(lines)

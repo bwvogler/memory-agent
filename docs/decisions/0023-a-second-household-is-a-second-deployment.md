@@ -825,3 +825,38 @@ operator. The reordering expression was run on six sample URLs, including
 both spellings, in a scratch configuration. Not measured: an apply with
 this change against the imported household, so that its digests stay
 equal is still to be seen.
+
+## Amendment: an operator has one more app, which is not a household
+
+ADR 0032's public sites app is provisioned and deployed from the operator's
+repository too, and it is the first thing there that belongs to the
+operator and not to one household: `operator.json` may hold a
+`public_site` object, `deploy/terraform/modules/public_site` makes the app,
+and each household with `infra.tables` stages its own narrow credential on
+it (`deploy/bin/table_roles.sh`). The amendment in ADR 0032 has the detail.
+
+Three things this changes here.
+
+- **The planner plans two kinds of target.** The public app is asked which
+  commit it runs, as a household is, but diffed against `publicsite/` alone,
+  so a change to it restarts nobody's wiki and a change to the wiki app
+  does not rebuild it. It is asked for by name as `public-site`, a name the
+  registry check now refuses a household when there is such an app, since
+  its deploy token is stored as `FLY_API_TOKEN_PUBLIC_SITE`.
+- **Isolation between households has one shared process**, as ADR 0032
+  already said: the public app holds every household's `site_public`
+  credential. Each is execute on a few functions, and each is a separate
+  secret, so provisioning one household never reads another's.
+- **`mount_role.sh` changed, so the next apply runs it again** for every
+  household that has the role. It is written for that: it finds the role,
+  finds the app holding its connection string, leaves the password alone
+  and says so.
+
+An operator's copy of the workflows gains the public app only when they
+copy the template's again: `deploy.yml` passes `--operator operator.json`
+to the planner and has a `site deploy` job. Without that the planner
+neither checks nor plans a public app, which is the behaviour an existing
+operator's repository keeps.
+
+Not measured: any of it against a real account. The first apply with
+`public_site` set, and the first with `tables`, are the test.

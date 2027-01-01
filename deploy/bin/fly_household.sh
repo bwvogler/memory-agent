@@ -11,13 +11,19 @@
 #   FLY_ORG        the Fly organization it belongs to
 #   FLY_REGION     where its volume lives; the same region as its database
 #   FLY_API_TOKEN  a token that may create apps in that organization
-#   VOLUME_GB      size of a new volume (default 5)
+#   VOLUME_GB      size of a new volume (default 5). 0 makes none, for an
+#                  app that keeps nothing on disk (the public sites app).
 #   APP_HOSTNAME   optional: the public hostname to get a certificate for
+#   CERT_NOTE      optional: what to say after asking for that certificate, in
+#                  place of the household's "then set proxied: true"
 #   DEPLOY_REPO    optional: owner/name of the repository whose deploy
 #   SECRET_SUFFIX  workflow needs this app's token, stored there as
 #                  FLY_API_TOKEN_<SECRET_SUFFIX>. Needs GH_TOKEN, with
 #                  permission to write that repository's secrets.
 #   APP_SECRETS    optional: NAME=value lines to stage on the app
+#   APP_SECRETS_ONCE  optional: NAME=value lines staged only for a name the
+#                  app holds nothing under. For a value that must not change
+#                  once it is in use, made fresh by each run and kept nowhere.
 #
 # Secrets are read from the environment and passed on through stdin, never as
 # arguments, so none appears in a process list or in this script's output.
@@ -70,12 +76,16 @@ fi
 
 # The volume holds kb.git, scratch and the CLI's sessions. One, never more:
 # a second would be a second machine's (docs/decisions/0009).
-listing=$(flyctl volumes list -a "$FLY_APP" --json)
-found=$(present Name "$VOLUME" <<<"$listing")
-if [ "$found" = "true" ]; then
-  say "Volume $VOLUME exists."
+if [ "$VOLUME_GB" = "0" ]; then
+  echo "No volume asked for."
 else
-  flyctl volumes create "$VOLUME" --size "$VOLUME_GB" --region "$FLY_REGION" --yes -a "$FLY_APP"
+  listing=$(flyctl volumes list -a "$FLY_APP" --json)
+  found=$(present Name "$VOLUME" <<<"$listing")
+  if [ "$found" = "true" ]; then
+    say "Volume $VOLUME exists."
+  else
+    flyctl volumes create "$VOLUME" --size "$VOLUME_GB" --region "$FLY_REGION" --yes -a "$FLY_APP"
+  fi
 fi
 
 if [ -n "${APP_HOSTNAME:-}" ]; then
@@ -85,7 +95,11 @@ if [ -n "${APP_HOSTNAME:-}" ]; then
     say "Certificate for $APP_HOSTNAME exists."
   else
     flyctl certs add "$APP_HOSTNAME" -a "$FLY_APP"
-    say "Fly issues the certificate once the DNS record resolves. When 'fly certs check $APP_HOSTNAME -a $FLY_APP' says Issued, set this household's \"proxied\": true."
+    note="${CERT_NOTE:-}"
+    if [ -z "$note" ]; then
+      note="Fly issues the certificate once the DNS record resolves. When 'fly certs check $APP_HOSTNAME -a $FLY_APP' says Issued, set this household's \"proxied\": true."
+    fi
+    say "$note"
   fi
 fi
 
@@ -96,6 +110,32 @@ fi
 if [ -n "${APP_SECRETS:-}" ]; then
   printf '%s\n' "$APP_SECRETS" | flyctl secrets import --stage -a "$FLY_APP"
   say "Staged $(printf '%s\n' "$APP_SECRETS" | grep -c '=') settings on $FLY_APP; they apply at its next deploy."
+fi
+
+# The same, for a value that must outlive the run that made it: the public
+# app's SESSION_SECRET signs every visitor's cookie, and each run is handed a
+# new one. So a name the app already holds is left alone. The listing is
+# read whole first, as every listing here is: one that failed must not read
+# as "holds nothing" and sign everyone out.
+if [ -n "${APP_SECRETS_ONCE:-}" ]; then
+  listing=$(flyctl secrets list -a "$FLY_APP" --json)
+  fresh=""
+  made=""
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    name=${line%%=*}
+    found=$(present Name "$name" <<<"$listing")
+    if [ "$found" = "true" ]; then
+      say "$FLY_APP already holds $name; it is left alone."
+    else
+      fresh+="$line"$'\n'
+      made+=" $name"
+    fi
+  done <<<"$APP_SECRETS_ONCE"
+  if [ -n "$fresh" ]; then
+    printf '%s' "$fresh" | flyctl secrets import --stage -a "$FLY_APP"
+    say "Staged a new value for$made on $FLY_APP; it applies at its next deploy."
+  fi
 fi
 
 # Last, because it is the step a token may be refused: the settings above

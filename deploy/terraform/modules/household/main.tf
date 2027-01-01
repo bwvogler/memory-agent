@@ -17,6 +17,14 @@ locals {
   suffix   = upper(replace(local.name, "-", "_"))
   bin      = abspath("${path.module}/../../../bin")
   grants   = abspath("${path.module}/../../../../scripts/kb-mount-role.sql")
+
+  # Household tables and public sites (docs/decisions/0032). A site needs
+  # the tables it shows, and an app to be served from.
+  household_grants = abspath("${path.module}/../../../../scripts/household-roles.sql")
+  site_grants      = abspath("${path.module}/../../../../scripts/site-public-role.sql")
+  handle           = coalesce(local.infra.site_handle, local.name)
+  sites            = local.infra.tables && var.public_site != null
+
   # A household made by hand may keep its conversations in the wiki's own
   # database. Then there is no second database to make.
   shared = local.infra.sessions_database == local.infra.neon_database
@@ -34,6 +42,11 @@ locals {
       MCP_IDENTITY_EMAIL = local.infra.mcp_identity_email
       MCP_CLIENT_IDS     = cloudflare_zero_trust_access_service_token.mcp[0].client_id
     },
+    # The app needs both, and tables, before it offers a site tool.
+    local.sites ? {
+      SITE_HANDLE     = local.handle
+      SITE_PUBLIC_URL = var.public_site.url
+    } : {},
   )
 }
 
@@ -249,6 +262,7 @@ resource "terraform_data" "mount_role" {
     project = neon_project.this.id
     grants  = filesha256(local.grants)
     script  = filesha256("${local.bin}/mount_role.sh")
+    lib     = filesha256("${local.bin}/roles_lib.sh")
   }
 
   provisioner "local-exec" {
@@ -263,4 +277,55 @@ resource "terraform_data" "mount_role" {
   }
 
   depends_on = [terraform_data.fly]
+}
+
+# --- The roles household tables and public sites run as -------------------------
+
+# Made by SQL for the mount role's reason: a neon_role would be a member of
+# neon_superuser. household_agent is the app's second connection, where the
+# agent's SQL runs; site_public is what the public sites app connects as.
+# Each gets a password of its own, kept nowhere, and deploy/bin/table_roles.sh
+# never changes one an app already holds a connection string for.
+ephemeral "random_password" "agent" {
+  length  = 40
+  special = false
+}
+
+ephemeral "random_password" "site" {
+  length  = 40
+  special = false
+}
+
+resource "terraform_data" "table_roles" {
+  count = local.infra.tables ? 1 : 0
+
+  triggers_replace = {
+    project          = neon_project.this.id
+    app              = var.household.fly_app
+    site             = local.sites ? "${var.public_site.fly_app}/${local.handle}" : ""
+    household_grants = filesha256(local.household_grants)
+    site_grants      = filesha256(local.site_grants)
+    script           = filesha256("${local.bin}/table_roles.sh")
+    lib              = filesha256("${local.bin}/roles_lib.sh")
+  }
+
+  provisioner "local-exec" {
+    command = "${local.bin}/table_roles.sh"
+    environment = {
+      FLY_APP              = var.household.fly_app
+      KB_OWNER_URL         = ephemeral.neon_connection_uri.kb.uri
+      AGENT_ROLE_PASSWORD  = ephemeral.random_password.agent.result
+      HOUSEHOLD_GRANTS_SQL = local.household_grants
+      # Empty when the operator has no public sites app: the script then
+      # makes the table roles and stops.
+      SITE_FLY_APP       = local.sites ? var.public_site.fly_app : ""
+      SITE_HANDLE        = local.handle
+      SITE_ROLE_PASSWORD = ephemeral.random_password.site.result
+      SITE_GRANTS_SQL    = local.site_grants
+    }
+  }
+
+  # After the mount role: tables are refused without it (variables.tf), and
+  # it is the step that fails if the app has never started.
+  depends_on = [terraform_data.fly, terraform_data.mount_role]
 }

@@ -361,3 +361,108 @@ def test_every_turn_is_given_its_effort_explicitly(isolated):
     assert agent._options("alice", None, _turn()).effort == "medium"
     assert agent._options("alice", None, _turn(), effort="high").effort == "high"
     assert agent._reflection_options("alice", _turn()).effort == "medium"
+
+
+# --- household tables (docs/decisions/0032) ---------------------------------------
+
+
+def _stop_hooks(opts) -> list:
+    assert opts.hooks is not None
+    return [hook for matcher in opts.hooks["Stop"] for hook in matcher.hooks]
+
+
+def test_without_a_tables_connection_no_turn_has_a_table_tool(isolated):
+    """Off is the shipped state: no tool, no server, no hook, no prompt."""
+    opts = agent._options("alice", None, _turn())
+
+    assert agent.tables.SERVER not in _servers(opts)
+    assert not [t for t in opts.allowed_tools if t.startswith("mcp__tables__")]
+    assert "mcp__tables__" not in _appended(opts)
+    assert len(_stop_hooks(opts)) == 2
+
+
+def test_with_one_every_table_tool_is_allowed_and_named(isolated, monkeypatch):
+    """Allowlisted because a change is shown and undone alone, and named in
+    the prompt because tool search defers the schemas."""
+    monkeypatch.setattr(agent.tables, "enabled", lambda: True)
+    opts = agent._options("alice", None, _turn())
+
+    assert agent.tables.SERVER in _servers(opts)
+    for name in agent.tables.TOOLS:
+        assert name in opts.allowed_tools
+        assert name in _appended(opts)
+    assert "/tables/" in _appended(opts)
+    # Beside the deferred-work guard, never in place of it.
+    assert _stop_hooks(opts)[0] is agent.guards.stop_guard
+    assert len(_stop_hooks(opts)) == 3
+
+
+def test_a_reflection_never_gets_the_table_tools(isolated, monkeypatch):
+    """A reflection changes skills. The household's data is not its remit,
+    and strict_mcp_config keeps the server out, not a refusal inside it."""
+    monkeypatch.setattr(agent.tables, "enabled", lambda: True)
+    opts = agent._reflection_options("alice", _turn(interactive=False))
+
+    assert agent.tables.SERVER not in _servers(opts)
+    assert not [t for t in opts.allowed_tools if t.startswith("mcp__tables__")]
+
+
+def test_the_reading_subagents_get_the_reading_tools_only(isolated, monkeypatch):
+    monkeypatch.setattr(agent.tables, "enabled", lambda: True)
+    agents = agent._options("alice", None, _turn()).agents
+    assert agents is not None
+
+    for name in ("kb-query", "kb-lint"):
+        tools = agents[name].tools or []
+        assert "mcp__tables__query" in tools, name
+        assert agent.tables.RUN_TOOL not in tools, name
+    assert "mcp__tables__check" in (agents["kb-lint"].tools or [])
+
+
+# --- public sites (docs/decisions/0032) -------------------------------------------
+
+
+def test_without_sites_no_turn_has_a_site_tool(isolated):
+    """Off is the shipped state: no tool, no server, no hook, no prompt."""
+    opts = agent._options("alice", None, _turn())
+
+    assert agent.sites.SERVER not in _servers(opts)
+    assert not [t for t in opts.allowed_tools if t.startswith("mcp__sites__")]
+    assert "mcp__sites__" not in _appended(opts)
+
+
+def test_with_sites_every_tool_is_allowed_because_none_can_publish(
+    isolated, monkeypatch
+):
+    """Allowlisted, and that is only safe while nothing in the list publishes:
+    a draft is seen by the household alone and a proposal is a question."""
+    monkeypatch.setattr(agent.sites, "enabled", lambda: True)
+    opts = agent._options("alice", None, _turn())
+
+    assert agent.sites.SERVER in _servers(opts)
+    for name in agent.sites.TOOLS:
+        assert name in opts.allowed_tools
+    said = _appended(opts)
+    for short in ("set_statements", "propose_publish", "textContent", ":visitor"):
+        assert short in said, short
+    published = [t for t in opts.allowed_tools if "publish" in t]
+    assert published == [agent.sites.PROPOSE_TOOL]
+
+
+def test_a_reflection_never_gets_the_site_tools(isolated, monkeypatch):
+    monkeypatch.setattr(agent.sites, "enabled", lambda: True)
+    opts = agent._reflection_options("alice", _turn(interactive=False))
+
+    assert agent.sites.SERVER not in _servers(opts)
+    assert not [t for t in opts.allowed_tools if t.startswith("mcp__sites__")]
+
+
+def test_the_lint_subagent_can_check_sites_and_cannot_draft_them(isolated, monkeypatch):
+    monkeypatch.setattr(agent.sites, "enabled", lambda: True)
+    agents = agent._options("alice", None, _turn()).agents
+    assert agents is not None
+
+    tools = agents["kb-lint"].tools or []
+    assert "mcp__sites__check" in tools
+    assert not set(tools) & {*agent.sites.DRAFT_TOOLS, agent.sites.PROPOSE_TOOL}
+    assert "mcp__sites__check" in agents["kb-lint"].prompt

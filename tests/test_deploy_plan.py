@@ -496,6 +496,267 @@ def test_a_provisioned_household_is_deployed_to_the_region_of_its_volume(repo):
     }
 
 
+# --- the public sites app ----------------------------------------------------
+
+SITE_APP = "sites-app"
+SITE_URL = f"https://{SITE_APP}.fly.dev"
+
+
+def _operator(tmp_path: Path, site: object = None, **more: object) -> Path:
+    path = tmp_path / "operator.json"
+    data: dict[str, object] = {"app_repo": "someone/app", **more}
+    if site is not None:
+        data["public_site"] = site
+    path.write_text(json.dumps(data))
+    return path
+
+
+def _site(sha, running, main_head=None, event="dispatch", force=()):
+    target, why = dp.plan_site(
+        {"fly_app": SITE_APP},
+        sha,
+        main_head or sha,
+        fetch=_fetch(running),
+        event=event,
+        force=frozenset(force),
+    )
+    return target, why
+
+
+def test_an_operator_with_no_public_site_has_none(tmp_path):
+    assert dp.load_site(_operator(tmp_path), []) is None
+
+
+def test_the_site_keys_are_the_ones_the_module_reads():
+    variables = ROOT / "deploy" / "terraform" / "modules" / "public_site"
+    text = (variables / "variables.tf").read_text()
+    block = text[text.index('variable "site"') :]
+    block = block[block.index("type = object({") : block.index("  })")]
+    declared = re.findall(r"^\s+(\w+)\s+=", block, flags=re.MULTILINE)
+    assert sorted(set(declared) - {"type"}) == sorted(dp.SITE_KEYS)
+
+
+def test_a_handle_means_the_same_to_the_planner_and_the_public_app():
+    from publicsite import config as site_config  # noqa: PLC0415 - one test's
+
+    assert dp.HANDLE.pattern == site_config.HANDLE.pattern
+    assert dp.RESERVED_HANDLES == site_config.RESERVED
+    # And to the module, which cannot import either.
+    variables = ROOT / "deploy" / "terraform" / "modules" / "household" / "variables.tf"
+    text = variables.read_text()
+    assert f'regex("^{dp.HANDLE.pattern}$"' in text
+    listed = re.search(r"!contains\(\s*\[([^\]]+)\]", text)
+    assert listed is not None
+    assert set(re.findall(r'"(\w+)"', listed.group(1))) == dp.RESERVED_HANDLES
+
+
+@pytest.mark.parametrize(
+    ("site", "complaint"),
+    [
+        ("memory-agent-sites", "must be an object"),
+        ({"fly_app": "sites", "host": "x.example"}, "unknown keys"),
+        ({"hostname": "sites.example.org"}, "fly_app"),
+        ({"fly_app": "Not An App"}, "fly_app"),
+        ({"fly_app": "app-one"}, "household 'one'"),
+    ],
+)
+def test_a_wrong_public_site_is_refused(tmp_path, site, complaint):
+    # Terraform drops a key its object type does not name, as it does for
+    # a household's infra.
+    with pytest.raises(dp.RegistryError, match=complaint):
+        dp.load_site(_operator(tmp_path, site), [_household("one")])
+
+
+def test_no_household_may_take_the_public_sites_name(tmp_path):
+    # Its deploy token would be stored where the app's is.
+    household = _household("public-site", bead_prefix="pubs")
+    with pytest.raises(dp.RegistryError, match="public-site"):
+        dp.load_site(_operator(tmp_path, {"fly_app": SITE_APP}), [household])
+    # Without a public sites app the name is only a name.
+    assert dp.load_site(_operator(tmp_path), [household]) is None
+
+
+def _tables(name: str, **infra: object) -> dict[str, object]:
+    return _household(
+        name, bead_prefix=name[:4], infra={"members": {}, "tables": True, **infra}
+    )
+
+
+def test_a_handle_defaults_to_the_name_and_only_exists_with_tables():
+    assert dp.handle_of(_tables("smiths")) == "smiths"
+    assert dp.handle_of(_tables("smiths", site_handle="number-nine")) == "number-nine"
+    assert dp.handle_of(_household("smiths", infra={"members": {}})) is None
+    assert dp.handle_of(_household("smiths")) is None
+
+
+@pytest.mark.parametrize(
+    ("households", "complaint"),
+    [
+        ([_tables("a")], "site handle 'a'"),
+        ([_tables("preview")], "site handle 'preview'"),
+        ([_tables("smiths", site_handle="The Smiths")], "site handle"),
+        ([_tables("one"), _tables("two", site_handle="one")], "'one''s too"),
+    ],
+)
+def test_a_handle_the_public_app_would_not_serve_is_refused(households, complaint):
+    with pytest.raises(dp.RegistryError, match=complaint):
+        dp.check_handles(households)
+
+
+def test_a_name_that_is_no_handle_is_fine_without_tables():
+    dp.check_handles([_household("a"), _household("preview", bead_prefix="prev")])
+
+
+def test_the_check_reads_handles_and_the_public_site(tmp_path, capsys):
+    registry = _write(tmp_path, [_tables("one"), _tables("two", site_handle="one")])
+    assert dp.main(["--check", "--registry", str(registry)]) == 1
+    assert "site handle" in capsys.readouterr().out
+
+    registry = _write(tmp_path, [_tables("one")])
+    operator = _operator(tmp_path, {"fly_app": SITE_APP, "region": "lhr"})
+    args = ["--check", "--registry", str(registry)]
+    assert dp.main([*args, "--operator", str(operator)]) == 1
+    assert "region" in capsys.readouterr().out
+    # An operator's workflow that does not pass the file is not checked on it.
+    assert dp.main(args) == 0
+
+
+def test_the_public_site_is_deployed_only_when_its_own_files_changed(repo):
+    first = repo("publicsite/main.py")
+    wiki_only = repo("app/main.py")
+    target, why = _site(wiki_only, {SITE_URL: first})
+    assert target is None
+    assert "nothing relevant changed" in why
+
+    changed = repo("publicsite/pages.py")
+    target, why = _site(changed, {SITE_URL: first})
+    assert target == {
+        "name": "public-site",
+        "fly_app": SITE_APP,
+        "url": SITE_URL,
+        "fly_region": "",
+        "secret_suffix": "PUBLIC_SITE",
+    }
+    assert "relevant changes" in why
+
+
+def test_the_public_sites_deploy_script_does_not_rebuild_it(repo):
+    first = repo("publicsite/main.py")
+    sha = repo("deploy/bin/deploy_public_site.sh")
+    assert _site(sha, {SITE_URL: first})[0] is None
+
+
+def test_a_change_to_the_public_site_restarts_no_wiki(repo):
+    first = repo("app/main.py")
+    sha = repo("publicsite/main.py")
+    names, _ = _plan([_household("one")], sha, {"one": first})
+    assert names == []
+
+
+def test_a_public_site_already_on_the_commit_is_skipped_unless_asked_for(repo):
+    sha = repo("publicsite/main.py")
+    assert _site(sha, {SITE_URL: sha})[0] is None
+    target, why = _site(sha, {SITE_URL: sha}, force=("public-site",))
+    assert target is not None
+    assert "asked for" in why
+
+
+def test_a_public_site_that_does_not_answer_is_not_deployed_by_a_timer(repo):
+    sha = repo("publicsite/main.py")
+    assert _site(sha, {})[0] is not None
+    assert _site(sha, {}, event="schedule")[0] is None
+
+
+def test_a_new_public_site_reporting_no_commit_is_deployed(repo):
+    sha = repo("publicsite/main.py")
+    assert _site(sha, {SITE_URL: None})[0] is not None
+
+
+def test_a_run_main_has_moved_past_deploys_no_public_site(repo):
+    old = repo("publicsite/main.py")
+    new = repo("publicsite/pages.py")
+    asked = ("public-site",)
+    assert _site(old, {SITE_URL: None}, main_head=new, force=asked)[0] is None
+
+
+def test_its_region_is_its_own_or_the_operators():
+    assert dp.site_target({"fly_app": "s"}, "ams")["fly_region"] == "ams"
+    site = {"fly_app": "s", "fly_region": "lhr"}
+    assert dp.site_target(site, "ams")["fly_region"] == "lhr"
+
+
+def _outputs(tmp_path, monkeypatch, sha, *extra: str) -> dict[str, str]:
+    registry = _write(tmp_path, [_household("one")])
+    out = tmp_path / "out"
+    out.write_text("")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    args = ["--sha", sha, "--main-head", sha, "--app-dir", str(Path.cwd())]
+    assert dp.main([*args, "--registry", str(registry), *extra]) == 0
+    return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+def test_the_site_is_an_output_the_deploy_job_can_read(repo, tmp_path, monkeypatch):
+    sha = repo("publicsite/main.py")
+    monkeypatch.setattr(dp, "_fetch", _fetch({_url("one"): sha}))
+    operator = _operator(tmp_path, {"fly_app": SITE_APP}, fly_region="ams")
+    lines = _outputs(
+        tmp_path,
+        monkeypatch,
+        sha,
+        "--operator",
+        str(operator),
+        "--default-region",
+        "ams",
+    )
+    assert lines["any"] == "false"
+    assert lines["site_any"] == "true"
+    site = json.loads(lines["site"])
+    assert site["fly_app"] == SITE_APP
+    assert site["fly_region"] == "ams"
+
+
+def test_with_no_public_site_the_output_is_still_an_object(repo, tmp_path, monkeypatch):
+    # The workflow reads a field of it in a job that is then skipped.
+    sha = repo("publicsite/main.py")
+    monkeypatch.setattr(dp, "_fetch", _fetch({_url("one"): sha}))
+    for extra in ((), ("--operator", str(_operator(tmp_path)))):
+        lines = _outputs(tmp_path, monkeypatch, sha, *extra)
+        assert lines["site_any"] == "false"
+        assert json.loads(lines["site"]) == {}
+
+
+def test_the_public_site_can_be_asked_for_by_name_only_if_there_is_one(
+    repo, tmp_path, capsys, monkeypatch
+):
+    sha = repo("publicsite/main.py")
+    monkeypatch.setattr(dp, "_fetch", _fetch({_url("one"): sha, SITE_URL: sha}))
+    registry = _write(tmp_path, [_household("one")])
+    args = ["--sha", sha, "--main-head", sha, "--app-dir", str(Path.cwd())]
+    args += ["--registry", str(registry), "--force", "public-site"]
+    assert dp.main(args) == 1
+    assert "No household named public-site" in capsys.readouterr().out
+
+    operator = _operator(tmp_path, {"fly_app": SITE_APP})
+    lines = _outputs(
+        tmp_path,
+        monkeypatch,
+        sha,
+        "--operator",
+        str(operator),
+        "--force",
+        "public-site",
+    )
+    assert lines["site_any"] == "true"
+    assert lines["any"] == "false"
+
+
+def test_the_template_hands_the_planner_operator_json():
+    # Without it the public sites app is neither checked nor deployed.
+    for name in ("deploy.yml", "infra.yml"):
+        text = (TEMPLATE / ".github" / "workflows" / name).read_text()
+        assert "--operator operator.json" in text, name
+
+
 # --- CI's verdict, for a caller outside CI ----------------------------------
 
 

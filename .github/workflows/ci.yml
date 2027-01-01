@@ -30,8 +30,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       # No dependency install: ruff never resolves an import.
-      - run: uvx ruff@${{ env.RUFF_VERSION }} check --output-format=github app tests
-      - run: uvx ruff@${{ env.RUFF_VERSION }} format --check app tests
+      - run: uvx ruff@${{ env.RUFF_VERSION }} check --output-format=github app publicsite tests
+      - run: uvx ruff@${{ env.RUFF_VERSION }} format --check app publicsite tests
 
   types:
     name: ty
@@ -46,7 +46,7 @@ jobs:
       # Unknown and the check passes by knowing nothing.
       - run: uv venv .venv
       - run: uv pip install -r requirements-dev.txt --python .venv
-      - run: uvx ty@${{ env.TY_VERSION }} check app tests --python .venv
+      - run: uvx ty@${{ env.TY_VERSION }} check app publicsite tests --python .venv
 
   test:
     name: pytest (fast)

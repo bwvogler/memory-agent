@@ -4,6 +4,9 @@
 #
 # ../app is the app repository, checked out by the infra workflow at the
 # commit operator.json names.
+#
+# And, if operator.json has a "public_site" object, the one public sites app
+# every household with "tables": true is served from.
 
 variable "deploy_repo" {
   description = "owner/name of this repository. The infra workflow passes it."
@@ -14,6 +17,26 @@ locals {
   operator = jsondecode(file("${path.module}/../operator.json"))
   registry = jsondecode(file("${path.module}/../households.json")).households
   managed  = { for h in local.registry : h.name => h if can(h.infra) }
+  site     = try(local.operator.public_site, null)
+  # Where each household signs in, which is the origin its wiki shows a
+  # site's preview from. Worked out here, as the household module does, and
+  # not read from that module: it in turn reads the public site's.
+  origins = [
+    for h in values(local.managed) :
+    "https://${coalesce(try(h.infra.hostname, null), "${h.name}.${local.operator.zone}")}"
+  ]
+}
+
+module "public_site" {
+  source = "../app/deploy/terraform/modules/public_site"
+  # One or none. A map and not a count, so that the module's checks on
+  # `site` are not run against the null of an operator who has no such app.
+  for_each = local.site == null ? {} : { site = local.site }
+
+  site            = each.value
+  operator        = local.operator
+  deploy_repo     = var.deploy_repo
+  preview_origins = concat(local.origins, try(local.site.preview_origins, []))
 }
 
 module "household" {
@@ -23,6 +46,7 @@ module "household" {
   household   = each.value
   operator    = local.operator
   deploy_repo = var.deploy_repo
+  public_site = one(values(module.public_site)[*].app)
 }
 
 output "households" {
@@ -33,8 +57,20 @@ output "households" {
       deploy_token_secret = h.deploy_token_secret
       neon_project_id     = h.neon_project_id
       mcp_client_id       = h.mcp_client_id
+      site_handle         = h.site_handle
     }
   }
+}
+
+output "public_site" {
+  description = "Where the public sites app is reached, and the redirect address its Google client needs. Null without one."
+  value = one([
+    for s in values(module.public_site) : {
+      hostname            = s.hostname
+      google_redirect     = s.google_redirect
+      deploy_token_secret = s.deploy_token_secret
+    }
+  ])
 }
 
 output "mcp_client_secrets" {

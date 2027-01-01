@@ -39,6 +39,8 @@ GRANTS = pathlib.Path("/srv/scripts/kb-mount-role.sql").read_text()
 LEDGER = (
     "tasks", "task_blocks", "task_notes", "task_imports", "task_shipped",
     "skill_log", "skill_log_imports", "schedules", "schedule_runs",
+    "table_changes", "sites", "site_versions", "site_visitors", "site_events",
+    "site_previews", "site_publications", "site_proposals",
 )
 
 

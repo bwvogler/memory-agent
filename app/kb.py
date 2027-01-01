@@ -1237,6 +1237,11 @@ async def _ledger_conn() -> AsyncIterator[asyncpg.Connection]:
         await pool.release(conn)
 
 
+# For a module that keeps its own tables in this database and its SQL beside
+# its logic (app/sitestore.py), rather than adding to this file.
+ledger_conn = _ledger_conn
+
+
 _ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 # Three characters reads like the ids already cited everywhere (`kb-3sv`); a
 # clash tries again, a little longer each time.
@@ -1905,6 +1910,246 @@ async def rearm_interrupted_runs() -> list[str]:
             again,
         )
     return [r["schedule_id"] for r in rows if r["schedule_id"]]
+
+
+# --- household tables: the record of changes (docs/decisions/0032) ------------
+#
+# The tables themselves are in the `household` schema and belong to another
+# role (app/tablestore.py); this pool never reads or writes them. What lives
+# here, in `public` and granted to nobody like the ledger, is who changed
+# them and what Undo needs: the agent's role could rewrite a log it owned.
+# Every function raises on a database fault, as the schedules' do.
+
+TABLE_CHANGE_TABLES = ("table_changes",)
+# `run` is SQL the agent ran, with a copy of every table taken first; `cell`,
+# `add` and `delete` are one row changed by hand in the Tables view; `undo`
+# is a `run` put back, itself a change so that it can be undone in turn.
+TABLE_CHANGE_KINDS = ("run", "cell", "add", "delete", "undo")
+_TABLES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS public.table_changes (
+    id              bigserial PRIMARY KEY,
+    kind            text NOT NULL CHECK (kind IN
+        ('run', 'cell', 'add', 'delete', 'undo')),
+    -- `pending` until the change's own transaction has committed on the other
+    -- connection. One left pending by a crash is settled at the next start.
+    state           text NOT NULL DEFAULT 'pending' CHECK (state IN
+        ('pending', 'done')),
+    summary         text NOT NULL DEFAULT '',
+    sql             text NOT NULL DEFAULT '',
+    actor           text NOT NULL DEFAULT '',
+    turn_id         text,
+    conversation_id text,
+    tables          text[] NOT NULL DEFAULT '{}',
+    detail          jsonb NOT NULL DEFAULT '{}'::jsonb,
+    -- Whether the copies taken before this change still exist.
+    snapshot        boolean NOT NULL DEFAULT false,
+    undoes          bigint,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    undone_at       timestamptz,
+    undone_by       text
+);
+CREATE INDEX IF NOT EXISTS table_changes_created_idx
+    ON public.table_changes (created_at DESC);
+"""
+_TABLE_CHANGE_COLUMNS = (
+    "id, kind, state, summary, sql, actor, turn_id, conversation_id, tables, "
+    "detail, snapshot, undoes, created_at, undone_at, undone_by"
+)
+
+
+async def ensure_table_changes() -> bool:
+    """Create the change record if absent. Idempotent; never raises."""
+    try:
+        async with _ledger_conn() as conn:
+            await conn.execute(_TABLES_SCHEMA, timeout=KB_COMMAND_TIMEOUT_SECONDS)
+    except Exception:  # an app with no tables still answers
+        log.exception("could not create the table-change record")
+        return False
+    return True
+
+
+async def begin_table_change(
+    kind: str,
+    *,
+    summary: str = "",
+    sql: str = "",
+    actor: str = "",
+    turn_id: str | None = None,
+    conversation_id: str | None = None,
+    undoes: int | None = None,
+) -> int:
+    """Reserve a change's id before its transaction starts.
+
+    The id names the copies that transaction takes, so it has to exist first.
+    """
+    async with _ledger_conn() as conn:
+        return await conn.fetchval(
+            "INSERT INTO public.table_changes "
+            "(kind, summary, sql, actor, turn_id, conversation_id, undoes) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+            kind,
+            summary,
+            sql,
+            actor,
+            turn_id,
+            conversation_id,
+            undoes,
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
+
+
+async def finish_table_change(
+    change_id: int,
+    *,
+    tables: list[str],
+    detail: dict[str, Any],
+    snapshot: bool,
+) -> None:
+    """Mark a change committed, with what Undo needs to put it back."""
+    async with _ledger_conn() as conn:
+        await conn.execute(
+            "UPDATE public.table_changes SET state = 'done', tables = $2, "
+            "detail = $3, snapshot = $4 WHERE id = $1",
+            change_id,
+            tables,
+            detail,
+            snapshot,
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
+
+
+async def finish_pending_detail(change_id: int, detail: dict[str, Any]) -> None:
+    """Write down what a restore needs while the change is still pending.
+
+    Called from inside the change's transaction on the other connection, and
+    committed here at once: if the process dies between that transaction's
+    commit and `finish_table_change`, the next start can still settle it.
+    """
+    async with _ledger_conn() as conn:
+        await conn.execute(
+            "UPDATE public.table_changes SET detail = $2 "
+            "WHERE id = $1 AND state = 'pending'",
+            change_id,
+            detail,
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
+
+
+async def restore_table_change(change_id: int) -> None:
+    """Put a change back in force: the undo of it was itself undone."""
+    async with _ledger_conn() as conn:
+        await conn.execute(
+            "UPDATE public.table_changes SET undone_at = NULL, undone_by = NULL "
+            "WHERE id = $1",
+            change_id,
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
+
+
+async def discard_table_change(change_id: int) -> None:
+    """Forget a reserved change whose transaction rolled back."""
+    async with _ledger_conn() as conn:
+        await conn.execute(
+            "DELETE FROM public.table_changes WHERE id = $1 AND state = 'pending'",
+            change_id,
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
+
+
+async def get_table_change(change_id: int) -> dict[str, Any] | None:
+    row = await _read(
+        "fetchrow",
+        f"SELECT {_TABLE_CHANGE_COLUMNS} FROM public.table_changes WHERE id = $1",  # noqa: S608 - a module constant
+        change_id,
+    )
+    return dict(row) if row else None
+
+
+async def list_table_changes(
+    *, limit: int = 50, table: str | None = None, state: str = "done"
+) -> list[dict[str, Any]]:
+    """The newest changes first, optionally those that touched one table."""
+    rows = await _read(
+        "fetch",
+        f"SELECT {_TABLE_CHANGE_COLUMNS} FROM public.table_changes "  # noqa: S608 - a module constant
+        "WHERE state = $1 AND ($2::text IS NULL OR $2 = ANY (tables)) "
+        "ORDER BY id DESC LIMIT $3",
+        state,
+        table,
+        limit,
+    )
+    return [dict(r) for r in rows]
+
+
+async def table_changes_after(
+    change_id: int, *, include_undos: bool = False
+) -> list[dict[str, Any]]:
+    """Changes made after `change_id` that still stand, oldest first.
+
+    Putting back the copy taken before `change_id` would lose every one of
+    them, so an undo is refused while this is not empty. An undo and the
+    change it undid cancel out, so undos are left out unless asked for: after
+    undoing the newest change, the one before it can be undone too.
+    """
+    rows = await _read(
+        "fetch",
+        f"SELECT {_TABLE_CHANGE_COLUMNS} FROM public.table_changes "  # noqa: S608 - a module constant
+        "WHERE id > $1 AND state = 'done' AND undone_at IS NULL "
+        "AND ($2 OR kind <> 'undo') ORDER BY id",
+        change_id,
+        include_undos,
+    )
+    return [dict(r) for r in rows]
+
+
+async def table_changes_since(moment: datetime) -> list[dict[str, Any]]:
+    """Changes still standing that were made at or after `moment`.
+
+    For the Revert dialog: a savepoint does not cover these tables, so a
+    revert of a turn leaves every one of these as it is.
+    """
+    rows = await _read(
+        "fetch",
+        f"SELECT {_TABLE_CHANGE_COLUMNS} FROM public.table_changes "  # noqa: S608 - a module constant
+        "WHERE created_at >= $1 AND state = 'done' AND undone_at IS NULL "
+        "AND kind <> 'undo' ORDER BY id",
+        moment,
+    )
+    return [dict(r) for r in rows]
+
+
+async def mark_table_change_undone(change_id: int, by: str) -> bool:
+    """Record that a change was put back. False if it already had been."""
+    async with _ledger_conn() as conn:
+        done = await conn.execute(
+            "UPDATE public.table_changes SET undone_at = now(), undone_by = $2 "
+            "WHERE id = $1 AND undone_at IS NULL",
+            change_id,
+            by,
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
+    return done.endswith(" 1")
+
+
+async def table_snapshots_beyond(keep: int) -> list[int]:
+    """Ids of changes whose copies are older than the newest `keep`."""
+    rows = await _read(
+        "fetch",
+        "SELECT id FROM public.table_changes WHERE snapshot ORDER BY id DESC OFFSET $1",
+        keep,
+    )
+    return [r["id"] for r in rows]
+
+
+async def mark_table_snapshots_dropped(change_ids: list[int]) -> None:
+    if not change_ids:
+        return
+    async with _ledger_conn() as conn:
+        await conn.execute(
+            "UPDATE public.table_changes SET snapshot = false WHERE id = ANY ($1)",
+            change_ids,
+            timeout=LEDGER_WRITE_TIMEOUT_SECONDS,
+        )
 
 
 # --- the skill log (the amendment in docs/decisions/0008) ---------------------
@@ -2872,6 +3117,26 @@ async def sql_read_file(path: str) -> str | None:
     """
     row = await _read("fetchrow", _READ_SQL, path)
     return row["body"] if row else None
+
+
+_MENTIONS_SQL = (
+    _PATHS_CTE
+    + """
+SELECT paths.path, m.body
+FROM   paths
+JOIN   tigerfs.memory m ON m.id = paths.id
+WHERE  paths.filetype = 'file' AND paths.path LIKE '%.md'
+  AND  position($1 in m.body) > 0
+ORDER  BY paths.path
+LIMIT  $2
+"""
+)
+
+
+async def sql_pages_mentioning(needle: str, *, limit: int = 500) -> list[dict]:
+    """Pages whose body contains `needle`, with the body, for a link check."""
+    rows = await _read("fetch", _MENTIONS_SQL, needle, limit)
+    return [{"path": r["path"], "body": r["body"] or ""} for r in rows]
 
 
 async def sql_read_document(path: str) -> dict | None:

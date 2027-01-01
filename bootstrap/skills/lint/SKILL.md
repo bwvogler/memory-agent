@@ -72,6 +72,29 @@ its own page without linking to it.
 **`index.md` drift.** Every page listed in `index.md`, and every entry in
 `index.md` pointing at a real file.
 
+## Tables
+
+If you have the `mcp__tables__check` tool, the household keeps tables as well
+as pages. Call it once per lint pass. It is code, not judgement: it returns
+each finding with a code, what is wrong, how to fix it, and a title in
+`[brackets]`.
+
+File one task per finding, using that bracketed title as the start of the
+task's title so that next week's pass finds it under "Check for dupes first"
+and does not file it again. What each code means and how to fix it is in
+`kb-curator`'s `references/checks.md`.
+
+A finding marked `problem` about a wiki link to a row that is gone is a
+broken link like any other: fix it in this pass if the right target is
+obvious, and close its task.
+
+## Sites
+
+If you have the `mcp__sites__check` tool, the household has public sites.
+Call it once per lint pass and file one task per finding, the same way: the
+bracketed title first. Do not fix a site in a lint pass. A fix is a new draft
+that a person has to publish, so the task is what tells them.
+
 ## Filing findings
 
 One bead per finding, not one per category. The description must stand alone
