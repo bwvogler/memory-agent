@@ -25,7 +25,7 @@ import pytest
 from app import interact, kb
 
 from .conftest import REPO_ROOT, USER_SLUG, app_exec, ledger, ledger_ids
-from .test_mcp import DIRECT, TURNS
+from .test_mcp import CHAT, TURNS
 
 pytestmark = pytest.mark.container
 
@@ -1759,9 +1759,21 @@ def test_the_machine_surface_answers_a_real_mcp_handshake(stack):
     health = httpx.get(f"{stack}/healthz", timeout=10).json()
     assert health["mcp"] is True, "the dev stack bypasses auth, so it reports on"
 
+    assert _mcp_tools_at(f"{stack}/mcp/") == TURNS
+    # The second server, under the first one's prefix: mounted in the wrong
+    # order, or with its session manager never entered, this is a 404 or a 500.
+    assert _mcp_tools_at(f"{stack}/mcp/chat/") == CHAT
+    # The address a person pastes into a connector has no trailing slash.
+    bare = httpx.post(f"{stack}/mcp/chat", json={}, timeout=30, follow_redirects=False)
+    assert bare.status_code == 307, bare.text
+    assert bare.headers["location"].endswith("/mcp/chat/")
+
+
+def _mcp_tools_at(url: str) -> set[str]:
+    """Open a session at `url` and list its tools."""
     headers = {"Accept": "application/json, text/event-stream"}
     opened = httpx.post(
-        f"{stack}/mcp/",
+        url,
         headers=headers,
         json={
             "jsonrpc": "2.0",
@@ -1781,19 +1793,19 @@ def test_the_machine_surface_answers_a_real_mcp_handshake(stack):
 
     headers["mcp-session-id"] = session
     httpx.post(
-        f"{stack}/mcp/",
+        url,
         headers=headers,
         json={"jsonrpc": "2.0", "method": "notifications/initialized"},
         timeout=30,
     )
     listed = httpx.post(
-        f"{stack}/mcp/",
+        url,
         headers=headers,
         json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         timeout=30,
     )
     assert listed.status_code == 200, listed.text
-    assert _mcp_tools(listed.text) == DIRECT | TURNS
+    return _mcp_tools(listed.text)
 
 
 def _mcp_tools(body: str) -> set[str]:

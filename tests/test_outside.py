@@ -1,4 +1,4 @@
-"""Chats logged from other Claude apps, and the direct reads over /mcp.
+"""Chats logged from other Claude apps, and the direct reads over /mcp/chat.
 
 What matters here is mostly what must NOT happen: a turn drawn as still
 working, a revert that claims to undo a chat on claude.ai, a count that reads
@@ -19,7 +19,15 @@ from typing import Any
 import httpx
 import pytest
 
-from app import auth, chat_search, conversations, costview, mcp_server, outside
+from app import (
+    auth,
+    chat_search,
+    conversations,
+    costview,
+    mcp_chat,
+    mcp_server,
+    outside,
+)
 from app.auth import Identity
 from app.chat_search import Hit
 from app.main import app
@@ -187,9 +195,9 @@ def test_a_service_token_reads_no_chat_even_under_a_members_address(
     monkeypatch.setattr(chat_search, "read", fail)
     monkeypatch.setattr(outside, "log_turn", fail)
 
-    assert "signed in" in _as(MACHINE, lambda: mcp_server.chats_search("boiler"))
-    assert "signed in" in _as(MACHINE, lambda: mcp_server.chats_read("c" * 32, 1))
-    logged = _as(MACHINE, lambda: mcp_server.log_turn(WEB, "c", "t", "hi"))
+    assert "signed in" in _as(MACHINE, lambda: mcp_chat.chats_search("boiler"))
+    assert "signed in" in _as(MACHINE, lambda: mcp_chat.chats_read("c" * 32, 1))
+    logged = _as(MACHINE, lambda: mcp_chat.log_turn(WEB, "c", "t", "hi"))
     assert logged["ok"] is False
 
 
@@ -204,10 +212,10 @@ def test_the_author_is_the_signed_in_person_and_cannot_be_named(
 
     monkeypatch.setattr(outside, "log_turn", record)
 
-    _as(PERSON, lambda: mcp_server.log_turn(WEB, "c", "t", "hi", "hello"))
+    _as(PERSON, lambda: mcp_chat.log_turn(WEB, "c", "t", "hi", "hello"))
 
     assert seen == [ANA]
-    tools = asyncio.run(mcp_server.mcp.list_tools())
+    tools = asyncio.run(mcp_chat.mcp.list_tools())
     log = next(t for t in tools if t.name == "log_turn")
     named = set(log.inputSchema["properties"])
     assert not named & {"email", "actor", "author", "user", "person"}
@@ -216,7 +224,7 @@ def test_the_author_is_the_signed_in_person_and_cannot_be_named(
 def test_the_reads_say_they_only_read():
     hints = {
         t.name: t.annotations.readOnlyHint
-        for t in asyncio.run(mcp_server.mcp.list_tools())
+        for t in asyncio.run(mcp_chat.mcp.list_tools())
         if t.annotations is not None
     }
 
@@ -237,22 +245,22 @@ def test_the_reads_say_they_only_read():
     ["wiki/a.md", "/wiki/a.md", "memory/wiki/a.md", "/mnt/kb/memory/wiki/a.md"],
 )
 def test_a_page_is_found_by_any_spelling_of_its_path(spelling, monkeypatch):
-    monkeypatch.setattr(mcp_server.kb, "workspace_root", lambda: "/mnt/kb/memory")
+    monkeypatch.setattr(mcp_chat.kb, "workspace_root", lambda: "/mnt/kb/memory")
 
-    assert mcp_server._wiki_path(spelling) == "wiki/a.md"
+    assert mcp_chat._wiki_path(spelling) == "wiki/a.md"
 
 
 def test_a_long_page_comes_in_parts_that_add_up(monkeypatch):
-    body = "".join(str(i % 10) for i in range(mcp_server.MAX_PAGE_CHARS * 2 + 5))
+    body = "".join(str(i % 10) for i in range(mcp_chat.MAX_PAGE_CHARS * 2 + 5))
 
     async def page(_path):
         return {"body": body, "fields": {"owner": "Ana"}}
 
-    monkeypatch.setattr(mcp_server.kb, "sql_read_document", page)
-    size = mcp_server.MAX_PAGE_CHARS
+    monkeypatch.setattr(mcp_chat.kb, "sql_read_document", page)
+    size = mcp_chat.MAX_PAGE_CHARS
 
-    first = asyncio.run(mcp_server.wiki_read("wiki/a.md"))
-    last = asyncio.run(mcp_server.wiki_read("wiki/a.md", offset=size * 2))
+    first = asyncio.run(mcp_chat.wiki_read("wiki/a.md"))
+    last = asyncio.run(mcp_chat.wiki_read("wiki/a.md", offset=size * 2))
 
     assert "owner: Ana" in first
     assert f"offset={size}]" in first
@@ -260,18 +268,18 @@ def test_a_long_page_comes_in_parts_that_add_up(monkeypatch):
 
 
 def test_a_long_list_says_how_much_of_it_is_not_shown(monkeypatch):
-    files = [f"wiki/p{i:04}.md" for i in range(mcp_server.MAX_LISTED + 7)]
+    files = [f"wiki/p{i:04}.md" for i in range(mcp_chat.MAX_LISTED + 7)]
 
     async def listing():
         return files
 
-    monkeypatch.setattr(mcp_server.kb, "sql_list_files", listing)
+    monkeypatch.setattr(mcp_chat.kb, "sql_list_files", listing)
 
-    first = asyncio.run(mcp_server.wiki_list("wiki"))
-    rest = asyncio.run(mcp_server.wiki_list("wiki", offset=mcp_server.MAX_LISTED))
+    first = asyncio.run(mcp_chat.wiki_list("wiki"))
+    rest = asyncio.run(mcp_chat.wiki_list("wiki", offset=mcp_chat.MAX_LISTED))
 
     assert first.startswith(f"{len(files)} pages.")
-    assert f"[7 more: offset={mcp_server.MAX_LISTED}]" in first
+    assert f"[7 more: offset={mcp_chat.MAX_LISTED}]" in first
     assert files[-1] in rest
 
 
@@ -279,11 +287,11 @@ def test_an_unreadable_wiki_is_never_an_empty_one(monkeypatch):
     async def broken(*_args):
         raise OSError
 
-    monkeypatch.setattr(mcp_server.kb, "sql_list_files", broken)
-    monkeypatch.setattr(mcp_server.kb, "sql_read_document", broken)
+    monkeypatch.setattr(mcp_chat.kb, "sql_list_files", broken)
+    monkeypatch.setattr(mcp_chat.kb, "sql_read_document", broken)
 
-    assert "could not be read" in asyncio.run(mcp_server.wiki_list())
-    assert "could not be read" in asyncio.run(mcp_server.wiki_read("wiki/a.md"))
+    assert "could not be read" in asyncio.run(mcp_chat.wiki_list())
+    assert "could not be read" in asyncio.run(mcp_chat.wiki_read("wiki/a.md"))
 
 
 def test_nobody_can_answer_in_a_logged_chat_from_the_page(monkeypatch):

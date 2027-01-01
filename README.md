@@ -241,7 +241,7 @@ two `mcp_tool` hooks, on `UserPromptSubmit` and `Stop`, that call `log_turn`:
   "model": "${model}", "effort": "${effort.level}"}}
 ```
 
-See `docs/decisions/0032`.
+See `docs/decisions/0033`.
 
 **Why there is no tunnel here.** Cloudflare's own advice is to enforce Access at
 a tunnel ingress as well as at the application. That advice does not survive

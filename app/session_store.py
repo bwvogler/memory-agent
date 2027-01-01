@@ -178,7 +178,7 @@ CREATE TABLE IF NOT EXISTS conversations (
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS news_at TIMESTAMPTZ;
 
 -- Set on a chat that happened in another Claude app and was logged here
--- (app/outside.py, docs/decisions/0032): which app, and which of the person's
+-- (app/outside.py, docs/decisions/0033): which app, and which of the person's
 -- accounts there. Both are what the caller said, a label and not proof. NULL
 -- on every chat held here.
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS source TEXT;
@@ -219,7 +219,9 @@ CREATE TABLE IF NOT EXISTS conversation_turns (
     started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     ended_at TIMESTAMPTZ
 );
--- `Turn.kind`: `chat` or `scheduled`. Null for turns from before the column.
+-- `Turn.kind`: `chat`, `scheduled`, or `outside` for the wiki writes a chat
+-- held in another Claude app made (app/outside_writes.py). Null for turns from
+-- before the column.
 ALTER TABLE conversation_turns ADD COLUMN IF NOT EXISTS kind TEXT;
 
 CREATE INDEX IF NOT EXISTS conversation_turns_conv_idx
@@ -1411,6 +1413,66 @@ class PostgresSessionStore:
                 "ORDER BY received_at, turn_id",
                 conversation_id,
                 float(older_than_seconds),
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
+    async def outside_turns_waiting_from(
+        self, actor_email: str, *, within_seconds: float
+    ) -> list[dict]:
+        """One person's messages still waiting for a reply, newest first.
+
+        The turn a wiki write from their chat belongs to is the one they most
+        recently asked something in (app/outside_writes.py).
+        """
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM outside_turns WHERE logged_at IS NULL "
+                "AND actor_email = $1 "
+                "AND received_at >= now() - make_interval(secs => $2) "
+                "ORDER BY received_at DESC, turn_id",
+                actor_email,
+                float(within_seconds),
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
+    async def outside_chat_known(self, conversation_id: str) -> bool:
+        """Whether anything was ever logged, or held, for this chat."""
+        async with self._conn() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM outside_turns "
+                    "WHERE conversation_id = $1)",
+                    conversation_id,
+                )
+            )
+
+    @_retry_read
+    async def outside_turn_wrote(self, turn_id: str) -> bool:
+        """Whether this turn wrote to the wiki: it has a row in
+        `conversation_turns`, which a turn that only talked never gets."""
+        async with self._conn() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM conversation_turns "
+                    "WHERE turn_id = $1 AND kind = 'outside')",
+                    turn_id,
+                )
+            )
+
+    @_retry_read
+    async def running_outside_turns(self) -> list[dict]:
+        """Write turns from other apps that nothing ever ended. At startup
+        these are ones the last process was stopped in the middle of."""
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                "SELECT t.turn_id, t.conversation_id, t.actor_email, "
+                "c.source, c.source_account AS account "
+                "FROM conversation_turns t "
+                "JOIN conversations c ON c.id = t.conversation_id "
+                "WHERE t.kind = 'outside' AND t.state = 'running' "
+                "ORDER BY t.started_at"
             )
         return [dict(r) for r in rows]
 

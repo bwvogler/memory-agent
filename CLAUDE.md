@@ -71,9 +71,9 @@ the TigerFS workspace.
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
 - `app/mcp_server.py` — the `/mcp` tools: four capabilities that each run a
-  turn, and seven direct ones that do not (`docs/decisions/0032`)
+  turn, and seven direct ones that do not (`docs/decisions/0033`)
 - `app/outside.py` — chats that happened in another Claude app, logged beside
-  the household's own (`docs/decisions/0032`)
+  the household's own (`docs/decisions/0033`)
 - `app/mcp_catalog.py` — the opposite direction: outbound MCP servers the agent
   may connect to, defined in the image and credentialed from the environment
 - `app/decide.py` — the one door to TypeSafe's Jev: typed yes/no decisions that
@@ -1232,7 +1232,7 @@ no cost, because nothing reports one; do not add an estimate. **The author is
 the verified email** and is part of the chat's derived id. And **an outside
 chat is told by its id**: ours are UUID version 4, these version 5
 (`outside.is_outside`), so `post_message` refuses one without a query. Not
-verified from a claude.ai chat. See `docs/decisions/0032`.
+verified from a claude.ai chat. See `docs/decisions/0033`.
 
 **A second, real-per-person path reaches the same surface, and does not
 collapse.** Cloudflare Access's Managed OAuth toggle — on the *same*
@@ -2596,10 +2596,10 @@ checks. Deterministic leak checks and Jev run before the card and can only
 hold a draft back, never clear one, because the text they read is what an
 injection would shape.
 
-**Proposed, not built: an outside chat that writes.** ADR 0033 would add
+**Proposed, not built: an outside chat that writes.** ADR 0034 would add
 write tools to `/mcp` (`wiki_write`, `wiki_edit`, the task ledger's three)
 for a person signed in as themselves, on top of the reads and logging of
-ADR 0032 (on `brian/outside-chats-over-mcp`). The first write in an outside
+ADR 0033 (on `brian/outside-chats-over-mcp`). The first write in an outside
 chat takes a turn here, with a savepoint and a `conversation_turns` row, so
 Revert names it; the turn ends at that chat's logged reply or after a few
 idle minutes. No `turn_outcomes` row and no reflection. All of it would be

@@ -29,6 +29,7 @@ from fastapi.responses import (
     FileResponse,
     HTMLResponse,
     JSONResponse,
+    RedirectResponse,
     Response,
     StreamingResponse,
 )
@@ -45,8 +46,10 @@ from . import (
     kb,
     kbview,
     mcp_catalog,
+    mcp_chat,
     mcp_server,
     outside,
+    outside_writes,
     plans,
     questions,
     related,
@@ -254,6 +257,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # Never raises: a failure turns chat search off and /healthz says so.
     await chat_search.start(store)
     outside.attach_store(store)
+    outside_writes.attach_store(store)
     await _relabel_search_reads()
     await _repair_session_costs()
     # Before the first request, while no turn can be running.
@@ -263,6 +267,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         log.warning("dropped %d message(s) queued before a restart", len(dropped))
     if cleared := await conversations.delete_empty():
         log.info("deleted %d conversation(s) nothing was ever said in", cleared)
+    if ended := await outside_writes.close_orphaned():
+        log.warning(
+            "ended %d write turn(s) from other apps cut off by a restart", ended
+        )
     if settled := await outside.settle_stale():
         log.info("logged %d message(s) whose reply never came", settled)
     conversations.start_flusher()
@@ -276,7 +284,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # The MCP surface is a MOUNTED sub-app, and a mount's own lifespan never
     # runs. Its session manager therefore has to be started from here or every
     # /mcp request fails on the happy path with "Task group is not initialized".
-    async with mcp_server.session_manager():
+    # Two servers, so two: /mcp/chat is its own (app/mcp_chat.py).
+    async with mcp_server.session_manager(), mcp_chat.session_manager():
         yield
 
     schedule.stop()
@@ -319,6 +328,18 @@ async def _shutdown() -> None:
 # refused to follow a same-origin scheme downgrade. Fixed in entrypoint.sh;
 # this Mount's default redirect behavior is correct and should stay.
 app = FastAPI(title="memory-agent", lifespan=lifespan)
+
+
+# The same published-URL problem one level down, with a different cause. A
+# bare /mcp/chat does not match its own mount (which needs the slash), but
+# it does match /mcp's, as the path /chat - so no slash redirect is ever
+# tried and the address a person pastes into a connector answers 404. Sent on
+# by hand, with the 307 that keeps the method and body.
+@app.api_route("/mcp/chat", methods=["GET", "POST", "DELETE"], include_in_schema=False)
+async def mcp_chat_without_slash(request: Request) -> RedirectResponse:
+    return RedirectResponse(
+        str(request.url.replace(path="/mcp/chat/")), status_code=307
+    )
 
 
 @app.get("/healthz")
@@ -870,6 +891,12 @@ def _waiting_for(running: Turn | None, conversation_id: str) -> dict[str, str]:
             "waiting_kind": "scheduled",
             "waiting_for": "a scheduled run to finish",
         }
+    if running.outside:
+        who = display_name_for(running.actor_email or running.user_email)
+        return {
+            "waiting_kind": "other",
+            "waiting_for": f"{who} to finish writing from another Claude app",
+        }
     if running.conversation_id == conversation_id:
         return {
             "waiting_kind": "same_conversation",
@@ -1292,7 +1319,11 @@ async def _load_turn(turn_id: str) -> Turn | None:
     Reflection and /mcp turns have no durable record and stay 404 once gone.
     """
     turn = registry.get(turn_id)
-    if turn is not None:
+    # A write turn from another Claude app (app/outside_writes.py) is read
+    # from its row even while this process still holds it: the Turn it ran as
+    # belongs to no conversation, and the row is what says which chat it was
+    # logged in.
+    if turn is not None and not turn.outside:
         return turn
     facts = await conversations.turn_facts(turn_id)
     if facts is None:
@@ -1325,6 +1356,11 @@ async def _load_turn(turn_id: str) -> Turn | None:
     return turn
 
 
+def _taken_elsewhere(turn: Turn) -> bool:
+    """Whether a model in another Claude app took this turn, not ours."""
+    return bool(turn.outside) or outside.is_outside(turn.conversation_id or "")
+
+
 @app.post("/api/turns/{turn_id}/flag")
 async def flag_turn(
     turn_id: str, request: Request, identity: CurrentUser
@@ -1342,6 +1378,14 @@ async def flag_turn(
         raise HTTPException(404, "no such turn")
     if not turn.finished:
         raise HTTPException(409, "this turn is still running")
+    if _taken_elsewhere(turn):
+        # A flag starts a reflection on this household's agent and its
+        # skills, and that agent took no part in this turn.
+        raise HTTPException(
+            409,
+            "this turn was taken in another Claude app, so there is "
+            "nothing of this agent's to flag; Revert undoes what it wrote",
+        )
     try:
         body = await request.json()
     except ValueError:
@@ -1644,12 +1688,16 @@ async def _revert_holding(
     # A revert is the strongest signal this system gets: a human saying "that
     # was wrong" about one exact turn. Recorded, not acted on - see
     # app/signals.py and bead kb-3sv.
-    bead_id = await signals.on_revert(
-        turn, identity.slug, diff_stat, reverted_by=identity.email
-    )
-    # If this was a reflection turn, the revert is also a rejection of the
-    # self-edit it made. Recorded so the loop cannot re-propose it forever.
-    await signals.note_rejected_proposals(turn, identity.slug)
+    # Not for writes made from another Claude app: the signal is evidence
+    # about this household's agent and its skills, which took no part.
+    bead_id = None
+    if not _taken_elsewhere(turn):
+        bead_id = await signals.on_revert(
+            turn, identity.slug, diff_stat, reverted_by=identity.email
+        )
+        # If this was a reflection turn, the revert is also a rejection of
+        # the self-edit it made. Recorded so the loop cannot re-propose it.
+        await signals.note_rejected_proposals(turn, identity.slug)
     # The answers a question card's turn wrote are gone and its question
     # pages are back, so the card is open again - for this turn and for each
     # later conversation turn the reset took with it.
@@ -1665,7 +1713,8 @@ async def _revert_holding(
     # Search over what was said marks the clicked turn from the outcome
     # ledger. The later turns the reset took with it are `ok` there, and
     # stay so; this is what lets a result say their writes are gone too.
-    await chat_search.note_undone(undone[1:])
+    # A turn taken elsewhere has no row in that ledger, so it is noted here.
+    await chat_search.note_undone(undone if _taken_elsewhere(turn) else undone[1:])
     return {"reverted_to": savepoint, "signal_bead": bead_id}
 
 
@@ -3476,4 +3525,9 @@ app.mount("/static", _RevalidatingStaticFiles(directory=STATIC_DIR), name="stati
 # own authentication: a mount does not run this app's dependencies, so the
 # `dependencies=AUTHENTICATED` used everywhere above would silently never fire
 # here. See app/mcp_server.py and docs/decisions/0014-the-machine-is-a-caller.md.
+#
+# /mcp/chat is a second server, for a chat held in another Claude app
+# (app/mcp_chat.py), and is mounted FIRST: mounts match by prefix in order,
+# and /mcp would otherwise take its requests and answer 404.
+app.mount("/mcp/chat", mcp_chat.asgi_app(), name="mcp-chat")
 app.mount("/mcp", mcp_server.asgi_app(), name="mcp")

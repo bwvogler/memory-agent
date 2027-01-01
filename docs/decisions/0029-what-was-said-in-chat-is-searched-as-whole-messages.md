@@ -294,7 +294,7 @@ consultant calls either tool.
 
 This record kept both tools from every `/mcp` call, on the reasoning that a
 machine caller was given the wiki and not what people said in passing. ADR
-0032 adds `chats_search` and `chats_read` to `/mcp` for a member signed in as
+0033 adds `chats_search` and `chats_read` to `/mcp` for a member signed in as
 themselves (ADR 0014's amendment), who can open every one of these chats in a
 browser. A service token is refused, told apart by its subject. The turns
 `/mcp` runs, and the reflections they start, get neither tool, as before.

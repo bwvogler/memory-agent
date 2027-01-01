@@ -18,7 +18,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from app import auth, mcp_server
+from app import auth, mcp_chat, mcp_server
 from app.main import app
 from app.turns import Turn, TurnState
 
@@ -168,13 +168,23 @@ def test_mcp_reports_on_when_a_caller_could_authenticate(monkeypatch):
 # --- the tools --------------------------------------------------------------
 
 
+# Each of these runs a turn on this household's API key, and they are all of
+# /mcp.
 TURNS = {"ingest", "query", "lint", "reflect"}
-# None of these runs a turn (docs/decisions/0032).
-DIRECT = {
+# What a chat held in another Claude app is served, at /mcp/chat, where none
+# of the four above exists to be called by mistake (docs/decisions/0034).
+CHAT = {
+    "session_context",
     "wiki_search",
     "wiki_read",
     "wiki_list",
+    "wiki_grep",
+    "wiki_write",
+    "wiki_edit",
     "tasks_list",
+    "tasks_add",
+    "tasks_update",
+    "tasks_note",
     "chats_search",
     "chats_read",
     "log_turn",
@@ -184,13 +194,21 @@ DIRECT = {
 def test_every_capability_is_exposed_and_nothing_else():
     tools = asyncio.run(mcp_server.mcp.list_tools())
 
-    assert {t.name for t in tools} == TURNS | DIRECT
+    assert {t.name for t in tools} == TURNS
+
+
+def test_a_chat_elsewhere_is_never_offered_a_tool_that_starts_a_paid_turn():
+    tools = asyncio.run(mcp_chat.mcp.list_tools())
+
+    assert {t.name for t in tools} == CHAT
+    assert not CHAT & TURNS
 
 
 def test_every_tool_says_what_it_is_for():
     """A tool with no description is a tool no client will ever choose."""
-    for tool in asyncio.run(mcp_server.mcp.list_tools()):
-        assert tool.description, tool.name
+    for server in (mcp_server.mcp, mcp_chat.mcp):
+        for tool in asyncio.run(server.list_tools()):
+            assert tool.description, tool.name
 
 
 def test_a_tool_call_runs_a_real_non_interactive_turn(monkeypatch):
@@ -362,59 +380,78 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
     `app/main.py` - without it this request fails with "Task group is not
     initialized", a 500 on the happy path from code that imports perfectly.
 
-    **This is the only test that may enter `session_manager()`.**
+    **This is the only test that may enter either `session_manager()`.**
     `StreamableHTTPSessionManager.run()` raises if called twice on one instance,
-    and `mcp` is a module-level singleton, so a second test doing the same thing
-    fails on whichever runs second. That is fine in production - one process, one
-    lifespan - and it is why this covers the startup rather than a separate test.
+    and each server is a module-level singleton, so a second test doing the same
+    thing fails on whichever runs second. That is fine in production - one
+    process, one lifespan - and it is why this covers the startup, and both
+    servers, rather than a test apiece.
+
+    /mcp/chat is the case a mount gets wrong quietly: it sits under /mcp's
+    prefix, so mounted second its requests reach the wrong server and 404, and
+    without its slash it matches /mcp's mount and never its own.
     """
     # The middleware still runs; this takes its dev-bypass branch so the test is
     # about routing and startup. Header enforcement is covered on its own below.
     _config(monkeypatch, mcp_server, dev_bypass_auth=True)
 
-    async def scenario() -> set[str]:
-        transport = httpx.ASGITransport(app=app)
+    async def tools_at(client: httpx.AsyncClient, path: str) -> set[str]:
         headers = {"Accept": "application/json, text/event-stream"}
+        opened = await client.post(
+            path,
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "probe", "version": "1"},
+                },
+            },
+        )
+        assert opened.status_code == 200, opened.text
+        session = opened.headers.get("mcp-session-id")
+        assert session, "no session id; the session manager did not start"
+        headers["mcp-session-id"] = session
+        await client.post(
+            path,
+            headers=headers,
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        listed = await client.post(
+            path,
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        )
+        assert listed.status_code == 200, listed.text
+        for line in listed.text.splitlines():
+            if line.startswith("data: "):
+                payload = json.loads(line[len("data: ") :])
+                return {t["name"] for t in payload["result"]["tools"]}
+        pytest.fail(f"no data frame in the response: {listed.text[:300]}")
+
+    async def scenario() -> tuple[set[str], set[str], httpx.Response]:
+        transport = httpx.ASGITransport(app=app)
         async with (
             mcp_server.session_manager(),
+            mcp_chat.session_manager(),
             httpx.AsyncClient(transport=transport, base_url="http://probe") as client,
         ):
-            opened = await client.post(
-                "/mcp/",
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-06-18",
-                        "capabilities": {},
-                        "clientInfo": {"name": "probe", "version": "1"},
-                    },
-                },
+            return (
+                await tools_at(client, "/mcp/"),
+                await tools_at(client, "/mcp/chat/"),
+                await client.post("/mcp/chat", json={}),
             )
-            assert opened.status_code == 200, opened.text
-            session = opened.headers.get("mcp-session-id")
-            assert session, "no session id; the session manager did not start"
-            headers["mcp-session-id"] = session
-            await client.post(
-                "/mcp/",
-                headers=headers,
-                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-            )
-            listed = await client.post(
-                "/mcp/",
-                headers=headers,
-                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-            )
-            assert listed.status_code == 200, listed.text
-            for line in listed.text.splitlines():
-                if line.startswith("data: "):
-                    payload = json.loads(line[len("data: ") :])
-                    return {t["name"] for t in payload["result"]["tools"]}
-            pytest.fail(f"no data frame in the response: {listed.text[:300]}")
 
-    assert asyncio.run(scenario()) == TURNS | DIRECT
+    machine, chat, bare = asyncio.run(scenario())
+
+    assert machine == TURNS
+    assert chat == CHAT
+    # The address a person pastes has no slash. 307 keeps the method and body.
+    assert bare.status_code == 307
+    assert bare.headers["location"].endswith("/mcp/chat/")
 
 
 # --- the cookie is deliberately not accepted here ---------------------------

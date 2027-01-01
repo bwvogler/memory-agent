@@ -3,7 +3,7 @@
 A person signed in to `/mcp` as themselves (docs/decisions/0014) can log what
 they said to Claude on claude.ai, or in Claude Code, beside the chats held
 here. It is then found by chat search like anything else said, and is named
-for what it is everywhere it is drawn. See docs/decisions/0032.
+for what it is everywhere it is drawn. See docs/decisions/0033.
 
 Five rules shape this file.
 
@@ -12,10 +12,14 @@ Five rules shape this file.
    terminal event is a turn every client draws as still working, and startup
    would close it as interrupted. So the message is held in `outside_turns`
    until its reply comes, and then both go into the event log together.
-2. **It is nobody's turn here.** No `Registry.begin`, no savepoint, no row in
-   `conversation_turns` (a revert would list it as something it undoes) and
-   none in `turn_outcomes` (the denominator for failure rates, and the cost
-   ledger). Nothing here saw how it ended or what it cost.
+2. **A turn that only talked is nobody's turn here.** No `Registry.begin`, no
+   savepoint, no row in `conversation_turns` (a revert would list it as
+   something it undoes) and none in `turn_outcomes` (the denominator for
+   failure rates, and the cost ledger). Nothing here saw how it ended or what
+   it cost. A turn that *wrote* to the wiki is the exception, and only for
+   the first three: app/outside_writes.py takes the instance and a savepoint
+   around its writes, and the turn is logged with them so Revert can name it
+   (docs/decisions/0034).
 3. **The author is the verified caller.** The email comes from the token, and
    there is no argument for it. It is also part of the chat's id, so one
    person cannot write into another's logged chat.
@@ -29,6 +33,7 @@ Five rules shape this file.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import uuid
@@ -40,6 +45,8 @@ from .interact import json_event
 from .turns import spawn
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from .session_store import PostgresSessionStore
 
 log = logging.getLogger(__name__)
@@ -71,8 +78,31 @@ _store: PostgresSessionStore | None = None
 _lock = asyncio.Lock()
 
 
+# Set by app/outside_writes.py. Given a turn's id, it ends the stretch of wiki
+# writes that turn has open, if any, and returns their tool lines, so the turn
+# goes into the log whole with what it wrote. A callback and not an import:
+# that module is built on this one.
+_written: Callable[[str], Awaitable[list[tuple[str, str]]]] | None = None
+
+
 class LogError(ValueError):
     """What was asked cannot be logged, in words for the caller."""
+
+
+def lock() -> asyncio.Lock:
+    """The one lock for logging and for wiki writes from outside.
+
+    Shared on purpose: whether a write's turn is still waiting for its reply,
+    and the reply arriving, are one question asked from two places.
+    """
+    return _lock
+
+
+def attach_writes(
+    written: Callable[[str], Awaitable[list[tuple[str, str]]]] | None,
+) -> None:
+    global _written  # noqa: PLW0603 - one per process, as the store is
+    _written = written
 
 
 def attach_store(store: PostgresSessionStore | None) -> None:
@@ -135,8 +165,22 @@ def _title(title: str, message: str) -> str:
     return words if len(words) <= TITLE_CHARS else words[:TITLE_CHARS].rstrip() + "…"
 
 
-def _events(row: dict[str, Any], message: str, reply: str) -> list[tuple[str, str]]:
-    """A whole turn as the event log holds one. Pure."""
+def _events(
+    row: dict[str, Any],
+    message: str,
+    reply: str,
+    *,
+    lines: list[tuple[str, str]] | None = None,
+    wrote: bool = False,
+    unlogged: bool = False,
+) -> list[tuple[str, str]]:
+    """A whole turn as the event log holds one. Pure.
+
+    `lines` are the tool lines of what it wrote to the wiki, between the
+    message and the reply as they happened. `wrote` is what leaves the Revert
+    button on the turn; `unlogged` says the message is a stand-in, for writes
+    from a chat that logs nothing.
+    """
     said = {
         "turn_id": row["turn_id"],
         "source": row["source"],
@@ -145,10 +189,46 @@ def _events(row: dict[str, Any], message: str, reply: str) -> list[tuple[str, st
     events = [
         ("user_message", json_event(text=message, actor=row["actor_email"], **said))
     ]
+    events += lines or []
     if reply:
         events.append(("text", reply))
-    events.append(("turn_done", json_event(outside=True, no_reply=not reply, **said)))
+    done: dict[str, Any] = {"outside": True, "no_reply": not reply and not unlogged}
+    if wrote or lines:
+        done["wrote"] = True
+    if unlogged:
+        done["unlogged"] = True
+    events.append(("turn_done", json_event(**done, **said)))
     return events
+
+
+async def append_turn(
+    store: PostgresSessionStore,
+    conversation_id: str,
+    turn_id: str,
+    actor: str,
+    events: list[tuple[str, str]],
+    *,
+    touch: bool = True,
+) -> bool:
+    """Put one whole turn into a chat's log unless it is already there.
+
+    True if it is there afterwards and was not before. Through the live
+    Conversation and never by SQL: it owns the numbering, and someone may
+    have the chat open. Raises LogError if the log would not take it.
+    """
+    conv = await conversations.get_or_load(conversation_id)
+    await conv.flush(store, touch=touch)
+    if await store.read_turn_events(conv.id, turn_id):
+        return False
+    for kind, data in events:
+        conv.append(kind, data, turn_id=turn_id, actor=actor)
+    await conv.flush(store, touch=touch)
+    # `flush` logs a failure and keeps the events to try again. Held until
+    # they are really there, so nothing is dropped on its say-so.
+    if await store.max_conversation_seq(conv.id) < conv.next_seq:
+        msg = "The log could not be written just now. Send the same turn again."
+        raise LogError(msg)
+    return True
 
 
 async def _write(
@@ -162,23 +242,22 @@ async def _write(
 ) -> None:
     """Put one held turn into the event log, once, and let its copy go.
 
-    The log is asked first, because a write whose answer was lost looks like
-    one that never happened. Through the live Conversation and never by SQL:
-    it owns the numbering, and someone may have the chat open.
+    The log is asked first (`append_turn`), because a write whose answer was
+    lost looks like one that never happened.
     """
-    conv = await conversations.get_or_load(row["conversation_id"])
-    await conv.flush(store, touch=touch)
-    logged = await store.read_turn_events(conv.id, row["turn_id"])
-    if not logged:
-        for kind, data in _events(row, row["message"] or "", reply):
-            conv.append(kind, data, turn_id=row["turn_id"], actor=row["actor_email"])
-        await conv.flush(store, touch=touch)
-        # `flush` logs a failure and keeps the events to try again. Held until
-        # they are really there, so nothing is dropped on its say-so.
-        if await store.max_conversation_seq(conv.id) < conv.next_seq:
-            msg = "The log could not be written just now. Send the same turn again."
-            raise LogError(msg)
-    replied = bool(reply) if not logged else any(e["kind"] == "text" for e in logged)
+    turn_id, conversation_id = row["turn_id"], row["conversation_id"]
+    # Its writes end with it: the stretch a reply closes is the one its own
+    # turn opened, and a message written off unanswered keeps none open.
+    lines = await _written(turn_id) if _written else []
+    wrote = bool(lines) or await store.outside_turn_wrote(turn_id)
+    events = _events(row, row["message"] or "", reply, lines=lines, wrote=wrote)
+    added = await append_turn(
+        store, conversation_id, turn_id, row["actor_email"], events, touch=touch
+    )
+    replied = bool(reply)
+    if not added:
+        logged = await store.read_turn_events(conversation_id, turn_id)
+        replied = any(e["kind"] == "text" for e in logged)
     await store.finish_outside_turn(
         row["turn_id"], replied=replied, model=model, effort=effort
     )
@@ -232,12 +311,48 @@ def _key(value: str, name: str) -> str:
     return key
 
 
+def chat_id_of(email: str, source: str, chat: str) -> str:
+    """Our id for a chat named by that app's own id, or "" if it names none."""
+    if source not in SOURCES:
+        return ""
+    try:
+        return chat_id_for(email, source, _key(chat, "chat"))
+    except LogError:
+        return ""
+
+
+async def _turn_id(
+    store: PostgresSessionStore, conversation_id: str, turn: str, said: str, answer: str
+) -> str:
+    """Our id for the turn, from the app's own or from a stand-in for one.
+
+    Not every app fills a turn id into its hooks. Without one, a reply
+    belongs to the chat's newest message still waiting, a message sent twice
+    is the one already waiting, and a turn sent whole is named by what it
+    says. That keeps "sending it twice is safe" true; what it cannot do is
+    tell apart two identical messages sent before either is answered.
+    """
+    if _reported(turn):
+        return turn_id_for(conversation_id, _key(turn, "turn"))
+    if said and answer:
+        whole = hashlib.sha256(f"{said}\n\n{answer}".encode()).hexdigest()
+        return turn_id_for(conversation_id, f"said\n{whole}")
+    waiting = await store.outside_turns_waiting(conversation_id)
+    newest = waiting[-1] if waiting else None
+    if newest is not None and (not said or newest["message"] == said):
+        return newest["turn_id"]
+    if not said:
+        msg = "No message is waiting in this chat, so its reply has no place."
+        raise LogError(msg)
+    return turn_id_for(conversation_id, f"new\n{uuid.uuid4().hex}")
+
+
 async def log_turn(
     email: str,
     *,
     source: str,
     chat: str,
-    turn: str,
+    turn: str = "",
     message: str = "",
     reply: str = "",
     account: str = "",
@@ -248,6 +363,8 @@ async def log_turn(
     """Log one turn, or the half of it that has happened so far.
 
     Safe to send twice. Raises LogError for anything the caller can act on.
+    `first` in the answer says this chat had never been heard from before,
+    which is when its session is told how to work with the wiki.
     """
     if _store is None:
         msg = "This household keeps no chat log, so there is nowhere to log to."
@@ -257,10 +374,10 @@ async def log_turn(
         raise LogError(msg)
     store = _store
     conversation_id = chat_id_for(email, source, _key(chat, "chat"))
-    turn_id = turn_id_for(conversation_id, _key(turn, "turn"))
     said, answer = _text(message), _text(reply)
-    done = {"ok": True, "chat": conversation_id, "status": "logged"}
+    done: dict[str, Any] = {"ok": True, "chat": conversation_id, "status": "logged"}
     async with _lock:
+        turn_id = await _turn_id(store, conversation_id, turn, said, answer)
         row = await store.outside_turn(turn_id)
         if row is not None and row["logged_at"] is not None:
             if answer and not row["replied"]:
@@ -272,6 +389,7 @@ async def log_turn(
                 msg = "No message was logged for this turn, so its reply has no place."
                 raise LogError(msg)
             label = _reported(account)
+            done["first"] = not await store.outside_chat_known(conversation_id)
             await store.create_outside_conversation(
                 conversation_id,
                 email,

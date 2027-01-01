@@ -1,4 +1,4 @@
-# 0032 — A chat held elsewhere is logged whole, and what it cost is not ours to name
+# 0033 — A chat held elsewhere is logged whole, and what it cost is not ours to name
 
 **Status:** accepted
 

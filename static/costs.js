@@ -531,7 +531,7 @@ function costChecks(data, h) {
   return section;
 }
 
-// Turns people took in other Claude apps, logged here (docs/decisions/0032).
+// Turns people took in other Claude apps, logged here (docs/decisions/0033).
 // A count and never a price: nothing reports one, and an estimate from the
 // visible text would leave out most of what a turn is made of.
 const COST_SOURCES = new Map([['claude.ai', 'claude.ai'], ['claude-code', 'Claude Code']]);

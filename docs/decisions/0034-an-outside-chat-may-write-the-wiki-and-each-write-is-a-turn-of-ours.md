@@ -1,10 +1,10 @@
-# 0033 — An outside chat may write the wiki, and each stretch of writing is a turn of ours
+# 0034 — An outside chat may write the wiki, and each stretch of writing is a turn of ours
 
 **Status:** proposed
 
 ## Context
 
-ADR 0032 (on `brian/outside-chats-over-mcp`, not yet merged) lets a chat held
+ADR 0033 (on `brian/outside-chats-over-mcp`, not yet merged) lets a chat held
 on claude.ai or in Claude Code read the wiki, the tasks and past chats over
 `/mcp`, and logs its turns here as a record. It writes nothing: the reads run
 no turn, and a logged chat has no Revert "since it wrote nothing here".
@@ -17,7 +17,7 @@ subscription chat, because every deployed turn is billed to
 
 This was first drafted as its own surface before that branch was seen: a
 second MCP server, service tokens per person, and its own record of turns.
-0032 settles each of those better and with measurements: one `/mcp`, the
+0033 settles each of those better and with measurements: one `/mcp`, the
 person's own sign-in through Managed OAuth, a derived chat id, `mcp_tool`
 hooks run end to end in Claude Code, and `outside_turns`. What is left to
 decide is writing.
@@ -25,15 +25,15 @@ decide is writing.
 ## Decision
 
 **Add write tools for a person signed in as themselves, make the app take a
-turn of its own around them, and serve them with 0032's tools from an
+turn of its own around them, and serve them with 0033's tools from an
 endpoint of their own, which a plugin built per household points at.**
 
 **A second endpoint, `/mcp/chat`.** `/mcp` keeps `ingest`, `query`, `lint`
 and `reflect`, each of which starts a deployed turn on the key. A chat model
 that can see those will sometimes call them, and a plugin cannot hide tools
 on a server it connects to, so the split is made here: `/mcp/chat` carries
-0032's reads and `log_turn`, the tools below, and none of the four. That
-moves 0032's tools off `/mcp`, which is cheaper before its branch merges
+0033's reads and `log_turn`, the tools below, and none of the four. That
+moves 0033's tools off `/mcp`, which is cheaper before its branch merges
 than after. The gate is unchanged: `MCP_OAUTH_EMAILS` and the person's own
 sign-in. A server cannot tell a plugin from any other client, so "only in
 the plugin" means "only at this path".
@@ -48,7 +48,7 @@ tools for theirs.
 one, done here as read, modify, write), and `tasks_add`, `tasks_update` and
 `tasks_note`. Paths go through `kb.resolve_kb_path`. No delete and no move:
 the deployed agent has neither without a permission card. A service token
-gets none of them, told apart by the token's subject as 0032 does for chats.
+gets none of them, told apart by the token's subject as 0033 does for chats.
 
 **A write opens a turn here, and that turn is what Revert undoes.** The
 first write in an outside chat calls `Registry.begin`, takes a savepoint and
@@ -58,7 +58,7 @@ after `OUTSIDE_WRITE_IDLE_SECONDS` with no write, whichever is first, and
 then reindexes. A busy instance is a refusal naming who holds it, as `/mcp`
 answers today. Reads never wait.
 
-This is the exception 0032 has to grow. It kept logged turns out of
+This is the exception 0033 has to grow. It kept logged turns out of
 `conversation_turns` so a revert would not claim to undo what was said on
 claude.ai. A turn that wrote is exactly what a revert must name, so the row
 exists for those turns and only those, carrying the savepoint. The logged
@@ -76,7 +76,7 @@ no timer, so the idle bound is read off the wall clock and checked when the
 next request arrives, as the pools' idle expiry is, and not left to a sleep
 that froze with the machine.
 
-**No row in `turn_outcomes`, and no reflection.** As in 0032: nobody here saw
+**No row in `turn_outcomes`, and no reflection.** As in 0033: nobody here saw
 how the turn went, and a reflection is a deployed turn on the key. A person's
 Revert files its bead as any revert does.
 
@@ -188,7 +188,7 @@ The plan card, the question card, `ask_user`, `locate_user`, schedules and
 the household's Google account stay with deployed turns.
 
 A write is attributed to whoever signed in, and lands in a wiki everyone
-reads. 0032's point about which account to install on applies with more
+reads. 0033's point about which account to install on applies with more
 weight once the chat can write.
 
 ## Rejected
@@ -202,10 +202,10 @@ behind an idle chat.
 
 ## Note on verification
 
-Nothing here is built or run. Taken from 0032's own measurements, not
+Nothing here is built or run. Taken from 0033's own measurements, not
 repeated: `mcp_tool` hooks on `UserPromptSubmit` and `Stop` in Claude Code
 2.1.358 reaching `/mcp`. Reported by the owner from a claude.ai chat: plugin
-`command` hooks fire there, all five kinds tried. Still unknown, as 0032
+`command` hooks fire there, all five kinds tried. Still unknown, as 0033
 says: whether a claude.ai hook may call a connector, which decides whether
 `session_context` and `log_turn` run by themselves there or the model has to
 be asked to call them. Read from the documentation only: that `SessionStart`
