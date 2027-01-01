@@ -241,6 +241,11 @@ async def start() -> bool:
             return False
         _state.update(state="ready", role=row["role"])
         await _settle_pending()
+        # Tables from before the guard existed, or left by a crash.
+        try:
+            await guard_all()
+        except Exception:  # sitestore.start tries again and turns sites off
+            log.exception("could not put the site guard on the household's tables")
     except Exception:  # an app with no tables still answers
         log.exception("could not start household tables")
         _state.update(state="unavailable")
@@ -263,6 +268,141 @@ async def _settle_pending() -> None:
             )
         else:
             await kb.discard_table_change(change["id"])
+
+
+# --- holding a site's statements to their tables -------------------------------
+
+# A public site's approved statement runs as SITE_ROLE (app/sitestore.py).
+# That role is given a table only together with four row-level policies that
+# ask `public.site_may` whether the statement running in this transaction
+# was approved for that table. So a statement that reaches another table,
+# however it got there, finds no rows in it and can change none: the
+# database holds it to its plan, and no reading of its text does.
+#
+# The policies name the table, so they are put back after every change and
+# every undo, in the same transaction. A table they are not on is one the
+# role has no grant on.
+SITE_ROLE = "household_site"
+GUARD_FUNCTION = "public.site_may"
+_GUARD = (
+    ("site_read", "SELECT", "r", "USING ({ask})"),
+    ("site_add", "INSERT", "w", "WITH CHECK ({ask})"),
+    ("site_change", "UPDATE", "w", "USING ({ask}) WITH CHECK ({ask})"),
+    ("site_remove", "DELETE", "w", "USING ({ask})"),
+)
+_GUARD_NAMES = ", ".join(f"'{name}'" for name, *_ in _GUARD)
+
+_GUARD_STATE_SQL = f"""
+SELECT c.relname AS name,
+       c.relrowsecurity AND NOT c.relforcerowsecurity AS secured,
+       COALESCE((
+           SELECT jsonb_agg(jsonb_build_array(
+                      p.polname, p.polcmd::text, p.polpermissive,
+                      (SELECT jsonb_agg(r.rolname ORDER BY r.rolname)
+                       FROM pg_roles r WHERE r.oid = ANY (p.polroles)),
+                      pg_get_expr(p.polqual, p.polrelid),
+                      pg_get_expr(p.polwithcheck, p.polrelid)) ORDER BY p.polname)
+           FROM pg_policy p WHERE p.polrelid = c.oid), '[]'::jsonb)::text AS policies,
+       COALESCE((
+           SELECT bool_and(has_table_privilege(r.oid, c.oid, priv))
+           FROM pg_roles r, unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) priv
+           WHERE r.rolname = '{SITE_ROLE}'), false) AS granted,
+       COALESCE((
+           SELECT bool_or(has_table_privilege(r.oid, c.oid, priv))
+           FROM pg_roles r,
+                unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE',
+                             'REFERENCES','TRIGGER']) priv
+           WHERE r.rolname = '{SITE_ROLE}'), false) AS reachable
+FROM pg_class c
+WHERE c.relnamespace = '{SCHEMA}'::regnamespace AND c.relkind = 'r'
+ORDER BY c.relname
+"""  # noqa: S608 - module constants only
+
+_GUARD_MEANS_SQL = f"""
+SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{SITE_ROLE}') AS role,
+       to_regprocedure('{GUARD_FUNCTION}(text, text)') IS NOT NULL AS ask
+"""  # noqa: S608 - module constants only
+
+
+def _ask(table: str, mode: str) -> str:
+    # A subquery, so it is asked once for the scan and not once for each row.
+    return f"(SELECT {GUARD_FUNCTION}({_literal(table)}, '{mode}'))"
+
+
+def _expected_policies(table: str) -> str:
+    """What `_GUARD_STATE_SQL` reads back for a table guarded as it should be.
+
+    The expression text is how PostgreSQL 16 prints it. Printed another way
+    the comparison fails and the policies are made again, which is only work.
+    """
+    rows = []
+    for name, command, mode, _shape in sorted(_GUARD):
+        shown = (
+            f"( SELECT {GUARD_FUNCTION.partition('.')[2]}"
+            f"({_literal(table)}::text, '{mode}'::text) AS "
+            f"{GUARD_FUNCTION.partition('.')[2]})"
+        )
+        rows.append(
+            [
+                name,
+                {"SELECT": "r", "INSERT": "a", "UPDATE": "w", "DELETE": "d"}[command],
+                True,
+                [SITE_ROLE],
+                None if command == "INSERT" else shown,
+                shown if command in ("INSERT", "UPDATE") else None,
+            ]
+        )
+    return json.dumps(rows, sort_keys=True)
+
+
+async def _guard(conn: asyncpg.Connection) -> list[str]:
+    """Leave every table reachable by the site role only through its policies.
+
+    Called inside a change's transaction before it commits, and at startup.
+    A table already as it should be is not touched, so a change to one table
+    takes no lock on the others. Returns the tables it put right.
+    """
+    means = await conn.fetchrow(_GUARD_MEANS_SQL)
+    fixed = []
+    for row in await conn.fetch(_GUARD_STATE_SQL):
+        name = row["name"]
+        table = qualified(name)
+        if not means["role"] or not means["ask"]:
+            # Nothing to ask yet, so the role is given no table at all.
+            if row["reachable"]:
+                await conn.execute(f"REVOKE ALL ON {table} FROM {SITE_ROLE}")
+                fixed.append(name)
+            if not row["secured"]:
+                await conn.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+                await conn.execute(f"ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY")
+            continue
+        # Printed with or without its schema, by the reader's search path.
+        found = json.dumps(json.loads(row["policies"]), sort_keys=True).replace(
+            f" {GUARD_FUNCTION}(", f" {GUARD_FUNCTION.partition('.')[2]}("
+        )
+        if row["secured"] and row["granted"] and found == _expected_policies(name):
+            continue
+        await conn.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+        await conn.execute(f"ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY")
+        for policy in json.loads(row["policies"]):
+            await conn.execute(f"DROP POLICY {quote_ident(policy[0])} ON {table}")
+        for policy, command, mode, shape in _GUARD:
+            await conn.execute(
+                f"CREATE POLICY {policy} ON {table} FOR {command} TO {SITE_ROLE} "
+                + shape.format(ask=_ask(name, mode))
+            )
+        await conn.execute(f"REVOKE ALL ON {table} FROM {SITE_ROLE}")
+        await conn.execute(
+            f"GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO {SITE_ROLE}"
+        )
+        fixed.append(name)
+    return fixed
+
+
+async def guard_all() -> list[str]:
+    """Put the guard on every table there is. Raises on failure."""
+    async with _change_lock, _conn() as conn, conn.transaction():
+        return await _guard(conn)
 
 
 # --- reading the catalog -------------------------------------------------------
@@ -328,7 +468,8 @@ SELECT
     WHERE c.relnamespace = '{SCHEMA}'::regnamespace
       AND c.relkind = 'r') AS rules,
   (SELECT count(*) FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
-    WHERE c.relnamespace = '{SCHEMA}'::regnamespace) AS policies,
+    WHERE c.relnamespace = '{SCHEMA}'::regnamespace
+      AND p.polname <> ALL (ARRAY[{_GUARD_NAMES}])) AS policies,
   (SELECT count(*) FROM pg_class s
     WHERE s.relnamespace = '{SCHEMA}'::regnamespace AND s.relkind = 'S'
       AND NOT EXISTS (SELECT 1 FROM pg_depend d
@@ -858,6 +999,7 @@ async def _run(
             _refuse_unsupported(after)
             for check in commit_checks:
                 await check(conn, after)
+            await _guard(conn)
     except BaseException:
         await _discard(change_id)
         raise
@@ -1199,6 +1341,7 @@ async def _undo_run(change: Mapping[str, Any], by: str) -> int:
             after = await _shape(conn)
             for check in commit_checks:
                 await check(conn, after)
+            await _guard(conn)
     except asyncpg.PostgresError as exc:
         await _discard(undo_id)
         if _is_fault(exc):

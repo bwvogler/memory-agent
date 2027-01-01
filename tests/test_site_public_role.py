@@ -53,7 +53,7 @@ ROLES = ("site_public", "household_agent", "household_site")
 HTML = "<h1>Library</h1>"
 TABLES = (
     "site_proposals", "site_publications", "site_previews", "site_events",
-    "site_visitors", "site_versions", "sites",
+    "site_visitors", "site_versions", "sites", "site_running",
 )
 REACHES = {
     "read_wiki": "SELECT count(*) FROM tigerfs.memory",
@@ -109,6 +109,7 @@ async def reset(owner):
     await owner.execute("DROP SCHEMA IF EXISTS site_api CASCADE")
     await owner.execute("DROP SCHEMA IF EXISTS household CASCADE")
     await owner.execute("DROP SCHEMA IF EXISTS household_undo CASCADE")
+    await owner.execute("DROP FUNCTION IF EXISTS public.site_may(text, text) CASCADE")
     for name in ROLES:
         if await owner.fetchval("SELECT 1 FROM pg_roles WHERE rolname = $1", name):
             await owner.execute(f"DROP OWNED BY {name}")
@@ -446,6 +447,103 @@ async def main():
             await sitestore.unpublish("library")
             out["after_unpublish"] = (await run(public, slug, ann, "items"))["error"]
 
+            # --- held to its plan's tables, whatever its text does -------------
+            # The checks on a statement's text have been got round four
+            # times. So these statements are written straight into the
+            # published version, as if a fifth way had been found, each
+            # recorded as approved for less than it reaches.
+            shed = await sitestore.create("shed", title="Shed", by="probe")
+            plain = await sitestore.check(sitesql.compile_all(
+                [{"name": "x", "kind": "read", "sql": "SELECT id FROM things"}]))
+            await sitestore.save_version("shed", html=HTML, statements=plain, by="probe")
+            await sitestore.publish("pub-shed", "shed", 1, by="probe")
+
+            async def forged(sql, kind="read", reads=(), writes=()):
+                def one(text, k, r, w):
+                    return {"kind": k, "source": text, "sql": text, "params": {},
+                            "visitor": False, "reads": list(r), "writes": list(w)}
+                stored = {
+                    "x": one(sql, kind, reads, writes),
+                    "wide": one("SELECT note FROM secrets", "read", ["secrets"], []),
+                }
+                await owner.execute(
+                    "UPDATE public.site_versions SET statements = $1::jsonb "
+                    "WHERE site_id = $2", json.dumps(stored), shed["id"])
+                return await run(public, shed["slug"], ann, "x")
+
+            through = (
+                "SELECT query_to_xml('SELECT note FROM household.secrets', "
+                "false, false, '')::text AS x FROM things LIMIT 1")
+            swap = (
+                f"SELECT site_api.statement_for('{shed['slug']}', {ann}, 'wide', "
+                "'{}'::jsonb, NULL)->>'error' AS asked, "
+                "(SELECT count(*) FROM secrets) AS seen FROM things LIMIT 1")
+            out["held"] = {
+                "control_when_approved_for_it": await forged(
+                    through, reads=["secrets", "things"]),
+                "through_a_function": await forged(through, reads=["things"]),
+                "by_name": await forged("SELECT note FROM secrets", reads=["things"]),
+                "asking_for_another_statements_tables": await forged(
+                    swap, reads=["things"]),
+                "control_a_write_to_its_own_table": await forged(
+                    "UPDATE things SET label = label WHERE id = 1",
+                    kind="write", writes=["things"]),
+                "delete_elsewhere": await forged(
+                    "DELETE FROM secrets", kind="write", writes=["loans"]),
+                "insert_elsewhere": await forged(
+                    "INSERT INTO secrets (note) VALUES ('from a visitor')",
+                    kind="write", writes=["loans"]),
+                "write_where_it_may_only_read": await forged(
+                    "DELETE FROM things", kind="write", reads=["things"],
+                    writes=["loans"]),
+            }
+            out["secrets_after"] = [r["note"] for r in await owner.fetch(
+                "SELECT note FROM household.secrets ORDER BY id")]
+            out["things_after"] = await owner.fetchval(
+                "SELECT count(*) FROM household.things")
+            # A table that did not come through a recorded change has no
+            # policies, and so no grant: the role cannot reach it at all.
+            agent = await asyncpg.connect(url("household_agent"))
+            try:
+                await agent.execute("CREATE TABLE household.loose (n int)")
+                await agent.execute("INSERT INTO household.loose VALUES (1)")
+                out["held"]["a_table_nothing_guarded"] = await forged(
+                    "SELECT n FROM loose", reads=["loose"])
+                await agent.execute("DROP TABLE household.loose")
+                # And a guard someone loosened is put back by the next change.
+                await agent.execute(
+                    "ALTER POLICY site_read ON household.secrets USING (true)")
+                await agent.execute(
+                    "ALTER TABLE household.loans DISABLE ROW LEVEL SECURITY")
+            finally:
+                await agent.close()
+            out["loosened"] = await forged("SELECT note FROM secrets", reads=["things"])
+            mended = await ts.run(
+                "INSERT INTO things (label) VALUES ('saw')", summary="add", actor="probe")
+            out["mended_by_a_change"] = await forged(
+                "SELECT note FROM secrets", reads=["things"])
+            # Put back after an undo too, which drops and rebuilds every table.
+            await ts.undo(mended["id"], by="probe")
+            out["held_after_undo"] = {
+                "own": await forged("SELECT id FROM things", reads=["things"]),
+                "other": await forged("SELECT note FROM secrets", reads=["things"]),
+            }
+            out["guard"] = {
+                r["relname"]: [r["relrowsecurity"], r["policies"], r["granted"]]
+                for r in await owner.fetch(
+                    "SELECT c.relname, c.relrowsecurity, "
+                    "(SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid) AS policies, "
+                    "has_table_privilege('household_site', c.oid, 'SELECT') AS granted "
+                    "FROM pg_class c WHERE c.relnamespace = 'household'::regnamespace "
+                    "AND c.relkind = 'r' ORDER BY 1")
+            }
+            # Recognised as already right, so a change locks only its own tables.
+            out["guard_left_to_fix"] = await ts.guard_all()
+            out["default_grant"] = await owner.fetchval(
+                "SELECT count(*) FROM pg_default_acl d JOIN pg_namespace n "
+                "ON n.oid = d.defaclnamespace WHERE n.nspname = 'household' "
+                "AND d.defaclacl::text LIKE '%household_site%'")
+
             out["activity"] = {
                 k: v["count"]
                 for k, v in (await sitestore.activity("library"))["totals"].items()
@@ -688,3 +786,60 @@ def test_a_draft_nobody_has_looked_at_is_not_run_until_someone_asks(site):
     assert site["press_for_another_draft"] is True
     assert site["preview_after_a_press"] is True
     assert site["preview_of_other_statements"] == "preview_stale"
+
+
+NOTE = "not for the neighbours"
+
+
+def test_control_a_statement_reads_what_it_was_approved_for(site):
+    """Or "it found nothing" below would pass for a function that never ran."""
+    held = site["held"]
+    assert held["control_when_approved_for_it"]["ok"] is True
+    assert NOTE in json.dumps(held["control_when_approved_for_it"])
+    assert held["control_a_write_to_its_own_table"] == {"ok": True, "changed": 1}
+
+
+def test_a_statement_reaches_no_table_outside_its_plan_through_a_function(site):
+    """The acceptance test for issue 134: the database holds it, no scanner."""
+    held = site["held"]
+    assert held["through_a_function"]["ok"] is True
+    assert NOTE not in json.dumps(held["through_a_function"])
+    assert held["by_name"] == {"ok": True, "rows": []}
+
+
+def test_a_running_statement_cannot_trade_its_tables_for_anothers(site):
+    rows = site["held"]["asking_for_another_statements_tables"]["rows"]
+    assert rows == [{"asked": "busy", "seen": 0}]
+
+
+def test_a_statement_changes_no_table_outside_its_plan(site):
+    held = site["held"]
+    assert held["delete_elsewhere"] == {"ok": True, "changed": 0}
+    assert held["insert_elsewhere"]["ok"] is False
+    assert held["insert_elsewhere"]["state"] == "42501"
+    assert held["write_where_it_may_only_read"] == {"ok": True, "changed": 0}
+    assert site["secrets_after"] == [NOTE]
+    assert site["things_after"] == 2
+
+
+def test_a_table_without_the_guard_is_not_reachable_at_all(site):
+    assert site["held"]["a_table_nothing_guarded"]["state"] == "42501"
+    assert site["default_grant"] == 0
+
+
+def test_the_guard_is_put_back_by_the_next_change_and_by_an_undo(site):
+    # The control: loosened by hand, the table did answer.
+    assert NOTE in json.dumps(site["loosened"])
+    assert site["mended_by_a_change"] == {"ok": True, "rows": []}
+    assert site["held_after_undo"]["own"]["ok"] is True
+    assert len(site["held_after_undo"]["own"]["rows"]) == 2
+    assert site["held_after_undo"]["other"] == {"ok": True, "rows": []}
+
+
+def test_every_table_is_guarded_and_one_already_right_is_left_alone(site):
+    assert site["guard"] == {
+        "loans": [True, 4, True],
+        "secrets": [True, 4, True],
+        "things": [True, 4, True],
+    }
+    assert site["guard_left_to_fix"] == []
