@@ -184,16 +184,18 @@ the household's Google account stay with deployed turns.
 
 ## Not built
 
-Each is an issue on this repository, named in the pull request:
+Each is an issue on this repository:
 
 - a plugin repository per household, created with the household and pushed
   by the deploy after its health check, so an update is a push and the
   plugin never runs ahead of its server. Until then a built plugin is
-  pushed by hand or uploaded as a zip;
+  pushed by hand or uploaded as a zip (#144);
 - the app saying how to install it (the repository's address, a copy button
-  and the three steps), since no link that installs a plugin is documented;
-- delete and move tools;
-- pausing a reflection for an outside write.
+  and the three steps), since no link that installs a plugin is documented
+  (#145);
+- delete and move tools (#146);
+- pausing a reflection for an outside write, and the related-pages and
+  hand-edit notes on an outside message (#147).
 
 ## Rejected
 
@@ -250,7 +252,7 @@ the server.
 account, as above, and a marketplace at a repository's root naming a plugin
 in a folder beside it is accepted by claude.ai.
 
-**Not tried, and each needs the owner's accounts after a deploy:** an
+**Not tried, and each needs the owner's accounts after a deploy (#148):** an
 `mcp_tool` hook calling this server from claude.ai, which is the whole of
 logging there; Managed OAuth discovery at the `/mcp/chat` path; whether
 claude.ai fills `${prompt_id}` (`log_turn` works without it, by matching a
