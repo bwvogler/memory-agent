@@ -2114,9 +2114,9 @@ own, and a household named `entry` beside one, since both would be
 "memory-agent entry" at Cloudflare and a household is taken down by name. It has run
 against Cloudflare once, for one operator with one household: the apply
 made all five resources with `Workers Scripts: Edit` added to the token,
-and the operator reported landing on the household with no second sign-in.
-The chooser, the refusal, a deep link's path and the retiring service
-worker have only been seen in tests, and whether the secret binding shows a
+and the operator reported landing on the household with no second sign-in,
+and a `/1on1` link keeping its path. The chooser, the refusal and the
+retiring service worker have only been seen in tests, and whether the secret binding shows a
 change on a later plan is not known. See the two entry-address amendments
 in `docs/decisions/0023`.
 
