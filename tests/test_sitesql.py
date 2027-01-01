@@ -30,7 +30,8 @@ def test_a_named_parameter_becomes_a_typed_lookup_in_the_one_argument():
         "WHERE id = (($1::jsonb)->>'id')::bigint AND claimed_by IS NULL"
     )
     assert "$1" not in out["check_sql"]
-    assert "'{}'::jsonb" in out["check_sql"]
+    # Not a constant: the planner would fold one, and drop the table.
+    assert "(((SELECT '{}'::jsonb))->>'id')::bigint" in out["check_sql"]
     assert out["source"].startswith("UPDATE gifts")
     assert out["params"] == {"id": "bigint"}
     assert out["visitor"] is True

@@ -2289,14 +2289,61 @@ only the functions in `sitesql._FUNCTIONS`: one that runs query text
 refused names kept missing one. The statement also holds no comment, no
 backslash, no `$` and no `(x).name`, each a way a call was hidden from that
 list. **The list is tidiness, not a control**: four reviews found four ways
-round it, and holding a statement to its plan's tables in the database is
-not built (#134).
+round it.
+
+**The database holds a running statement to the tables its plan named.**
+`household_site` is granted no table by default. `tablestore._guard` grants
+it each table together with four row-level policies (`site_read`,
+`site_add`, `site_change`, `site_remove`), and each policy asks
+`public.site_may(table, mode)`: was the statement running in this
+transaction approved for this table? `statement_for` answers that by
+writing the statement's saved `reads` and `writes` to `public.site_running`
+under the connection's pid and transaction id, just before it hands the SQL
+to `run`. So a statement that reaches another table, by a function that
+runs query text or any other way, finds no rows in it (a read is empty, not
+an error), changes none, and an insert is refused. Five things to keep:
+
+- **The first statement of a transaction keeps the row.** `statement_for`
+  answers `busy` if one is already there. The role a statement runs as can
+  call `statement_for` itself, and would otherwise swap its tables for
+  another published statement's.
+- **The guard is put back inside every change and every undo**
+  (`_run`, `_undo_run`), and at startup (`guard_all`), because a policy
+  names its table and an undo drops and rebuilds every table. A table
+  already as it should be is not touched, so a change locks only its own.
+- **A table with no policies has no grant.** With no `site_may` to ask
+  (sites never set up), the role is given no table at all.
+- **A table a statement writes it may also read**, since a write has a
+  `WHERE` and a `RETURNING`.
+- `site_may` is in `public`, not `site_api`: the tables' owner writes the
+  policies and has no right to look inside `site_api`. The policies are
+  left out of the "a change left a row-level policy" count by name, and
+  any other policy is dropped when the guard is put back.
+
+What this does not hold: what a statement may do that is not a table
+(a temporary table, a large object, any function PUBLIC may execute). The
+function list is still what keeps those out, and it is still not a control.
+Nor a link between tables: a foreign key's own action runs as the table's
+owner, past the policies, so a delete approved for one table still cascades
+into a table that refers to it `ON DELETE CASCADE`, and an insert learns
+whether the key it names exists. That is the schema doing what it says.
+
+The list the policies hold a statement to is only as good as the plan it
+came from, so **the dry run's argument is a subquery, never a constant**
+(`sitesql.CHECK_ARG`). Given `'{}'::jsonb` the planner folded every
+parameter to NULL, proved `id = :id` empty and named no table: the
+statement was saved as reading nothing and, once guarded, returned nothing.
+A statement saved before that fix is put right by saving it again. And an
+image from before the guard does not record what is running, so rolled
+back onto guarded tables, every site reads empty, and every table change is
+refused for leaving a row-level policy, until it is deployed forward again.
 
 The public app will connect as `site_public`, which may execute the
 functions in schema `site_api` and nothing else (`scripts/site-public-role.sql`).
 The app creates those functions at startup. `run` is the one that touches
 household data and it is **owned by `household_site`**, so an approved
-statement executes with row access to `household` and no more; it asks
+statement executes as a role that reaches `household` and nothing else,
+and there only the tables that statement was approved for; it asks
 `statement_for` (the owner's, granted only to `household_site`) for the SQL,
 and that function is where published state, audience, the write cap and the
 `site_events` log live. To own it, `sitestore.ensure` creates `run` after

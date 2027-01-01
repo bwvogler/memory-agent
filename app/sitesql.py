@@ -307,8 +307,12 @@ def _refuse_calls(name: str, source: str) -> None:
 
 
 # The argument, as `site_api.run` passes it and as a check stands in for it.
+# The stand-in is a subquery so that the planner cannot work it out: written
+# as a constant, every parameter folded to NULL, `col = NULL` was proven
+# empty, and the plan named no table at all. The row-level guard holds a
+# statement to the tables its plan named, so that statement then read nothing.
 ARG = "$1::jsonb"
-CHECK_ARG = "'{}'::jsonb"
+CHECK_ARG = "(SELECT '{}'::jsonb)"
 
 
 class SiteError(TableError):
