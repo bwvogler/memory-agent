@@ -303,7 +303,7 @@ def _chat_key(identity: Identity, source: str, chat: str) -> str:
 
 @mcp.tool(annotations=_READS)
 async def session_context(
-    source: str = "claude.ai", chat: str = "", contract: int = 0, hook: str = ""
+    source: str = "claude", chat: str = "", contract: int = 0, hook: str = ""
 ) -> str:
     """How this household's wiki is organised: its guide, its skills, the rules.
 
@@ -501,7 +501,7 @@ async def wiki_write(
     path: str,
     content: str,
     chat: str = "",
-    source: str = "claude.ai",
+    source: str = "claude",
     *,
     replace: bool = False,
 ) -> str:
@@ -530,7 +530,7 @@ async def wiki_edit(
     old_string: str,
     new_string: str,
     chat: str = "",
-    source: str = "claude.ai",
+    source: str = "claude",
     *,
     replace_all: bool = False,
 ) -> str:

@@ -534,7 +534,7 @@ function costChecks(data, h) {
 // Turns people took in other Claude apps, logged here (docs/decisions/0033).
 // A count and never a price: nothing reports one, and an estimate from the
 // visible text would leave out most of what a turn is made of.
-const COST_SOURCES = new Map([['claude.ai', 'claude.ai'], ['claude-code', 'Claude Code']]);
+const COST_SOURCES = new Map([['claude.ai', 'claude.ai'], ['claude-code', 'Claude Code'], ['claude', 'Claude']]);
 
 function costTally(rows) {
   return rows.map((row) => kbFmt(row.value) + (rows.length > 1 ? ' (' + costCount(row.turns) + ')' : '')).join(', ');

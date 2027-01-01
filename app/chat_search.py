@@ -615,7 +615,14 @@ _HERE_REFLECTION = " (the chat this reflection reports to)"
 
 # Another Claude app's name, by `conversations.source`. Here and not only in
 # app/outside.py, which imports this module.
-SOURCE_NAMES = {"claude.ai": "claude.ai", "claude-code": "Claude Code"}
+# `claude` is what the plugin says (plugin/hooks/hooks.json): one plugin is
+# installed into every Claude app a person uses, and a hook is not told which
+# of them it is running in.
+SOURCE_NAMES = {
+    "claude.ai": "claude.ai",
+    "claude-code": "Claude Code",
+    "claude": "Claude",
+}
 
 
 @dataclass(frozen=True)
