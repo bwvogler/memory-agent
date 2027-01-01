@@ -50,8 +50,13 @@ REVOKE ALL ON SCHEMA household FROM PUBLIC;
 REVOKE ALL ON SCHEMA household_undo FROM PUBLIC;
 
 GRANT USAGE ON SCHEMA household TO household_site;
+-- No table is granted here, and none by default. The app grants each table
+-- to household_site itself, together with the row-level policies that hold
+-- a site's statement to the tables it was approved for
+-- (app/tablestore.py `_guard`). The REVOKE takes back the default an
+-- earlier version of this file set.
 ALTER DEFAULT PRIVILEGES FOR ROLE household_agent IN SCHEMA household
-    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO household_site;
+    REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM household_site;
 
 RESET ROLE;
 

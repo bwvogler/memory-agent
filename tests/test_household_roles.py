@@ -349,8 +349,11 @@ def test_the_tools_refuse_the_same_through_their_own_door(household):
     assert household["query_that_writes"] == "TableError"
 
 
-def test_the_site_role_gets_rows_in_household_tables_and_nothing_else(household):
-    assert household["site_role_can_read"] is True
+def test_the_site_role_gets_no_table_until_sites_can_hold_it_to_one(household):
+    """Sites are not set up in this probe, so there is nothing for a table's
+    policies to ask, and the role that runs a site's statements is given no
+    table. tests/test_site_public_role.py has what it gets once there is."""
+    assert household["site_role_can_read"] is False
     assert household["site_role_reaches_wiki"] is False
 
 

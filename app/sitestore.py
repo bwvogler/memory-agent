@@ -144,6 +144,19 @@ CREATE TABLE IF NOT EXISTS public.site_previews (
 -- nothing until someone presses the button on the site's page.
 ALTER TABLE public.site_previews ADD COLUMN IF NOT EXISTS reads text;
 ALTER TABLE public.sites ADD COLUMN IF NOT EXISTS preview_reads text;
+-- Which tables the statement running in a transaction was approved for.
+-- `statement_for` writes the row and the household tables' row-level
+-- policies read it through `public.site_may`, so a statement sees and
+-- changes only the tables its plan named when it was saved, whatever its
+-- text turns out to do. One row per connection, and the first statement of
+-- a transaction keeps it: the role a statement runs as can call
+-- `statement_for` too, and must not be able to trade its row for another's.
+CREATE TABLE IF NOT EXISTS public.site_running (
+    pid    integer PRIMARY KEY,
+    xid    xid8 NOT NULL,
+    reads  text[] NOT NULL,
+    writes text[] NOT NULL
+);
 -- The primary key is what makes one approval publish once.
 CREATE TABLE IF NOT EXISTS public.site_publications (
     publish_id text PRIMARY KEY,
@@ -293,6 +306,12 @@ DECLARE
     recent integer;
     event bigint;
 BEGIN
+    IF EXISTS (SELECT 1 FROM public.site_running
+               WHERE pid = pg_backend_pid() AND xid = pg_current_xact_id()) THEN
+        -- A statement is already running in this transaction. Asking again
+        -- from inside it would swap its tables for another statement's.
+        RETURN jsonb_build_object('ok', false, 'error', 'busy');
+    END IF;
     IF p_preview IS NOT NULL THEN
         SELECT site.* INTO s
         FROM public.site_previews p JOIN public.sites site ON site.id = p.site_id
@@ -375,11 +394,43 @@ BEGIN
         INSERT INTO public.site_events (site_id, visitor_id, kind, statement)
         VALUES (s.id, v.id, 'write', p_statement) RETURNING id INTO event;
     END IF;
+    -- What this statement was approved to touch, for the tables' policies.
+    INSERT INTO public.site_running (pid, xid, reads, writes)
+    VALUES (
+        pg_backend_pid(), pg_current_xact_id(),
+        ARRAY(SELECT jsonb_array_elements_text(
+            CASE WHEN jsonb_typeof(st->'reads') = 'array'
+                 THEN st->'reads' ELSE '[]'::jsonb END)),
+        ARRAY(SELECT jsonb_array_elements_text(
+            CASE WHEN jsonb_typeof(st->'writes') = 'array'
+                 THEN st->'writes' ELSE '[]'::jsonb END)))
+    ON CONFLICT (pid) DO UPDATE
+    SET xid = EXCLUDED.xid, reads = EXCLUDED.reads, writes = EXCLUDED.writes;
     RETURN jsonb_build_object(
         'ok', true, 'kind', st->>'kind', 'sql', st->>'sql', 'args', args,
         'event', event);
 END
 $fn$;
+
+-- What every household table's policies ask (app/tablestore.py `_guard`):
+-- was the statement running in this transaction approved for this table?
+-- A table a statement changes it may also read, since a write has a WHERE
+-- and a RETURNING. In `public` because the tables' owner writes the
+-- policies and has no right to look inside `site_api`.
+CREATE OR REPLACE FUNCTION public.site_may(p_table text, p_mode text)
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+    SELECT EXISTS (
+        SELECT 1 FROM public.site_running r
+        WHERE r.pid = pg_backend_pid()
+          AND r.xid = pg_current_xact_id_if_assigned()
+          AND CASE p_mode
+                  WHEN 'r' THEN p_table = ANY (r.reads || r.writes)
+                  WHEN 'w' THEN p_table = ANY (r.writes)
+                  ELSE false END)
+$fn$;
+REVOKE ALL ON FUNCTION public.site_may(text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.site_may(text, text) TO household_site;
 
 -- Called by `run` once a write has run. It can only fill in a count nobody
 -- has filled in, on a write logged in the last minute.
@@ -536,6 +587,9 @@ async def start() -> bool:
             _state.update(state="unavailable", why="missing " + ", ".join(missing))
             return False
         await ensure()
+        # Now that there is something for a policy to ask: every table the
+        # site role can reach, it reaches through one.
+        await tablestore.guard_all()
     except Exception:  # an app with no sites still answers
         log.exception("could not set up public sites")
         _state.update(state="unavailable", why="setup failed")

@@ -501,3 +501,85 @@ to its plan's tables (#134), a household that keeps a table it would not
 want any visitor to read should not publish a site whose statements take
 text from the page.
 
+## Amendment: the database holds a statement to its plan's tables
+
+The amendment above left one thing unbuilt and said what not to publish
+until it was. It is built (#134).
+
+`household_site`, the role an approved statement runs as, could read and
+write every household table, so which tables a statement reached was held
+only by the app's reading of its text. Now the role is granted no table by
+default. The app grants it each table together with four row-level
+policies, and each policy asks `public.site_may` whether the statement
+running in this transaction was approved for that table. `statement_for`
+records that, from the `reads` and `writes` saved with the statement when
+its plan was taken, in `public.site_running` under the connection's pid and
+transaction id. A statement that reaches any other table finds no rows in
+it and changes none.
+
+Measured against a local Postgres 16, with statements written straight
+into a published version as if a fifth way round the text checks had been
+found: `query_to_xml` over another table returns an empty document, where
+the same statement recorded as approved for that table returns the row; a
+`DELETE` elsewhere changes nothing and an `INSERT` elsewhere is refused
+with 42501. With the policy made to answer yes, or the second ask allowed,
+those tests fail.
+
+Choices, and what was given up:
+
+- **Row-level policies, not a role per site or per statement.** A function
+  that is `SECURITY DEFINER` cannot `SET ROLE`, and `run` has to be one.
+  Roles per statement would also be objects of the whole database cluster,
+  made at run time by the owning role.
+- **A table, not a setting, says what is running.** A setting can be set
+  by the statement it is meant to hold. The row is written only by
+  `statement_for`, and the first statement of a transaction keeps it: the
+  statement's own role may call `statement_for`, and could otherwise trade
+  its tables for another published statement's. Every call, a read
+  included, therefore writes one small row.
+- **A read of a table outside the plan is empty, not an error.** That is
+  how a policy refuses. A statement that legitimately needs a table its
+  plan did not show would read nothing from it and say nothing; none is
+  known, since the plan is the database's own.
+- **A table a statement changes it may also read.** `UPDATE ... WHERE` and
+  `RETURNING` need it, so the review's "changes X" means "and may read X".
+- **The policies name their table**, so the check is made once for a scan
+  and not once for a row, and so they are put back inside every change and
+  undo. One altered or dropped in between is mended by the next change,
+  not before.
+
+Not held by this: anything a statement could do that is not a household
+table, which is whatever PUBLIC may (a temporary table, a large object, a
+built-in function). The function list still stands in front of those and
+is still not a control. The earlier amendment's advice about a table no
+visitor should read no longer applies.
+
+Nor is a foreign key's own action held: it runs as the table's owner and
+skips the policies. A delete approved for one table cascades into a table
+that refers to it `ON DELETE CASCADE`, and the plan, and so the review,
+does not show that. An insert likewise learns whether the key it names
+exists. Measured on PostgreSQL 16. It is the schema doing what it was
+told, so it is recorded and not prevented.
+
+`scripts/household-roles.sql` takes back the default grant an earlier
+version set; existing tables are put right at the app's next start. Not
+run on Neon, and not on a PostgreSQL other than 16.
+
+The policies made one thing matter that had only been cosmetic: the list
+of tables saved with a statement. The dry run that produces it wrote the
+statement's argument in as the constant `'{}'::jsonb`, so the planner
+folded each parameter to NULL, proved a condition such as `id = :id`
+empty, and returned a plan naming no table. Such a statement was saved as
+reading nothing, and under the guard returned no rows to anyone. A review
+of this change found it before it merged. The stand-in is now a subquery
+(`(SELECT '{}'::jsonb)`), which the planner cannot evaluate, and the
+container test saves a read and a write with a parameter in their
+conditions through `check` and runs them. A statement saved before this
+is put right by saving it again; no site had been published.
+
+Rolling back to an image from before this amendment leaves the policies
+on the tables while that image's `statement_for` records nothing, so
+every site reads empty until the newer image is deployed again. That
+image also counts the guard's policies as ones a change left behind, so
+it refuses every table change while a guarded table exists. Nothing is
+lost, and only a household with sites switched on has the policies.
