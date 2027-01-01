@@ -159,3 +159,13 @@ still on the mount; with the change, the same click removed it.
 `tests/test_stuck_turns.py` runs real git on a directory, fails without the
 staging, and a second test shows the reset still runs when staging fails.
 Not measured: how long the extra pass takes on production's wiki.
+
+## Amendment: the record of a revert names the pages it deleted (#151)
+
+The amendment above made the reset take created pages and left the summary
+of it behind. `kb.diff_since_savepoint` is `git diff --stat <savepoint>`,
+taken before the undo, and git does not list a file it was never told
+about: for the newest turn, the signal bead said nothing was rolled back by
+a revert that had just deleted pages. It stages first now, as the undo
+does, and `tests/test_stuck_turns.py` holds the summary to the pages the
+reset removes. If the staging fails the summary is what it was.

@@ -59,6 +59,7 @@ tools served here.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -371,32 +372,63 @@ def _read_image_skill(name: str) -> str:
     return f"# {name}\n(Ships with the app. Read-only.)\n\n{body}"
 
 
+def _page_file(name: str) -> str | None:
+    """A page as the file `wiki_edit` matches against, or None without one.
+
+    Read from the mount, as the household agent's own Read is. The store's
+    columns hold the same page, but not its text: a copy printed from them
+    could not be matched by `wiki_edit` or sent back whole by `wiki_write`.
+    """
+    if not kb.is_mounted():
+        return None
+    target = kb.resolve_kb_path(name)
+    if target is None or not target.is_file():
+        return None
+    try:
+        return target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _as_file(doc: dict[str, Any]) -> str:
+    """A page read from the store, laid out as a file: the stand-in while the
+    mount is away. Values that are not text are JSON, which YAML also reads."""
+    body = doc["body"] or ""
+    if not doc["fields"]:
+        return body
+    block = "\n".join(
+        f"{key}: {value if isinstance(value, str) else json.dumps(value)}"
+        for key, value in doc["fields"].items()
+    )
+    return f"---\n{block}\n---\n\n{body}"
+
+
 @mcp.tool(annotations=_READS)
 async def wiki_read(path: str, offset: int = 0) -> str:
     """Read one wiki page in full, by the path wiki_search or wiki_list gave.
 
-    A long page comes in parts; the end of each says how to get the next.
-    AGENT_GUIDE.md holds the household's standing notes.
+    The first line names the page; the rest is the page as it is stored,
+    frontmatter included. A long page comes in parts; the end of each says
+    how to get the next. AGENT_GUIDE.md holds the household's standing notes.
     """
     name = _wiki_path(path)
     if name.startswith(f"{IMAGE_SKILLS}/"):
         return _read_image_skill(name)
-    try:
-        doc = await kb.sql_read_document(name)
-    except Exception:
-        log.exception("wiki_read could not read a page")
-        return _WIKI_UNREACHABLE
-    if doc is None:
-        return f"There is no page at {name!r}. wiki_list shows what there is."
-    body = doc["body"] or ""
+    text = await asyncio.to_thread(_page_file, name)
+    if text is None:
+        try:
+            doc = await kb.sql_read_document(name)
+        except Exception:
+            log.exception("wiki_read could not read a page")
+            return _WIKI_UNREACHABLE
+        if doc is None:
+            return f"There is no page at {name!r}. wiki_list shows what there is."
+        text = _as_file(doc)
     offset = max(offset, 0)
-    part = body[offset : offset + MAX_PAGE_CHARS]
-    lines = [f"# {name}"]
-    if doc["fields"] and not offset:
-        lines += [f"{key}: {value}" for key, value in doc["fields"].items()]
-    lines += ["", part or "(nothing here)"]
-    if (after := offset + len(part)) < len(body):
-        lines += ["", f"[{len(body) - after:,} more characters: offset={after}]"]
+    part = text[offset : offset + MAX_PAGE_CHARS]
+    lines = [f"# {name}", "", part or "(nothing here)"]
+    if (after := offset + len(part)) < len(text):
+        lines += ["", f"[{len(text) - after:,} more characters: offset={after}]"]
     return "\n".join(lines)
 
 

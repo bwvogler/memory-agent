@@ -646,9 +646,15 @@ def test_a_revert_takes_the_pages_made_since_the_savepoint(tmp_path, monkeypatch
         (root / "wiki" / "new.md").write_text("made by the turn\n")
         (root / "wiki" / "deep").mkdir()
         (root / "wiki" / "deep" / "page.md").write_text("and a folder\n")
-        return await kb.undo_to_savepoint("turn-a")
+        rolled_back = await kb.diff_since_savepoint("turn-a")
+        return rolled_back, await kb.undo_to_savepoint("turn-a")
 
-    assert asyncio.run(asyncio.wait_for(go(), timeout=60)) is True
+    rolled_back, undone = asyncio.run(asyncio.wait_for(go(), timeout=60))
+    assert undone is True
+    # What a revert records as rolled back names the pages it deleted too,
+    # not only the ones it put back.
+    for name in ("old.md", "new.md", "deep/page.md"):
+        assert name in rolled_back
     assert (root / "wiki" / "old.md").read_text() == "as it was\n"
     assert not (root / "wiki" / "new.md").exists()
     assert not (root / "wiki" / "deep" / "page.md").exists()

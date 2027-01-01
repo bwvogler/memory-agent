@@ -1482,6 +1482,24 @@ class PostgresSessionStore:
             )
 
     @_retry_read
+    async def outside_turns_written_unlogged(self, *, due_seconds: float) -> list[dict]:
+        """Messages still waiting for a reply whose turn wrote to the wiki
+        and is no longer writing, oldest first. `due` says the message is
+        older than `due_seconds`, which is when it is logged without one."""
+        async with self._conn() as conn:
+            rows = await conn.fetch(
+                "SELECT o.*, "
+                "o.received_at <= now() - make_interval(secs => $1) AS due "
+                "FROM outside_turns o "
+                "JOIN conversation_turns t ON t.turn_id = o.turn_id "
+                "WHERE o.logged_at IS NULL AND t.kind = 'outside' "
+                "AND t.state <> 'running' "
+                "ORDER BY o.received_at, o.turn_id",
+                float(due_seconds),
+            )
+        return [dict(r) for r in rows]
+
+    @_retry_read
     async def running_outside_turns(self) -> list[dict]:
         """Write turns from other apps that nothing ever ended. At startup
         these are ones the last process was stopped in the middle of."""

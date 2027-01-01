@@ -70,6 +70,14 @@ MATCH_WINDOW_SECONDS = 3600.0
 WATCH_STEP_SECONDS = 5.0
 # Tool lines kept for a turn that ended on the clock before its reply came.
 MAX_KEPT_TURNS = 50
+# How long such a turn waits for that reply before it is logged without one.
+# The match window, counted from its message: after it no write can join the
+# turn, and a reply that takes longer than a long agentic turn is not coming.
+# Until then the page is in the wiki and no chat shows it, so this is the
+# longest a write goes without its Revert button.
+REPLY_WINDOW_SECONDS = MATCH_WINDOW_SECONDS
+# How often that is looked for, while there is one to look for.
+SETTLE_STEP_SECONDS = 30.0
 
 # The chat an unlogged chat's writes are filed in, one per person and app.
 UNLOGGED_CHAT = "writes-without-a-log"
@@ -77,6 +85,11 @@ UNLOGGED_TITLE = "Written from {app} (chat not logged)"
 UNLOGGED_MESSAGE = (
     "These pages were written from {app}. That chat is not logged here, so "
     "what was asked is not known."
+)
+CONTINUED_MESSAGE = (
+    "More pages were written from {app} in the turn above, after it had gone "
+    "quiet for a while. They are shown separately so that they can be undone "
+    "by themselves."
 )
 CUT_OFF_MESSAGE = (
     "Pages were written from {app} and the server restarted before the turn "
@@ -114,6 +127,9 @@ class _Open:
     account: str | None
     # Its message is held in `outside_turns`, so logging the reply writes it.
     held: bool
+    # The logged turn this stretch carries on from, when that turn's first
+    # stretch ended on the clock. Its reply ends this one too.
+    follows: str = ""
     last_write: float = field(default_factory=time.time)
     lines: list[tuple[str, str]] = field(default_factory=list)
     watcher: asyncio.Task | None = None
@@ -122,6 +138,7 @@ class _Open:
 _store: PostgresSessionStore | None = None
 _open: _Open | None = None
 _kept: dict[str, list[tuple[str, str]]] = {}
+_settling: asyncio.Task | None = None
 
 
 def attach_store(store: PostgresSessionStore | None) -> None:
@@ -219,6 +236,7 @@ async def _admit(email: str, chat: str, source: str) -> _Open:
         raise Refused(_busy(_open.turn))
     store = _store
     row = await _waiting(email, chat)
+    follows = ""
     if row is not None and not await store.outside_turn_wrote(row["turn_id"]):
         turn_id, conversation_id, held = row["turn_id"], row["conversation_id"], True
         source, account = row["source"], row["account"]
@@ -227,7 +245,7 @@ async def _admit(email: str, chat: str, source: str) -> _Open:
         # second savepoint under the same name could not be told from the
         # first, so the rest is a turn of its own in the same chat.
         turn_id, conversation_id, held = uuid.uuid4().hex, row["conversation_id"], False
-        source, account = row["source"], row["account"]
+        source, account, follows = row["source"], row["account"], row["turn_id"]
     else:
         source = source if source in outside.SOURCES else next(iter(outside.SOURCES))
         turn_id, held, account = uuid.uuid4().hex, False, None
@@ -245,6 +263,8 @@ async def _admit(email: str, chat: str, source: str) -> _Open:
     try:
         savepoint = f"turn-{turn.id}"
         if not await kb.create_savepoint(savepoint):
+            # Nothing is written, so a revert has nothing of this to name.
+            kb.forget_failed_savepoint(savepoint)
             raise Refused(NO_SAVEPOINT)
         turn.savepoint = savepoint
         try:
@@ -262,7 +282,7 @@ async def _admit(email: str, chat: str, source: str) -> _Open:
         except Exception:
             log.exception("could not record a write turn for a chat held elsewhere")
             raise Refused(NOT_RECORDED) from None
-        _open = _Open(turn, conversation_id, email, source, account, held)
+        _open = _Open(turn, conversation_id, email, source, account, held, follows)
     finally:
         if _open is None or _open.turn is not turn:
             turn.finish(TurnState.ERROR, "not opened")
@@ -427,14 +447,34 @@ async def _end(held: _Open) -> list[tuple[str, str]]:
     return held.lines
 
 
-async def _close_for(turn_id: str) -> list[tuple[str, str]]:
+async def _close_for(turn_id: str, replied: bool) -> list[tuple[str, str]]:  # noqa: FBT001 - outside._written's shape
     """`outside._write`'s question: what did this turn write? Ends it if open.
 
-    Called with the lock held, just before the turn goes into the log.
+    Called with the lock held, just before the turn goes into the log. A
+    reply also ends a later stretch of the same turn (`follows`): the turn is
+    over, and holding the instance until the clock ran out would keep the
+    household waiting on nothing. That stretch is logged after this turn, so
+    the chat reads in the order things happened.
     """
     if _open is not None and _open.turn.id == turn_id:
         return await _end(_open)
+    if replied and _open is not None and _open.follows == turn_id:
+        later = _open
+        await _end(later)
+        spawn(_log_after(later), name="outside-write-log")
     return _kept.pop(turn_id, [])
+
+
+def _alone_message(held: _Open) -> str:
+    """The stand-in for a message, for writes no logged turn carries."""
+    text = CONTINUED_MESSAGE if held.follows else UNLOGGED_MESSAGE
+    return text.format(app=outside.source_name(held.source))
+
+
+async def _log_after(held: _Open) -> None:
+    """Log a stretch once whoever holds the lock now has logged theirs."""
+    async with outside.lock():
+        await _log_alone(held, _alone_message(held))
 
 
 async def _log_alone(held: _Open, message: str) -> None:
@@ -469,13 +509,14 @@ async def _end_if_idle() -> bool:
         return False
     lines = await _end(held)
     if held.held:
-        # Its reply may still come, and is what logs it. Kept for that.
+        # Its reply may still come, and is what logs it. Kept for that, and
+        # only for so long: see `settle_written`.
         _kept[held.turn.id] = lines
         while len(_kept) > MAX_KEPT_TURNS:
             _kept.pop(next(iter(_kept)))
+        _start_settling()
     else:
-        app = outside.source_name(held.source)
-        await _log_alone(held, UNLOGGED_MESSAGE.format(app=app))
+        await _log_alone(held, _alone_message(held))
     return True
 
 
@@ -495,6 +536,45 @@ async def _watch(held: _Open) -> None:
                 return
         except Exception:
             log.exception("could not end an idle write turn; trying again")
+
+
+async def settle_written() -> bool:
+    """Log the turns that wrote and whose reply is overdue, as unanswered.
+
+    True while any is still within its time. A reply that never comes (the
+    answer was interrupted, the app was closed, the hook that sends replies
+    failed) otherwise left the page in the wiki with no chat showing it and
+    no button to revert it, until that chat was answered again or a restart
+    found the message a day old. Read from the store, so it also finds what
+    an earlier process left. Raises what the log raises.
+    """
+    if _store is None:
+        return False
+    async with outside.lock():
+        rows = await _store.outside_turns_written_unlogged(
+            due_seconds=REPLY_WINDOW_SECONDS
+        )
+        for row in rows:
+            if row["due"]:
+                await outside.settle_unanswered(row)
+    return any(not row["due"] for row in rows)
+
+
+async def _settle_later() -> None:
+    """Look until nothing that wrote is waiting for a reply any more."""
+    while True:
+        await asyncio.sleep(SETTLE_STEP_SECONDS)
+        try:
+            if not await settle_written():
+                return
+        except Exception:
+            log.exception("could not log a write turn whose reply never came")
+
+
+def _start_settling() -> None:
+    global _settling  # noqa: PLW0603 - one looker per process
+    if _settling is None or _settling.done():
+        _settling = spawn(_settle_later(), name="outside-write-settle")
 
 
 async def close_orphaned() -> int:
@@ -530,4 +610,7 @@ async def close_orphaned() -> int:
                 )
     except Exception:
         log.exception("could not close write turns left open by a restart")
+    # A turn the last process ended on the clock, or one closed just now,
+    # may still be waiting for a reply that is not coming.
+    _start_settling()
     return closed

@@ -222,7 +222,8 @@ logged beside the ones held here. It carries none of `ingest`, `query`,
 `lint` and `reflect`, which stay on `/mcp` and each start a paid turn.
 
 Everyone in the household can read a logged chat, and sees every page
-written this way in their app with a Revert button. A chat and a write are
+written this way in their app with a Revert button (when the chat's reply
+is logged, or within the hour if none comes). A chat and a write are
 attributed to whoever signed in, whatever account they use at the other end.
 
 The way in is a plugin, built for your address:

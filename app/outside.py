@@ -78,11 +78,11 @@ _store: PostgresSessionStore | None = None
 _lock = asyncio.Lock()
 
 
-# Set by app/outside_writes.py. Given a turn's id, it ends the stretch of wiki
-# writes that turn has open, if any, and returns their tool lines, so the turn
-# goes into the log whole with what it wrote. A callback and not an import:
-# that module is built on this one.
-_written: Callable[[str], Awaitable[list[tuple[str, str]]]] | None = None
+# Set by app/outside_writes.py. Given a turn's id and whether its reply came,
+# it ends the stretch of wiki writes that turn has open, if any, and returns
+# their tool lines, so the turn goes into the log whole with what it wrote. A
+# callback and not an import: that module is built on this one.
+_written: Callable[[str, bool], Awaitable[list[tuple[str, str]]]] | None = None
 
 
 class LogError(ValueError):
@@ -99,7 +99,7 @@ def lock() -> asyncio.Lock:
 
 
 def attach_writes(
-    written: Callable[[str], Awaitable[list[tuple[str, str]]]] | None,
+    written: Callable[[str, bool], Awaitable[list[tuple[str, str]]]] | None,
 ) -> None:
     global _written  # noqa: PLW0603 - one per process, as the store is
     _written = written
@@ -253,7 +253,7 @@ async def _write(
     turn_id, conversation_id = row["turn_id"], row["conversation_id"]
     # Its writes end with it: the stretch a reply closes is the one its own
     # turn opened, and a message written off unanswered keeps none open.
-    lines = await _written(turn_id) if _written else []
+    lines = await _written(turn_id, bool(reply)) if _written else []
     wrote = bool(lines) or await store.outside_turn_wrote(turn_id)
     events = _events(
         row,
@@ -298,6 +298,22 @@ async def _settle(
         await _write(store, row, "", touch=touch)
         settled += 1
     return settled
+
+
+async def settle_unanswered(row: dict[str, Any]) -> None:
+    """Log one held message as having no reply, ahead of `GIVE_UP_SECONDS`.
+
+    For a turn that wrote to the wiki (app/outside_writes.py). What was said
+    can wait a day for its reply; a page that was written cannot, because
+    until the turn is in the log no chat shows it and no button reverts it.
+    The caller holds the lock. Whatever arrived in its chat before it goes in
+    first, so the chat reads in order.
+    """
+    if _store is None:
+        return
+    await _settle(_store, row["conversation_id"], before=row["turn_id"])
+    await _write(_store, row, "")
+    spawn(chat_search.index(row["conversation_id"]), name="chat-search-index")
 
 
 async def settle_stale() -> int:

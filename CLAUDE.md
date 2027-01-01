@@ -1272,7 +1272,12 @@ injected into it. Six rules, each with a test in
 - **It ends when `log_turn` brings the reply, or by the wall clock**
   (`OUTSIDE_WRITE_IDLE_SECONDS` after the last write, read off
   `time.time()`, since a suspended machine ticks no timer). Later writing is
-  a second turn with its own savepoint.
+  a second turn with its own savepoint, which that reply also ends.
+- **A turn that wrote does not wait a day for its reply.** Ended on the
+  clock, its lines are kept for the reply to log. If none comes,
+  `settle_written` logs it as unanswered once its message is an hour old
+  (`REPLY_WINDOW_SECONDS`): until a turn is in the log no chat shows the
+  page and no button reverts it. Only a reply ends a stretch still writing.
 - **A write with no logged message is still shown**: written whole, when
   the turn ends, to a per-person chat titled "Written from Claude (chat not
   logged)".
@@ -1282,7 +1287,12 @@ reflection, so `flag_turn` answers 409 for it and a Revert of one skips
 `signals.on_revert` (`main._taken_elsewhere`). Only `.md` pages, no path
 part starting with a dot, no delete and no move. The task tools open no
 turn, since the ledger is outside every savepoint. Startup closes a write
-turn a restart cut off (`outside_writes.close_orphaned`).
+turn a restart cut off (`outside_writes.close_orphaned`). A write refused
+for want of a savepoint is taken out of the list Revert names
+(`kb.forget_failed_savepoint`), since it changed nothing. And `wiki_read`
+gives the page as the file on the mount, frontmatter and all, because that
+is the text `wiki_edit` matches and `wiki_write` replaces; the store's copy
+is laid out as a file only when the mount is away.
 
 **Hooks are the mechanism and the fallback does less, on purpose.** The
 plugin (`plugin/`) is one http server, a skill, and three `mcp_tool` hooks.
@@ -1711,7 +1721,8 @@ turn runs, and for a savepoint an earlier revert already rolled back past.
 The reset is preceded by `git add -A`
 (`kb.undo_to_savepoint`): `reset --hard` leaves a file git was never told
 about, so reverting the newest turn used to keep every page it had created
-(the last amendment in `docs/decisions/0003`).
+(the last amendments in `docs/decisions/0003`; `kb.diff_since_savepoint`
+stages first too, or the record of a revert left out the pages it deleted).
 And it **holds the instance** for its whole length, taking a turn through
 `Registry.begin` like everything else: a check before the reset was not
 enough, since the reset is the slow part, and a turn admitted during it would

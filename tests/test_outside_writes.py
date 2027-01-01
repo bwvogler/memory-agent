@@ -51,6 +51,9 @@ def world(ledger, monkeypatch, tmp_path):  # noqa: F811 - the fixture, imported 
     async def savepoint(name: str) -> bool:
         if state["savepoint_ok"]:
             state["savepoints"].append(name)
+        else:
+            # As the real one does: every failure is kept by name, for Revert.
+            kb._savepoint_failed(name, 1, "the repository said no")
         return state["savepoint_ok"]
 
     async def reindex() -> int:
@@ -61,11 +64,14 @@ def world(ledger, monkeypatch, tmp_path):  # noqa: F811 - the fixture, imported 
     monkeypatch.setattr(kb, "workspace_root", lambda: root)
     monkeypatch.setattr(kb, "is_mounted", lambda: True)
     monkeypatch.setattr(kb, "create_savepoint", savepoint)
+    monkeypatch.setattr(kb, "_failed", [])
+    monkeypatch.setattr(kb, "_savepoints", dict(kb._savepoints))
     monkeypatch.setattr(search, "reindex", reindex)
     monkeypatch.setattr(outside_writes, "registry", registry)
     monkeypatch.setattr(outside_writes, "time", clock)
     monkeypatch.setattr(outside_writes, "_open", None)
     monkeypatch.setattr(outside_writes, "_kept", {})
+    monkeypatch.setattr(outside_writes, "_settling", None)
     state |= {"root": root, "registry": registry, "clock": clock}
 
     def run(scenario) -> Any:
@@ -77,6 +83,8 @@ def world(ledger, monkeypatch, tmp_path):  # noqa: F811 - the fixture, imported 
                 held = outside_writes._open
                 if held is not None and held.watcher is not None:
                     held.watcher.cancel()
+                if outside_writes._settling is not None:
+                    outside_writes._settling.cancel()
 
         return ledger(with_writes)
 
@@ -188,6 +196,11 @@ def test_without_a_savepoint_nothing_is_written_and_nothing_is_held(world):
     assert not (state["root"] / "wiki/a.md").exists()
     assert running is None
     assert recorded is False
+    # A deployed turn runs without its savepoint, so a revert must name it.
+    # This one wrote nothing, and a revert that listed it would ask someone
+    # to confirm undoing a turn that changed no page.
+    assert kb.failed_savepoints_since(0) == []
+    assert kb.savepoint_health()["state"] == "failing"
 
 
 def test_someone_elses_turn_is_not_written_into(world):
@@ -413,6 +426,60 @@ def test_a_turn_ended_by_the_clock_is_still_logged_with_what_it_wrote(world):
     assert dict(after)["turn_done"]["wrote"] is True
 
 
+async def _logged_after() -> None:
+    """Let a stretch that is logged behind its turn's reply land."""
+    for task in asyncio.all_tasks():
+        if task.get_name() == "outside-write-log":
+            await task
+
+
+def test_a_reply_that_never_comes_does_not_keep_the_write_out_of_the_app(
+    world, monkeypatch
+):
+    """The answer was interrupted, or the hook that sends replies failed. The
+    page is in the wiki, so the turn has to be shown, with its Revert
+    button, without waiting for that chat's next message or a restart."""
+
+    async def scenario(store, state):
+        conversation, _ = _ids()
+        await _log(message="add it")
+        await outside_writes.write(ANA, "wiki/a.md", "a")
+        state["clock"].now += 10_000
+        await outside_writes.end_if_idle()
+        in_time = await outside_writes.settle_written()
+        early = await _events(store, conversation)
+        monkeypatch.setattr(outside_writes, "REPLY_WINDOW_SECONDS", 0)
+        overdue = await outside_writes.settle_written()
+        again = await outside_writes.settle_written()
+        return in_time, early, overdue, again, await _events(store, conversation)
+
+    in_time, early, overdue, again, events = world(scenario)
+
+    # Inside the window the reply is still waited for, and nothing is logged.
+    assert (in_time, early) == (True, [])
+    assert (overdue, again) == (False, False)
+    assert [k for k, _ in events] == [
+        "user_message",
+        "tool_use",
+        "tool_result",
+        "turn_done",
+    ]
+    done = dict(events)["turn_done"]
+    assert (done["wrote"], done["no_reply"]) == (True, True)
+
+
+def test_a_turn_that_only_talked_is_not_written_off_early(world, monkeypatch):
+    """What was said can wait a day for its reply. Only a write cannot."""
+
+    async def scenario(store, _state):
+        conversation, _ = _ids()
+        await _log(message="just a question")
+        monkeypatch.setattr(outside_writes, "REPLY_WINDOW_SECONDS", 0)
+        return await outside_writes.settle_written(), await _events(store, conversation)
+
+    assert world(scenario) == (False, [])
+
+
 def test_more_writing_after_the_clock_ended_it_is_a_turn_of_its_own(world):
     """Two savepoints under one name could not be told apart by a revert."""
 
@@ -424,18 +491,48 @@ def test_more_writing_after_the_clock_ended_it_is_a_turn_of_its_own(world):
         await outside_writes.write(ANA, "wiki/b.md", "b")
         second = state["registry"].running().id
         await _log(reply="Both added.")
-        state["clock"].now += 10_000
-        await outside_writes.end_if_idle()
-        return turn_id, second, state, await _events(store, conversation)
+        # The reply ends the turn, so it ends the second stretch too: the
+        # instance is not held until the clock runs out a second time.
+        free = state["registry"].running() is None
+        await _logged_after()
+        return turn_id, second, free, state, await _events(store, conversation)
 
-    first, second, state, events = world(scenario)
+    first, second, free, state, events = world(scenario)
 
     assert second != first
+    assert free
     assert state["savepoints"] == [f"turn-{first}", f"turn-{second}"]
     done = [data for kind, data in events if kind == "turn_done"]
+    # In the order it happened: the turn and its reply, then the rest.
     assert [d["turn_id"] for d in done] == [first, second]
     assert all(d["wrote"] for d in done)
     assert done[1]["unlogged"] is True
+    said = [data["text"] for kind, data in events if kind == "user_message"]
+    # This chat is logged, so the stand-in must not say that it is not.
+    assert "not logged" not in said[1]
+    assert "in the turn above" in said[1]
+
+
+def test_writing_off_a_turn_does_not_end_writes_still_going_on_in_it(
+    world, monkeypatch
+):
+    """Only a reply says a turn is over. Its first stretch being logged as
+    unanswered must not let the instance go under a stretch still writing."""
+
+    async def scenario(store, state):
+        await _log(message="add two pages, slowly")
+        await outside_writes.write(ANA, "wiki/a.md", "a")
+        state["clock"].now += 10_000
+        await outside_writes.write(ANA, "wiki/b.md", "b")
+        second = state["registry"].running()
+        monkeypatch.setattr(outside_writes, "REPLY_WINDOW_SECONDS", 0)
+        await outside_writes.settle_written()
+        return second, state["registry"].running()
+
+    second, running = world(scenario)
+
+    assert running is second
+    assert not second.finished
 
 
 def test_writes_from_a_chat_that_logs_nothing_are_still_shown(world):

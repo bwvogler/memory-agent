@@ -267,6 +267,44 @@ def test_a_long_page_comes_in_parts_that_add_up(monkeypatch):
     assert last.endswith(body[size * 2 :])
 
 
+def test_a_page_is_read_as_the_file_the_write_tools_work_on(monkeypatch, tmp_path):
+    """`wiki_edit` matches text copied from `wiki_read`, and `wiki_write`
+    replaces the whole file, frontmatter and all. A copy printed from the
+    store's columns could do neither: the model was shown fields with no
+    fences and sent the page back without them, which drops them."""
+    page = (
+        '---\nholder: "[\\"ana\\",\\"ben\\"]"\nstatus: open\n---\n\nBack by Friday.\n'
+    )
+    root = tmp_path / "memory"
+    (root / "wiki").mkdir(parents=True)
+    (root / "wiki" / "drill.md").write_text(page)
+
+    async def must_not_ask(_path):
+        raise AssertionError
+
+    monkeypatch.setattr(mcp_chat.kb, "workspace_root", lambda: root)
+    monkeypatch.setattr(mcp_chat.kb, "is_mounted", lambda: True)
+    monkeypatch.setattr(mcp_chat.kb, "sql_read_document", must_not_ask)
+
+    assert (
+        asyncio.run(mcp_chat.wiki_read("wiki/drill.md")) == f"# wiki/drill.md\n\n{page}"
+    )
+
+
+def test_without_the_mount_a_page_is_still_laid_out_as_a_file(monkeypatch):
+    async def stored(_path):
+        fields = {"status": "open", "holder": ["ana", "ben"], "urgent": False}
+        return {"body": "Back by Friday.", "fields": fields}
+
+    monkeypatch.setattr(mcp_chat.kb, "is_mounted", lambda: False)
+    monkeypatch.setattr(mcp_chat.kb, "sql_read_document", stored)
+
+    assert asyncio.run(mcp_chat.wiki_read("wiki/drill.md")) == (
+        "# wiki/drill.md\n\n---\nstatus: open\n"
+        'holder: ["ana", "ben"]\nurgent: false\n---\n\nBack by Friday.'
+    )
+
+
 def test_a_long_list_says_how_much_of_it_is_not_shown(monkeypatch):
     files = [f"wiki/p{i:04}.md" for i in range(mcp_chat.MAX_LISTED + 7)]
 

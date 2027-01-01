@@ -325,3 +325,67 @@ naming that page and its folder's guide, the turn was logged with a
 and `/api/related` counted the lookups as `unwatched`. **Not tried:** with
 embeddings on, from claude.ai, and whether a real model goes on to read the
 pages it is pointed at.
+
+## Amendment: what the first review found (#151)
+
+The pull request was reviewed before it merged, by a reader that had not
+written it. Six findings, none of which let a write skip its savepoint, and
+five changes.
+
+**A write whose reply never comes is shown within the hour, not after a day
+and a restart.** Rule 5 ended a stretch on the clock and kept its tool lines
+in memory for the reply to log. If the reply never came (the answer was
+interrupted, the app closed, the `Stop` hook failed) the page was in the
+wiki, its turn had a savepoint, and no chat showed it and no button
+reverted it, until that chat was answered again or a startup found the
+message a day old. ADR 0033 accepted that day for what was said. It was
+never accepted for what was written, and this record said such a write is
+shown. Now `outside_writes.settle_written` logs such a turn as unanswered,
+with its lines, once its message is older than the match window
+(`REPLY_WINDOW_SECONDS`, the hour after which no write can join the turn
+anyway). It is looked for every half minute while there is one to look for,
+and asked of the store, so a turn an earlier process left is found too.
+What that costs: a reply that arrives more than an hour after its message
+is refused as already logged without one, where before it had a day. Within
+the hour the write is still unshown, and undone only by reverting an
+earlier turn. A shorter wait was the alternative, and it would have cut the
+reply off a long agentic turn, which is the common case; the missing reply
+is the rare one.
+
+**Not changed, and said:** a write from a session that logs nothing, made
+with no `chat` within an hour of an unanswered message the same person sent
+from a session that does log, still takes that message's turn. Nothing in
+the call tells the two sessions apart. It is now shown in that chat within
+the hour, where before it was hidden with it.
+
+**Later writing in a turn says what it is, and the reply ends it.** A turn
+that wrote, went quiet past the idle bound and wrote again got its second
+stretch logged under the stand-in for a chat that is not logged, inside the
+chat that is. It has its own words now. And the reply did not end that
+second stretch, so the instance stayed held until the clock ran out again;
+it does now, and the stretch is logged behind the turn it follows so the
+chat reads in order. Only a reply does this: a turn written off as
+unanswered ends nothing that is still writing.
+
+**A refused write is not listed by Revert.** Rule 1 refuses a write with no
+savepoint, but the failure stayed in the list a revert reads to name turns
+that ran without one, so each refusal became a turn to confirm undoing that
+had changed no page. `kb.forget_failed_savepoint` takes it back out;
+`/healthz` still counts the failure.
+
+**`wiki_read` gives the file, not the store's columns.** It printed
+frontmatter as bare lines with no fences, and lists and booleans as Python
+spelled them. `wiki_edit` matches against the file on the mount and
+`wiki_write` replaces the whole file, so text copied from that could not be
+matched, and a page sent back from it lost its frontmatter (`headers` is
+full-replace). It now reads the mount, as the household agent's Read does,
+and lays the store's copy out as a file only when the mount is away. The
+mount still flattens nested frontmatter, for this model as for ours.
+
+The sixth was the pull request's own description, which said the schema
+alters nothing existing; `conversations` gains two nullable columns. An
+image from before them cannot tell a logged chat from one held here, so
+after a rollback such a chat is listed as an ordinary one.
+
+Each change has a test that fails without it. Nothing here was run against
+a real mount or a real session.
