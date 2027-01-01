@@ -17,7 +17,7 @@ their own from the same template.
 | `households.json` | One entry per household: its app, its members, its hostname |
 | `.github/workflows/deploy.yml` | Deploys the app to each household not already running `app_ref`; hourly, or by hand |
 | `.github/workflows/infra.yml` | Runs Terraform: shows a plan on every config change, applies only when you say |
-| `terraform/` | Calls the app repository's household module once per household |
+| `terraform/` | Calls the app repository's household module once per household, and its public-site module if `operator.json` asks for one |
 
 ## Before you start: what you are choosing
 
@@ -153,6 +153,96 @@ Optional, per household: Google Calendar and Gmail (the app repository's
 Terraform outputs); Managed OAuth for `/mcp`, which the Cloudflare provider
 does not expose and is switched on in the dashboard.
 
+## Tables and public sites
+
+A household can keep tables (rows the agent restructures by writing SQL) and
+publish a site over them that people outside the household sign in to with
+Google. Both are off until you ask. Tables need nothing but the household;
+sites need one more app, shared by all your households.
+
+**Tables, for one household.** Set `"tables": true` in its `infra`, push,
+and apply. It needs `"mount_role": true` first, and the plan refuses it
+without: until the wiki is mounted with its restricted role, a table is a
+writable folder on the mount. The apply makes two database roles by SQL and
+stages `KB_TABLES_DATABASE_URL` on the app. It takes effect at the next
+deploy; `/healthz` then reports `"tables": {"state": "ready"}`.
+
+When you already have a public sites app, the same apply stages this
+household's connection string on it, and **the public app does not pick it
+up by itself**: it is redeployed only when its own code changes. Run
+`deploy` with `household` set to `public-site` afterwards, or
+`fly secrets deploy -a <public app>`. Until then the household's addresses
+there answer "not found".
+
+**The public sites app, once.**
+
+1. Add to `operator.json`:
+
+   ```json
+   "public_site": { "fly_app": "memory-agent-sites-yourname" }
+   ```
+
+   `fly_app` must be free across all of Fly. Visitors reach it at
+   `sites.<zone>`; set `hostname` for another name, and `fly_region` if it
+   should not be the operator's. Leave `proxied` out: this app sits behind
+   no Access application, so it has no use for Cloudflare's proxy.
+
+2. Push, and apply. That makes the DNS record, the Fly app, its certificate
+   and its deploy token (the secret `FLY_API_TOKEN_PUBLIC_SITE`), and stages
+   its address, a session secret, and the list of your households' wikis
+   that may show a preview. For each household with `"tables": true` it also
+   makes the role the public app connects as and stages that household's
+   connection string on the public app, and stages the public app's address
+   on the household's.
+
+3. Make the Google sign-in client. This is the one step no tool can do:
+   Google has no API for an ordinary sign-in client. In the Google Cloud
+   console (APIs & Services; newer consoles call it Google Auth Platform):
+   set up the consent screen for
+   **External** users with the scopes `openid`, `email` and `profile`, and
+   **publish** it (left in Testing, only the test users you list can sign
+   in). Then create an OAuth client of type **Web application** whose
+   authorized redirect URI is the `google_redirect` the apply printed:
+   `https://<hostname>/auth/callback`.
+
+4. Give the app the client, from your own machine:
+
+   ```bash
+   fly secrets set --stage GOOGLE_CLIENT_ID=<id> GOOGLE_CLIENT_SECRET=<secret> -a <fly_app>
+   ```
+
+5. Run `deploy` by hand with `household` set to `public-site`. By name,
+   because the plain run deploys the public app only when it is behind,
+   and an app that an earlier run already tried is not behind: what you
+   staged in step 4 would sit unapplied. Each household whose settings
+   changed needs a deploy too (`household` input, or
+   `fly secrets deploy -a <app>`). The public app's deploy fails, saying
+   so, until step 4 is done.
+
+The same holds for anything staged on the public app later (a household
+gaining tables, a wiki added to the previews it may show): ask for
+`public-site` by name.
+
+A household's handle is the first part of its addresses there:
+`https://<hostname>/<handle>/<site>`. It is the household's name unless
+`infra.site_handle` says otherwise, and the registry check refuses two alike.
+**Choose it before the first site is published and do not change it.** The
+connection string is stored under the handle, so a new handle looks like a
+household the public app has never met: the apply sets a new password, the
+app is still running on the old one, and that household's published sites
+stop answering until the public app is deployed again. Every address
+already given out changes too.
+
+A household Terraform does not make can use the same scripts by hand
+(`app/deploy/bin/table_roles.sh`; its header lists what it reads). List its
+wiki's origin under `public_site.preview_origins` so a preview may be shown
+there.
+
+Taking a household down does not yet remove its connection string from the
+public app. Afterwards:
+`fly secrets unset SITE_DATABASE_<HANDLE> -a <public app>`, the handle in
+capitals with `-` as `_`.
+
 ## What happens when
 
 - **Every hour** `deploy` asks each app which commit it runs. One that is
@@ -177,6 +267,9 @@ does not expose and is switched on in the dashboard.
 - **What an apply did** is on the run's summary page, under the plan: one
   line per step, including how the deploy token was made. Terraform keeps
   those lines out of the log.
+- **The public sites app** is deployed by the same run when a change under
+  `publicsite/` has reached `app_ref`, and never because the wiki app
+  changed. Ask for it by name with the `household` input: `public-site`.
 - **Changing members** stages the new list. It reaches the running app at its
   next deploy. To apply it now: `fly secrets deploy -a <app>`.
 - **The household's deploy token** lasts a year, and stops working sooner
@@ -227,12 +320,65 @@ Left for you: any `TYPESAFE_API_KEY_<NAME>` secret, and a deploy token
 narrowed from the organization's, which cannot be revoked alone and can act
 only on an app that no longer exists.
 
+## One address for everyone
+
+Each household signs in at its own address. If you would rather give
+everyone the same one, add this to `operator.json`:
+
+```json
+"entry": {}
+```
+
+and apply. `app.<zone>` then sends each person who signs in there to their
+own household's address, keeping the page they asked for. Someone in more
+than one of your households is asked which, and shown only theirs. Someone
+in none is refused. Set `"hostname"` inside it for another name. Nobody
+signs in twice: both addresses are in your Access team.
+
+Before the first apply with it:
+
+- **Your Cloudflare API token needs `Account / Workers Scripts / Edit`**,
+  beside what it already has. The address is a Cloudflare Worker, and the
+  apply makes it, its DNS record, its certificate and its own Access
+  application. If the apply is refused making the hostname, add
+  `Zone / Workers Routes / Edit` on the zone too.
+- **The name must be free**: no DNS record and no Access application on it.
+  A household's own address cannot be the entry address.
+
+Things to know:
+
+- **Only households with an `infra` object are in it**, since their members
+  are the ones this repository knows. Adding or removing a member is still
+  one edit to `households.json` and an apply, which updates the household
+  and this address together.
+- **Connectors keep the household's own address.** `/mcp` at the entry
+  address answers 404: a service token or a login belongs to one household's
+  Access application.
+- **Sign-in settings are per application.** If you chose identity providers
+  or instant sign-in for your households in Cloudflare's dashboard, choose
+  the same for `memory-agent entry`; an apply leaves those as you set them.
+- **If a household used to live at this address**, its members' bookmarks
+  and links keep working through the redirect. An installed app should be
+  removed and installed again from the household's address, and a connector
+  pointed at the old address needs the new one.
+- **Taking it away** is removing `entry` from `operator.json` and applying.
+  No household is touched.
+
 ## What is kept where
 
 - **No database password is in the Terraform state.** Connection strings are
   read while a run is in progress and handed straight to Fly.
 - **In the state:** resource ids, member addresses, and the `/mcp` service
   token's secret if a household has one.
+- **At Cloudflare:** member addresses, in each household's Access policy.
+  With an entry address they are there twice more: in its Access policy,
+  and in a secret on its Worker saying which households each address
+  belongs to, which Cloudflare does not show again once written. The
+  Worker's code holds none, and it logs nothing.
 - **In this repository's secrets:** the provider tokens above and one deploy
   token per household, each limited to its own app.
-- **On Fly only:** `ANTHROPIC_API_KEY` and any other key you set by hand.
+- **On Fly only:** `ANTHROPIC_API_KEY` and any other key you set by hand,
+  the Google client's id and secret among them; and the passwords of the
+  table and site roles and the public app's session secret, each made
+  during an apply, handed straight to Fly, and never replaced once an app
+  holds it.

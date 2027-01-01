@@ -52,6 +52,13 @@ from . import (
     schedule,
     search,
     signals,
+    sites,
+    sitestore,
+    tablecheck,
+    tables,
+    tablesql,
+    tablestore,
+    tableview,
     taskview,
 )
 from .auth import Identity, current_identity, display_name_for
@@ -221,6 +228,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # see docs/decisions/0010.
     if closed := await kb.reconcile_shipped_all():
         log.info("closed shipped tasks: %s", closed)
+    # Household tables (docs/decisions/0032): checks that the second
+    # connection is the narrow role it must be, and settles any change a
+    # restart cut off. Off without KB_TABLES_DATABASE_URL. Never raises.
+    await tablestore.start()
+    # After tables: a site is a face on one, and hooks into their changes.
+    await sitestore.start()
     # After search.start() and the ledger, so their tables exist to be seen.
     # In a thread: it is a directory listing on the FUSE mount, which blocks.
     await asyncio.to_thread(kb.exposed_tables, refresh=True)
@@ -283,7 +296,11 @@ async def _shutdown() -> None:
             if store:
                 await store.close()
         finally:
-            await kb.close_pool()
+            try:
+                sitestore.stop()
+                await tablestore.close()
+            finally:
+                await kb.close_pool()
 
 
 # A bare POST /mcp (no trailing slash - the URL published everywhere,
@@ -347,6 +364,11 @@ async def healthz() -> JSONResponse:
             # machine is awake, or a `last_run` that stopped moving, means
             # something is wrong here or with the timer that wakes the machine.
             "schedules": schedule.status(),
+            # Household tables: `off` with no second connection configured,
+            # `refused` when that connection is not the narrow role it has to
+            # be. Not part of `ok`, like every optional subsystem here.
+            "tables": tablestore.status(),
+            "sites": sitestore.status(),
             "queued": len(outbox),
             # Which household's ledger this is: the configured prefix, and the
             # prefixes the ledger's ids actually use (read at startup, after
@@ -1387,7 +1409,22 @@ async def revert_preview(turn_id: str, identity: CurrentUser) -> dict[str, Any]:
         # The other write that takes no savepoint: a skill change undone since
         # this turn started comes back with the reset.
         "skill_undos": await asyncio.to_thread(evolve.undone_since, turn.started_at),
+        # A savepoint does not cover household tables, so a revert leaves
+        # these exactly as they are. Named so that nobody assumes otherwise.
+        "table_changes": await _table_changes_since(turn.started_at),
     }
+
+
+async def _table_changes_since(started_at: float) -> list[dict[str, Any]] | None:
+    """Table changes still standing since a turn began; None if unreadable."""
+    if not tablestore.ready():
+        return []
+    try:
+        rows = await kb.table_changes_since(datetime.fromtimestamp(started_at, UTC))
+    except Exception:
+        log.exception("could not read table changes for a revert preview")
+        return None
+    return [{"id": r["id"], "kind": r["kind"], "summary": r["summary"]} for r in rows]
 
 
 _SAVEPOINT_KINDS = (
@@ -2394,6 +2431,420 @@ async def task_detail(task_id: str) -> dict[str, Any]:
     return {"ledger": kb.ledger_status(), "task": task}
 
 
+# --- household tables (docs/decisions/0032) ----------------------------------
+#
+# The view reads and edits rows directly, outside the turn system like a
+# ticked checkbox: no savepoint (one would not cover these tables anyway) and
+# no busy-turn refusal. Each edit carries the row's version, so a row that
+# moved underneath is a 409 and not an overwrite, and each is recorded with
+# its own Undo.
+
+
+def _require_tables() -> None:
+    if not tablestore.enabled():
+        raise HTTPException(404, "household tables are not set up here")
+    if not tablestore.ready():
+        raise HTTPException(503, "household tables could not be reached")
+
+
+def _table_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, tablestore.NotFoundError):
+        return HTTPException(404, str(exc))
+    if isinstance(exc, tablestore.ConflictError):
+        return HTTPException(409, str(exc))
+    if isinstance(exc, tablesql.TableError):
+        return HTTPException(400, str(exc))
+    log.exception("a tables request failed", exc_info=exc)
+    return HTTPException(503, "household tables could not be reached")
+
+
+def _history_json(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            **_iso_row(c),
+            "actor_name": display_name_for(c["actor"]) if c["actor"] else "",
+            "lines": tablestore.describe(c["diff"]).splitlines() if c["diff"] else [],
+        }
+        for c in tableview.history(rows)
+    ]
+
+
+@app.get("/api/tables", dependencies=AUTHENTICATED)
+async def tables_list() -> dict[str, Any]:
+    """Every household table, and the recent changes to any of them.
+
+    `state` is `off` when the feature is not configured, and the list is then
+    empty by design; a store that should answer and does not is a 503, never
+    an empty list.
+    """
+    if not tablestore.enabled():
+        return {"state": "off", "tables": [], "changes": []}
+    _require_tables()
+    try:
+        catalog = await tablestore.catalog()
+        changes = await kb.list_table_changes(limit=200)
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    return {
+        "state": "ready",
+        "tables": tableview.summary(catalog),
+        "changes": _history_json(changes)[:50],
+    }
+
+
+@app.get("/api/tables/{name}", dependencies=AUTHENTICATED)
+async def tables_read(
+    name: str, sort: str | None = None, desc: str | None = None, q: str = ""
+) -> dict[str, Any]:
+    """One table: its rows, sorted and searched, with every check's result."""
+    _require_tables()
+    try:
+        data = await tablestore.read_table(name)
+        changes = await kb.list_table_changes(limit=200)
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    view = tableview.build(
+        data["table"],
+        data["rows"],
+        sort=sort,
+        desc=desc in ("1", "true"),
+        q=q,
+        truncated=data["truncated"],
+    )
+    return {
+        **view,
+        "changes": [c for c in _history_json(changes) if name in c["tables"]][:20],
+        "checks": await _table_checks(name),
+    }
+
+
+async def _table_checks(name: str) -> list[dict[str, Any]] | None:
+    """Every check with what it found for one table; None if it could not run."""
+    try:
+        async with asyncio.timeout(tables.FINDINGS_TIMEOUT_SECONDS):
+            found = await tables.findings()
+    except Exception:
+        log.exception("could not run the table checks for %s", name)
+        return None
+    mine = [
+        f
+        for f in found
+        if f["subject"] == name
+        or f["subject"].startswith(f"{name}.")
+        or f"-> /tables/{name}" in f["subject"]
+    ]
+    return tablecheck.by_code(mine)
+
+
+@app.get("/api/tables/{name}/rows/{row_id}", dependencies=AUTHENTICATED)
+async def tables_row(name: str, row_id: str) -> dict[str, Any]:
+    """One row in full, for its own address. 404 for a row that is gone."""
+    _require_tables()
+    try:
+        data = await tablestore.read_row(name, row_id)
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    return tableview.row_detail(data["table"], data["row"], data["v"])
+
+
+@app.patch("/api/tables/{name}/rows/{row_id}")
+async def tables_cell(
+    name: str, row_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Set one cell by hand. `v` is the row version the editor started from."""
+    _require_tables()
+    body = await request.json()
+    try:
+        done = await tablestore.update_cell(
+            name,
+            row_id,
+            str(body.get("column") or ""),
+            body.get("value"),
+            version=str(body.get("v") or ""),
+            actor=identity.email,
+        )
+        data = await tablestore.read_row(name, row_id)
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    return {
+        **tableview.row_detail(data["table"], data["row"], data["v"]),
+        "change_id": done["change_id"],
+    }
+
+
+@app.post("/api/tables/{name}/rows")
+async def tables_add_row(
+    name: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Add one row by hand from `values`: column name to text."""
+    _require_tables()
+    body = await request.json()
+    values = body.get("values")
+    if not isinstance(values, dict):
+        raise HTTPException(400, "values must be an object")
+    try:
+        done = await tablestore.add_row(name, values, actor=identity.email)
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    return {"change_id": done["change_id"]}
+
+
+@app.delete("/api/tables/{name}/rows/{row_id}")
+async def tables_delete_row(
+    name: str, row_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Delete one row by hand, if it is still the row the page showed."""
+    _require_tables()
+    body = await request.json() if await request.body() else {}
+    try:
+        done = await tablestore.delete_row(
+            name, row_id, version=str(body.get("v") or ""), actor=identity.email
+        )
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    return {"change_id": done["change_id"]}
+
+
+@app.post("/api/tables/changes/{change_id}/undo")
+async def tables_undo(change_id: int, identity: CurrentUser) -> dict[str, Any]:
+    """Put one table change back.
+
+    A 409 says why not: later changes still stand, the row has moved, or the
+    copies are gone. Outside the turn system, and safe beside a running turn
+    only because the store takes one change at a time.
+    """
+    _require_tables()
+    try:
+        done = await tablestore.undo(change_id, by=identity.email)
+    except Exception as exc:
+        raise _table_error(exc) from exc
+    try:
+        # To the chat the change's card is in, whichever chat the person
+        # pressed Undo from: that card is what has to stop offering it.
+        await _log_edit(
+            str(done.get("conversation_id") or ""),
+            tables.UNDONE_KIND,
+            id=change_id,
+            summary=done["summary"],
+            actor=identity.email,
+        )
+    except Exception:
+        log.exception("could not log the undo of table change %s", change_id)
+    return done
+
+
+# --- public sites (docs/decisions/0032) -----------------------------------------
+#
+# The agent drafts and proposes (app/sites.py). Every change to what the
+# public can see or do happens in one of these routes, on a person's click.
+
+_PUBLISH_ID = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _require_sites() -> None:
+    if not sitestore.enabled():
+        raise HTTPException(404, "public sites are not set up here")
+    if not sitestore.ready():
+        raise HTTPException(503, "public sites could not be reached")
+
+
+def _site_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, HTTPException):
+        return exc
+    if isinstance(exc, (tablestore.NotFoundError, tablestore.ConflictError)):
+        return _table_error(exc)
+    if isinstance(exc, tablesql.TableError):
+        return HTTPException(400, str(exc))
+    log.exception("a sites request failed", exc_info=exc)
+    return HTTPException(503, "public sites could not be reached")
+
+
+@app.get("/api/sites", dependencies=AUTHENTICATED)
+async def sites_list() -> dict[str, Any]:
+    """Every site. `off` when the feature is not configured; a store that
+    should answer and does not is a 503, never an empty list."""
+    if not sitestore.enabled():
+        return {"state": "off", "sites": []}
+    _require_sites()
+    try:
+        return {"state": "ready", "sites": await sites.overview()}
+    except Exception as exc:
+        raise _site_error(exc) from exc
+
+
+@app.get("/api/sites/{name}", dependencies=AUTHENTICATED)
+async def sites_read(name: str) -> dict[str, Any]:
+    _require_sites()
+    try:
+        return await sites.detail(name)
+    except Exception as exc:
+        raise _site_error(exc) from exc
+
+
+@app.post("/api/sites/{name}/preview")
+async def sites_preview(
+    name: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """A short-lived address showing the newest draft, for this page to frame.
+
+    The draft is the agent's HTML, so it is never served from this app: the
+    address is on the public app, which confines it (publicsite/pages.py).
+
+    `allow` is a person pressing "Show preview", and names the draft they
+    were shown (`draft` in the answer below). Without it, a draft whose
+    statements nobody has seen run answers `needs_click` and no address:
+    the page opens a site's preview by itself when the agent changes it.
+    """
+    _require_sites()
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    allow = body.get("allow") if isinstance(body, dict) else ""
+    allow = allow if isinstance(allow, str) and len(allow) <= 64 else ""  # noqa: PLR2004 - a hash
+    try:
+        minted = await sitestore.mint_preview(name, by=identity.email, allow=allow)
+    except Exception as exc:
+        raise _site_error(exc) from exc
+    if minted.get("needs_click"):
+        return {
+            "needs_click": True,
+            "reads": minted["reads"],
+            "draft": minted.get("draft") or "",
+        }
+    return {"url": minted["url"], "expires_at": minted["expires_at"].isoformat()}
+
+
+@app.post("/api/sites/{name}/proposals")
+async def sites_propose(
+    name: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """A person asking to publish the newest draft, from the site's page.
+
+    It makes the same request the agent's tool makes and shows the same
+    review, so there is one way to publish and it always shows the SQL.
+    """
+    _require_sites()
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "expected a JSON object")
+    emails = body.get("emails")
+    try:
+        draft = await sitestore.version(name)
+        asked = await sitestore.propose(
+            name,
+            draft["n"] if draft else 0,
+            audience=str(body.get("audience") or "link"),
+            emails=[str(e) for e in emails] if isinstance(emails, list) else [],
+            by=identity.email,
+        )
+        return await sites.proposal_view(asked["publish_id"])
+    except Exception as exc:
+        raise _site_error(exc) from exc
+
+
+@app.get("/api/site-proposals/{publish_id}", dependencies=AUTHENTICATED)
+async def sites_proposal(publish_id: str) -> dict[str, Any]:
+    """One request to publish, read from the store and not from the chat:
+    what is shown is what approving would publish."""
+    if not _PUBLISH_ID.match(publish_id):
+        raise HTTPException(404, "no such request")
+    _require_sites()
+    try:
+        return await sites.proposal_view(publish_id)
+    except Exception as exc:
+        raise _site_error(exc) from exc
+
+
+@app.post("/api/site-proposals/{publish_id}")
+async def sites_decide(
+    publish_id: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """Publish what a request asks for, or turn it down.
+
+    THIS is the publish. No model turn follows it and none is needed: the
+    request is a row the store holds, claimed once, so two clicks or two
+    people publish once and the second is told it was already decided (409).
+    With a table change attached, that change runs first and is undone if
+    the publish then fails. Any household member may decide.
+    """
+    if not _PUBLISH_ID.match(publish_id):
+        raise HTTPException(404, "no such request")
+    _require_sites()
+    body = await request.json()
+    decision = body.get("decision") if isinstance(body, dict) else None
+    if decision not in ("publish", "reject"):
+        raise HTTPException(400, "decision is publish or reject")
+    try:
+        if decision == "reject":
+            asked = await sitestore.reject(publish_id, by=identity.email)
+            done: dict[str, Any] = {"decision": "rejected"}
+        else:
+            result = await sitestore.approve(publish_id, by=identity.email)
+            asked = await sitestore.proposal(publish_id)
+            done = {
+                "decision": "published",
+                "address": result["site"]["address"],
+                "version": result["site"]["published_version"],
+                "change_id": (result["change"] or {}).get("id"),
+            }
+            change = result["change"]
+    except Exception as exc:
+        raise _site_error(exc) from exc
+    conversation_id = str(asked.get("conversation_id") or "")
+    try:
+        if decision == "publish" and change is not None:
+            # The table change has its own card and its own Undo.
+            await _log_edit(
+                conversation_id,
+                tables.CHANGE_KIND,
+                **json.loads(tables.change_event(change, by=identity.email)),
+            )
+        await _log_edit(
+            conversation_id,
+            sites.PUBLISHED_KIND if decision == "publish" else sites.REJECTED_KIND,
+            publish_id=publish_id,
+            site=asked["site"],
+            actor=identity.email,
+            actor_name=display_name_for(identity.email),
+            **{k: v for k, v in done.items() if k != "decision"},
+        )
+    except Exception:
+        log.exception("could not log the decision on publish request %s", publish_id)
+    return {"publish_id": publish_id, "site": asked["site"], **done}
+
+
+@app.post("/api/sites/{name}/unpublish")
+async def sites_unpublish(name: str, identity: CurrentUser) -> dict[str, Any]:
+    """Take a site down at once. Its address then answers as if it never
+    existed. Publishing again is a new request."""
+    _require_sites()
+    try:
+        site = await sitestore.unpublish(name)
+    except Exception as exc:
+        raise _site_error(exc) from exc
+    log.info("site %s unpublished by %s", name, identity.email)
+    return {"site": site["name"], "state": site["state"]}
+
+
+@app.post("/api/sites/{name}/restore")
+async def sites_restore(
+    name: str, request: Request, identity: CurrentUser
+) -> dict[str, Any]:
+    """An earlier version again, as a new draft. Publishes nothing."""
+    _require_sites()
+    body = await request.json()
+    try:
+        n = int(body.get("version")) if isinstance(body, dict) else 0
+    except (TypeError, ValueError):
+        n = 0
+    try:
+        saved = await sitestore.restore(name, n, by=identity.email)
+    except Exception as exc:
+        raise _site_error(exc) from exc
+    return {"site": name, "version": saved["n"]}
+
+
 @app.get("/api/kb/log", dependencies=AUTHENTICATED)
 async def kb_log() -> dict[str, Any]:
     """Recent knowledge-base operations, with per-user attribution."""
@@ -2820,6 +3271,11 @@ def _sse_escape(text: str) -> str:
 @app.get("/kb/{path:path}", dependencies=AUTHENTICATED)
 @app.get("/c/{conversation_id}", dependencies=AUTHENTICATED)
 @app.get("/1on1", dependencies=AUTHENTICATED)
+@app.get("/sites", dependencies=AUTHENTICATED)
+@app.get("/sites/{site_name}", dependencies=AUTHENTICATED)
+@app.get("/tables", dependencies=AUTHENTICATED)
+@app.get("/tables/{table_name}", dependencies=AUTHENTICATED)
+@app.get("/tables/{table_name}/{row_id}", dependencies=AUTHENTICATED)
 @app.get("/tasks", dependencies=AUTHENTICATED)
 @app.get("/tasks/{task_id}", dependencies=AUTHENTICATED)
 @app.get("/schedules", dependencies=AUTHENTICATED)

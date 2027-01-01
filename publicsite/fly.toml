@@ -1,0 +1,38 @@
+# The public sites app (docs/decisions/0032). A second Fly app, separate
+# from every household's: it holds no volume, no agent and no wiki, only one
+# narrow database credential per household (a SITE_DATABASE_<HANDLE> secret).
+#
+# Nothing an operator chooses is in this file. The app's name is passed to
+# every deploy with `-a`, and its address, the wikis allowed to frame a
+# preview and its secrets are staged on Fly by provisioning
+# (deploy/terraform/modules/public_site): PUBLIC_URL, PREVIEW_ANCESTORS,
+# SESSION_SECRET and one SITE_DATABASE_<HANDLE> per household. The Google
+# client's id and secret are the two a person sets, since Google has no API
+# for making one. deploy/operator-template/README.md has the steps.
+#
+# The pipeline deploys it with deploy/bin/deploy_public_site.sh. By hand,
+# from the repository root: `fly deploy publicsite -a <app>`.
+app = "memory-agent-sites"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Nothing is lost by stopping: there is no state here. A visit starts it.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

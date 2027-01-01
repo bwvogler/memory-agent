@@ -618,6 +618,215 @@ nav .empty { padding: 24px 16px; }
 .kbview-table tr.kbview-opens:hover td { background: var(--state-hover); }
 .kbview-opens:active { opacity: .88; }
 
+/* --- household tables (docs/decisions/0032) ----------------------------- */
+/*
+   A group in the left pane and a view in this one. Wider than a page of
+   prose, since a table is columns. Every class is a literal from tables.js:
+   none is derived from a table's or a column's name.
+*/
+.prose.tables-view { max-width: 1100px; }
+nav .table-nav-title {
+  display: block; width: 100%; text-align: left; border: 0; background: none; cursor: pointer;
+}
+nav .table-nav-title:hover { color: var(--md-sys-color-on-surface); }
+nav .table-nav-row {
+  display: flex; align-items: center; gap: 4px; width: calc(100% - 16px);
+  min-height: 36px; margin: 0 8px; padding: 4px 16px 4px 16px;
+  border: 0; border-radius: var(--md-sys-shape-corner-full); background: none;
+  font: var(--md-sys-typescale-body-medium); color: var(--md-sys-color-on-surface-variant);
+  text-align: left; cursor: pointer;
+}
+nav .table-nav-row:hover { background: var(--state-hover); }
+nav .table-nav-row.active {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+nav .table-nav-row .icon { width: 18px; height: 18px; flex: none; }
+nav .table-nav-row .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.table-scroll {
+  overflow-x: auto; margin-bottom: 8px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+.prose .hh-table { border-collapse: collapse; width: 100%; margin: 0; font: var(--md-sys-typescale-body-medium); }
+.hh-table th, .hh-table td { padding: 8px 12px; text-align: left; vertical-align: top; }
+.hh-table td { border-top: 1px solid var(--md-sys-color-outline-variant); overflow-wrap: break-word; min-width: 96px; }
+.hh-table th { background: var(--md-sys-color-surface-container-low); white-space: nowrap; padding: 4px; }
+.hh-table tfoot td {
+  background: var(--md-sys-color-surface-container-low);
+  font: var(--md-sys-typescale-title-small); color: var(--md-sys-color-on-surface-variant);
+}
+.hh-table .is-number { text-align: right; font-variant-numeric: tabular-nums; }
+.table-sort {
+  border: 0; background: none; cursor: pointer; padding: 6px 8px; width: 100%; text-align: inherit;
+  border-radius: var(--md-sys-shape-corner-small);
+  font: var(--md-sys-typescale-title-small); color: var(--md-sys-color-on-surface-variant);
+}
+.table-sort:hover { background: var(--state-hover); }
+.hh-table td.is-editable, .table-row-fields dd.is-editable { cursor: text; }
+.hh-table td.is-editable:hover, .hh-table td.is-editable:focus-visible,
+.table-row-fields dd.is-editable:hover, .table-row-fields dd.is-editable:focus-visible {
+  background: var(--state-hover); outline: none;
+}
+.hh-table td.table-open { width: 1%; padding: 2px 4px; }
+.table-null { color: var(--md-sys-color-outline); font-style: italic; }
+.table-link {
+  border: 0; background: none; padding: 0; cursor: pointer; text-align: inherit;
+  font: inherit; color: var(--md-sys-color-primary); text-decoration: underline;
+}
+.table-edit {
+  width: 100%; min-width: 120px; box-sizing: border-box; padding: 4px 6px;
+  border: 1px solid var(--md-sys-color-primary); border-radius: var(--md-sys-shape-corner-extra-small);
+  background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface); font: inherit;
+}
+textarea.table-edit { min-height: 96px; resize: vertical; }
+.table-edit.is-error { border-color: var(--md-sys-color-error); }
+
+/* Row direction said out loud: the composer's `form` rule is a column. */
+.table-add { display: flex; flex-direction: row; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; margin: 16px 0; }
+.prose .table-add h2 { flex-basis: 100%; margin: 0; }
+.table-add input {
+  height: 40px; padding: 0 12px; box-sizing: border-box;
+  border: 1px solid var(--md-sys-color-outline); border-radius: var(--md-sys-shape-corner-extra-small);
+  background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface); font: var(--md-sys-typescale-body-medium);
+}
+.table-add .verdict { flex-basis: 100%; margin: 0; }
+
+.prose .table-change-list, .prose .table-check-list { list-style: none; padding: 0; margin: 0 0 16px; }
+.prose .table-change, .prose .table-check {
+  margin: 0 0 8px; padding: 12px 16px;
+  background: var(--md-sys-color-surface-container-low);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+.table-change-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.table-change-summary { font: var(--md-sys-typescale-title-small); overflow-wrap: anywhere; }
+.table-change-meta, .table-change-line, .table-check-detail {
+  font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-on-surface-variant);
+}
+.table-change-sql pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.table-check { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.table-check-label { flex: 1; min-width: 0; }
+.table-check-result { font: var(--md-sys-typescale-label-large); color: var(--md-sys-color-on-surface-variant); }
+.table-check-result.is-found { color: var(--md-sys-color-tertiary); }
+.table-check-detail { flex-basis: 100%; }
+.table-check-fix { color: var(--md-sys-color-on-surface); }
+
+.prose .table-row-fields { display: grid; grid-template-columns: minmax(96px, max-content) 1fr; gap: 0; margin: 8px 0 16px; }
+.table-row-fields dt, .table-row-fields dd {
+  margin: 0; padding: 10px 12px; border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+.table-row-fields dt { font: var(--md-sys-typescale-label-large); color: var(--md-sys-color-on-surface-variant); }
+.table-row-fields dd { white-space: pre-wrap; overflow-wrap: anywhere; }
+.table-change-card .table-change-line { margin-top: 2px; }
+.table-change-card .text-btn { margin-top: 4px; }
+
+/* --- public sites (docs/decisions/0032) --------------------------------- */
+/*
+   The Sites view. Every class is a literal from sites.js. The frame shows a
+   page on another origin; nothing of a site's own design is styled here.
+*/
+.prose .site-list { list-style: none; padding: 0; margin: 0 0 16px; }
+.prose .site-item {
+  margin: 0 0 8px; padding: 12px 16px;
+  background: var(--md-sys-color-surface-container-low);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+.site-item-open {
+  display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; width: 100%;
+  padding: 0; border: 0; background: none; text-align: left; cursor: pointer; color: inherit;
+}
+.site-item-title { font: var(--md-sys-typescale-title-medium); overflow-wrap: anywhere; }
+.site-item-open:hover .site-item-title { text-decoration: underline; }
+.site-item-meta { font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-on-surface-variant); }
+.site-state {
+  font: var(--md-sys-typescale-label-medium); padding: 2px 10px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: var(--md-sys-color-surface-container-highest); color: var(--md-sys-color-on-surface-variant);
+}
+.site-state.is-live {
+  background: var(--md-sys-color-primary-container); color: var(--md-sys-color-on-primary-container);
+}
+.site-status { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; margin: 0 0 4px; }
+.site-address { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; margin: 4px 0 12px; }
+.site-address-text { overflow-wrap: anywhere; font-size: 13px; }
+.site-address .verdict { margin: 0; }
+
+.site-preview-bar { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+.prose .site-preview-bar h2 { margin: 0; flex: 1; }
+.site-preview-slot {
+  height: min(70vh, 760px); margin: 8px 0 16px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+  overflow: hidden; background: var(--md-sys-color-surface-container-lowest);
+}
+.site-preview-slot.is-phone { width: min(100%, 390px); margin-left: auto; margin-right: auto; }
+.site-preview-slot .verdict { padding: 16px; margin: 0; }
+.site-preview-frame { display: block; width: 100%; height: 100%; border: 0; background: #fff; }
+
+.site-review {
+  margin: 8px 0 20px; padding: 16px 20px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-surface-container-low);
+}
+.prose .site-review h2 { margin-top: 0; }
+.prose .site-facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0 0 8px; }
+.site-facts dt { font: var(--md-sys-typescale-label-large); color: var(--md-sys-color-on-surface-variant); }
+.site-facts dd { margin: 0; overflow-wrap: anywhere; }
+.prose .site-emails { margin: 0 0 8px; font: var(--md-sys-typescale-body-small); }
+.site-restructure {
+  margin: 12px 0; padding: 12px 16px;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-tertiary-container); color: var(--md-sys-color-on-tertiary-container);
+}
+.prose .site-restructure h3 { margin-top: 0; }
+.site-restructure .verdict { color: inherit; }
+.prose .site-statements, .prose .site-findings { list-style: none; padding: 0; margin: 0 0 12px; }
+.prose .site-statement {
+  margin: 0 0 8px; padding: 12px 16px;
+  background: var(--md-sys-color-surface);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+.site-statement-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.site-statement-does { font: var(--md-sys-typescale-title-small); overflow-wrap: anywhere; }
+.site-statement-name, .site-statement-meta {
+  font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-on-surface-variant); overflow-wrap: anywhere;
+}
+.site-statement-warn { margin-top: 4px; font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-error); }
+.prose pre.site-sql {
+  margin: 8px 0 0; padding: 8px 12px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px;
+}
+.prose .site-finding { margin: 0 0 6px; display: flex; gap: 8px; align-items: baseline; }
+.site-finding-kind {
+  flex: none; font: var(--md-sys-typescale-label-medium); color: var(--md-sys-color-on-surface-variant);
+}
+.site-finding.is-problem .site-finding-kind { color: var(--md-sys-color-error); }
+.site-review-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+.site-review-actions .verdict { margin: 0; }
+
+.site-actions { margin: 0 0 16px; }
+.site-publish-form {
+  display: flex; flex-direction: column; gap: 6px; align-items: flex-start;
+  margin: 0 0 12px; padding: 12px 16px;
+  background: var(--md-sys-color-surface-container-low);
+  border-radius: var(--md-sys-shape-corner-medium);
+}
+.prose .site-publish-form h2 { margin: 0 0 4px; }
+.site-choice { font: var(--md-sys-typescale-body-medium); }
+.site-emails-input {
+  width: min(100%, 420px); box-sizing: border-box; padding: 8px 12px;
+  border: 1px solid var(--md-sys-color-outline); border-radius: var(--md-sys-shape-corner-extra-small);
+  background: var(--md-sys-color-surface); color: var(--md-sys-color-on-surface);
+  font: var(--md-sys-typescale-body-medium);
+}
+.site-unpublish { color: var(--md-sys-color-error); }
+.site-access { margin: 0 0 12px; }
+.site-access summary { cursor: pointer; font: var(--md-sys-typescale-title-small); padding: 4px 0; }
+.site-card .filled-btn { margin-top: 8px; }
+.site-card .table-change-line { margin-top: 2px; }
+
 /* --- centre: the Tasks view (docs/decisions/0024) ----------------------- */
 /*
    Not a pane: it opens in this one, from a button in the app bar. As wide as

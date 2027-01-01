@@ -19,3 +19,21 @@ services:
       # billed, holding the instance while the next test tries to post, and
       # asserted on by nothing.
       REVIEW_MAX_PER_DAY: "0"
+
+  # The public sites app (publicsite/), built from its own directory as it is
+  # for a deploy. It reaches the same Postgres as a role that exists only
+  # while tests/test_publicsite_image.py has created it; the rest of the time
+  # its one household is simply unreachable, which /healthz reports and
+  # nothing waits on.
+  publicsite:
+    build: ./publicsite
+    depends_on:
+      db: {condition: service_healthy}
+    ports: ["18090:8080"]
+    environment:
+      PUBLIC_URL: http://localhost:18090
+      COOKIE_SECURE: "0"
+      SESSION_SECRET: test-only-session-secret-0123456789abcdef
+      GOOGLE_CLIENT_ID: unused-by-the-smoke-tier
+      GOOGLE_CLIENT_SECRET: unused-by-the-smoke-tier
+      SITE_DATABASES: '{"probe": "postgres://site_public:probe@db:5432/kb"}'

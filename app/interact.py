@@ -49,6 +49,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -237,6 +238,12 @@ def describe_tool_arguments(
 # pane through the whole corpus while the agent researches, for a call that
 # changed nothing.
 KB_WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+# The tools that change a public site's draft (app/sites.py, which a test
+# holds this to). Named here rather than imported: that module imports this.
+SITE_DRAFT_TOOLS = frozenset(
+    f"mcp__sites__{tool}" for tool in ("create", "write", "edit", "set_statements")
+)
+SITE_NAME = re.compile(r"[a-z][a-z0-9-]{1,39}")
 
 
 def describe_tool_target(
@@ -257,6 +264,13 @@ def describe_tool_target(
     not write files at all - most calls have nothing openable, and the caller
     treats `{}` as "do not move the pane".
     """
+    if name in SITE_DRAFT_TOOLS:
+        # A site's draft just changed: the pane shows its preview, so someone
+        # saying "make the title bigger" watches it happen (app/sites.py).
+        site = (tool_input or {}).get("name")
+        if isinstance(site, str) and SITE_NAME.fullmatch(site):
+            return {"kind": "site", "name": site}
+        return {}
     if name not in KB_WRITE_TOOLS:
         return {}
     args = tool_input or {}

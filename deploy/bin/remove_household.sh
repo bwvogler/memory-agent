@@ -84,6 +84,26 @@ case "$listed" in
     ;;
 esac
 
+# The entry address (deploy/terraform/modules/entry) is found at Cloudflare
+# under the names a household called `entry` would have, so with one in
+# operator.json that name would delete its Access application and policy.
+# The address is taken away by removing `entry` from operator.json and
+# applying. Read into a variable for the registry's reason above.
+if [ "$HOUSEHOLD" = "entry" ]; then
+  has_entry=$(jq 'if type == "object" then (.entry != null) else error("not an object") end' "$OPERATOR")
+  case "$has_entry" in
+    false) ;;
+    true)
+      error "entry is the name of the entry address in operator.json, not a household. To take that away, remove \"entry\" from operator.json and apply. Nothing was deleted."
+      exit 1
+      ;;
+    *)
+      error "operator.json could not be read. Nothing was deleted."
+      exit 1
+      ;;
+  esac
+fi
+
 operator() {  # operator <key>: a value operator.json must hold
   jq -er --arg k "$1" '.[$k] | select(type == "string" and length > 0)' "$OPERATOR"
 }

@@ -48,6 +48,11 @@
     </div>
     <div id="kb-search-results" hidden></div>
     <div id="file-list"><div class="empty">Loading…</div></div>
+    <!-- Household tables (docs/decisions/0032): hidden until the server says
+         the feature is on. -->
+    <div id="tables-nav" class="tree-outside" role="group" aria-label="Tables" hidden></div>
+    <!-- Public sites, the same way. -->
+    <div id="sites-nav" class="tree-outside" role="group" aria-label="Sites" hidden></div>
   </nav>
   <div class="gutter" id="gutter-tree" role="separator" aria-orientation="vertical" aria-label="Resize or collapse the wiki pane" tabindex="0"></div>
 
@@ -114,6 +119,8 @@
 <script src="/static/vendor/marked.min.js"></script>
 <script src="/static/view.js"></script>
 <script src="/static/tasks.js"></script>
+<script src="/static/tables.js"></script>
+<script src="/static/sites.js"></script>
 <script src="/static/skills.js"></script>
 <script src="/static/schedules.js"></script>
 <script src="/static/iconpicker.js"></script>

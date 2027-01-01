@@ -54,6 +54,19 @@ the TigerFS workspace.
 - `app/schedule.py` — what runs on a timer: when a schedule is due, its tools
   and the hook in front of them, and how a run ended
   (`docs/decisions/0030`). `static/schedules.js` paints the Schedules view
+- `app/tablestore.py` — household tables: the second database connection,
+  agent-written SQL, the copy taken before each change and its undo
+  (`docs/decisions/0032`). `app/tablesql.py` is the rules on that SQL, pure;
+  `app/tables.py` the `mcp__tables__*` tools and their two hooks;
+  `app/tablecheck.py` the checks, pure; `app/tableview.py` the Tables view's
+  sorting, sums and undo rules, pure. `static/tables.js` paints it
+- `app/sitestore.py` — public sites in the database: designs and their
+  approved statements as versions, requests to publish, the functions in
+  `site_api` that are the public app's whole reach (`docs/decisions/0032`).
+  `app/sitesql.py` is the rules on a statement, pure; `app/sites.py` the
+  `mcp__sites__*` tools, none of which can publish, and what the Sites view
+  is given; `app/sitecheck.py` the checks, pure. `static/sites.js` paints
+  it. `publicsite/` is the public app, a second program
 - `app/conversations.py` — the durable, household-shared event log a
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
@@ -66,11 +79,13 @@ the TigerFS workspace.
 - `app/config.py` — all config read from environment variables
 - `deploy/` — how a household is made and deployed, run by an operator's
   private repository as well as this one's CI: `bin/` (the deploy and
-  provisioning scripts), `terraform/modules/household`, and
-  `operator-template/`, what such a repository starts from
+  provisioning scripts), `terraform/modules/household`,
+  `terraform/modules/public_site` (the one public sites app an operator
+  has), `terraform/modules/entry` (the one address that sends each person
+  to their household), and `operator-template/`, what such a repository starts from
   (third amendment to `docs/decisions/0023`)
 - `skills/kb-curator/SKILL.md` — universal wiki-maintenance skill, offered to every agent session by `agent._read_skills`
-- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one) plus example wiki folders; editable in the KB
+- `bootstrap/` — skill files seeded into the KB on first startup (ingest, lint, reflect, views, ideas, one-on-one, sites) plus example wiki folders; editable in the KB
 - `static/` — web UI (chat at `/`, wiki view at `/kb`); `view.js` is the
   directory-index renderer, kept pure so a browser check can call it directly
 
@@ -544,7 +559,7 @@ this whole mechanism exists to end, so `tests/test_skill_listing.py` asserts
 every shipped skill actually offers one.
 
 **Bootstrap skills.** `bootstrap/skills/` contains example skills (ingest, lint,
-reflect, views, ideas, one-on-one) seeded into `memory/skills/` at startup. They live in the KB so
+reflect, views, ideas, one-on-one, sites) seeded into `memory/skills/` at startup. They live in the KB so
 the human can edit and improve them over time. `app/mcp_server.py` and the
 `kb-lint` subagent also name them by path directly, which is the same mechanism
 applied to one caller rather than to the prompt.
@@ -845,7 +860,10 @@ that starts it). `kb._run` kills its subprocess on timeout (120s; a revert's
 on cancel*, and waits only `REAP_SECONDS` for it to die: a git blocked in a
 FUSE call ignores SIGKILL until the call returns. SIGKILL cannot be trapped, so
 a killed git always leaves `index.lock`, which `_reap` removes — left in place
-it fails every later savepoint and revert, quietly. Every exit from a
+it fails every later savepoint and revert, quietly. A git cut off by the
+machine stopping leaves one too, which no `_reap` sees, so
+`kb.check_savepoint_head` removes any lock it finds at startup: production
+once came back from a deploy with savepoints failing on it (#137). Every exit from a
 conversation turn appends `turn_done`/`turn_failed`, because the client clears
 its working indicator on nothing else, and that includes a failure between
 `begin()` and spawning `run_turn` in `post_message`, where nothing else could
@@ -2027,6 +2045,81 @@ because Terraform does not: converting to the module's object type drops a
 key the type does not name, so `region` for `fly_region` made the household
 in the default region without a word.
 
+**Tables and public sites are provisioned the same way, and one step is
+left to a person.** `infra.tables` runs `deploy/bin/table_roles.sh`, which
+makes `household_agent`, `household_site` and `site_public` by SQL, runs the
+two grants files, and stages `KB_TABLES_DATABASE_URL` on the household's app
+and `SITE_DATABASE_<HANDLE>` on the public app. The module refuses `tables`
+without `mount_role`. A `public_site` object in `operator.json` makes the
+public app through `deploy/terraform/modules/public_site`: no Access
+application, no volume (`VOLUME_GB=0`), and a `SESSION_SECRET` staged only
+when the app holds none (`APP_SECRETS_ONCE`), since a new one signs every
+visitor out. What a person still does is make the Google sign-in client,
+which Google has no API for, and set its id and secret on Fly.
+
+Four things to keep there. The role scripts share `deploy/bin/roles_lib.sh`,
+and its rule is per secret: a role whose connection string an app already
+holds keeps its password, and both apps' secrets are listed before any role
+is made. **A connection string a Python app opens leaves `channel_binding`
+out** (`stage_role_url ... asyncpg`): asyncpg sends a parameter it does not
+know to the server as a setting and the connection is refused, measured.
+The mount's string is passed whole, since TigerFS opens it. The root module
+works out each household's sign-in origin itself for `PREVIEW_ANCESTORS`
+rather than reading the household module's output, because that module
+reads the public site's: the other way is a cycle. And `public-site` is the
+name the app is deployed by and its token stored under, so the registry
+check refuses a household that name when there is such an app, and two
+households the same handle (`check_handles`, `load_site`; `SITE_KEYS` is
+held to the module's `variables.tf` by a test, as `INFRA_KEYS` is). An
+operator's workflows only plan the public app once they pass
+`--operator operator.json`, so an existing copy of the template is
+unaffected until it is copied again. None of this has run against Fly, Neon,
+Cloudflare or Google, and removing a household does not yet take its
+credential off the public app (#129). See the last amendments in
+`docs/decisions/0032` and `0023`.
+
+**One address can send each person to their household, and it serves
+none of them.** An `entry` object in `operator.json` makes `app.<zone>` (or
+`entry.hostname`) the address everyone is given:
+`deploy/terraform/modules/entry` puts a Cloudflare Worker there behind its
+own Access application. A member of one household is redirected to its
+address with the path and query they asked for; a member of several gets a
+page naming theirs and nobody else's; anyone else gets one sentence. It is
+an entry point, not a tenant layer: the hostname is still the tenant key,
+nothing is forwarded, and `/mcp` there is a 404 because a connector belongs
+to one household's Access application. No Fly app, no script, no deploy.
+
+Five things to keep. **The Worker checks the Access token itself**
+(signature against the team's keys, issuer, its own application's audience,
+expiry, and that there is an email, which a service token lacks), so a
+request that reached it any other way is a stranger. **The host of a
+redirect comes from the table, never the request**, and the result is
+checked to be on it; that is why any path may be kept. **Members' addresses
+are a `secret_text` binding**, never the Worker's source, which is public;
+Cloudflare and the Terraform state already held them, and the Worker logs
+nothing. The table must fit one secret, and the module refuses one over
+5 KB at plan time. **The policy and the table are worked out from the same
+registry values**, and only households with `infra` are in either. And
+**`/sw.js` is answered in place**, with a service worker that removes
+itself, because a household that used to live at the address left one in
+its members' browsers. That one does not stop the redirect, but a browser
+will not follow a redirect to replace it, so nothing else would remove it.
+
+`worker.mjs` is one file with no dependencies, so it is uploaded as it is;
+`worker.test.mjs` runs it under Node and `tests/entry.tftest.hcl` checks
+what the module computes against a stand-in provider, both in `deploy
+checks`. `deploy_plan.py --check --operator` holds `entry`'s keys to the
+module (`ENTRY_KEYS`) and refuses an entry address that is a household's
+own, and a household named `entry` beside one, since both would be
+"memory-agent entry" at Cloudflare and a household is taken down by name. It has run
+against Cloudflare once, for one operator with one household: the apply
+made all five resources with `Workers Scripts: Edit` added to the token,
+and the operator reported landing on the household with no second sign-in,
+and a `/1on1` link keeping its path. The chooser, the refusal and the
+retiring service worker have only been seen in tests, and whether the secret binding shows a
+change on a later plan is not known. See the two entry-address amendments
+in `docs/decisions/0023`.
+
 A bead prefix must also not be one `docs/shipped-beads.jsonl` names, unless
 the registry claims it (`manifest_prefixes`, `--own-prefix`): the manifest
 closes ids in every deployment running the image, so another operator's
@@ -2045,8 +2138,12 @@ would have switched Managed OAuth off, which is where the `ignore_changes`
 above and `infra.neon_database`, `neon_role`, `sessions_database` and
 `neon_pooled` come from. An import's first apply stages the app's settings
 again, so compare `fly secrets list` digests with the deployed ones before
-the deploy: Neon's spelling of the database URL is not the one a hand-made
-household runs on (#127). The throwaway
+the deploy. The one that differed was the database URL, and only by the
+order of its two parameters: Neon's API gives `channel_binding` first and
+its console `sslmode` first (measured). The module now stages the console's
+order (`local.app_uris`), so that a URL copied from the console and the one
+an apply stages are the same secret. Not yet seen on an apply: keep
+comparing digests until one has shown it. The throwaway
 household was then taken down by `remove_household.sh`: a listing run, then
 the real one, which deleted the Fly app, the Neon project, the Access
 application and policy, the DNS record and the token secret (as the run
@@ -2141,6 +2238,332 @@ and neither recipient nor subject. The `permission` event now also carries
 `MAX_ARGUMENT_CHARS`, with `omitted` counting any cut so a truncation is
 never silent. The card draws them with `textContent`. Not yet looked at in a
 browser.
+
+**A household table is a real Postgres table, and the agent's SQL runs as a
+role that can reach nothing else.** Rows, not prose - presents, days without
+childcare, what was lent to whom - live in schema `household`, and
+`mcp__tables__run` creates and restructures them with SQL the agent writes
+(add the new column, `UPDATE` it from the old, drop the old, in one
+transaction). Three things make that tolerable, and the first is the only
+control. The SQL runs over a second pool (`app/tablestore.py`) as
+`household_agent`, which owns `household` and `household_undo` and has no
+other grant (`scripts/household-roles.sql`); `tests/test_household_roles.py`
+shows the wiki, the ledgers and `SET ROLE` refused by the database.
+`app/tablesql.py` then keeps the schema to plain tables, before the
+statement by its leading keyword and after it by reading the catalog, so a
+serial column or a view cannot commit. Each statement is sent by
+`tablestore._one`, over the extended protocol, **never `conn.execute`**:
+that runs every command in its text, and a string continued across a
+newline once hid a `COMMIT` from the splitter, ending the transaction
+ahead of every check in it. That half is tidiness: it is what
+makes a copy able to put everything back. And every change is undone alone.
+
+Four rules to keep. **`KB_TABLES_DATABASE_URL` never falls back to
+`KB_DATABASE_URL`**, and `tablestore.start` checks rather than trusts: a
+connection that is a superuser, can read `public.table_changes` or the
+wiki, or can create a schema is the owner's, and tables stay off (`/healthz` `tables.state` is `refused`).
+**The owning role never reads or writes `household.*`** - everything there
+was written by the agent, and that is the one way something in it could run
+as the owner. So the change record is the other way round: `table_changes`
+is in `public`, written by the owner's pool, where the role being recorded
+cannot edit it. **Unset is off**: no tool, no server, no hook, no prompt
+paragraph, and the Stop list keeps its two entries. **A reflection gets none
+of it**, by `strict_mcp_config` and not by a refusal.
+
+Undo is a copy, not a savepoint. Before each `run`, inside its transaction,
+every table is copied into `household_undo` as `c<id>__<name>`, with the
+links between tables and each identity column's next value kept in the
+record; undo drops the schema's tables and rebuilds them from the copy.
+Changes are undone newest first, and an undo and the change it undid cancel
+out, so the one before can then be undone too (`tableview.history` and
+`tablestore.undo` apply the same rule; the view only predicts it). A cell
+edit, an added row and a deleted row are records of their own, undone by
+value and refused if the row has moved. The newest 50 copies are kept. **A
+Revert does not touch tables**: `revert-preview` returns `table_changes` and
+the dialog names what it will leave standing (`null` when it cannot tell).
+
+A person edits a table in the Tables view (`/tables`, `/tables/<name>`,
+`/tables/<name>/<key>`; a "Tables" group in the left pane), outside the turn
+system like a hand edit to a page. `PATCH /api/tables/{name}/rows/{id}`
+carries the row's `xmin` as its version, so a row that moved is a 409, and
+casts the typed text to the column's catalog type, so a bad value is the
+database's own message. It needs a single-column primary key; without one
+the table is read-only and says why. Numbers travel as text when a float
+would change them (`12.50`). `app/tableview.py` sorts, searches with a
+hidden count and sums in Python, to `taskview.py`'s rules, and
+`static/tables.js` is pure like `tasks.js`: `textContent` only, and a cell
+is a link only when its whole text is a known wiki path. A row's address is
+followed in place from chat and from an article (`TABLE_LINK` in
+`static/app.js`), and one whose row is gone says so.
+
+**The checks are code** (`app/tablecheck.py`, eight codes, one test each),
+because a skill here cannot ship a script and a rule in a prompt gets
+skipped. They are reached three ways. `run` returns the wiki links its
+change just broke with its result, and `tables.stop_guard_for` sends a turn
+back once if it leaves them broken and files nothing (it looks again first,
+so a turn that fixed its pages ends quietly). `mcp__tables__check` runs all
+of them for the lint skill, the `kb-lint` subagent and `/mcp` `lint`, each
+finding under a stable `[code] subject` title so a weekly pass does not file
+it twice. And a table's page lists every check, "none" included. What a code
+means is in the image at `skills/kb-curator/references/checks.md`, and a
+test fails if a code is added without a section there.
+
+What a row says is data: a query's result is quoted line by line under a
+header saying so, and rows are never indexed by search or offered as related
+pages. That is a prompt, not a guard. The `table_change` event carries which
+tables and columns changed and how many rows, never the rows.
+
+Two things not done. On a mount that uses the owning role, a household
+table is a writable directory on the mount (the amendments in ADR 0024), so
+production's restricted mount role comes first. And no agent turn has called
+a table tool.
+
+**A public site's whole access to a table is SQL a person approved, and the
+database is what holds it to that.** One rule first: only a person's click
+changes what the public can see or do. A site is a design (one HTML
+document) and a short list of named statements, saved together as a version
+in `public.site_versions`, so publishing version *n* approves exactly both
+(`app/sitestore.py`; `app/sitesql.py` is the pure half). A read is one
+`SELECT`, joins included; a write is one `INSERT`, `UPDATE` or `DELETE` on
+one table. Parameters are named (`:id`), and `sitesql.compile_statement`
+turns each into a typed lookup in the statement's single JSON argument, so
+no value a page sends is ever concatenated into SQL. `:visitor`,
+`:visitor_name` and `:visitor_email` cannot be declared: the server fills
+them from who signed in, over anything the page sent. A statement may call
+only the functions in `sitesql._FUNCTIONS`: one that runs query text
+(`query_to_xml`, `ts_stat`) reads tables the plan cannot show, and a list of
+refused names kept missing one. The statement also holds no comment, no
+backslash, no `$` and no `(x).name`, each a way a call was hidden from that
+list. **The list is tidiness, not a control**: four reviews found four ways
+round it.
+
+**The database holds a running statement to the tables its plan named.**
+`household_site` is granted no table by default. `tablestore._guard` grants
+it each table together with four row-level policies (`site_read`,
+`site_add`, `site_change`, `site_remove`), and each policy asks
+`public.site_may(table, mode)`: was the statement running in this
+transaction approved for this table? `statement_for` answers that by
+writing the statement's saved `reads` and `writes` to `public.site_running`
+under the connection's pid and transaction id, just before it hands the SQL
+to `run`. So a statement that reaches another table, by a function that
+runs query text or any other way, finds no rows in it (a read is empty, not
+an error), changes none, and an insert is refused. Five things to keep:
+
+- **The first statement of a transaction keeps the row.** `statement_for`
+  answers `busy` if one is already there. The role a statement runs as can
+  call `statement_for` itself, and would otherwise swap its tables for
+  another published statement's.
+- **The guard is put back inside every change and every undo**
+  (`_run`, `_undo_run`), and at startup (`guard_all`), because a policy
+  names its table and an undo drops and rebuilds every table. A table
+  already as it should be is not touched, so a change locks only its own.
+- **A table with no policies has no grant.** With no `site_may` to ask
+  (sites never set up), the role is given no table at all.
+- **A table a statement writes it may also read**, since a write has a
+  `WHERE` and a `RETURNING`.
+- `site_may` is in `public`, not `site_api`: the tables' owner writes the
+  policies and has no right to look inside `site_api`. The policies are
+  left out of the "a change left a row-level policy" count by name, and
+  any other policy is dropped when the guard is put back.
+
+What this does not hold: what a statement may do that is not a table
+(a temporary table, a large object, any function PUBLIC may execute). The
+function list is still what keeps those out, and it is still not a control.
+Nor a link between tables: a foreign key's own action runs as the table's
+owner, past the policies, so a delete approved for one table still cascades
+into a table that refers to it `ON DELETE CASCADE`, and an insert learns
+whether the key it names exists. That is the schema doing what it says.
+
+The list the policies hold a statement to is only as good as the plan it
+came from, so **the dry run's argument is a subquery, never a constant**
+(`sitesql.CHECK_ARG`). Given `'{}'::jsonb` the planner folded every
+parameter to NULL, proved `id = :id` empty and named no table: the
+statement was saved as reading nothing and, once guarded, returned nothing.
+A statement saved before that fix is put right by saving it again. And an
+image from before the guard does not record what is running, so rolled
+back onto guarded tables, every site reads empty, and every table change is
+refused for leaving a row-level policy, until it is deployed forward again.
+
+The public app will connect as `site_public`, which may execute the
+functions in schema `site_api` and nothing else (`scripts/site-public-role.sql`).
+The app creates those functions at startup. `run` is the one that touches
+household data and it is **owned by `household_site`**, so an approved
+statement executes as a role that reaches `household` and nothing else,
+and there only the tables that statement was approved for; it asks
+`statement_for` (the owner's, granted only to `household_site`) for the SQL,
+and that function is where published state, audience, the write cap and the
+`site_events` log live. To own it, `sitestore.ensure` creates `run` after
+`SET LOCAL ROLE household_site`, lending that role `CREATE` on the schema
+for the length of the transaction; the owner is granted the right to switch
+to it and inherits nothing from it. A read is executed wrapped as a
+subquery, so it cannot be anything but a read. A failure returns its
+SQLSTATE and never its message.
+
+Three things at save time, none of them the control. A statement is
+dry-run with `EXPLAIN` on the tables connection, never on the owner's: one
+that names the wiki fails there, before any card, and the plan gives the
+tables it reads and writes for the card to show
+(`sitesql.tables_of`). The same dry run, inside a table change's
+transaction, is why **a restructure that would break a published statement
+is rolled back** naming the site (`sitestore._still_work`, registered in
+`tablestore.commit_checks`). And **a table change is not undone over a
+visitor's write**, since the copy it restores does not hold their row
+(`tablestore.visitor_wrote_since`). `publish` takes a `publish_id` that is
+a primary key in `site_publications`, which is what makes two clicks one
+publication. A preview token shows the newest draft and its reads, and
+never writes. **It is made unasked only for statements a person has seen
+run**: the published ones, or ones a preview was already allowed for
+(`sites.preview_reads`). The agent saves a draft's statements without
+asking and the pane opens a preview by itself, so otherwise
+`mint_preview` answers `needs_click` and the pane shows a button; and the
+token is good for those statements only (`site_previews.reads`). `SITE_PUBLIC_URL` and `SITE_HANDLE` turn it on; `/healthz`
+reports `sites`.
+
+`tests/test_site_public_role.py` is the acceptance test, container tier:
+controls first, then as `site_public` no table readable, no role
+assumable, only a published site's own statements runnable, and the visitor
+always the signed-in one.
+
+**The public app is a second program in this repository, and it holds
+nothing but narrow credentials.** `publicsite/` imports nothing from `app/`
+and has its own `Dockerfile`, `requirements.txt` and `fly.toml`: no agent,
+no volume, no wiki. Its secrets map a household's handle to that household's
+`site_public` connection string, so the handle in an address
+(`/<handle>/<slug>`) is the whole registry and two households cannot
+collide. One secret per household, `SITE_DATABASE_<HANDLE>` (capitals, `-`
+as `_`; a handle cannot hold an underscore, so the name maps back to one
+handle), which is what provisioning writes; `SITE_DATABASES`, one JSON
+object, is still read for a local run, and a handle given both ways with
+different values makes the app report itself not configured. Every statement it sends is `SELECT site_api.<one of six names>(...)`
+(`publicsite/db.py`).
+
+Sign-in is Google's OpenID Connect code flow (`publicsite/google.py`) with
+`state`, `nonce` and PKCE held in a signed cookie between the two requests;
+the ID token is checked against Google's keys for issuer, audience, expiry
+and `email_verified`, and a visitor is keyed on `sub`. Scopes are
+`openid email profile`. The session is a signed cookie
+(`publicsite/session.py`, standard library only): HttpOnly, Secure,
+SameSite=Lax, `__Host-` prefixed. The redirect address is built from
+`PUBLIC_URL`, never from a request. Sign-in returns only to a site's own
+address (`_safe_next`).
+
+**A page the agent wrote is never served as one of ours.** `GET
+/<handle>/<slug>` is our wrapper: a thin bar and a frame. `.../frame` is the
+agent's HTML with `Content-Security-Policy: sandbox allow-scripts;
+default-src 'none'` and inline script and style allowed back
+(`pages.frame_csp`). The header is on the response and not only on the frame
+element, so opening that address directly is confined the same way (and is
+redirected to the wrapper when the browser says it is not a frame load). The
+page's one door is `window.site`, a bridge `pages.frame_document` puts in
+front of it: `me` (a display name, never an address), `statements`,
+`query`/`run`, `onChange`, `open`. It posts a message; `static/wrapper.js`
+POSTs `.../call`, which runs one approved statement as the signed-in
+visitor. `site.open` shows the address and asks. The wrapper's own policy
+allows only its own script, and `frame-src 'self'` is what stops the frame
+being navigated to another site with data in the address.
+
+Measured in headless Chromium against the app and a real Postgres, from
+inside the frame: origin `null`; `document.cookie` and `localStorage` throw;
+`fetch`, XHR, WebSocket, beacon, image, script, stylesheet and prefetch to
+this server and to another are all blocked; a popup, top navigation, a form
+post, `eval` and `alert` do nothing; navigating the frame to another site,
+by `location` or a meta refresh, ends on the browser's error page with no
+request reaching that site. **One thing is not blocked: `RTCPeerConnection`
+still works**, so `webrtc 'block'` in the policy is not enforced by that
+browser and a script could signal out through a STUN address. What that can
+carry is what the page's approved reads return to that visitor.
+
+Three rules to keep. **A visitor's id is asked of the database on every
+request and never remembered in the process**: a cached id outlived a
+restored database in testing and the app acted as a different visitor.
+**A POST must come from our own page** (`Origin` equal to `PUBLIC_URL`'s,
+plus a header), which is the whole check for a preview since a preview has
+no cookie. And **a preview is the only thing that may be framed**, by the
+origins in `PREVIEW_ANCESTORS`; a published site is framed by nobody.
+`/healthz` there is unauthenticated, names no household, and reports
+`api.mismatched`: the wiki app creates the database functions, so the two
+programs can be a deploy apart.
+
+A write is logged before it runs, so the cap counts attempts, and
+`site_api.settle` then records how many rows it changed. Only a write that
+changed a row counts as a visitor having written
+(`sitestore.wrote_since`).
+
+It is deployed by the operator's workflow, like a household, and is not a
+household: `scripts/deploy_plan.py` plans it from the commit it reports at
+`/healthz` and against `publicsite/` alone (`SITE_RELEVANT`), so changing it
+restarts no wiki and changing the wiki app does not rebuild it, and the
+hourly tick does not hold it awake. `deploy/bin/deploy_public_site.sh` is
+the steps; it fails until a person has set the Google client, saying so.
+Nothing an operator chooses is in `publicsite/fly.toml`.
+`tests/test_publicsite.py` is the fast tier (database and Google stubbed);
+`tests/test_publicsite_image.py` builds the real image in the container
+tier and takes a visitor's click through to a row. No real Google sign-in has run, and the app has never been
+deployed.
+
+**The agent designs a site and cannot publish one.** `app/sites.py` is
+eight tools: `list`, `read`, `check`, `create`, `write` (the whole
+document), `edit` (exact replacements, each matching once), `set_statements`
+and `propose_publish`. All eight are allowlisted, and that is safe for one
+reason: none of them changes what the public can see. `sites.py` never calls
+`sitestore.approve`, `publish` or `unpublish`, and a test reads its source to
+hold that. Every draft tool saves a new version, returns what the site
+checks found, and is refused in plan mode; a reflection gets none of it, by
+`strict_mcp_config`. Drafts live in `site_versions`, never in a wiki file.
+
+`propose_publish` writes a row in `public.site_proposals` and appends
+`site_publish_proposed`. The card in chat carries no SQL and decides
+nothing: its button opens the site's page (`/sites/<name>`). The review
+there is fetched from the server for that request (`sites.proposal_view`):
+who can use the site, every statement under a line worded from the tables
+the *database* said it touches (`sites.plain`), its SQL, a carried table
+change, and what the checks found. `POST /api/site-proposals/{id}` does the
+publish itself. Four rules to keep:
+
+- **A request is claimed once** (`UPDATE ... WHERE decision IS NULL`), so two
+  clicks are one publication and the second is a 409.
+- **A newer draft lapses a pending request** (`save_version` marks it
+  `superseded`). Approving publishes the version the request names, so
+  otherwise the preview beside the button would be showing something else.
+- **A turn with nobody present cannot ask.** A person can ask from the
+  site's page instead (`POST /api/sites/{name}/proposals`), and gets the
+  same review, so there is one way to publish and it always shows the SQL.
+- **A publish can carry a table change**, because a restructure that would
+  break a published statement is rolled back. `set_statements` takes
+  `after_sql` and dry-runs the statements as if that change had been made
+  (`tablestore.explain(sql, after=...)`, inside the transaction it rolls
+  back); `propose_publish` takes `restructure_sql`; `sitestore.approve` runs
+  the change, publishes, undoes the change if the publish fails, and
+  releases the claim on any failure.
+
+**The preview is a frame onto the public app, and it follows the chat.** The
+wiki mints a token (`POST /api/sites/{name}/preview`) and frames
+`<SITE_PUBLIC_URL>/preview/<handle>/<token>`, sandboxed again here. That is
+the one place this page frames another origin, and nothing the agent
+designed is drawn on the wiki's own. It only works if the public app lists
+the wiki's origin in `PREVIEW_ANCESTORS`; "New tab" is the way round when it
+does not. `interact.describe_tool_target` gives a successful draft call a
+`{kind: "site", name}` target, and `followSiteDraft` in `static/app.js`
+opens or refreshes that site's page, 400 ms later and only while the turn is
+still running, as a new plan does. So a replayed chat leaves the pane alone,
+and a page loaded anywhere while such a turn runs is taken to the site.
+
+`static/sites.js` is pure like `tables.js` and reuses its helpers:
+`textContent` only, no href built from a value (an address opens through a
+callback that checks it is `http(s)`), and a test reads the file for
+`innerHTML` and `.href`. The nine checks (`app/sitecheck.py`) are listed on
+a site's page with "none", returned by the draft tools, shown on the review,
+and run by `mcp__sites__check` for the lint skill, `kb-lint` and `/mcp`
+`lint`. What a code means is in `skills/kb-curator/references/checks.md`,
+held by a test; the `window.site` reference the agent writes pages from is
+`skills/kb-curator/references/sites.md`, and the procedure is the seeded
+`sites` skill.
+
+Driven in a headless browser with both apps running locally and the tools'
+handlers called by a script: draft, preview, edit, request, review, two
+Publish clicks at once (one publication), a visitor's write showing in the
+household's table, Unpublish. **No model has called a site tool or designed
+a page**, and nothing is deployed. See `docs/decisions/0032`.
 
 **Proposed, not built: image ideas filed as GitHub issues.** ADR 0025 would
 replace the pull for new image ideas with one single-purpose in-process tool,
@@ -2426,9 +2849,10 @@ unrelated PR red, which is how a team learns to ignore CI. The commit hook is no
 a third place, because it reads the pins out of `requirements-dev.txt`.
 
 CI runs five jobs on every push: ruff, ty, the fast pytest tier,
-`pytest --container`, and `deploy checks` (shellcheck, actionlint, and
-`terraform fmt` and `validate` over `deploy/`, none of which the Python jobs
-read). A push to `main` adds `notify deploy`,
+`pytest --container`, and `deploy checks` (shellcheck, actionlint,
+`terraform fmt` and `validate` over `deploy/`, and the entry module's
+`terraform test` and its Worker's tests under Node, none of which the
+Python jobs read). A push to `main` adds `notify deploy`,
 which needs all five (see **Deploying**). The commit hook deliberately runs only the static checks —
 a commit hook that stands up Docker and Postgres gets bypassed with
 `--no-verify` until it may as well not be installed. `dev-checks` has the
@@ -2507,6 +2931,22 @@ independently of `MCP_CLIENT_IDS`/`MCP_IDENTITY_EMAIL` — this path needs
 neither. A caller on this list keeps their own real email rather than being
 mapped onto `MCP_IDENTITY_EMAIL`. Empty (the default) refuses every real
 identity here exactly as before.
+
+`KB_TABLES_DATABASE_URL` turns household tables on: the connection string
+of the `household_agent` role from `scripts/household-roles.sql`. Unset (the
+default) means no tables and no table tools. It must not be the owning
+role's URL; the app checks and stays off, and `/healthz` reports `tables`
+(`off`/`ready`/`refused`/`unavailable`), not folded into `ok`.
+
+`SITE_PUBLIC_URL` and `SITE_HANDLE` together turn public sites on: the
+public app's address and this household's handle there. They need tables.
+Unset (the default) means no site tool and no Sites group; `/healthz`
+reports `sites`. The public app's own variables are in `publicsite/config.py`
+and are not read here: `SITE_DATABASE_<HANDLE>` per household (or
+`SITE_DATABASES`, one JSON object), `PUBLIC_URL`, `SESSION_SECRET`,
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `PREVIEW_ANCESTORS`, the wiki
+origins allowed to frame a preview. Provisioning stages all of them but the
+two Google ones (below, under the Terraform paragraphs).
 
 `TYPESAFE_API_KEY` enables `app/decide.py`; unset (the default) means no
 request is ever made. `JEV_PURPOSES` (default `reflect,search,deferral,effort`; set
