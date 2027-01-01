@@ -320,12 +320,61 @@ Left for you: any `TYPESAFE_API_KEY_<NAME>` secret, and a deploy token
 narrowed from the organization's, which cannot be revoked alone and can act
 only on an app that no longer exists.
 
+## One address for everyone
+
+Each household signs in at its own address. If you would rather give
+everyone the same one, add this to `operator.json`:
+
+```json
+"entry": {}
+```
+
+and apply. `app.<zone>` then sends each person who signs in there to their
+own household's address, keeping the page they asked for. Someone in more
+than one of your households is asked which, and shown only theirs. Someone
+in none is refused. Set `"hostname"` inside it for another name. Nobody
+signs in twice: both addresses are in your Access team.
+
+Before the first apply with it:
+
+- **Your Cloudflare API token needs `Account / Workers Scripts / Edit`**,
+  beside what it already has. The address is a Cloudflare Worker, and the
+  apply makes it, its DNS record, its certificate and its own Access
+  application. If the apply is refused making the hostname, add
+  `Zone / Workers Routes / Edit` on the zone too.
+- **The name must be free**: no DNS record and no Access application on it.
+  A household's own address cannot be the entry address.
+
+Things to know:
+
+- **Only households with an `infra` object are in it**, since their members
+  are the ones this repository knows. Adding or removing a member is still
+  one edit to `households.json` and an apply, which updates the household
+  and this address together.
+- **Connectors keep the household's own address.** `/mcp` at the entry
+  address answers 404: a service token or a login belongs to one household's
+  Access application.
+- **Sign-in settings are per application.** If you chose identity providers
+  or instant sign-in for your households in Cloudflare's dashboard, choose
+  the same for `memory-agent entry`; an apply leaves those as you set them.
+- **If a household used to live at this address**, its members' bookmarks
+  and links keep working through the redirect. An installed app should be
+  removed and installed again from the household's address, and a connector
+  pointed at the old address needs the new one.
+- **Taking it away** is removing `entry` from `operator.json` and applying.
+  No household is touched.
+
 ## What is kept where
 
 - **No database password is in the Terraform state.** Connection strings are
   read while a run is in progress and handed straight to Fly.
 - **In the state:** resource ids, member addresses, and the `/mcp` service
   token's secret if a household has one.
+- **At Cloudflare:** member addresses, in each household's Access policy.
+  With an entry address they are there twice more: in its Access policy,
+  and in a secret on its Worker saying which households each address
+  belongs to, which Cloudflare does not show again once written. The
+  Worker's code holds none, and it logs nothing.
 - **In this repository's secrets:** the provider tokens above and one deploy
   token per household, each limited to its own app.
 - **On Fly only:** `ANTHROPIC_API_KEY` and any other key you set by hand,

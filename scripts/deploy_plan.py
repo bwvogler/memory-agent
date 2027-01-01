@@ -94,6 +94,21 @@ FLY_APP = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 HANDLE = re.compile(r"[a-z][a-z0-9-]{1,29}")
 RESERVED_HANDLES = frozenset({"auth", "static", "preview", "healthz", "api", "favicon"})
 
+# The entry address (deploy/terraform/modules/entry): one hostname that sends
+# each person who signs in there to their own household. Named by an `entry`
+# object in operator.json, whose keys are checked here for the reason
+# INFRA_KEYS are, and held to that module's variables.tf by a test.
+ENTRY = "entry"
+ENTRY_KEYS = ("hostname",)
+# What its Access application and policy are named after ("memory-agent
+# entry"), as a household's are after the household. A household of this
+# name would share both names, and deploy/bin/remove_household.sh deletes by
+# name, so no household may have it when there is an entry address.
+ENTRY_NAME = "entry"
+HOSTNAME = re.compile(
+    r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
+)
+
 # The jobs .github/workflows/ci.yml runs on every push, by the names
 # GitHub shows. A caller outside that workflow has no `needs:` to wait on
 # them, so it asks whether they passed for the commit it is about to deploy.
@@ -245,6 +260,57 @@ def load_site(path: Path, households: list[dict[str, Any]]) -> dict[str, Any] | 
                 "name the public sites app is deployed and its token stored under"
             )
     return site
+
+
+def load_entry(path: Path, households: list[dict[str, Any]]) -> str | None:
+    """operator.json's entry address, or None if the operator has none.
+
+    The hostname is returned, which is not a secret: it is what everyone is
+    given. Nothing about who is sent where is read or printed here.
+    """
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise RegistryError(f"{path}: {e}") from e
+    entry = data.get(ENTRY) if isinstance(data, dict) else None
+    if entry is None:
+        return None
+    where = f"{path}: {ENTRY}"
+    if not isinstance(entry, dict):
+        raise RegistryError(f"{where} must be an object")
+    unknown = sorted(set(entry) - set(ENTRY_KEYS))
+    if unknown:
+        raise RegistryError(
+            f"{where} has unknown keys {unknown}; "
+            f"the ones it reads are {sorted(ENTRY_KEYS)}"
+        )
+    zone = data.get("zone")
+    hostname = entry.get("hostname", f"app.{zone}")
+    if not isinstance(hostname, str) or not HOSTNAME.fullmatch(hostname):
+        raise RegistryError(
+            f"{where}: hostname must be a hostname in lowercase, with no "
+            "scheme and no path (or set `zone`, and it is app.<zone>)"
+        )
+    provisioned = [h for h in households if INFRA in h]
+    if not provisioned:
+        raise RegistryError(
+            f"{where}: no household has an {INFRA!r} object, and only those "
+            "have members it could send anywhere"
+        )
+    for h in households:
+        if h["name"] == ENTRY_NAME:
+            raise RegistryError(
+                f"{where}: a household is named {ENTRY_NAME!r}, which is the "
+                "name the entry address's Access application is made under"
+            )
+    for h in provisioned:
+        own = h[INFRA].get("hostname") or f"{h['name']}.{zone}"
+        if str(own).lower() == hostname:
+            raise RegistryError(
+                f"{where}: {hostname!r} is household {h['name']!r}'s own "
+                "address; give one of them another hostname"
+            )
+    return hostname
 
 
 def site_target(site: dict[str, Any], default_region: str) -> dict[str, Any]:
@@ -610,7 +676,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
     parser.add_argument(
         "--operator",
         type=Path,
-        help="operator.json; with it, its public sites app is checked and planned too",
+        help="operator.json; with it, its public sites app is checked and "
+        "planned too, and its entry address is checked",
     )
     parser.add_argument(
         "--check", action="store_true", help="validate the registry only"
@@ -622,6 +689,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
         check_prefixes(households, args.app_dir / MANIFEST, set(args.own_prefix))
         check_handles(households)
         site = load_site(args.operator, households) if args.operator else None
+        entry = load_entry(args.operator, households) if args.operator else None
     except RegistryError as e:
         print(f"::error::{e}")
         return 1
@@ -629,6 +697,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0911
         print(f"{len(households)} household(s): {[h['name'] for h in households]}")
         if site:
             print(f"public sites app: {site['fly_app']}")
+        if entry:
+            print(f"entry address: {entry}")
         return 0
     if not args.sha or not args.main_head:
         parser.error("--sha and --main-head are required unless --check")
