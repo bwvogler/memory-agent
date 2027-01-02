@@ -908,7 +908,7 @@ Two things now, and both are needed. A turn's mount operations go through
 arrives while it runs; a silent mount is a 503). The probe is not on the
 shared pool because that is five threads here, and a few requests waiting on
 the same mount fill it. Leaving the loop also gave up an ordering that came
-for free: a person's page writes now take `kb._page_writes`, or two boxes
+for free: the app's own page writes now take `kb._page_writes`, or two boxes
 ticked together lose one, and the reflection guard judges one write at a time,
 or two could both pass its one-skill rule.
 `tests/test_mount_off_loop.py` reads every `async def` in `app/` and fails on

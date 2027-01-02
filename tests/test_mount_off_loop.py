@@ -199,11 +199,15 @@ def test_two_requests_at_once_both_hear_that_a_live_mount_is_live(silent_mount):
 
 
 def test_a_request_that_gives_up_does_not_cancel_the_probe_for_others(silent_mount):
+    """Only a probe its thread has not started yet can be cancelled."""
     _, release = silent_mount
+    busy = threading.Event()
 
     async def go():
+        kb._mount_probe_thread.submit(busy.wait, 10)
         patient = asyncio.create_task(kb.mount_health(wait=5))
         hasty = await kb.mount_health(wait=0.05)
+        busy.set()
         release.set()
         return hasty, await patient
 
@@ -274,6 +278,30 @@ def test_two_ticks_at_once_both_land(tmp_path, monkeypatch):
 
     asyncio.run(go())
     assert real(page) == "- [x] a\n- [x] b\n"
+
+
+def test_a_tick_and_the_redo_of_a_failed_edit_both_land(tmp_path, monkeypatch):
+    page = tmp_path / "list.md"
+    page.write_text("- [ ] a\nold\n")
+    monkeypatch.setattr(kb, "resolve_kb_path", lambda _rel: page)
+    monkeypatch.setattr(kb, "_resolve_absolute_kb_path", lambda _path: page)
+    real = Path.read_text
+
+    def slow(self, *args, **kwargs):
+        text = real(self, *args, **kwargs)
+        time.sleep(0.05)
+        return text
+
+    monkeypatch.setattr(Path, "read_text", slow)
+
+    async def go():
+        await asyncio.gather(
+            asyncio.to_thread(kb.toggle_checkbox, "list.md", 0, checked=True),
+            asyncio.to_thread(kb.apply_kb_edit_safely, str(page), "old", "new"),
+        )
+
+    asyncio.run(go())
+    assert real(page) == "- [x] a\nnew\n"
 
 
 def test_a_message_does_not_wait_for_the_open_page(monkeypatch):

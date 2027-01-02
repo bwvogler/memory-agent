@@ -778,6 +778,24 @@ def _resolve_absolute_kb_path(abs_path: str) -> Path | None:
     return candidate
 
 
+# Held by this app's own writes to a page for as long as each takes: a
+# person's, and the redo of an agent's write that failed. Each reads the file,
+# changes it and writes the whole of it back, and each runs in a thread, so
+# without this two ticks made close together read the same text and the second
+# puts the first box back. Reentrant: an undo writes through an edit.
+_page_writes = threading.RLock()
+
+
+def _one_page_write_at_a_time[**P, T](write: Callable[P, T]) -> Callable[P, T]:
+    @functools.wraps(write)
+    def locked(*args: P.args, **kwargs: P.kwargs) -> T:
+        with _page_writes:
+            return write(*args, **kwargs)
+
+    return locked
+
+
+@_one_page_write_at_a_time
 def write_kb_file_safely(abs_path: str, content: str) -> Path | None:
     """Write `content` to `abs_path` without the fchmod TigerFS ENOENTs on.
 
@@ -805,6 +823,7 @@ def write_kb_file_safely(abs_path: str, content: str) -> Path | None:
     return target
 
 
+@_one_page_write_at_a_time
 def apply_kb_edit_safely(
     abs_path: str, old_string: str, new_string: str, *, replace_all: bool = False
 ) -> Path | None:
@@ -832,22 +851,6 @@ def apply_kb_edit_safely(
 # 0-3 leading spaces, same as CommonMark's fence rule.
 _FENCE_RE = re.compile(r"^ {0,3}(```+|~~~+)")
 _CHECKBOX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s\[(?P<mark>[ xX])\]")
-
-
-# Held by a person's write to a page for as long as it takes. Each reads the
-# file, changes it and writes the whole of it back, and each runs in a thread,
-# so without this two ticks made close together read the same text and the
-# second puts the first box back. Reentrant: an undo writes through an edit.
-_page_writes = threading.RLock()
-
-
-def _one_page_write_at_a_time[**P, T](write: Callable[P, T]) -> Callable[P, T]:
-    @functools.wraps(write)
-    def locked(*args: P.args, **kwargs: P.kwargs) -> T:
-        with _page_writes:
-            return write(*args, **kwargs)
-
-    return locked
 
 
 @_one_page_write_at_a_time
