@@ -195,8 +195,7 @@ fly secrets set \
   CF_ACCESS_AUD=<aud-tag>
 ```
 
-**Real per-person OAuth login for `/mcp`** (so Claude's own connector UI can
-reach it from a phone) is a toggle on this *same* Application, not a second
+**Signing in from Claude** (its connector UI, on a phone too) is a toggle on this *same* Application, not a second
 one: Edit → Advanced settings → **Managed OAuth**. This is what makes an
 unauthenticated non-browser request get a `401` (with a `WWW-Authenticate`
 header) instead of a `302` to the hosted login page — Claude's connector
@@ -204,7 +203,10 @@ discovery requires the `401` specifically. Add
 `https://claude.ai/api/mcp/auth_callback` under **Allowed redirect URIs** in
 that same screen — Anthropic's fixed callback for every hosted Claude surface.
 `CF_ACCESS_AUD` above does not change; it is still the same Application.
-Then:
+
+That is all `/mcp/chat` (next) needs: anyone who may use the web app may sign
+in there. `/mcp` is separate, because each of its tools starts a turn billed
+to your API key with nobody watching, so a person must also be named:
 
 ```bash
 fly secrets set MCP_OAUTH_EMAILS=alice@example.com,bob@example.com
@@ -216,6 +218,7 @@ about identity.
 **Working in the wiki from Claude, on your own subscription.** A person
 connected this way can also do the household's wiki work from a chat on
 claude.ai or in Claude Code, where no turn is billed to this app's API key.
+Every household member can; there is no list to add them to.
 That has its own address, `/mcp/chat`: search and read the wiki, the task
 list and earlier chats, write and edit pages, file tasks, and have the chat
 logged beside the ones held here. It carries none of `ingest`, `query`,

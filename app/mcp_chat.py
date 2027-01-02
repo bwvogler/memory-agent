@@ -12,7 +12,9 @@ each of which starts an agent turn on this household's API key. A model that
 can see a tool will sometimes call it, so the tools for a chat are served
 from an endpoint that does not have those four at all. A plugin cannot hide
 a tool on a server it connects to; the split has to be here. Authentication
-is the other module's, unchanged: the same header, the same allowlists.
+is the other module's, header and all, with one difference: any household
+member may sign in here. MCP_OAUTH_EMAILS guards the paid turns on `/mcp`,
+and there are none here to guard.
 
 --- The tools mirror the deployed agent's ---
 
@@ -758,5 +760,5 @@ async def session_manager() -> AsyncIterator[None]:
 
 
 def asgi_app():
-    """This server behind the same authentication `/mcp` has."""
-    return mcp_server.asgi_app(mcp)
+    """This server behind `/mcp`'s authentication, open to any member."""
+    return mcp_server.asgi_app(mcp, members=True)

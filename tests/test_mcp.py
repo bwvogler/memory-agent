@@ -395,9 +395,12 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
     # about routing and startup. Header enforcement is covered on its own below.
     _config(monkeypatch, mcp_server, dev_bypass_auth=True)
 
-    async def tools_at(client: httpx.AsyncClient, path: str) -> set[str]:
-        headers = {"Accept": "application/json, text/event-stream"}
-        opened = await client.post(
+    accept = {"Accept": "application/json, text/event-stream"}
+
+    async def opened_at(
+        client: httpx.AsyncClient, path: str, headers: dict[str, str]
+    ) -> httpx.Response:
+        return await client.post(
             path,
             headers=headers,
             json={
@@ -411,6 +414,10 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
                 },
             },
         )
+
+    async def tools_at(client: httpx.AsyncClient, path: str) -> set[str]:
+        headers = dict(accept)
+        opened = await opened_at(client, path, headers)
         assert opened.status_code == 200, opened.text
         session = opened.headers.get("mcp-session-id")
         assert session, "no session id; the session manager did not start"
@@ -432,7 +439,26 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
                 return {t["name"] for t in payload["result"]["tools"]}
         pytest.fail(f"no data frame in the response: {listed.text[:300]}")
 
-    async def scenario() -> tuple[set[str], set[str], httpx.Response]:
+    async def member(token: str) -> auth.Identity:
+        return auth.Identity(email="person@example.com", subject="abc")
+
+    async def gates(client: httpx.AsyncClient) -> tuple[int, int]:
+        """A member who is on no MCP list, at each path as main.py mounts it."""
+        _config(
+            monkeypatch,
+            mcp_server,
+            dev_bypass_auth=False,
+            mcp_identity_email="",
+            mcp_oauth_emails=[],
+        )
+        monkeypatch.setattr(mcp_server.auth, "verify", member)
+        headers = {**accept, "Cf-Access-Jwt-Assertion": "tok"}
+        return (
+            (await opened_at(client, "/mcp/", headers)).status_code,
+            (await opened_at(client, "/mcp/chat/", headers)).status_code,
+        )
+
+    async def scenario() -> tuple[set[str], set[str], httpx.Response, tuple[int, int]]:
         transport = httpx.ASGITransport(app=app)
         async with (
             mcp_server.session_manager(),
@@ -443,15 +469,20 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
                 await tools_at(client, "/mcp/"),
                 await tools_at(client, "/mcp/chat/"),
                 await client.post("/mcp/chat", json={}),
+                await gates(client),
             )
 
-    machine, chat, bare = asyncio.run(scenario())
+    machine, chat, bare, (at_turns, at_chat) = asyncio.run(scenario())
 
     assert machine == TURNS
     assert chat == CHAT
     # The address a person pastes has no slash. 307 keeps the method and body.
     assert bare.status_code == 307
     assert bare.headers["location"].endswith("/mcp/chat/")
+    # Each path has its own gate, not only its own tools: swapped, the paid
+    # tools would be open to every member and this would still route.
+    assert at_turns == 403
+    assert at_chat == 200
 
 
 # --- the cookie is deliberately not accepted here ---------------------------
@@ -530,6 +561,75 @@ def test_a_real_identity_not_on_the_oauth_allowlist_is_refused(monkeypatch):
 
     assert caught.value.status_code == 403
     assert "person@example.com" in str(caught.value.detail)
+
+
+def test_any_household_member_may_sign_in_at_the_chat_address(monkeypatch):
+    """One identity, one unset list: in at /mcp/chat, refused at /mcp.
+
+    Through the two wrapped apps rather than `_authenticate`, because which
+    surface is which is an argument each mount passes.
+    """
+    _config(
+        monkeypatch,
+        mcp_server,
+        dev_bypass_auth=False,
+        mcp_identity_email="",
+        mcp_oauth_emails=[],
+    )
+
+    async def fake_verify(token):
+        return auth.Identity(email="person@example.com", subject="abc")
+
+    monkeypatch.setattr(mcp_server.auth, "verify", fake_verify)
+    reached = []
+
+    class Stub:
+        def __init__(self, name):
+            self.name = name
+
+        def streamable_http_app(self):
+            async def inner(scope, receive, send):
+                reached.append((self.name, mcp_server.caller().email))
+                await mcp_server._refuse(send, 200, "reached")
+
+            return inner
+
+    monkeypatch.setattr(mcp_server, "mcp", Stub("turns"))
+    monkeypatch.setattr(mcp_chat, "mcp", Stub("chat"))
+
+    async def post(app, headers):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://probe"
+        ) as client:
+            return (await client.post("/", headers=headers)).status_code
+
+    signed_in = {"Cf-Access-Jwt-Assertion": "tok"}
+    assert asyncio.run(post(mcp_chat.asgi_app(), signed_in)) == 200
+    assert asyncio.run(post(mcp_server.asgi_app(), signed_in)) == 403
+    # Open to members is not open to a browser's ambient cookie.
+    cookie = {"Cookie": "CF_Authorization=tok"}
+    assert asyncio.run(post(mcp_chat.asgi_app(), cookie)) == 403
+    assert reached == [("chat", "person@example.com")]
+
+
+def test_someone_outside_the_household_is_refused_at_the_chat_address(monkeypatch):
+    """The web app's allowlist is the whole gate there, so it must be asked."""
+    _config(monkeypatch, mcp_server, dev_bypass_auth=False)
+
+    async def refuse(token):
+        raise HTTPException(403, "'stranger@example.com' is not on the allowlist")
+
+    monkeypatch.setattr(mcp_server.auth, "verify", refuse)
+
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(
+            mcp_server._authenticate(
+                _request({"Cf-Access-Jwt-Assertion": "tok"}), members=True
+            )
+        )
+
+    assert caught.value.status_code == 403
 
 
 def test_a_service_token_caller_is_unaffected_by_the_oauth_allowlist(monkeypatch):
