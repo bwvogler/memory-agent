@@ -96,8 +96,9 @@ class Config:
     # address is built from it, never from a request's Host header.
     public_url: str = os.environ.get("PUBLIC_URL", "").rstrip("/")
     databases: dict[str, str] = field(default_factory=_databases)
-    google_client_id: str = os.environ.get("GOOGLE_CLIENT_ID", "")
-    google_client_secret: str = os.environ.get("GOOGLE_CLIENT_SECRET", "")
+    # Pasted by a person, often on a phone, where a stray space comes along.
+    google_client_id: str = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+    google_client_secret: str = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
     # Signs the session cookie. Changing it signs everyone out.
     session_secret: str = os.environ.get("SESSION_SECRET", "")
     session_days: int = int(os.environ.get("SESSION_DAYS", "30"))

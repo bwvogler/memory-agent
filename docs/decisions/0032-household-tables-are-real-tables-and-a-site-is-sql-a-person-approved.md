@@ -620,6 +620,10 @@ served to anyone, with no database call, whatever else is configured.
   the public app reports itself not configured without an address and lets
   nobody sign in: asking for someone's details while not saying who to ask
   about them was judged worse than not working.
+- **The Google client is entered in a browser.** Saved as two secrets of
+  the operator's repository, it is staged on Fly by the public app's next
+  deploy, the way a household's `TYPESAFE_API_KEY` already was. Before, the
+  only route was `fly secrets set`, which takes a laptop.
 - **`privacy` is a reserved handle** in the public app, the registry check
   and the household module. `/` cannot be one. An address with one part was
   never a household's, so this is about `/privacy/<site>` reading as ours.

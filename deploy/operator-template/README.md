@@ -219,7 +219,11 @@ there answer "not found".
    authorized redirect URI is the `google_redirect` the apply printed:
    `https://<hostname>/auth/callback`.
 
-4. Give the app the client, from your own machine:
+4. Save the client as two secrets of this repository (Settings, Secrets and
+   variables, Actions), named `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+   A browser is enough. The next deploy of the public app copies them to
+   Fly. To replace one, change it here and do step 5 again. Or set them on
+   Fly yourself and leave them out here:
 
    ```bash
    fly secrets set --stage GOOGLE_CLIENT_ID=<id> GOOGLE_CLIENT_SECRET=<secret> -a <fly_app>

@@ -20,6 +20,11 @@
 #   TOKEN_HINT     where the token is expected, for the error that says it is
 #                  missing
 #   FLY_REGION     optional: where the machine goes, instead of fly.toml's
+#   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET
+#                  optional; staged on Fly if set
+#
+# Secrets are read from the environment and never taken as arguments, so none
+# appears in a process list.
 #
 # No wait for idle: this app holds no turn and no state, and a request cut
 # off by the restart is one page load a visitor repeats.
@@ -30,6 +35,11 @@ HEAD_REF="${HEAD_REF:-}"
 HEAD_REMOTE="${HEAD_REMOTE:-origin}"
 VERIFY_TRIES="${VERIFY_TRIES:-12}"
 VERIFY_INTERVAL="${VERIFY_INTERVAL:-10}"
+
+# The Google sign-in client, which only a person can make. Entered once, as
+# repository secrets in a browser, so that it takes no laptop and no flyctl.
+# shellcheck disable=SC2034 # read by stage_secrets, in deploy_lib.sh
+OPTIONAL_SECRETS=(GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET)
 
 # shellcheck source=deploy/bin/deploy_lib.sh
 . "$(dirname "$0")/deploy_lib.sh"
@@ -76,5 +86,6 @@ verify() {
 
 check_head
 check_token
+stage_secrets
 deploy
 verify

@@ -2224,7 +2224,10 @@ public app through `deploy/terraform/modules/public_site`: no Access
 application, no volume (`VOLUME_GB=0`), and a `SESSION_SECRET` staged only
 when the app holds none (`APP_SECRETS_ONCE`), since a new one signs every
 visitor out. What a person still does is make the Google sign-in client,
-which Google has no API for, and set its id and secret on Fly.
+which Google has no API for, and save its id and secret as
+`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in the operator's repository;
+`deploy_public_site.sh` stages them on Fly as the household's script does
+`TYPESAFE_API_KEY` (`stage_secrets` in `deploy_lib.sh`).
 
 Four things to keep there. The role scripts share `deploy/bin/roles_lib.sh`,
 and its rule is per secret: a role whose connection string an app already
