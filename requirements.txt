@@ -35,12 +35,7 @@ anthropic>=1.0.0,<2.0.0
 # The MCP server surface in app/mcp_server.py. Declared explicitly rather than
 # leaned on as a transitive dependency of the agent SDK: nothing in the lock
 # requires it, so the image would not have it.
-#
-# The 2.x surface is `mcp.server.mcpserver.MCPServer`; porting to it is real
-# work with its own review, since it means re-checking the /mcp streamable-HTTP
-# mount and its hand-rolled auth. Tracked as img-hiq. Until then this cap is
-# load-bearing, not tidiness.
-mcp>=1.9.0,<2.0.0
+mcp>=2.4.1,<3.0.0
 
 fastapi>=0.115.0,<1.0.0
 uvicorn[standard]>=0.32.0,<1.0.0

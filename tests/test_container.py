@@ -1751,7 +1751,7 @@ def test_the_machine_surface_answers_a_real_mcp_handshake(stack):
     that imports and mounts perfectly. The unit tier has to enter the manager by
     hand; only this proves production does it.
 
-    It also covers two things a mount breaks quietly: FastMCP serving at
+    It also covers two things a mount breaks quietly: MCPServer serving at
     /mcp/mcp (a 404 at the published URL) and its localhost-only Host header
     check (a 421 to every real caller).
     """

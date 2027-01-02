@@ -1099,14 +1099,10 @@ def test_a_turn_outside_any_chat_cannot(isolated, turn):
 
 async def _call(server, name: str, arguments: dict):
     """Call one tool of an in-process SDK server the way the CLI would."""
-    from mcp.types import CallToolRequest, CallToolRequestParams  # noqa: PLC0415
+    from mcp.client import Client  # noqa: PLC0415
 
-    handler = server["instance"].request_handlers[CallToolRequest]
-    request = CallToolRequest(
-        method="tools/call",
-        params=CallToolRequestParams(name=name, arguments=arguments),
-    )
-    return await handler(request)
+    async with Client(server["instance"]) as client:
+        return await client.call_tool(name, arguments)
 
 
 def _reflection(origin=None, extra=()) -> Turn:

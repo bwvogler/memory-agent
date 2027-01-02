@@ -60,7 +60,7 @@ Mounting is not free, and both of these look like working code:
 * A mounted sub-app's **lifespan never runs**, so the streamable-HTTP session
   manager is never started and every request fails with "Task group is not
   initialized". `session_manager()` exists for `app/main.py` to enter.
-* FastMCP's `streamable_http_path` defaults to `/mcp`, which under a `/mcp` mount
+* MCPServer's `streamable_http_path` defaults to `/mcp`, which under a `/mcp` mount
   serves at `/mcp/mcp` and answers 404 at the URL you published.
 """
 
@@ -72,7 +72,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 
@@ -82,7 +82,7 @@ from .config import config
 from .turns import BUSY, TurnInProgressError, TurnState, registry
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator
 
     from starlette.types import Receive, Scope, Send
 
@@ -91,7 +91,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # The caller of the MCP request currently being served. A ContextVar rather than
-# an argument because FastMCP owns the call signature of a tool.
+# an argument because MCPServer owns the call signature of a tool.
 _caller: contextvars.ContextVar[Identity | None] = contextvars.ContextVar(
     "mcp_caller", default=None
 )
@@ -102,23 +102,7 @@ _caller: contextvars.ContextVar[Identity | None] = contextvars.ContextVar(
 # spelling of it at all. See turns.TurnInProgressError.
 _BUSY = f"Busy: {BUSY}"
 
-# streamable_http_path defaults to "/mcp", which would land the endpoint at
-# /mcp/mcp once this app is mounted at /mcp. Serving it at the mount root is what
-# makes the advertised URL the one that works.
-#
-# The transport_security override is not a relaxation, it is a correction.
-# FastMCP auto-enables DNS-rebinding protection whenever its `host` setting looks
-# like localhost - which it does here, because we never call `run()` and the
-# setting is a default we do not use - and allows only localhost Host headers. In
-# production the Host header is this app's public name, so every single call
-# would answer 421. The threat that check exists for is a browser reaching an
-# endpoint it should not with a credential it did not have to earn, and
-# `_authenticate` below addresses that directly by accepting no cookie at all.
-mcp = FastMCP(
-    "memory-agent",
-    streamable_http_path="/",
-    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-)
+mcp = MCPServer("memory-agent")
 
 
 def _identity() -> Identity:
@@ -323,7 +307,7 @@ async def _authenticate(request: Request) -> Identity:
 
 
 @contextlib.asynccontextmanager
-async def session_manager() -> AsyncIterator[None]:
+async def session_manager() -> AsyncGenerator[None]:
     """Start the streamable-HTTP session manager. **Required, not optional.**
 
     `streamable_http_app()` returns a Starlette app whose own lifespan starts
@@ -342,7 +326,15 @@ async def session_manager() -> AsyncIterator[None]:
 
 def asgi_app():
     """The MCP app, wrapped in the authentication its mount point will not run."""
-    inner = mcp.streamable_http_app()
+    # The parent already mounts /mcp. Keep the endpoint at the mount root
+    # and accept the public Host header. The header-only auth wrapper below
+    # still runs before requests reach the transport.
+    inner = mcp.streamable_http_app(
+        streamable_http_path="/",
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=False
+        ),
+    )
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
