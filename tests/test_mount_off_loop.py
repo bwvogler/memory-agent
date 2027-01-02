@@ -15,6 +15,7 @@ import asyncio
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -26,19 +27,30 @@ APP = Path(__file__).resolve().parent.parent / "app"
 # Functions that read or write the mount and are not coroutines. A new one
 # belongs here, so that an `async def` calling it directly fails this test.
 MOUNT_CALLS = {
+    "_allowed",
     "_creation_refusal",
     "_options",
+    "_post_tool_use_failure",
     "_read_guide",
     "_read_skills",
     "_reflection_options",
     "_resolve_viewer_context",
+    "_retirement_floor",
+    "_skill_listing",
     "_system_prompt_append",
+    "_target",
+    "apply_kb_edit_safely",
+    "check_edit",
+    "describe_edit",
     "exposed_tables",
     "finalise_changes",
+    "icon_dir",
     "is_mounted",
     "kb_skill_ages",
+    "mutable_skill_path",
     "probe_control_surface",
     "read_kb_source",
+    "resolve_kb_path",
     "restore_before",
     "retire_backlog_page",
     "retire_memory_file",
@@ -46,10 +58,12 @@ MOUNT_CALLS = {
     "seed_bootstrap",
     "seed_guide",
     "skill_inventory",
+    "skill_of",
     "toggle_checkbox",
     "undo_change",
     "undo_kb_edit",
     "write_kb_body",
+    "write_kb_file_safely",
 }
 
 # (coroutine, function it calls on the loop): why that one is left.
@@ -61,6 +75,8 @@ ON_THE_LOOP = {
     ("lifespan", "seed_guide"),
     ("lifespan", "retire_memory_file"),
     ("lifespan", "seed_bootstrap"),
+    # The path is emptied first, so this call cannot reach the mount.
+    ("_viewer_context", "_resolve_viewer_context"),
     # The end of a reflection, straight after its own writes to the mount.
     # In a thread a pause could land while it ran and save its records twice
     # (see the comment where run_reflection calls it). Issue #149.
@@ -153,24 +169,67 @@ def test_a_mount_that_stays_silent_costs_one_thread(silent_mount):
 
     async def go():
         first = await kb.mount_health(wait=0.1)
-        started = time.monotonic()
-        second = await kb.mount_health(wait=5)
-        took = time.monotonic() - started
+        second = await kb.mount_health(wait=0.1)
         asked = len(calls)
+        # Once the mount answers, the probe in flight says so to whoever is
+        # waiting, and the request after that asks afresh.
+        waiting = asyncio.create_task(kb.mount_health(wait=5))
+        await asyncio.sleep(0.05)
         release.set()
-        return first, second, took, asked
+        return first, second, asked, await waiting, await kb.mount_health(wait=5)
 
-    first, second, took, asked = asyncio.run(go())
+    first, second, asked, third, fourth = asyncio.run(go())
     assert (first.mounted, second.mounted) == (False, False)
     assert asked == 1
-    assert took < 1, "the second probe waited instead of answering"
-
-    # Once the mount answers, the next probe asks it again.
-    deadline = time.monotonic() + 5
-    while kb._mount_probe.locked() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert asyncio.run(kb.mount_health(wait=5)).mounted is True
+    assert (third.mounted, fourth.mounted) == (True, True)
     assert len(calls) == 2
+
+
+def test_two_requests_at_once_both_hear_that_a_live_mount_is_live(silent_mount):
+    calls, release = silent_mount
+
+    async def go():
+        both = asyncio.gather(kb.mount_health(wait=5), kb.mount_health(wait=5))
+        await asyncio.sleep(0.05)
+        release.set()
+        return await both
+
+    assert [h.mounted for h in asyncio.run(go())] == [True, True]
+    assert len(calls) == 1
+
+
+def test_a_request_that_gives_up_does_not_cancel_the_probe_for_others(silent_mount):
+    _, release = silent_mount
+
+    async def go():
+        patient = asyncio.create_task(kb.mount_health(wait=5))
+        hasty = await kb.mount_health(wait=0.05)
+        release.set()
+        return hasty, await patient
+
+    hasty, patient = asyncio.run(go())
+    assert (hasty.mounted, patient.mounted) == (False, True)
+
+
+def test_a_full_thread_pool_neither_blocks_nor_wedges_the_probe(monkeypatch):
+    """Requests waiting on the mount fill the shared pool; the probe is not in it."""
+    monkeypatch.setattr(kb, "is_mounted", lambda: True)
+    monkeypatch.setattr(kb, "probe_control_surface", lambda: {kb.MOUNT_PROBE: True})
+    monkeypatch.setattr(kb, "exposed_tables", list)
+    release = threading.Event()
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(1))
+        stuck = asyncio.create_task(asyncio.to_thread(release.wait, 10))
+        await asyncio.sleep(0.05)
+        during = await kb.mount_health(wait=1)
+        release.set()
+        await stuck
+        return during, await kb.mount_health(wait=1)
+
+    during, after = asyncio.run(go())
+    assert (during.mounted, after.mounted) == (True, True)
 
 
 def test_healthz_answers_503_while_the_mount_is_silent(silent_mount, monkeypatch):
@@ -189,3 +248,77 @@ def test_healthz_answers_503_while_the_mount_is_silent(silent_mount, monkeypatch
     assert response.status_code == 503
     assert body["kb_mounted"] is False
     assert "busy" in body
+
+
+def test_two_ticks_at_once_both_land(tmp_path, monkeypatch):
+    """On the loop nothing ran between the read and the write; in threads it can."""
+    page = tmp_path / "list.md"
+    page.write_text("- [ ] a\n- [ ] b\n")
+    monkeypatch.setattr(kb, "resolve_kb_path", lambda _rel: page)
+    real = Path.read_text
+
+    def slow(self, *args, **kwargs):
+        text = real(self, *args, **kwargs)
+        time.sleep(0.05)
+        return text
+
+    monkeypatch.setattr(Path, "read_text", slow)
+
+    async def go():
+        await asyncio.gather(
+            *(
+                asyncio.to_thread(kb.toggle_checkbox, "list.md", i, checked=True)
+                for i in (0, 1)
+            )
+        )
+
+    asyncio.run(go())
+    assert real(page) == "- [x] a\n- [x] b\n"
+
+
+def test_a_message_does_not_wait_for_the_open_page(monkeypatch):
+    from app import main  # noqa: PLC0415 - heavy, and few tests here need it
+
+    release = threading.Event()
+    monkeypatch.setattr(main, "VIEWER_CONTEXT_SECONDS", 0.1)
+    monkeypatch.setattr(kb, "resolve_kb_path", lambda _rel: release.wait(10) and None)
+
+    async def go():
+        started = time.monotonic()
+        context = await main._viewer_context({"path": "a.md", "selection": "some text"})
+        took = time.monotonic() - started
+        release.set()
+        return context, took
+
+    context, took = asyncio.run(go())
+    assert context == {"selection": "some text"}
+    assert took < 2
+
+
+def test_two_writes_sent_together_are_judged_one_after_the_other(monkeypatch, tmp_path):
+    """A reflection may change one skill, and each check now yields the loop."""
+    from app import evolve  # noqa: PLC0415
+    from app.turns import Turn  # noqa: PLC0415
+
+    monkeypatch.setattr(kb, "workspace_root", lambda: tmp_path)
+    for name in ("one", "two"):
+        (tmp_path / "skills" / name).mkdir(parents=True)
+    turn = Turn(id="t", user_email="dev@localhost")
+    turn.wide_remit = True
+    guard = evolve.write_guard_for(turn)
+
+    def write(name):
+        content = f"---\nname: {name}\ndescription: Does {name}.\n---\n\nDo it.\n"
+        path = str(tmp_path / "skills" / name / "SKILL.md")
+        call = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": path, "content": content},
+        }
+        return guard(call, None, None)
+
+    async def go():
+        return await asyncio.gather(write("one"), write("two"))
+
+    first, second = asyncio.run(go())
+    assert first == {}
+    assert "One skill per reflection" in json.dumps(second)

@@ -904,10 +904,17 @@ whole app for that long: no request, no health check, and not the turn's own
 timeout, which is a timer on the loop. Reproduced locally at 948 seconds.
 Two things now, and both are needed. A turn's mount operations go through
 `asyncio.to_thread`, and `/healthz` asks the mount through `kb.mount_health`
-(a thread, two seconds, one probe at a time; a silent mount is a 503).
+(a thread of its own, two seconds, one probe shared by every request that
+arrives while it runs; a silent mount is a 503). The probe is not on the
+shared pool because that is five threads here, and a few requests waiting on
+the same mount fill it. Leaving the loop also gave up an ordering that came
+for free: a person's page writes now take `kb._page_writes`, or two boxes
+ticked together lose one, and the reflection guard judges one write at a time,
+or two could both pass its one-skill rule.
 `tests/test_mount_off_loop.py` reads every `async def` in `app/` and fails on
 a direct call to a function in its `MOUNT_CALLS`: **add a new function that
-touches the mount to that set.** Its exceptions are `evolve.finalise_changes`
+touches the mount to that set** - `Path.resolve()` counts, since it asks the
+mount about every part of the path. Its exceptions are `evolve.finalise_changes`
 and startup (issue #149). And `entrypoint.sh` sets `tcp_retries2` to 6 before
 mounting, about 25 seconds, or the app would answer while the run itself
 waited out its timeout; `/healthz` reports the value, since a host may refuse

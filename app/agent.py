@@ -1857,12 +1857,18 @@ async def _verify_reflection_edits(turn: Turn) -> tuple[list[evolve.Change], boo
         if current == original:
             continue
         sent = turn.skill_proposed.get(path_str)
-        if evolve.check_edit(
-            path, original, current, wide=evolve.wide_remit(turn)
-        ) is not None or (sent is not None and not evolve.landed_whole(sent, current)):
+        # In a thread: each of these resolves the path against the mount.
+        refused = await asyncio.to_thread(
+            evolve.check_edit, path, original, current, wide=evolve.wide_remit(turn)
+        )
+        if refused is not None or (
+            sent is not None and not evolve.landed_whole(sent, current)
+        ):
             log.warning("paused reflection %s left %s malformed", turn.id, path)
             return [], False
-        kept.append(evolve.describe_edit(original, current, path))
+        kept.append(
+            await asyncio.to_thread(evolve.describe_edit, original, current, path)
+        )
     return kept, True
 
 

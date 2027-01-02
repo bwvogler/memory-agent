@@ -353,8 +353,11 @@ async def _do(
     name: str, email: str, path: str, chat: str, source: str, work: Any
 ) -> str:
     """Run one write inside the turn it belongs to, and record its line."""
-    target = _target(path)
-    if not kb.is_mounted():
+    # In threads, like the write itself: both ask the mount, and the first
+    # thing to ask it after the machine has slept can wait on a connection
+    # that died (tests/test_mount_off_loop.py).
+    target = await asyncio.to_thread(_target, path)
+    if not await asyncio.to_thread(kb.is_mounted):
         raise Refused(NO_MOUNT)
     shown = clean_path(path)
     async with outside.lock():

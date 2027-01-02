@@ -182,10 +182,15 @@ the same way.
 
 - **A turn's file operations on the mount run in threads.**
   `retire_memory_file`, building the options (which reads the guide and every
-  skill's description), the reflection guard's reads, a ticked checkbox and
-  the check that the open page still exists. `/healthz` asks the mount through
-  `kb.mount_health`: in a thread, given two seconds, and one probe at a time,
-  so a mount that stays silent costs one thread. A silent mount is reported as
+  skill's description), the reflection guard, a ticked checkbox, a folder's
+  icon, the recovery of a failed write, the skills and the page a chat held
+  outside the app reads and writes, and the check that the open page still
+  exists, which a message waits two seconds for and then goes without.
+  `/healthz` asks the mount through `kb.mount_health`: in a thread of its own,
+  given two seconds, with one probe shared by every request that arrives while
+  it runs, so a mount that stays silent costs one thread. Leaving the loop
+  gave up an ordering that came for free, so a person's page writes take one
+  lock and the reflection guard judges one write at a time. A silent mount is reported as
   not mounted, which is a 503, and `scripts/tick.sh` already treats a failed
   request as busy and asks again. `tests/test_mount_off_loop.py` reads every
   `async def` in `app/` and fails on a direct call to a function that touches

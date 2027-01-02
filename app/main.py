@@ -521,6 +521,28 @@ def _decode_attachments(files: list[dict[str, Any]]) -> list[tuple[str, bytes]]:
 _MAX_SELECTION_CHARS = 4000
 
 
+# How long a message waits to learn whether the page beside it still exists.
+VIEWER_CONTEXT_SECONDS = 2.0
+
+
+async def _viewer_context(raw: dict[str, Any] | None) -> dict[str, str] | None:
+    """`_resolve_viewer_context` in a thread, and bounded.
+
+    It asks the mount whether the open page exists, and after a long sleep
+    the mount can take as long as the kernel does to give up on a dead
+    connection. The page is a hint and the message is not, so past the bound
+    the message goes without the page. What was selected is the person's own
+    text and is kept.
+    """
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_resolve_viewer_context, raw), VIEWER_CONTEXT_SECONDS
+        )
+    except TimeoutError:
+        log.warning("the mount did not say whether the open page exists; left it out")
+        return _resolve_viewer_context({**(raw or {}), "path": ""})
+
+
 def _resolve_viewer_context(raw: dict[str, Any] | None) -> dict[str, str] | None:
     """Validate the browser's `context` field, or drop what doesn't hold up.
 
@@ -739,10 +761,7 @@ async def post_message(
     if not prompt and not images and not files:
         raise HTTPException(400, "message is required")
     decoded = _decode_attachments(files)
-    # In a thread: it asks the mount whether the open page still exists.
-    viewer_context = await asyncio.to_thread(
-        _resolve_viewer_context, body.get("context")
-    )
+    viewer_context = await _viewer_context(body.get("context"))
 
     # A chat logged from claude.ai is a record. The agent was not in it and has
     # no session to resume, so an answer here would look like it had read it.

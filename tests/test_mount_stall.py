@@ -73,11 +73,19 @@ def test_the_app_keeps_answering_while_a_turn_waits_on_a_silent_mount(stack):
 
         def post() -> None:
             try:
+                before = time.monotonic()
                 posted["status"] = httpx.post(
                     f"{stack}/api/conversations/{cid}/messages",
-                    json={"message": "hello again"},
+                    # With a page open beside the chat: whether it still
+                    # exists is asked of the mount before the message is
+                    # accepted, and must not hold the message up.
+                    json={
+                        "message": "hello again",
+                        "context": {"path": "AGENT_GUIDE.md"},
+                    },
                     timeout=60,
                 ).status_code
+                posted["took"] = time.monotonic() - before
             except httpx.HTTPError as exc:
                 posted["status"] = repr(exc)
 
@@ -100,6 +108,8 @@ def test_the_app_keeps_answering_while_a_turn_waits_on_a_silent_mount(stack):
         _signal("CONT", silent)
 
     assert posted.get("status") == 202, posted
+    # Ten for the session store's own dead connection, two for the page.
+    assert posted["took"] < 20, posted
     assert not unanswered, (
         f"/healthz did not answer at {unanswered}s after the connections went "
         "silent: something read the mount on the event loop"
