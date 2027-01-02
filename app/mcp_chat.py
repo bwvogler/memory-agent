@@ -103,6 +103,8 @@ PLUGIN_CONTRACT = 1
 # a file path and a preview instead. The context is kept under that whole.
 CONTEXT_MAX_CHARS = 9_000
 GUIDE_MAX_CHARS = 3_500
+# What the guide keeps however long the skill listing is.
+GUIDE_MIN_CHARS = 1_500
 # The related-pages note is five paths and headings at most. A wiki with
 # very long paths could make it longer, and then it is cut, not the cap broken.
 NOTE_MAX_CHARS = 3_000
@@ -285,8 +287,10 @@ async def context_for(
     """What a session elsewhere is told before it touches the wiki.
 
     `chat` is our id for the chat when it is being logged, which only a hook
-    knows. Bounded as a whole, with the guide and the listing cut first and
-    saying so: a context over the cap reaches the model as a file path.
+    knows. Bounded as a whole: a context over the cap reaches the model as a
+    file path. The guide gives way first, down to `GUIDE_MIN_CHARS`, since it
+    can be read at a path this text names and a skill left out of the listing
+    cannot; then the listing. Each says so where it is cut.
     `limit` is lower when something else shares the hook's answer.
     """
     how = _HOW.format(
@@ -296,15 +300,18 @@ async def context_for(
     )
     if contract and contract < MIN_PLUGIN_CONTRACT:
         how += _OUTDATED
+    skills = _skill_listing()
+    # 200 for the two headings and the line that says something was cut.
+    left = limit - len(how) - 200
     guide = _clip(
         await _guide(),
-        max(min(GUIDE_MAX_CHARS, limit - len(how) - 200), 0),
+        max(min(GUIDE_MAX_CHARS, left, max(left - len(skills), GUIDE_MIN_CHARS)), 0),
         "the guide goes on: read AGENT_GUIDE.md with wiki_read",
     )
     parts = [how.strip()]
     if guide:
         parts.append(f"--- The household's guide (AGENT_GUIDE.md) ---\n\n{guide}")
-    if skills := _skill_listing():
+    if skills:
         room = limit - sum(len(p) + 2 for p in parts) - 40
         listing = _clip(skills, max(room, 0), "more skills: wiki_list skills")
         parts.append(f"--- Skills ---\n\n{listing}")

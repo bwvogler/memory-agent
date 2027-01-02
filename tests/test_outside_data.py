@@ -11,12 +11,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from app import (
     auth,
+    evolve,
     mcp_chat,
     mcp_server,
     outside_data,
@@ -268,17 +270,92 @@ def test_a_session_is_told_about_them_only_where_they_exist(monkeypatch):
     assert "`sites_propose_publish` leaves" in told()
 
 
-def test_the_session_text_still_fits_with_both_on(on, monkeypatch):
+def _shipped_skills() -> list[dict[str, Any]]:
+    """Every skill a new household has, in the order the listing gives them."""
+    root = Path(__file__).resolve().parent.parent
+    return [
+        {
+            "name": path.parent.name,
+            "tier": tier,
+            "description": evolve.description_of(path.read_text()),
+        }
+        for tier, folder in (("image", "skills"), ("kb", "bootstrap/skills"))
+        for path in sorted((root / folder).glob("*/SKILL.md"))
+    ]
+
+
+def test_a_long_guide_gives_way_before_a_skill_does(on, monkeypatch):
+    """A skill is reached because this text names it. With tables and sites
+    on, and a related-pages note sharing the answer, a long guide used to push
+    `tables` and `sites` off the end of the listing."""
+
     async def long_guide():
         return "word " * 3000
 
     monkeypatch.setattr(mcp_chat, "_guide", long_guide)
-    text = asyncio.run(mcp_chat.context_for("claude"))
+    monkeypatch.setattr(mcp_chat.agent, "skill_inventory", _shipped_skills)
+    limit = mcp_chat.CONTEXT_MAX_CHARS - 712
+    text = asyncio.run(mcp_chat.context_for("claude", chat="c" * 36, limit=limit))
 
-    assert len(text) <= mcp_chat.CONTEXT_MAX_CHARS
-    # The listing is cut last, and it is what makes a skill reachable.
+    assert len(text) <= limit
     listing = text.split("--- Skills ---")[1]
-    assert "kb-curator" in listing
+    names = [s["name"] for s in _shipped_skills()]
+    assert {"kb-curator", "tables", "sites"} <= set(names)
+    assert [n for n in names if f"- {n} (" not in listing] == []
+    guide = text.split("(AGENT_GUIDE.md) ---")[1].split("--- Skills ---")[0]
+    assert len(guide) >= mcp_chat.GUIDE_MIN_CHARS
+
+
+def test_the_guidance_names_each_skill_by_a_path_that_can_be_read(on):
+    told = outside_data.guide()
+    assert "`skills/tables/SKILL.md`" in told
+    assert "`skills/sites/SKILL.md`" in told
+
+
+def test_an_edit_says_which_draft_it_was_made_from(on, monkeypatch):
+    saved: list[dict[str, Any]] = []
+
+    async def version(_name, _n=None):
+        return {"n": 7, "html": "<p>old</p>", "statements": {}}
+
+    async def save_version(name, **kwargs):
+        saved.append(kwargs)
+        msg = f"`{name}` was changed while this was being done."
+        raise tablestore.ConflictError(msg)
+
+    monkeypatch.setattr(sitestore, "version", version)
+    monkeypatch.setattr(sitestore, "save_version", save_version)
+    said = _call("sites_edit", name="library", edits=[{"old": "old", "new": "new"}])
+
+    assert saved[0]["base"] == 7
+    assert "was changed while" in said
+    assert "Saved" not in said
+
+
+def test_no_result_sends_an_outside_chat_to_a_card(on, monkeypatch):
+    async def get(name):
+        return {"name": name}
+
+    async def check(_compiled, *, after=""):
+        return {}
+
+    async def save_version(_name, **_kwargs):
+        return {"n": 1}
+
+    async def findings(_name, **_kwargs):
+        return []
+
+    monkeypatch.setattr(sitestore, "get", get)
+    monkeypatch.setattr(sitestore, "check", check)
+    monkeypatch.setattr(sitestore, "save_version", save_version)
+    monkeypatch.setattr(sites, "findings", findings)
+    said = _call(
+        "sites_set_statements",
+        name="library",
+        statements=[{"name": "all", "kind": "read", "sql": "SELECT id FROM things"}],
+    )
+    assert "accepted every statement" in said
+    assert "card" not in said
 
 
 def test_the_reference_the_session_is_sent_to_is_readable():

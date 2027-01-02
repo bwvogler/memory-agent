@@ -511,7 +511,10 @@ def tools_for(
                 msg = f"`{name}` has no page yet. Use write."
                 raise TableError(msg)
             html = apply_edits(version["html"], args.get("edits"))
-            return await _save(name, str(args.get("note") or ""), html=html)
+            # Made from the draft just read, so refused if that has moved.
+            return await _save(
+                name, str(args.get("note") or ""), html=html, base=version["n"]
+            )
 
         return await _guarded("edit", work)
 
@@ -548,7 +551,7 @@ def tools_for(
             )
             return (
                 "The database accepted every statement. What each touches, as "
-                "the person will see it on the publish card:\n"
+                "the person will see it when asked to publish:\n"
                 f"{render_statements(checked)}\n\n{saved}{ahead}"
             )
 

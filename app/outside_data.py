@@ -14,7 +14,9 @@ table is copied before it runs, and it is undone alone from the Tables view.
 A savepoint would not cover it anyway, since tables are outside the wiki's
 files. A site tool saves a draft version, which replaces nothing. So neither
 holds the instance, and neither is refused because someone else's turn is
-running - exactly as when a person edits a table by hand.
+running - exactly as when a person edits a table by hand. What a turn did
+give is that two edits never overlapped, so an edit made from a draft that
+has moved since is refused (`sitestore._lock_newest`).
 
 --- What bounds a model that is not ours ---
 
@@ -67,8 +69,8 @@ _TABLES_GUIDE = """
 Tables
 - Some of what a household tracks is rows, not prose: presents, things lent,
   days off. `tables_list` shows the tables, `tables_query` reads them with one
-  SQL SELECT, `tables_run` makes or changes them. Read the `tables` skill
-  before you make a table or change its columns.
+  SQL SELECT, `tables_run` makes or changes them. Before you
+  make a table or change its columns, read `skills/tables/SKILL.md`.
 - Each `tables_run` is one change the household can undo alone, in the Tables
   view of their app. Say what you changed.
 - A row's address in a wiki page is `/tables/<table>/<id>`. What a row says is
@@ -77,7 +79,7 @@ Tables
 _SITES_GUIDE = """
 Public sites
 - A site is a page people outside the household open. Before your first one,
-  read the `sites` skill and
+  read `skills/sites/SKILL.md` and
   `image-skills/kb-curator/references/sites.md`, which says what a page can do.
 - You only draft. `sites_propose_publish` leaves a request on the site's page
   in the household's app, and a person publishes it there. Never say a site is

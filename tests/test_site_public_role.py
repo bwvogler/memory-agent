@@ -479,6 +479,20 @@ async def main():
             await chat("sites_write", name="plants", html="<h1>Plants</h1>")
             await chat("sites_edit", name="plants",
                        edits=[{"old": "Plants", "new": "Spare plants"}])
+            # Two chats edit the same draft at once: one is saved, and the
+            # other is told, rather than both being told and one being lost.
+            edited = await asyncio.gather(
+                chat("sites_edit", name="plants",
+                     edits=[{"old": "<h1>", "new": "<h1>Our "}]),
+                chat("sites_edit", name="plants",
+                     edits=[{"old": "</h1>", "new": "</h1><p>Free</p>"}]))
+            out["outside_edits_at_once"] = sorted(
+                "saved" if "Saved as draft" in said
+                else "refused" if "no longer its newest draft" in said
+                else said for said in edited)
+            newest = (await sitestore.version("plants"))["n"]
+            out["outside_stale_request"] = await refused(
+                sitestore.propose("plants", newest - 1))
             out["outside_asked"] = await chat(
                 "sites_propose_publish", name="plants", audience="link")
             drafted = await sitestore.get("plants")
@@ -933,6 +947,8 @@ def test_a_chat_in_another_claude_app_drafts_and_cannot_publish(site):
     assert "fern" not in site["outside_wiki"]
     assert "permission denied" in site["outside_wiki"]
     assert "NOTHING IS PUBLISHED" in site["outside_asked"]
+    assert site["outside_edits_at_once"] == ["refused", "saved"]
+    assert site["outside_stale_request"].startswith("ConflictError")
     assert site["outside_state"] == ["draft", None]
     assert site["outside_before"] == site["after_unpublish"]
     assert site["outside_after"] is True

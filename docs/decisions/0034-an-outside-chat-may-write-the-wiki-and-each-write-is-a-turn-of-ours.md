@@ -458,10 +458,22 @@ the review was already drawn for a request made without a chat. No tool here
 approves, publishes or unpublishes. Changes need a person signed in as
 themselves; a service token may read, as it may read the wiki.
 
+**Two edits of one site can now overlap, which a turn used to prevent.** So
+an edit says which draft it was made from, and a request to publish which one
+it is for, and both are refused if a newer one has been saved since
+(`sitestore._lock_newest`). Before that, two chats editing at once were both
+told "saved" and the first one's change was missing from the newest draft.
+
 **A tool is listed only where the household has the feature**, asked at the
 time a client lists them. That is a tool appearing later, which the rule
 against renaming or removing allows. One called while it is off says so,
 since a client may hold an older list.
+
+**The household's guide gives way before the skill listing does.** The text
+about tables and sites shares a capped answer with both, and with it a long
+guide pushed the `tables` and `sites` skills off the end of the listing that
+makes them reachable. The guide is cut first now, down to `GUIDE_MIN_CHARS`,
+since the same text names the path it can be read at.
 
 Left out: a change made from a logged chat is not drawn in that chat, where
 the deployed agent's is a card with an Undo. It is in the Tables view's

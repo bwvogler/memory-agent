@@ -1307,7 +1307,9 @@ is laid out as a file only when the mount is away.
 a tool added to `app/tables.py` or `app/sites.py` needs its function there
 too. Three things to keep. They take no turn and no savepoint, since a table
 change has its own copy and Undo and a site draft replaces nothing, so they
-are never refused as busy. A change needs a person, never a service token,
+are never refused as busy; two edits of a site may therefore overlap, so an
+edit or a request made from a draft that has moved is refused
+(`sitestore._lock_newest`). A change needs a person, never a service token,
 and nothing there can publish: `sites_propose_publish` leaves the request on
 the site's page in the web app. And they are listed only while the feature is
 on, filtered at list time (`mcp_chat._ChatServer`), because tables become
