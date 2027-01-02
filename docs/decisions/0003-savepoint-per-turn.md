@@ -124,3 +124,48 @@ behaviour, including replacing the startup `cat-file` with `rev-parse
 (`conversation_turns_without_savepoint`) is exercised only by the container
 tier, which CI runs and this change did not run locally. The status line and
 the revert dialog's new entries were not looked at in a browser.
+
+## Amendment: a revert takes the pages made since the savepoint with it
+
+**Reverting the newest turn put back every page it changed and kept every
+page it created.** The undo is `git reset --hard <savepoint>`, and that
+removes a file only if git has been told about it. A page created after the
+savepoint is untracked, so the reset left it. A turn further back did not
+show this, because a later turn's savepoint had staged its pages with
+`git add -A`; and the paused-reflection path had met it already and removes
+a created skill itself (`evolve.restore_before`). For an ordinary turn it
+went unnoticed: the Revert button said "Reverted", the diff it quotes was
+right for the pages that existed before, and the new page stayed.
+
+It was found by running ADR 0034's writes end to end, where the first thing
+a revert was asked to undo was one created page, and it was still in the
+tree afterwards.
+
+`kb.undo_to_savepoint` now stages the whole workspace before the reset, so
+the index knows every file and the reset removes the ones the target does
+not hold. If the staging fails the reset still runs and a warning says
+created pages will be left, which is what happened before. Nothing else
+about a revert changed: its reach, its `later` list and its bounds are as
+above.
+
+The cost is one more pass over the workspace on the mount per revert, the
+same pass a savepoint makes.
+
+## Note on verification (second amendment)
+
+Measured on the real image with its real Postgres and mount: a page written
+after a savepoint was in `git status` as untracked after the old revert and
+still on the mount; with the change, the same click removed it.
+`tests/test_stuck_turns.py` runs real git on a directory, fails without the
+staging, and a second test shows the reset still runs when staging fails.
+Not measured: how long the extra pass takes on production's wiki.
+
+## Amendment: the record of a revert names the pages it deleted (#151)
+
+The amendment above made the reset take created pages and left the summary
+of it behind. `kb.diff_since_savepoint` is `git diff --stat <savepoint>`,
+taken before the undo, and git does not list a file it was never told
+about: for the newest turn, the signal bead said nothing was rolled back by
+a revert that had just deleted pages. It stages first now, as the undo
+does, and `tests/test_stuck_turns.py` holds the summary to the pages the
+reset removes. If the staging fails the summary is what it was.

@@ -262,6 +262,15 @@ class Config:
     # that could hold the event loop.
     max_edit_bytes: int = int(os.environ.get("MAX_EDIT_BYTES", str(1024**2)))
 
+    # How long after its last write a stretch of wiki writes from a chat held
+    # in another Claude app keeps the instance (app/outside_writes.py). It
+    # normally ends sooner, when that chat's reply is logged; this is for a
+    # chat that logs nothing, or a tab left open mid-reply. Measured on the
+    # wall clock, since a suspended machine ticks no timer.
+    outside_write_idle_seconds: float = float(
+        os.environ.get("OUTSIDE_WRITE_IDLE_SECONDS", "120")
+    )
+
     @property
     def certs_url(self) -> str:
         return f"https://{self.cf_team_domain}/cdn-cgi/access/certs"

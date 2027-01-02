@@ -70,7 +70,17 @@ the TigerFS workspace.
 - `app/conversations.py` — the durable, household-shared event log a
   household conversation streams from; `turns.Turn` still exists per turn but
   no longer owns the stream once it belongs to one (`docs/decisions/0017`)
-- `app/mcp_server.py` — the four capabilities as MCP tools, for a machine caller
+- `app/mcp_server.py` — the `/mcp` tools: four capabilities that each run a
+  paid agent turn (`docs/decisions/0014`)
+- `app/mcp_chat.py` — `/mcp/chat`, a second server for a chat held in another
+  Claude app: reads, wiki writes, tasks, chat logging and the session's
+  instructions, and none of the four above (`docs/decisions/0034`)
+- `app/outside.py` — chats that happened in another Claude app, logged beside
+  the household's own (`docs/decisions/0033`)
+- `app/outside_writes.py` — the turn this app takes around the wiki writes
+  such a chat makes, so they can be reverted (`docs/decisions/0034`).
+  `plugin/` is the plugin that connects Claude to it, and
+  `scripts/build_plugin.py` builds a household's copy
 - `app/mcp_catalog.py` — the opposite direction: outbound MCP servers the agent
   may connect to, defined in the image and credentialed from the environment
 - `app/decide.py` — the one door to TypeSafe's Jev: typed yes/no decisions that
@@ -367,6 +377,8 @@ answers are sent the same way and get none either) and a scheduled run, which
 nobody typed and which starts without `resume`, so its first run would use
 the pages up for every later one; an injected message
 gets its own in `agent._input_stream`; reflection and `/mcp` turns get none.
+A message sent in another Claude app gets one in its prompt hook's answer
+(`related.find_outside`; see the `/mcp/chat` paragraphs below).
 
 Four things to keep. **Pointers, never passages** - a path and a heading,
 bounded and stripped of bidi controls, because this is wiki text arriving
@@ -513,7 +525,7 @@ guard. A turn that a revert of an *earlier* turn took with it is `ok` in
 `turn_outcomes` and stays so, since that table is the denominator for
 per-skill rates; the revert route passes those turns to
 `chat_search.note_undone` and the note comes from `conversation_turns_undone`
-instead. A NUL or lone surrogate is dropped from a passage (`_storable`),
+instead. A NUL or lone surrogate is dropped from a passage (`storable`),
 because one refused insert used to hold a chat's mark for good; a pass the
 database still refuses as data is written row by row, skipping the bad one
 (`_store_passages`), and a lost connection is never handled that way. The tables are created by `chat_search.start`, outside
@@ -1212,6 +1224,132 @@ synthetic one no longer hides `lint`'s findings from anyone, but it does
 attribute them to nobody (`tasks.filed_by`).
 See `docs/decisions/0014`.
 
+**A chat held in another Claude app has a server of its own, `/mcp/chat`,
+and it is never offered a tool that starts a paid turn.** `app/mcp_chat.py`
+is a second `FastMCP`, mounted **ahead of** `/mcp` because mounts match by
+prefix, with its own session manager entered in the lifespan beside the
+first. `/mcp` holds `ingest`, `query`, `lint` and `reflect` and nothing
+else: a chat model that can see a tool will sometimes call it, and a plugin
+cannot hide one on a server it connects to. Authentication is
+`mcp_server`'s, unchanged. The bare path `/mcp/chat` is answered with a 307
+to `/mcp/chat/`, or it would match `/mcp`'s mount and 404.
+
+It reads (`wiki_search`, `wiki_read`, `wiki_list`, `wiki_grep`,
+`tasks_list`, `chats_search`, `chats_read`), writes (`wiki_write`,
+`wiki_edit`, `tasks_add`, `tasks_update`, `tasks_note`), logs (`log_turn`,
+`app/outside.py`) and says how to work here (`session_context`). Chats and
+every write refuse a service token (`mcp_server.is_person`, by the token's
+subject, since the mapped email can equal a member's).
+
+Four things to keep about logging. **A turn is written whole**: the message
+is held in `outside_turns` until its reply comes, because a `user_message`
+with no terminal event is drawn as still working everywhere. **A turn that
+only talked has no row in `conversation_turns`**, or every revert would list
+it as something it undoes, **and no outside turn has one in
+`turn_outcomes`**, which is the failure-rate denominator and the cost
+ledger. The Costs view shows such turns under their own heading with no
+cost, because nothing reports one; do not add an estimate. **The author is
+the verified email** and is part of the chat's derived id. And **an outside
+chat is told by its id**: ours are UUID version 4, these version 5
+(`outside.is_outside`), so `post_message` refuses one without a query.
+
+**A wiki write from such a chat is a turn of ours, and that is what makes
+it revertable** (`app/outside_writes.py`). The first write takes the
+instance through `Registry.begin`, a savepoint and a `conversation_turns`
+row of kind `outside`; `Turn.outside` holds the chat, **never
+`conversation_id`**, which would have the next message someone sends
+injected into it. Six rules, each with a test in
+`tests/test_outside_writes.py`:
+
+- **No savepoint, no write.** A deployed turn answers anyway; this model is
+  not ours, and the savepoint is the only bound on it.
+- **Someone else's turn is not written into**: a refusal naming the holder.
+- **The turn takes the id its message was logged under** (the newest
+  waiting row in `outside_turns`), so the savepoint, the row and the logged
+  events are one turn. `Registry.begin` takes a `turn_id` for this alone.
+- **A write that would be refused opens no turn**: path, existing page and
+  the text to replace are checked first, as a dry run.
+- **It ends when `log_turn` brings the reply, or by the wall clock**
+  (`OUTSIDE_WRITE_IDLE_SECONDS` after the last write, read off
+  `time.time()`, since a suspended machine ticks no timer). Later writing is
+  a second turn with its own savepoint, which that reply also ends.
+- **A turn that wrote does not wait a day for its reply.** Ended on the
+  clock, its lines are kept for the reply to log. If none comes,
+  `settle_written` logs it as unanswered once its message is an hour old
+  (`REPLY_WINDOW_SECONDS`): until a turn is in the log no chat shows the
+  page and no button reverts it. Only a reply ends a stretch still writing.
+- **A write with no logged message is still shown**: written whole, when
+  the turn ends, to a per-person chat titled "Written from Claude (chat not
+  logged)".
+
+Such a turn has no `turn_outcomes` row, files no signal and starts no
+reflection, so `flag_turn` answers 409 for it and a Revert of one skips
+`signals.on_revert` (`main._taken_elsewhere`). Only `.md` pages, no path
+part starting with a dot, no delete and no move. The task tools open no
+turn, since the ledger is outside every savepoint. Startup closes a write
+turn a restart cut off (`outside_writes.close_orphaned`). A write refused
+for want of a savepoint is taken out of the list Revert names
+(`kb.forget_failed_savepoint`), since it changed nothing. And `wiki_read`
+gives the page as the file on the mount, frontmatter and all, because that
+is the text `wiki_edit` matches and `wiki_write` replaces; the store's copy
+is laid out as a file only when the mount is away.
+
+**Hooks are the mechanism and the fallback does less, on purpose.** The
+plugin (`plugin/`) is one http server, a skill, and three `mcp_tool` hooks.
+`UserPromptSubmit` and `Stop` call `log_turn`. The session's instructions
+(`mcp_chat.context_for`: how to work here, the guide, the skill listing,
+under 9,000 characters because hook output over 10,000 reaches the model as
+a file path) ride on **the first message's `log_turn` answer**, as
+`additionalContext`, because a `SessionStart` `mcp_tool` hook fails at
+launch: the session's servers are not connected yet (measured). The
+plugin's `SessionStart` hook is matched to `compact|clear` only. A tool
+called with `hook=<event>` answers with a hook output object, since that is
+the only shape a hook reads; called by a model it answers in words. Whether
+hooks run at all follows the Claude account (they did on an organisation's
+and not on a personal one), and without them the server's `instructions`
+and the plugin's skill send the model to `session_context`, writes still
+work and are revertable, and the chat is not logged. Nothing asks a
+hookless model to log itself: a record with holes reads as a record.
+
+**The prompt hook's answer also carries the related-pages note.** Every
+message reaches `log_turn` to be logged, so `outside.offer_related` runs
+`related.find_outside` on it and the note goes into `additionalContext`,
+behind the instructions on a first message; the two share the cap and the
+instructions give way (`context_for(limit=...)`). Five things to keep.
+Paths are the ones `wiki_read` takes, never absolute: that model has no
+mount. The `related` event is kept with the held message
+(`outside_turns.related`) and logged with the turn, so "once per chat" is
+read from the log *and* from messages still waiting. It is written when the
+hook is answered, since nothing says whether that model was shown the
+answer. Only a message heard for the first time is searched for
+(`log_turn`'s `new`), and only from a hook, with no reply beside it. And
+`related.summarise` counts such a lookup everywhere but in reading
+(`unwatched`), because nothing reports what that model read. With
+`VOYAGE_API_KEY` set this sends the text of a message typed in another
+Claude app to Voyage. A session without hooks gets no note. See the
+amendment in `docs/decisions/0034`.
+
+**Nothing at `/mcp/chat` may be renamed, removed or made required**, because
+an installed plugin calls it by name on its own schedule.
+`tests/test_plugin.py` holds `plugin/hooks/hooks.json` to the server's own
+tool list, and to `plugin:<plugin>:<server>`, the only name a plugin's
+server answers to in a hook. Each hook sends `contract`
+(`mcp_chat.PLUGIN_CONTRACT`); one below `MIN_PLUGIN_CONTRACT` is told to
+update. `scripts/build_plugin.py` writes a household's copy with its address
+filled in, as a marketplace naming the plugin beside it; the address is the
+only thing about a household in it, since the repository it goes to is
+public. The plugin says `source: "claude"`, a third label beside `claude.ai`
+and `claude-code`, because a hook is not told which app it runs in.
+
+Run end to end with Claude Code 2.1.358, the built plugin, a stand-in model
+and the real image: message logged, context delivered, page written, reply
+logged, the write shown in the web app, and Revert removing the page. Not
+tried: any of it from claude.ai, where whether a hook may call this server
+decides whether logging works at all, and sign-in discovery at the
+`/mcp/chat` path. Not built: a plugin repository per household pushed by
+the deploy, and the app saying how to install it. See
+`docs/decisions/0033` and `0034`.
+
 **A second, real-per-person path reaches the same surface, and does not
 collapse.** Cloudflare Access's Managed OAuth toggle — on the *same*
 self-hosted Application, not a second one — turns real OAuth 2.1 + PKCE login
@@ -1580,6 +1718,11 @@ else - and changes nothing. The revert happens only when `confirm` names
 exactly that list, so a turn that started between the question and the click
 is asked about rather than swept in. A revert is also refused while another
 turn runs, and for a savepoint an earlier revert already rolled back past.
+The reset is preceded by `git add -A`
+(`kb.undo_to_savepoint`): `reset --hard` leaves a file git was never told
+about, so reverting the newest turn used to keep every page it had created
+(the last amendments in `docs/decisions/0003`; `kb.diff_since_savepoint`
+stages first too, or the record of a revert left out the pages it deleted).
 And it **holds the instance** for its whole length, taking a turn through
 `Registry.begin` like everything else: a check before the reset was not
 enough, since the reset is the slow part, and a turn admitted during it would
@@ -2898,6 +3041,10 @@ reviews off without touching reflection on failures.
 
 `SCHEDULE_MAX_RUNS_PER_DAY` (8) is how many scheduled runs may start per 24
 hours across every schedule; 0 turns the scheduler off.
+
+`OUTSIDE_WRITE_IDLE_SECONDS` (120) is how long after its last wiki write a
+chat in another Claude app holds the instance, if its reply is not logged
+first (`app/outside_writes.py`).
 
 Outbound MCP servers (`app/mcp_catalog.py`) add their own variables, one set per
 entry in `CATALOG`, named by the entry rather than listed in `config.py`. Today

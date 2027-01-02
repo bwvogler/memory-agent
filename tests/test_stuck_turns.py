@@ -621,3 +621,55 @@ def test_a_tail_that_is_the_whole_conversation_is_not_second_guessed():
         return await registry.card_answered_by("conv-new", "t-1")
 
     assert asyncio.run(go()) == ""
+
+
+def test_a_revert_takes_the_pages_made_since_the_savepoint(tmp_path, monkeypatch):
+    """Real git. `reset --hard` alone keeps a file git was never told about,
+    which is every page the reverted turn created."""
+    root = tmp_path / "memory"
+    (root / "wiki").mkdir(parents=True)
+    (root / "wiki" / "old.md").write_text("as it was\n")
+    monkeypatch.setattr(kb, "GIT_DIR", str(tmp_path / "kb.git"))
+    monkeypatch.setattr(kb, "workspace_root", lambda: root)
+    # Who commits, without writing a git config anywhere.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.email")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "t@example.org")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "user.name")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "t")
+
+    async def go():
+        rc, _, err = await kb._run("git", f"--git-dir={kb.GIT_DIR}", "init", "-q")
+        assert rc == 0, err
+        assert await kb.create_savepoint("turn-a")
+        (root / "wiki" / "old.md").write_text("changed\n")
+        (root / "wiki" / "new.md").write_text("made by the turn\n")
+        (root / "wiki" / "deep").mkdir()
+        (root / "wiki" / "deep" / "page.md").write_text("and a folder\n")
+        rolled_back = await kb.diff_since_savepoint("turn-a")
+        return rolled_back, await kb.undo_to_savepoint("turn-a")
+
+    rolled_back, undone = asyncio.run(asyncio.wait_for(go(), timeout=60))
+    assert undone is True
+    # What a revert records as rolled back names the pages it deleted too,
+    # not only the ones it put back.
+    for name in ("old.md", "new.md", "deep/page.md"):
+        assert name in rolled_back
+    assert (root / "wiki" / "old.md").read_text() == "as it was\n"
+    assert not (root / "wiki" / "new.md").exists()
+    assert not (root / "wiki" / "deep" / "page.md").exists()
+
+
+def test_a_revert_still_resets_when_the_workspace_cannot_be_staged(monkeypatch):
+    calls: list[str] = []
+
+    async def fake_run(*argv, **_kwargs):
+        if "log" in argv:
+            return 0, "abc123 savepoint:turn-x\n", ""
+        calls.append("add" if "add" in argv else "reset")
+        return (1, "", "the mount said no") if "add" in argv else (0, "", "")
+
+    monkeypatch.setattr(kb, "_run", fake_run)
+
+    assert asyncio.run(kb.undo_to_savepoint("turn-x")) is True
+    assert calls == ["add", "reset"]

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "wiki": {
+      "type": "http",
+      "url": "__WIKI_URL__/mcp/chat"
+    }
+  }
+}

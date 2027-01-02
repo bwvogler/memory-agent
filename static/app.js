@@ -3644,6 +3644,14 @@ function retireTurn(ui) {
   if (ui.msg) ui.msg.wrap.appendChild(el('div', 'body err', 'this turn was interrupted'));
 }
 
+// Which app a logged chat happened in, and which account there if it was said
+// (app/outside.py). Text for `textContent`; both are what the caller sent.
+const OUTSIDE_APPS = new Map([['claude.ai', 'claude.ai'], ['claude-code', 'Claude Code'], ['claude', 'Claude']]);
+function outsideLabel(d) {
+  const app = OUTSIDE_APPS.get(d.source) || String(d.source || 'another app');
+  return d.account ? app + ' (' + d.account + ')' : app;
+}
+
 function finishTurn(d, failed) {
   // Idempotent, and stale-guarded: a duplicate `turn_done`/`turn_failed`
   // (a replay overlapping the live tail) or one for a turn that is no longer
@@ -3664,6 +3672,26 @@ function finishTurn(d, failed) {
       d.stopped ? 'Stopped after ' + formatElapsed(d.seconds) : 'Stopped'));
   }
   linkifyKbPaths(turnUI.msg.wrap);
+  // It ran in another Claude app and was logged here. There is no agent of
+  // ours to flag. If it only talked there is nothing to revert either; if it
+  // wrote to this wiki (`wrote`), the app took a savepoint first, and Revert
+  // is what the household has over a model it was not watching
+  // (app/outside_writes.py, docs/decisions/0034).
+  if (d.outside) {
+    const role = turnUI.msg.wrap.querySelector(':scope > .role');
+    if (role) role.textContent = 'Claude'; // not this household's agent
+    if (d.no_reply) turnUI.msg.wrap.appendChild(el('div', 'stopped-note', 'No reply was logged'));
+    turnUI.msg.wrap.appendChild(el('div', 'stopped-note',
+      (d.unlogged ? 'Written from ' : 'Logged from ') + outsideLabel(d)));
+    if (d.wrote) {
+      const actions = el('div', 'turn-actions');
+      actions.appendChild(revertButton(d.turn_id));
+      turnUI.msg.wrap.appendChild(actions);
+    }
+    updateStopButton();
+    scroll();
+    return;
+  }
   // Every turn is wrapped in a TigerFS savepoint, so reverting is atomic —
   // and the undo is itself reversible.
   const btn = revertButton(d.turn_id);
@@ -5252,7 +5280,8 @@ async function loadConversations() {
     for (const c of conversations) {
       const opt = document.createElement('option');
       opt.value = c.id;
-      opt.textContent = c.title || 'Untitled — ' + new Date(c.updated_at).toLocaleString();
+      opt.textContent = (c.source ? outsideLabel({ source: c.source, account: c.source_account }) + ' · ' : '')
+        + (c.title || 'Untitled — ' + new Date(c.updated_at).toLocaleString());
       conversationPicker.appendChild(opt);
     }
     newsById = new Map(conversations.filter((c) => c.news_at).map((c) => [c.id, c.news_at]));

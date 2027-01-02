@@ -1,4 +1,11 @@
-"""The four capabilities, reachable by a machine instead of a browser.
+"""The wiki and its capabilities, reachable by a machine instead of a browser.
+
+`ingest`, `query`, `lint` and `reflect` each run a real agent turn, paid for
+by this household's API key, and they are the whole of `/mcp`. The tools a
+chat held in another Claude app uses (reads, writes, the chat log) are a
+second server at `/mcp/chat`, in app/mcp_chat.py, so that a model working
+there is never offered one of these four. It shares this module's
+authentication and nothing else (docs/decisions/0034).
 
 `ingest`, `query`, `lint` and `reflect` already existed here - three as skills
 under `bootstrap/skills/`, one as `run_reflection` - but only as things a chat
@@ -127,6 +134,20 @@ def _identity() -> Identity:
         msg = "no authenticated caller in context"
         raise RuntimeError(msg)
     return caller
+
+
+def caller() -> Identity:
+    """Who is calling, for the second server built on this one's auth."""
+    return _identity()
+
+
+def is_person(identity: Identity) -> bool:
+    """Whether a household member signed in, rather than a service token.
+
+    By the token's own subject and not the email: a service token is mapped
+    onto a real member's address (`auth.verify`), so the two can share one.
+    """
+    return identity.subject.lower() not in config.mcp_client_ids
 
 
 def _text(turn: Turn) -> str:
@@ -332,17 +353,22 @@ async def session_manager() -> AsyncIterator[None]:
     a 500 on the surface's happy path, from a component that imported and
     mounted perfectly. `app/main.py`'s lifespan enters it.
 
-    Enterable **once per process**: the underlying manager raises if run twice,
-    and `mcp` is a module-level singleton. One process, one lifespan, so that is
-    not a production constraint - but it does mean only one test can enter it.
+    Enterable **once per process** for each server: the underlying manager
+    raises if run twice, and each is a module-level singleton. One process,
+    one lifespan, so that is not a production constraint - but it does mean
+    only one test can enter it.
     """
     async with mcp.session_manager.run():
         yield
 
 
-def asgi_app():
-    """The MCP app, wrapped in the authentication its mount point will not run."""
-    inner = mcp.streamable_http_app()
+def asgi_app(server: FastMCP | None = None):
+    """An MCP app, wrapped in the authentication its mount point will not run.
+
+    This module's own server by default; app/mcp_chat.py passes its own, so
+    both surfaces are behind the one check.
+    """
+    inner = (server or mcp).streamable_http_app()
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":

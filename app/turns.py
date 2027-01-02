@@ -196,6 +196,12 @@ class Turn:
     # The schedule run this turn is, if it is one (app/schedule.py): nobody
     # typed it, nobody is present, and nobody's message may join it.
     scheduled: str = ""
+    # Set for the stretch of wiki writes a chat held in another Claude app
+    # makes over /mcp/chat (app/outside_writes.py): that chat's id here. Not
+    # `conversation_id`, which would have a message sent to that chat joined
+    # to this turn and this turn's events streamed into it one by one; a
+    # logged chat is written a whole turn at a time (docs/decisions/0034).
+    outside: str = ""
     # Some run of this turn ended on an error result or short of
     # "completed". Sticky: a turn with an injected message has several runs,
     # and a clean last one says nothing about the first. Such a turn still
@@ -346,6 +352,8 @@ class Turn:
             return "reflection"
         if self.scheduled:
             return "scheduled"
+        if self.outside:
+            return "outside"
         return "chat" if self.conversation_id else "mcp"
 
     def append(self, kind: str, data: str, *, actor: str | None = None) -> Event:
@@ -463,6 +471,7 @@ class Registry:
         interactive: bool = True,
         conversation_id: str | None = None,
         actor_email: str | None = None,
+        turn_id: str | None = None,
     ) -> Turn:
         """Admit one turn, or raise TurnInProgressError. The only way to start one.
 
@@ -492,6 +501,7 @@ class Registry:
             interactive=interactive,
             conversation_id=conversation_id,
             actor_email=actor_email,
+            turn_id=turn_id,
         )
 
     def _create(
@@ -502,9 +512,12 @@ class Registry:
         interactive: bool = True,
         conversation_id: str | None = None,
         actor_email: str | None = None,
+        turn_id: str | None = None,
     ) -> Turn:
         turn = Turn(
-            id=uuid.uuid4().hex,
+            # Given only by app/outside_writes.py, whose turn takes the id its
+            # chat's message was already logged under.
+            id=turn_id or uuid.uuid4().hex,
             user_email=user_email,
             session_id=session_id,
             interactive=interactive,
