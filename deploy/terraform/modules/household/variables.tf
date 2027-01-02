@@ -84,7 +84,7 @@ variable "household" {
     condition = !var.household.infra.tables || (
       can(regex("^[a-z][a-z0-9-]{1,29}$", coalesce(var.household.infra.site_handle, var.household.name)))
       && !contains(
-        ["auth", "static", "preview", "healthz", "api", "favicon"],
+        ["auth", "static", "preview", "healthz", "api", "favicon", "privacy"],
         coalesce(var.household.infra.site_handle, var.household.name),
       )
     )

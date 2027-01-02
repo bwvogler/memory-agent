@@ -179,8 +179,18 @@ there answer "not found".
 1. Add to `operator.json`:
 
    ```json
-   "public_site": { "fly_app": "memory-agent-sites-yourname" }
+   "public_site": {
+     "fly_app": "memory-agent-sites-yourname",
+     "service_name": "Example pages",
+     "contact_email": "pages@example.org"
+   }
    ```
+
+   `service_name` and `contact_email` are what the app's home page (`/`) and
+   its privacy policy (`/privacy`) say. The name has to be the app name on
+   your Google consent screen, word for word. The address is public, and
+   visitors are told to write there to have what is kept about them deleted,
+   so use one you read. Without it the app runs but nobody can sign in.
 
    `fly_app` must be free across all of Fly. Visitors reach it at
    `sites.<zone>`; set `hostname` for another name, and `fly_region` if it
@@ -201,7 +211,11 @@ there answer "not found".
    set up the consent screen for
    **External** users with the scopes `openid`, `email` and `profile`, and
    **publish** it (left in Testing, only the test users you list can sign
-   in). Then create an OAuth client of type **Web application** whose
+   in). Its home page is `https://<hostname>` and its privacy policy
+   `https://<hostname>/privacy`. To have the consent screen show the app's
+   name and not only its domain, verify the branding there; Google asks
+   that the root domain (`<zone>`, not the subdomain) be verified in Search
+   Console by an owner of the project. Then create an OAuth client of type **Web application** whose
    authorized redirect URI is the `google_redirect` the apply printed:
    `https://<hostname>/auth/callback`.
 
@@ -237,6 +251,25 @@ A household Terraform does not make can use the same scripts by hand
 (`app/deploy/bin/table_roles.sh`; its header lists what it reads). List its
 wiki's origin under `public_site.preview_origins` so a preview may be shown
 there.
+
+**Read `https://<hostname>/privacy` before you publish anything**: you are the
+one making those statements. They describe what the code stores, and they
+promise that you delete someone's record when they ask. There is no button
+for that yet. In the household's wiki database, as its owner:
+
+```sql
+SELECT id, email, name, first_seen FROM public.site_visitors WHERE email = '...';
+DELETE FROM public.site_visitors WHERE id = ...;
+-- And if they were invited to a page by address, which also shuts them out:
+UPDATE public.sites SET allowed_emails = array_remove(allowed_emails, '...');
+UPDATE public.site_proposals SET emails = array_remove(emails, '...');
+```
+
+The log of what they opened and changed stays, no longer tied to anyone, and
+goes after 180 days. What they put on a page is in the household's tables,
+under `v<id>` and sometimes their name or address: note the id first, and
+ask the household, or its agent, to delete those rows. Do this for each
+household whose page they opened.
 
 Taking a household down does not yet remove its connection string from the
 public app. Afterwards:

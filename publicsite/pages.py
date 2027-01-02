@@ -143,7 +143,7 @@ def frame_document(
     )
 
 
-def _shell(title: str, body: str, assets: dict[str, str], *, attrs: str = "") -> str:
+def shell(title: str, body: str, assets: dict[str, str], *, attrs: str = "") -> str:
     return (
         "<!doctype html>\n"
         '<html lang="en"><head><meta charset="utf-8">'
@@ -187,7 +187,11 @@ def wrapper(
     attrs = f' class="wrapper" data-call="{esc(call_url)}"'
     if preview:
         attrs += ' data-preview="1"'
-    return _shell(title, body, assets, attrs=attrs)
+    return shell(title, body, assets, attrs=attrs)
+
+
+# Beside every place a visitor signs in, or is told something about having.
+_PRIVACY = '<p class="fine"><a href="/privacy">Privacy policy</a></p>'
 
 
 def sign_in(*, title: str, next_path: str, assets: dict[str, str]) -> str:
@@ -197,15 +201,22 @@ def sign_in(*, title: str, next_path: str, assets: dict[str, str]) -> str:
         '<main class="card">'
         f"<h1>{heading}</h1>"
         "<p>Sign in with Google to open this page. The household that shared it "
-        "will see your name and email address, and when you opened it.</p>"
+        "will see your name and email address, when you opened it, and what you "
+        "add or change. Other people using the page may see what you add, with "
+        "your name.</p>"
         f'<a class="button" href="/auth/login?next={esc(next_path, quote=True)}">'
-        "Sign in with Google</a></main>"
+        f"Sign in with Google</a>{_PRIVACY}</main>"
     )
-    return _shell(title or "Sign in", body, assets)
+    return shell(title or "Sign in", body, assets)
 
 
 def message(
-    *, title: str, text: str, assets: dict[str, str], sign_out: bool = False
+    *,
+    title: str,
+    text: str,
+    assets: dict[str, str],
+    sign_out: bool = False,
+    privacy: bool = False,
 ) -> str:
     esc = html.escape
     extra = (
@@ -214,8 +225,10 @@ def message(
         if sign_out
         else ""
     )
+    if privacy:
+        extra += _PRIVACY
     body = f'<main class="card"><h1>{esc(title)}</h1><p>{esc(text)}</p>{extra}</main>'
-    return _shell(title, body, assets)
+    return shell(title, body, assets)
 
 
 def frame_message(text: str) -> str:

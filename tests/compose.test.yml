@@ -36,4 +36,6 @@ services:
       SESSION_SECRET: test-only-session-secret-0123456789abcdef
       GOOGLE_CLIENT_ID: unused-by-the-smoke-tier
       GOOGLE_CLIENT_SECRET: unused-by-the-smoke-tier
+      SERVICE_NAME: Probe pages
+      CONTACT_EMAIL: owner@example.com
       SITE_DATABASES: '{"probe": "postgres://site_public:probe@db:5432/kb"}'

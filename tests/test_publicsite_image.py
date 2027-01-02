@@ -214,6 +214,12 @@ def test_the_image_boots_and_reaches_the_household_as_its_narrow_role(published)
     assert body["configured"] is True
     assert body["households"] == 1
     assert body["api"] == {"ready": 1, "mismatched": 0, "unreachable": 0}
+    # And says what it is and what it keeps, under the names it was given.
+    for path in ("/", "/privacy"):
+        page = httpx.get(f"{URL}{path}", timeout=10)
+        assert page.status_code == httpx.codes.OK
+        assert "Probe pages" in page.text
+        assert "owner@example.com" in page.text
 
 
 def test_a_visitor_signs_in_sees_the_page_and_their_click_becomes_a_row(published):

@@ -2242,8 +2242,9 @@ households the same handle (`check_handles`, `load_site`; `SITE_KEYS` is
 held to the module's `variables.tf` by a test, as `INFRA_KEYS` is). An
 operator's workflows only plan the public app once they pass
 `--operator operator.json`, so an existing copy of the template is
-unaffected until it is copied again. None of this has run against Fly, Neon,
-Cloudflare or Google, and removing a household does not yet take its
+unaffected until it is copied again. One operator's apply has made the app,
+its DNS record and one household's roles; nobody has signed in with Google
+yet. Removing a household does not yet take its
 credential off the public app (#129). See the last amendments in
 `docs/decisions/0032` and `0023`.
 
@@ -2674,8 +2675,26 @@ the steps; it fails until a person has set the Google client, saying so.
 Nothing an operator chooses is in `publicsite/fly.toml`.
 `tests/test_publicsite.py` is the fast tier (database and Google stubbed);
 `tests/test_publicsite_image.py` builds the real image in the container
-tier and takes a visitor's click through to a row. No real Google sign-in has run, and the app has never been
-deployed.
+tier and takes a visitor's click through to a row. It is deployed; no real
+Google sign-in has run.
+
+**`/` and `/privacy` there are claims about the code** (`publicsite/about.py`),
+because Google's consent screen links to both. They need no sign-in, no
+database and no complete configuration, name no household and list no page.
+What a visitor leaves behind is two tables (`site_visitors`, `site_events`),
+whatever a statement saves, two cookies and the host's access log, and the
+policy says each: **a change to what is stored is a change to that page in
+the same commit**. Tests hold it to the 180 days, the cookies' names and
+lifetimes, the scopes, and the two tables' columns, so a column added to
+either fails until the page is looked at. Three statements no test can hold
+are the operator's promise: not sold or used for advertising, deleted on
+request (by hand, in SQL; the template's README has it), and who hosts it.
+`SERVICE_NAME` (default "Household pages"; Google wants the consent screen's
+own name) and `CONTACT_EMAIL` are settings, from `public_site.service_name`
+and `contact_email` in `operator.json`. Without a contact address the app
+counts as not configured and lets nobody sign in. `privacy` is a reserved
+handle in all three places that list them. See the amendment in
+`docs/decisions/0032`.
 
 **The agent designs a site and cannot publish one.** `app/sites.py` is
 eight tools: `list`, `read`, `check`, `create`, `write` (the whole
@@ -3114,8 +3133,8 @@ Unset (the default) means no site tool and no Sites group; `/healthz`
 reports `sites`. The public app's own variables are in `publicsite/config.py`
 and are not read here: `SITE_DATABASE_<HANDLE>` per household (or
 `SITE_DATABASES`, one JSON object), `PUBLIC_URL`, `SESSION_SECRET`,
-`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `PREVIEW_ANCESTORS`, the wiki
-origins allowed to frame a preview. Provisioning stages all of them but the
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `SERVICE_NAME`, `CONTACT_EMAIL`,
+and `PREVIEW_ANCESTORS`, the wiki origins allowed to frame a preview. Provisioning stages all of them but the
 two Google ones (below, under the Terraform paragraphs).
 
 `TYPESAFE_API_KEY` enables `app/decide.py`; unset (the default) means no

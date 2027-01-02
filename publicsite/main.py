@@ -1,5 +1,6 @@
 """The public sites app: routes.
 
+    GET  /, /privacy                    what this service is; no sign-in
     GET  /<household>/<slug>            our wrapper page, or sign-in
     GET  /<household>/<slug>/frame      the page the household's agent wrote
     POST /<household>/<slug>/call       one approved statement, as the visitor
@@ -38,7 +39,7 @@ from fastapi.responses import (
     Response,
 )
 
-from . import db, google, limits, pages, session
+from . import about, db, google, limits, pages, session
 from .config import HANDLE, RESERVED, SLUG, config
 
 if TYPE_CHECKING:
@@ -148,9 +149,22 @@ def _html(body: str, status: int = 200, *, csp: str | None = None) -> HTMLRespon
     return response
 
 
-def _message(title: str, text: str, status: int, *, sign_out: bool = False) -> Response:
+def _message(
+    title: str,
+    text: str,
+    status: int,
+    *,
+    sign_out: bool = False,
+    privacy: bool = False,
+) -> Response:
     return _html(
-        pages.message(title=title, text=text, assets=ASSET_URLS, sign_out=sign_out),
+        pages.message(
+            title=title,
+            text=text,
+            assets=ASSET_URLS,
+            sign_out=sign_out,
+            privacy=privacy,
+        ),
         status,
     )
 
@@ -305,7 +319,12 @@ async def healthz() -> dict[str, Any]:
 
 @app.get("/robots.txt")
 async def robots() -> PlainTextResponse:
-    return PlainTextResponse("User-agent: *\nDisallow: /\n")
+    # The two pages about the service may be fetched: Google checks the
+    # addresses on a consent screen. Nothing here is to be listed in a
+    # search either way (X-Robots-Tag).
+    return PlainTextResponse(
+        "User-agent: *\nAllow: /$\nAllow: /privacy$\nAllow: /static/\nDisallow: /\n"
+    )
 
 
 @app.get("/static/{name}")
@@ -319,10 +338,30 @@ async def static(name: str, v: str = "") -> Response:
     )
 
 
-@app.get("/")
+# HEAD as well: link checkers ask with it, and these two are linked to from
+# outside. Neither needs a database, a sign-in or a complete configuration.
+@app.api_route("/", methods=["GET", "HEAD"])
 async def root() -> Response:
-    return _message(
-        "Nothing here", "Pages on this site are opened by their own link.", 404
+    return _html(
+        about.home(
+            service=config.service_name,
+            contact=config.contact_email,
+            assets=ASSET_URLS,
+        )
+    )
+
+
+@app.api_route("/privacy", methods=["GET", "HEAD"])
+async def privacy() -> Response:
+    return _html(
+        about.privacy(
+            service=config.service_name,
+            contact=config.contact_email,
+            session_days=config.session_days,
+            signin_minutes=SIGNIN_SECONDS // 60,
+            cookies=_secure_names(),
+            assets=ASSET_URLS,
+        )
     )
 
 
@@ -363,6 +402,7 @@ async def callback(request: Request, code: str = "", state: str = "") -> Respons
         "That sign-in did not complete",
         "Go back to the page you were opening and try again.",
         400,
+        privacy=True,
     )
     _forget(failed, names[1])
     if (
@@ -398,7 +438,7 @@ async def callback(request: Request, code: str = "", state: str = "") -> Respons
 async def logout(request: Request) -> Response:
     if not _same_origin(request):
         return _message("Not signed out", "That request did not come from here.", 403)
-    response = _message("Signed out", "You can close this tab.", 200)
+    response = _message("Signed out", "You can close this tab.", 200, privacy=True)
     _forget(response, _secure_names()[0])
     return response
 
@@ -558,6 +598,7 @@ async def site(handle: str, slug: str, request: Request) -> Response:
             "Ask whoever shared it to add that address, or sign in as someone else.",
             403,
             sign_out=True,
+            privacy=True,
         )
     if not page.get("ok"):
         return _not_found()

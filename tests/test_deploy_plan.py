@@ -536,6 +536,18 @@ def test_the_site_keys_are_the_ones_the_module_reads():
     assert sorted(set(declared) - {"type"}) == sorted(dp.SITE_KEYS)
 
 
+def test_what_the_module_stages_is_what_the_public_app_reads():
+    # A name spelt differently at either end is a setting nobody is told of.
+    main = ROOT / "deploy" / "terraform" / "modules" / "public_site" / "main.tf"
+    block = main.read_text()
+    block = block[block.index("settings = merge(") : block.index("resource ")]
+    staged = set(re.findall(r"\{ ([A-Z_]+)\s+=", block))
+    assert {"PUBLIC_URL", "SERVICE_NAME", "CONTACT_EMAIL"} <= staged
+    config = (ROOT / "publicsite" / "config.py").read_text()
+    for name in staged:
+        assert f'"{name}"' in config, name
+
+
 def test_the_entry_keys_are_the_ones_the_module_reads():
     variables = ROOT / "deploy" / "terraform" / "modules" / "entry" / "variables.tf"
     text = variables.read_text()
@@ -697,6 +709,7 @@ def test_a_handle_defaults_to_the_name_and_only_exists_with_tables():
     [
         ([_tables("a")], "site handle 'a'"),
         ([_tables("preview")], "site handle 'preview'"),
+        ([_tables("privacy")], "site handle 'privacy'"),
         ([_tables("smiths", site_handle="The Smiths")], "site handle"),
         ([_tables("one"), _tables("two", site_handle="one")], "'one''s too"),
     ],

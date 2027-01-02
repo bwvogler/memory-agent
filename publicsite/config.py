@@ -26,9 +26,13 @@ from dataclasses import dataclass, field
 # holds the two to each other.
 HANDLE = re.compile(r"[a-z][a-z0-9-]{1,29}")
 SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])")
-# Handles that would shadow a route of this app.
 MIN_SECRET_CHARS = 32
-RESERVED = frozenset({"auth", "static", "preview", "healthz", "api", "favicon"})
+# Handles that would shadow a route of this app, or read as one.
+RESERVED = frozenset(
+    {"auth", "static", "preview", "healthz", "api", "favicon", "privacy"}
+)
+# Loose on purpose: enough to catch a name or an address of a page put here.
+EMAIL = re.compile(r"[^\s@<>\"]+@[^\s@<>\"]+\.[^\s@<>\"]+")
 
 
 PER_HOUSEHOLD = "SITE_DATABASE_"
@@ -97,6 +101,12 @@ class Config:
     # Signs the session cookie. Changing it signs everyone out.
     session_secret: str = os.environ.get("SESSION_SECRET", "")
     session_days: int = int(os.environ.get("SESSION_DAYS", "30"))
+    # What this copy of the service is called, on `/` and `/privacy`. Google
+    # wants it to be the app name on the consent screen, word for word.
+    service_name: str = os.environ.get("SERVICE_NAME", "").strip() or "Household pages"
+    # Who a visitor writes to, above all to have what is kept about them
+    # deleted. Shown to anyone, so an address meant to be public.
+    contact_email: str = os.environ.get("CONTACT_EMAIL", "").strip()
     # The household apps allowed to show a preview in a frame, as origins,
     # space-separated. A published site is never framed by anyone.
     preview_ancestors: tuple[str, ...] = field(
@@ -127,6 +137,10 @@ class Config:
             )
         if not (self.google_client_id and self.google_client_secret):
             out.append("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are not both set")
+        # Nobody is asked for their details by a service that does not say who
+        # to ask about them.
+        if not EMAIL.fullmatch(self.contact_email):
+            out.append("CONTACT_EMAIL must be the address visitors write to")
         if len(self.session_secret) < MIN_SECRET_CHARS:
             out.append(f"SESSION_SECRET must be at least {MIN_SECRET_CHARS} characters")
         return out

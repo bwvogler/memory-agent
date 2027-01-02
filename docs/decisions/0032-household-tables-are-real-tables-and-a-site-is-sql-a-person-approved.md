@@ -583,3 +583,46 @@ every site reads empty until the newer image is deployed again. That
 image also counts the guard's policies as ones a change left behind, so
 it refuses every table change while a guarded table exists. Nothing is
 lost, and only a household with sites switched on has the policies.
+
+## Amendment: the public app says what it is and what it keeps
+
+Google's consent screen asks for a home page and a privacy policy, and the
+app served neither: `/` was a 404 saying "Nothing here" and `/privacy` was
+the framework's own JSON 404. Both are pages now (`publicsite/about.py`),
+served to anyone, with no database call, whatever else is configured.
+
+- **The policy is written from the schema and held to it.** It names what
+  `site_visitors` and `site_events` hold, what a statement may save beside
+  it, both cookies and the host's access log. Tests compare the 180 days,
+  the cookies, the scopes and the two tables' columns with the code, so a
+  new column fails until someone has read the page. What a test cannot
+  hold (not sold, deleted on request) is a promise the operator makes, and
+  the template's README tells them to read it first.
+- **Two things it says are less flattering than usual, because they are
+  so.** The household's AI assistant can read what visitors save, so that
+  text reaches the assistant's provider. And the log is deleted when the
+  household's app next starts after 180 days, not on the day.
+- **Deleting a visitor is SQL by hand.** The policy promises it, so the
+  README has the statement. The log rows stay, tied to nobody, by the
+  foreign key's `ON DELETE SET NULL`.
+- **Who runs it is a setting, and a contact address is required.** The
+  repository is public and every operator is someone else. `operator.json`
+  gains `public_site.service_name` and `contact_email`, staged as
+  `SERVICE_NAME` and `CONTACT_EMAIL`. Both are optional in the registry, so
+  an operator who has not added them can still deploy their households, but
+  the public app reports itself not configured without an address and lets
+  nobody sign in: asking for someone's details while not saying who to ask
+  about them was judged worse than not working.
+- **`privacy` is a reserved handle** in the public app, the registry check
+  and the household module. `/` cannot be one. An address with one part was
+  never a household's, so this is about `/privacy/<site>` reading as ours.
+- **Crawlers may fetch these two addresses** and nothing else, in case
+  Google's check of the branding reads `robots.txt`; that it does is a guess.
+  Everything still carries `noindex`.
+
+Google's own documentation, read on 2 January 2027, asks for no scope
+verification for `openid email profile`. Showing the app's name on the
+consent screen takes brand verification, which needs these two pages and
+the root domain verified in Search Console. Its pages disagree about a
+terms-of-service link, and there is none here. Not done: a brand
+verification, or any real sign-in.
