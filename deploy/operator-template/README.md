@@ -255,21 +255,21 @@ there.
 **Read `https://<hostname>/privacy` before you publish anything**: you are the
 one making those statements. They describe what the code stores, and they
 promise that you delete someone's record when they ask. There is no button
-for that yet. In the household's wiki database, as its owner:
+for that yet. For each household whose page they opened, in this order:
 
-```sql
-SELECT id, email, name, first_seen FROM public.site_visitors WHERE email = '...';
-DELETE FROM public.site_visitors WHERE id = ...;
--- And if they were invited to a page by address, which also shuts them out:
-UPDATE public.sites SET allowed_emails = array_remove(allowed_emails, '...');
-UPDATE public.site_proposals SET emails = array_remove(emails, '...');
-```
+1. Look up and note their id, in the household's wiki database as its owner:
+   `SELECT id, email, name FROM public.site_visitors WHERE email = lower('...');`
+2. Ask the household, or its agent, to delete what they put on its pages.
+   Those rows hold `v<id>`, and sometimes their name or address.
+3. Put the address in a copy of `app/scripts/forget-site-visitor.sql` and run
+   it with `psql`, as the owner. It deletes their record, takes their address
+   off every list of invited people, and clears the household's history of
+   table changes, which otherwise keeps the rows step 2 deleted. That also
+   means no earlier table change can be undone.
 
-The log of what they opened and changed stays, no longer tied to anyone, and
-goes after 180 days. What they put on a page is in the household's tables,
-under `v<id>` and sometimes their name or address: note the id first, and
-ask the household, or its agent, to delete those rows. Do this for each
-household whose page they opened.
+The log of what they opened stays, tied to nobody, and goes after 180 days.
+Chats with the agent and pages it wrote are not searched, and the policy says
+so.
 
 Taking a household down does not yet remove its connection string from the
 public app. Afterwards:

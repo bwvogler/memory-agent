@@ -2688,7 +2688,12 @@ the same commit**. Tests hold it to the 180 days, the cookies' names and
 lifetimes, the scopes, and the two tables' columns, so a column added to
 either fails until the page is looked at. Three statements no test can hold
 are the operator's promise: not sold or used for advertising, deleted on
-request (by hand, in SQL; the template's README has it), and who hosts it.
+request, and who hosts it. Deleting is `scripts/forget-site-visitor.sql`, run
+last and by hand: a row deleted from a table is kept whole in `table_changes`
+and in the undo copies, so the file clears that household's undo history as
+well. Chats and wiki pages that repeat what a visitor wrote are not reached,
+and the policy says so. The log's 180 days are `sitestore.expire_events`, at
+every start and with sites off too.
 `SERVICE_NAME` (default "Household pages"; Google wants the consent screen's
 own name) and `CONTACT_EMAIL` are settings, from `public_site.service_name`
 and `contact_email` in `operator.json`. Without a contact address the app

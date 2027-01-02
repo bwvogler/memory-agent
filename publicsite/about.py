@@ -42,9 +42,9 @@ def home(*, service: str, contact: str, assets: dict[str, str]) -> str:
         "you added. Pages are not listed here.</p>"
         "<h2>Why it asks you to sign in with Google</h2>"
         "<p>So that the household knows who opened its page and who added what, "
-        "and can share a page with only the people it names. The service asks "
-        "Google for your name, email address and account ID, and for nothing "
-        "else in your Google account.</p>"
+        "and can share a page with only the people it names. The service keeps "
+        "your name, email address and Google account ID, and cannot reach "
+        "anything else in your Google account.</p>"
         '<p><a href="/privacy">Privacy policy</a></p>'
         f"{asks}</main>"
     )
@@ -85,7 +85,8 @@ household's pages, each time you open one or are turned away, and each time you
 try to add or change something: which action it was, when, and whether it changed
 anything.</li>
 <li><b>What you put on a page:</b> whatever you enter or choose that the page
-saves. The page may save your name and email address with it.</li>
+saves. The page may save your name, your email address and a number that stands
+for you with it.</li>
 <li><b>From the household:</b> if it shares a page with named people only, the
 list of their email addresses.</li>
 <li><b>Server logs:</b> your network (IP) address, the addresses you request
@@ -100,9 +101,11 @@ advertising, and no other company's trackers are on these pages.</p>
 <h2>Who can see it</h2>
 <ul>
 <li><b>The household that shared the page.</b> Households do not see each
-other's records. The household also uses an AI assistant, which can read what is
-saved through its pages, so that text may be processed by the company that
-provides the assistant.</li>
+other's records.</li>
+<li><b>The household's AI assistant,</b> which can read what is saved through its
+pages and the addresses of people it names. What the assistant reads or writes
+may be processed by the companies that provide it and the services it
+uses.</li>
 <li><b>Other people who can open the page,</b> if it shows them what you added.
 That can include your name, and your email address if the household set the page
 up that way.</li>
@@ -137,12 +140,18 @@ your address to be taken off them.</li>
 <li>What you put on a page becomes part of the household's records. It is kept
 until the household removes it, you remove it on a page that lets you, or you ask
 for it to be deleted.</li>
-<li>Backups, the copies a household keeps so that it can undo a change, and the
-hosting company's server logs can hold any of this for a while longer.</li>
+<li>The household's history of changes to its records holds what you added, even
+after it is removed, until that history is cleared.</li>
+<li>The household's saved chats with its assistant, and notes made from them, can
+repeat what you added. They have no set end.</li>
+<li>Backups and server logs are kept for as long as the companies that host the
+service keep them.</li>
 </ul>
 
 <h2>How to have it deleted</h2>
 {ask}
+<p>Your record, what you added and its place in the household's history of changes
+are then deleted. Chats, notes, backups and server logs are not searched.</p>
 <p>Sign out first: opening a page again while you are signed in records you
 again.</p>
 

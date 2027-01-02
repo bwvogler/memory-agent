@@ -631,6 +631,60 @@ async def main():
             out["owner_inherits_site_role"] = await owner.fetchval(
                 "SELECT pg_has_role(current_user, 'household_site', 'USAGE') "
                 "AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)")
+
+            # The log's age limit, which holds with sites switched off too.
+            await owner.execute(
+                "UPDATE public.site_events SET at = now() - interval '181 days' "
+                "WHERE id = (SELECT min(id) FROM public.site_events)")
+            before = await owner.fetchval("SELECT count(*) FROM public.site_events")
+            sitestore.stop()
+            await sitestore.expire_events()
+            out["expired"] = before - await owner.fetchval(
+                "SELECT count(*) FROM public.site_events")
+
+            # Someone asks to be forgotten: the file an operator runs, with
+            # the address as they might have typed it.
+            async def kept():
+                return dict(await owner.fetchrow(
+                    "SELECT (SELECT count(*) FROM public.site_visitors "
+                    "  WHERE email = 'ann@example.com') AS record, "
+                    "(SELECT count(*) FROM public.sites "
+                    "  WHERE 'ann@example.com' = ANY (allowed_emails)) AS invited, "
+                    "(SELECT count(*) FROM public.site_proposals "
+                    "  WHERE 'ann@example.com' = ANY (emails)) AS asked, "
+                    "(SELECT count(*) FROM public.table_changes) AS history, "
+                    "(SELECT count(*) FROM pg_tables "
+                    "  WHERE schemaname = 'household_undo') AS copies"))
+
+            await owner.execute(
+                "UPDATE public.sites SET allowed_emails = "
+                "ARRAY['ann@example.com', 'bob@example.com'] WHERE name = 'library'")
+            await owner.execute(
+                "UPDATE public.site_proposals SET emails = ARRAY['ann@example.com']")
+            out["before_forgetting"] = await kept()
+            others = await owner.fetchval("SELECT count(*) FROM public.site_visitors")
+            tables = await owner.fetchval(
+                "SELECT count(*) FROM pg_tables WHERE schemaname = 'household'")
+            log = await owner.fetchval("SELECT count(*) FROM public.site_events")
+            forget = (SCRIPTS / "forget-site-visitor.sql").read_text()
+            # psql's own two features, which the driver here does not have.
+            forget = "\n".join(
+                l for l in forget.splitlines() if not l.startswith("\\set "))
+            await owner.execute(forget.replace(":'visitor'", "' Ann@Example.com'"))
+            out["after_forgetting"] = await kept()
+            out["forgetting_left"] = [
+                await owner.fetchval("SELECT count(*) FROM public.site_visitors") == others - 1,
+                await owner.fetchval("SELECT count(*) FROM pg_tables "
+                                     "WHERE schemaname = 'household'") == tables,
+                await owner.fetchval("SELECT count(*) FROM public.site_events") == log,
+                await owner.fetchval("SELECT allowed_emails FROM public.sites "
+                                     "WHERE name = 'library'"),
+                await owner.fetchval("SELECT current_user = session_user"),
+            ]
+            # And the next change is made, copied and undone as ever.
+            fresh = await ts.run("ALTER TABLE things ADD COLUMN after_all text",
+                                 summary="add", actor="probe")
+            out["undo_after_forgetting"] = await refused(ts.undo(fresh["id"], by="probe"))
         finally:
             await public.close()
     finally:
@@ -934,6 +988,19 @@ def test_every_table_is_guarded_and_one_already_right_is_left_alone(site):
         "things": [True, 4, True],
     }
     assert site["guard_left_to_fix"] == []
+
+
+def test_the_visitor_log_expires_whether_or_not_sites_are_on(site):
+    assert site["expired"] == 1
+
+
+def test_a_visitor_can_be_forgotten_and_nobody_else_is(site):
+    """What /privacy promises, by the file the operator's README names."""
+    before = site["before_forgetting"]
+    assert all(before[k] > 0 for k in before), before
+    assert site["after_forgetting"] == dict.fromkeys(before, 0)
+    assert site["forgetting_left"] == [True, True, True, ["bob@example.com"], True]
+    assert site["undo_after_forgetting"] == "accepted"
 
 
 def test_a_chat_in_another_claude_app_drafts_and_cannot_publish(site):

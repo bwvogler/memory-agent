@@ -598,13 +598,20 @@ served to anyone, with no database call, whatever else is configured.
   new column fails until someone has read the page. What a test cannot
   hold (not sold, deleted on request) is a promise the operator makes, and
   the template's README tells them to read it first.
-- **Two things it says are less flattering than usual, because they are
-  so.** The household's AI assistant can read what visitors save, so that
-  text reaches the assistant's provider. And the log is deleted when the
-  household's app next starts after 180 days, not on the day.
-- **Deleting a visitor is SQL by hand.** The policy promises it, so the
-  README has the statement. The log rows stay, tied to nobody, by the
-  foreign key's `ON DELETE SET NULL`.
+- **Some of what it says is less flattering than usual, because it is so.**
+  The household's AI assistant can read what visitors save, so that text
+  reaches the companies behind it. Chats and notes can repeat it and never
+  expire. And the log is deleted when the household's app next starts after
+  180 days, not on the day; that now happens with sites switched off too.
+- **Deleting a visitor is a file run by hand,
+  `scripts/forget-site-visitor.sql`.** The first draft had two statements
+  in a README, and a review found what they missed: a row deleted from a
+  table is copied whole into `table_changes`, which nothing expires, and
+  into the undo copies. So the file clears the household's whole undo
+  history for its tables. Scrubbing one person out of it was not tried: a
+  copy is of every table, and a record with a hole in it cannot be undone.
+  The container tier runs the file. The log rows stay, tied to nobody, by
+  the foreign key's `ON DELETE SET NULL`.
 - **Who runs it is a setting, and a contact address is required.** The
   repository is public and every operator is someone else. `operator.json`
   gains `public_site.service_name` and `contact_email`, staged as

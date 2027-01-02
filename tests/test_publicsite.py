@@ -413,7 +413,7 @@ def test_the_home_page_says_what_it_is_and_names_no_household(client, fake):
     text = client.get("/").text
 
     assert "<h1>Example pages</h1>" in text
-    assert "name, email address and account ID" in text
+    assert "keeps your name, email address and Google account ID" in text
     assert 'href="/privacy"' in text
     assert "ourhouse" not in text
     assert "Lending library" not in text
@@ -435,6 +435,11 @@ def test_the_policy_covers_what_it_has_to(client, fake):
     assert "Example pages" in text
     assert 'href="mailto:owner@example.org"' in text
     assert "ourhouse" not in text
+    # What outlives a deletion is said, each found missing by a review.
+    flat = " ".join(text.split())
+    assert "history of changes to its records holds what you added" in flat
+    assert "saved chats with its assistant" in flat
+    assert "a number that stands for you" in flat
 
 
 def test_the_policys_days_are_the_codes(client, fake, monkeypatch):

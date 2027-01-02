@@ -238,6 +238,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await tablestore.start()
     # After tables: a site is a face on one, and hooks into their changes.
     await sitestore.start()
+    await sitestore.expire_events()
     # After search.start() and the ledger, so their tables exist to be seen.
     # In a thread: it is a directory listing on the FUSE mount, which blocks.
     await asyncio.to_thread(kb.exposed_tables, refresh=True)
