@@ -637,3 +637,21 @@ consent screen takes brand verification, which needs these two pages and
 the root domain verified in Search Console. Its pages disagree about a
 terms-of-service link, and there is none here. Not done: a brand
 verification, or any real sign-in.
+
+## Amendment: sites came up once and were refused at every start after
+
+The app creates the functions in `site_api` at each start, and began by
+taking everyone's right to call them with `REVOKE ALL ON ALL FUNCTIONS IN
+SCHEMA`. `run` is in that schema and belongs to `household_site`. At the
+first start it does not exist yet. At the second it does, and an owner that
+is not a superuser is refused the whole statement, so sites went
+`unavailable` with "setup failed" on the first restart after they were
+switched on. Production showed it. The container tier had run the setup
+twice and passed, because the test stack's database user is a superuser.
+
+Now each function the owner holds is revoked by name, and `run` revokes its
+own, as it already did. `tests/test_sites_boot.py` starts the app's tables
+and sites three times as an ordinary owner, and fails without the change.
+Nothing was lost while it was broken: the functions and tables from the
+first start stay, so a published site would have gone on answering, while
+the household could not design or publish one.

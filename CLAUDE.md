@@ -2575,7 +2575,10 @@ and that function is where published state, audience, the write cap and the
 `site_events` log live. To own it, `sitestore.ensure` creates `run` after
 `SET LOCAL ROLE household_site`, lending that role `CREATE` on the schema
 for the length of the transaction; the owner is granted the right to switch
-to it and inherits nothing from it. A read is executed wrapped as a
+to it and inherits nothing from it. That owner is no superuser on a
+hosted database, so a setup statement may touch only what it owns:
+`tests/test_sites_boot.py` starts sites three times as such an owner, which
+the test stack's own superuser cannot show. A read is executed wrapped as a
 subquery, so it cannot be anything but a read. A failure returns its
 SQLSTATE and never its message.
 
