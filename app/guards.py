@@ -1034,7 +1034,8 @@ def fchmod_recovery_for() -> Any:
         _context: Any,
     ) -> SyncHookJSONOutput:
         try:
-            return _post_tool_use_failure(input_data)
+            # In a thread: it reads and rewrites a page on the mount.
+            return await asyncio.to_thread(_post_tool_use_failure, input_data)
         except Exception:  # a broken guard must not break the turn
             log.exception("fchmod recovery hook failed; leaving the failure as-is")
             return {}

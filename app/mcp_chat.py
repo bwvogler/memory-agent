@@ -300,7 +300,9 @@ async def context_for(
     )
     if contract and contract < MIN_PLUGIN_CONTRACT:
         how += _OUTDATED
-    skills = _skill_listing()
+    # In a thread: it reads every skill off the mount, which can wait on a
+    # dead database connection (tests/test_mount_off_loop.py).
+    skills = await asyncio.to_thread(_skill_listing)
     # 200 for the two headings and the line that says something was cut.
     left = limit - len(how) - 200
     guide = _clip(

@@ -21,13 +21,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import difflib
+import functools
 import hashlib
 import json
 import logging
 import os
 import re
 import secrets
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -39,7 +42,7 @@ from . import kbview, pool_close
 from .config import config
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Mapping
 
 log = logging.getLogger(__name__)
 
@@ -141,8 +144,80 @@ def probe_control_surface() -> dict[str, bool]:
         found[MOUNT_PROBE] = (mount_root() / MOUNT_PROBE).exists()
     except OSError:
         found[MOUNT_PROBE] = False
-    found["git_savepoints"] = Path(GIT_DIR).is_dir()
+    found["git_savepoints"] = _git_dir_exists()
     return found
+
+
+# How long /healthz waits for the mount to say it is there.
+MOUNT_PROBE_SECONDS = 2.0
+
+# The probe has a thread of its own. On the shared pool (five threads on this
+# machine) a few requests waiting on the same mount would leave it queued, and
+# a probe that never ran would say nothing about the mount at all.
+_mount_probe_thread = ThreadPoolExecutor(1, thread_name_prefix="mount-probe")
+_mount_probe: Future[MountHealth] | None = None
+
+
+def tcp_retries2() -> int | None:
+    """The kernel's resend limit for an unanswered connection, for /healthz.
+
+    `entrypoint.sh` lowers it so a database connection that died while the
+    machine was suspended is given up on in seconds and not sixteen minutes.
+    Reported because a host may refuse that write, and the only other sign
+    is a scheduled run that waits out its whole timeout.
+    """
+    try:
+        return int(Path("/proc/sys/net/ipv4/tcp_retries2").read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _git_dir_exists() -> bool:
+    return Path(GIT_DIR).is_dir()
+
+
+@dataclass(frozen=True)
+class MountHealth:
+    """What /healthz says about the mount."""
+
+    mounted: bool
+    control_surface: dict[str, bool]
+    exposes: list[str] | None
+
+
+async def mount_health(wait: float | None = None) -> MountHealth:
+    """Everything /healthz asks of the mount, off the event loop and bounded.
+
+    Each is a file operation on the FUSE mount, and one of those waits for as
+    long as TigerFS does. /healthz is what the host's check, the deploy and
+    the hourly timer all call, so it must answer whatever the mount is doing:
+    a mount that has not answered within `wait` is reported as not live, which
+    is what it is. Requests share the probe already in flight, each waiting
+    its own `wait`, so a silent mount costs one thread and not one a request,
+    and two requests at once on a live one both hear that it is live.
+    """
+    global _mount_probe  # noqa: PLW0603 - the one probe in flight, shared
+
+    def probe() -> MountHealth:
+        return MountHealth(is_mounted(), probe_control_surface(), exposed_tables())
+
+    if _mount_probe is None or _mount_probe.done():
+        _mount_probe = _mount_probe_thread.submit(probe)
+    wait = MOUNT_PROBE_SECONDS if wait is None else wait
+    try:
+        # Shielded, so a request giving up before the thread has picked the
+        # probe up does not cancel it for the others. Once it is running
+        # nothing can cancel it.
+        shared = asyncio.shield(asyncio.wrap_future(_mount_probe))
+        return await asyncio.wait_for(shared, wait)
+    except TimeoutError:
+        log.warning("the KB mount did not answer a probe within %.1fs", wait)
+        # The volume and a cached list: neither can wait on the mount.
+        return MountHealth(
+            mounted=False,
+            control_surface={MOUNT_PROBE: False, "git_savepoints": _git_dir_exists()},
+            exposes=_exposed,
+        )
 
 
 # Every git and bd call here is bookkeeping that normally takes well under a
@@ -703,6 +778,24 @@ def _resolve_absolute_kb_path(abs_path: str) -> Path | None:
     return candidate
 
 
+# Held by this app's own writes to a page for as long as each takes: a
+# person's, and the redo of an agent's write that failed. Each reads the file,
+# changes it and writes the whole of it back, and each runs in a thread, so
+# without this two ticks made close together read the same text and the second
+# puts the first box back. Reentrant: an undo writes through an edit.
+_page_writes = threading.RLock()
+
+
+def _one_page_write_at_a_time[**P, T](write: Callable[P, T]) -> Callable[P, T]:
+    @functools.wraps(write)
+    def locked(*args: P.args, **kwargs: P.kwargs) -> T:
+        with _page_writes:
+            return write(*args, **kwargs)
+
+    return locked
+
+
+@_one_page_write_at_a_time
 def write_kb_file_safely(abs_path: str, content: str) -> Path | None:
     """Write `content` to `abs_path` without the fchmod TigerFS ENOENTs on.
 
@@ -730,6 +823,7 @@ def write_kb_file_safely(abs_path: str, content: str) -> Path | None:
     return target
 
 
+@_one_page_write_at_a_time
 def apply_kb_edit_safely(
     abs_path: str, old_string: str, new_string: str, *, replace_all: bool = False
 ) -> Path | None:
@@ -759,6 +853,7 @@ _FENCE_RE = re.compile(r"^ {0,3}(```+|~~~+)")
 _CHECKBOX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s\[(?P<mark>[ xX])\]")
 
 
+@_one_page_write_at_a_time
 def toggle_checkbox(rel_path: str, index: int, *, checked: bool) -> str | None:
     """Flip the Nth GFM task-list checkbox in a KB file, in document order.
 
@@ -880,6 +975,7 @@ def read_kb_source(rel_path: str) -> dict[str, str] | None:
     return {"body": body, "sha": body_sha(body)}
 
 
+@_one_page_write_at_a_time
 def write_kb_body(rel_path: str, new_body: str, base_sha: str) -> EditResult:
     """Replace a KB file's body, keeping its frontmatter block byte for byte.
 
@@ -992,6 +1088,7 @@ def load_edit_undo(edit_id: str) -> dict[str, Any] | None:
     return record
 
 
+@_one_page_write_at_a_time
 def undo_kb_edit(edit_id: str) -> tuple[EditResult, str]:
     """Put back the body one edit replaced, if the page has not moved since.
 
@@ -3296,7 +3393,8 @@ async def set_dir_icon(rel_path: str, icon: str | None) -> IconResult:
     what someone wrote. Clearing an icon that is not set changes nothing and
     does not touch the row.
     """
-    dir_path, reason = icon_dir(rel_path)
+    # In a thread: it resolves the path, which asks the mount.
+    dir_path, reason = await asyncio.to_thread(icon_dir, rel_path)
     if dir_path is None:
         return IconResult(ICON_REFUSED, reason=reason)
     spec = f"{dir_path}/{kbview.SPEC_FILE}"

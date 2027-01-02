@@ -330,6 +330,10 @@ async def _shutdown() -> None:
 app = FastAPI(title="memory-agent", lifespan=lifespan)
 
 
+# Read once: procfs, and it does not change after the entrypoint set it.
+_TCP_RETRIES2 = kb.tcp_retries2()
+
+
 # The same published-URL problem one level down, with a different cause. A
 # bare /mcp/chat does not match its own mount (which needs the slash), but
 # it does match /mcp's, as the path /chat - so no slash redirect is ever
@@ -358,7 +362,10 @@ async def healthz() -> JSONResponse:
     perfectly healthy, and the only symptom was two tests failing much later
     for reasons that looked unrelated to each other and to the cause.
     """
-    mounted = kb.is_mounted()
+    # In a thread, and bounded: a mount waiting on a dead database connection
+    # must not stop this answering (tests/test_mount_stall.py).
+    mount = await kb.mount_health()
+    mounted = mount.mounted
     # Kicks off an OAuth probe when the cached verdicts are stale, and returns
     # immediately - this endpoint never waits on Google. See mcp_catalog.
     mcp_catalog.schedule_health_refresh()
@@ -373,13 +380,13 @@ async def healthz() -> JSONResponse:
             "ok": mounted,
             "kb_mounted": mounted,
             "transcripts": transcripts,
-            "control_surface": kb.probe_control_surface(),
+            "control_surface": mount.control_surface,
             # Database tables the mount shows beside the wiki: each is
             # writable and droppable through plain file writes, outside every
             # savepoint. `[]` is the goal (a mount role that cannot see them,
             # KB_MOUNT_DATABASE_URL); `null` means not checked. Not part of
             # `ok` - a restart changes nothing - but it must not be invisible.
-            "mount_exposes": kb.exposed_tables(),
+            "mount_exposes": mount.exposes,
             # A queued message counts: a deploy that restarted now would drop
             # it, so the pipeline's wait-for-idle waits for the queue as well.
             # So does a schedule that is due: the timer that woke the machine
@@ -408,6 +415,10 @@ async def healthz() -> JSONResponse:
             # it, per household, to decide whether a merge has anything to
             # ship here.
             "commit": config.app_commit or None,
+            # How many times the kernel resends on a dead connection before
+            # a read of the mount fails: 6 is seconds, the default 15 is
+            # sixteen minutes (entrypoint.sh).
+            "tcp_retries2": _TCP_RETRIES2,
             # The task ledger (docs/decisions/0024). `state` is the tables
             # (`ready`, `unavailable`, `unknown`); `import` is the one-shot
             # copy of the old volume ledgers: `done`, `none`, `blocked` (two
@@ -508,6 +519,28 @@ def _decode_attachments(files: list[dict[str, Any]]) -> list[tuple[str, bytes]]:
 
 
 _MAX_SELECTION_CHARS = 4000
+
+
+# How long a message waits to learn whether the page beside it still exists.
+VIEWER_CONTEXT_SECONDS = 2.0
+
+
+async def _viewer_context(raw: dict[str, Any] | None) -> dict[str, str] | None:
+    """`_resolve_viewer_context` in a thread, and bounded.
+
+    It asks the mount whether the open page exists, and after a long sleep
+    the mount can take as long as the kernel does to give up on a dead
+    connection. The page is a hint and the message is not, so past the bound
+    the message goes without the page. What was selected is the person's own
+    text and is kept.
+    """
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_resolve_viewer_context, raw), VIEWER_CONTEXT_SECONDS
+        )
+    except TimeoutError:
+        log.warning("the mount did not say whether the open page exists; left it out")
+        return _resolve_viewer_context({**(raw or {}), "path": ""})
 
 
 def _resolve_viewer_context(raw: dict[str, Any] | None) -> dict[str, str] | None:
@@ -728,7 +761,7 @@ async def post_message(
     if not prompt and not images and not files:
         raise HTTPException(400, "message is required")
     decoded = _decode_attachments(files)
-    viewer_context = _resolve_viewer_context(body.get("context"))
+    viewer_context = await _viewer_context(body.get("context"))
 
     # A chat logged from claude.ai is a record. The agent was not in it and has
     # no session to resume, so an answer here would look like it had read it.
@@ -3037,7 +3070,10 @@ async def kb_checkbox(request: Request) -> dict[str, Any]:
         index = int(body["index"])
     except (KeyError, TypeError, ValueError) as err:
         raise HTTPException(400, "index must be an integer") from err
-    content = kb.toggle_checkbox(path, index, checked=bool(body.get("checked")))
+    # In a thread, as every other read and write of the mount from a route is.
+    content = await asyncio.to_thread(
+        kb.toggle_checkbox, path, index, checked=bool(body.get("checked"))
+    )
     if content is None:
         raise HTTPException(404, "checkbox not found")
     return {"path": path, "content": content}

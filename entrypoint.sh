@@ -25,6 +25,25 @@ fi
 
 mkdir -p "$KB_MOUNT" "$WORK_DIR"
 
+# How long the kernel keeps resending on a connection nobody answers. The
+# host suspends this machine with its database connections open and the
+# database drops its end, so the first write on each after waking goes
+# unanswered. At the kernel's default of 15 retries that is about sixteen
+# minutes, and TigerFS waits it out: a file operation on the mount hung that
+# long in production (tests/test_mount_stall.py). Six is about 25 seconds.
+# Before the mount, so its connections are opened under it. Empty leaves the
+# kernel's value alone. A host that refuses the write keeps the long wait and
+# the app still starts; /healthz reports the value in effect as tcp_retries2.
+TCP_RETRIES2="${TCP_RETRIES2-6}"
+if [[ -n "$TCP_RETRIES2" ]]; then
+  if echo "$TCP_RETRIES2" > /proc/sys/net/ipv4/tcp_retries2 2>/dev/null; then
+    log "tcp_retries2 set to $TCP_RETRIES2"
+  else
+    log "WARNING: could not set tcp_retries2; a dead database connection is"
+    log "         waited on for $(cat /proc/sys/net/ipv4/tcp_retries2 2>/dev/null || echo '?') retries"
+  fi
+fi
+
 if [[ ! -e /dev/fuse ]]; then
   log "FATAL: /dev/fuse is missing. This host cannot run TigerFS."
   log "       Grant the device and CAP_SYS_ADMIN, or pick a different host."

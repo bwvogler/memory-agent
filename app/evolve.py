@@ -675,7 +675,18 @@ def write_guard_for(
     Without it no skill can be retired, which is the safe way round.
     """
 
+    # One write judged at a time. "Has this reflection changed another skill
+    # already?" is asked first and recorded last, and everything between reads
+    # the mount in a thread, so two writes sent together could both hear no.
+    judging = asyncio.Lock()
+
     async def guard(
+        input_data: dict[str, Any], tool_use_id: str | None, context: Any
+    ) -> dict[str, Any]:
+        async with judging:
+            return await judge(input_data, tool_use_id, context)
+
+    async def judge(
         input_data: dict[str, Any],
         _tool_use_id: str | None,
         _context: Any,
@@ -694,7 +705,7 @@ def write_guard_for(
                 return {}
 
             target = tool_input.get("file_path") or ""
-            path = mutable_skill_path(target)
+            path = await asyncio.to_thread(mutable_skill_path, target)
             if path is None:
                 # Aimed outside the skill system altogether: the finding is
                 # real and unreachable from here, so it is filed rather than
@@ -729,7 +740,7 @@ def write_guard_for(
                     f"belongs to the human. {elsewhere}",
                 )
 
-            skill = skill_of(path)
+            skill = await asyncio.to_thread(skill_of, path)
             already = getattr(turn, "evolving_skill", None)
             if getattr(turn, "retire", None):
                 return _deny_write(
@@ -748,7 +759,8 @@ def write_guard_for(
 
             current: str | None
             try:
-                current = path.read_text(encoding="utf-8")
+                # In a thread: a read of the mount can wait on the database.
+                current = await asyncio.to_thread(path.read_text, encoding="utf-8")
             except FileNotFoundError:
                 current = None
             except OSError as exc:
@@ -777,14 +789,16 @@ def write_guard_for(
                     "finishes, and shown to the household with an Undo. That "
                     "is this reflection's one change - write nothing else.",
                 )
-            reason = check_edit(path, current, proposed, wide=wide_remit(turn))
+            reason = await asyncio.to_thread(
+                check_edit, path, current, proposed, wide=wide_remit(turn)
+            )
             if reason is None and current is None:
-                reason = _creation_refusal(path, skill)
+                reason = await asyncio.to_thread(_creation_refusal, path, skill)
             if reason:
-                hint = _allowed(path, wide=wide_remit(turn))
+                hint = await asyncio.to_thread(_allowed, path, wide=wide_remit(turn))
                 return _deny_write(turn, f"Refused: {reason}.\n\n{hint}")
 
-            change = describe_edit(current, proposed, path)
+            change = await asyncio.to_thread(describe_edit, current, proposed, path)
             turn.evolved.append(change)
             turn.evolving_skill = skill
             _proposed_of(turn)[str(path)] = proposed
@@ -871,7 +885,9 @@ async def _retirement_refusal(
     rewrite. A skill written last week has had no chance to be used.
     """
     now = time.time()
-    refusal = _retirement_floor(turn, path, skill, current, now)
+    refusal = await asyncio.to_thread(
+        _retirement_floor, turn, path, skill, current, now
+    )
     if refusal:
         return refusal
     used = await last_used() if last_used else None
