@@ -74,7 +74,9 @@ the TigerFS workspace.
   paid agent turn (`docs/decisions/0014`)
 - `app/mcp_chat.py` — `/mcp/chat`, a second server for a chat held in another
   Claude app: reads, wiki writes, tasks, chat logging and the session's
-  instructions, and none of the four above (`docs/decisions/0034`)
+  instructions, and none of the four above (`docs/decisions/0034`).
+  `app/outside_data.py` adds the table and site tools to it, where the
+  household has them
 - `app/outside.py` — chats that happened in another Claude app, logged beside
   the household's own (`docs/decisions/0033`)
 - `app/outside_writes.py` — the turn this app takes around the wiki writes
@@ -1240,7 +1242,8 @@ to `/mcp/chat/`, or it would match `/mcp`'s mount and 404.
 
 It reads (`wiki_search`, `wiki_read`, `wiki_list`, `wiki_grep`,
 `tasks_list`, `chats_search`, `chats_read`), writes (`wiki_write`,
-`wiki_edit`, `tasks_add`, `tasks_update`, `tasks_note`), logs (`log_turn`,
+`wiki_edit`, `tasks_add`, `tasks_update`, `tasks_note`), has the table and
+site tools (below), logs (`log_turn`,
 `app/outside.py`) and says how to work here (`session_context`). Chats and
 every write refuse a service token (`mcp_server.is_person`, by the token's
 subject, since the mapped email can equal a member's).
@@ -1297,6 +1300,23 @@ for want of a savepoint is taken out of the list Revert names
 gives the page as the file on the mount, frontmatter and all, because that
 is the text `wiki_edit` matches and `wiki_write` replaces; the store's copy
 is laid out as a file only when the mount is away.
+
+**Tables and sites there are the in-app tools, called, not copied**
+(`app/outside_data.py`): `mcp__tables__run` is `tables_run`, and
+`tests/test_outside_data.py` holds the two sets and their arguments equal, so
+a tool added to `app/tables.py` or `app/sites.py` needs its function there
+too. Three things to keep. They take no turn and no savepoint, since a table
+change has its own copy and Undo and a site draft replaces nothing, so they
+are never refused as busy; two edits of a site may therefore overlap, so an
+edit or a request made from a draft that has moved is refused
+(`sitestore._lock_newest`). A change needs a person, never a service token,
+and nothing there can publish: `sites_propose_publish` leaves the request on
+the site's page in the web app. And they are listed only while the feature is
+on, filtered at list time (`mcp_chat._ChatServer`), because tables become
+ready after the module is imported. Wording that says where to look differs
+by door (`undo_from`, `outside=True`); do not write "card" or "beside the
+chat" into a result both doors share. A change is not drawn in the logged
+chat (#153).
 
 **Hooks are the mechanism and the fallback does less, on purpose.** The
 plugin (`plugin/`) is one http server, a skill, and three `mcp_tool` hooks.

@@ -18,7 +18,14 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from app import auth, mcp_chat, mcp_server
+from app import (
+    auth,
+    mcp_chat,
+    mcp_server,
+    outside_data,
+    sitestore,
+    tablestore,
+)
 from app.main import app
 from app.turns import Turn, TurnState
 
@@ -202,6 +209,19 @@ def test_a_chat_elsewhere_is_never_offered_a_tool_that_starts_a_paid_turn():
 
     assert {t.name for t in tools} == CHAT
     assert not CHAT & TURNS
+
+
+def test_tables_and_sites_are_listed_only_where_the_household_has_them(monkeypatch):
+    def listed():
+        return {t.name for t in asyncio.run(mcp_chat.mcp.list_tools())}
+
+    tables_here = {n for n in outside_data.NAMES if n.startswith("tables_")}
+    monkeypatch.setattr(tablestore, "ready", lambda: True)
+    assert listed() == CHAT | tables_here
+
+    monkeypatch.setattr(sitestore, "ready", lambda: True)
+    assert listed() == CHAT | outside_data.NAMES
+    assert not outside_data.NAMES & TURNS
 
 
 def test_every_tool_says_what_it_is_for():

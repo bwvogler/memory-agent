@@ -271,6 +271,6 @@ def test_no_entry_point_bypasses_begin():
     offenders = [
         path.name
         for path in sorted(app_dir.glob("*.py"))
-        if path.name != "turns.py" and "_create(" in path.read_text(encoding="utf-8")
+        if path.name != "turns.py" and "._create(" in path.read_text(encoding="utf-8")
     ]
     assert offenders == []

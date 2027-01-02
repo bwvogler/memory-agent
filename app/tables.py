@@ -30,7 +30,7 @@ from .tablesql import TableError
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from claude_agent_sdk import McpSdkServerConfig
+    from claude_agent_sdk import McpSdkServerConfig, SdkMcpTool
     from claude_agent_sdk.types import SyncHookJSONOutput
 
     from .turns import Turn
@@ -94,6 +94,8 @@ _CHECK_DESCRIPTION = (
     "each finding with a code and the fix. Read-only."
 )
 
+# Where a person finds the Undo for a change, as the tool result says it.
+_UNDO_FROM = "the chat or the Tables view"
 _STRING = {"type": "string"}
 
 
@@ -390,8 +392,20 @@ def change_event(change: Mapping[str, Any], *, by: str) -> str:
     )
 
 
-def server_for(turn: Turn | None) -> McpSdkServerConfig:
-    """The `tables` server for one turn, which it closes over for the author."""
+def tools_for(
+    turn: Turn | None,
+    *,
+    actor: str = "",
+    undo_from: str = _UNDO_FROM,
+) -> list[SdkMcpTool[Any]]:
+    """The four tools, closed over whoever is asking.
+
+    A turn names its own author. A chat held in another Claude app has no
+    turn here, so app/outside_data.py gives `actor`, and says where that
+    person finds the Undo.
+    """
+    if turn is not None:
+        actor = turn.actor_email or turn.user_email
 
     async def _guarded(work: Any) -> dict[str, Any]:
         try:
@@ -441,9 +455,6 @@ def server_for(turn: Turn | None) -> McpSdkServerConfig:
             if not summary:
                 msg = "Give `summary`: one sentence a person reads beside Undo."
                 raise TableError(msg)
-            actor = ""
-            if turn is not None:
-                actor = turn.actor_email or turn.user_email
             change = await tablestore.run(
                 str(args.get("sql") or ""),
                 summary=summary,
@@ -459,8 +470,8 @@ def server_for(turn: Turn | None) -> McpSdkServerConfig:
                     f["subject"] for f in found if f["code"] == "table-dead-link"
                 )
             text = (
-                f"Done (change #{change['id']}); it can be undone from the chat "
-                "or the Tables view.\n" + tablestore.describe(change["diff"])
+                f"Done (change #{change['id']}); it can be undone from "
+                f"{undo_from}.\n" + tablestore.describe(change["diff"])
             )
             if found:
                 text += (
@@ -485,6 +496,9 @@ def server_for(turn: Turn | None) -> McpSdkServerConfig:
 
         return await _guarded(work)
 
-    return create_sdk_mcp_server(
-        SERVER, tools=[list_tool, query_tool, run_tool, check_tool]
-    )
+    return [list_tool, query_tool, run_tool, check_tool]
+
+
+def server_for(turn: Turn | None) -> McpSdkServerConfig:
+    """The `tables` server for one turn, which it closes over for the author."""
+    return create_sdk_mcp_server(SERVER, tools=tools_for(turn))

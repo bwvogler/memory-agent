@@ -221,7 +221,11 @@ claude.ai or in Claude Code, where no turn is billed to this app's API key.
 Every household member can; there is no list to add them to.
 That has its own address, `/mcp/chat`: search and read the wiki, the task
 list and earlier chats, write and edit pages, file tasks, and have the chat
-logged beside the ones held here. It carries none of `ingest`, `query`,
+logged beside the ones held here. Where the household has tables or public
+sites, it can read and change those too: each table change is undone from the
+Tables view, and a site is only drafted, since publishing stays a click in
+the app. Reconnect the connector if it was added before they were turned on,
+since a Claude app may keep the tool list it was first given. It carries none of `ingest`, `query`,
 `lint` and `reflect`, which stay on `/mcp` and each start a paid turn.
 
 Everyone in the household can read a logged chat, and sees every page
@@ -459,7 +463,8 @@ app/
   turns.py           Detached turns with replayable event buffers
   mcp_catalog.py     Outbound MCP servers: defined in the image, keyed from env
   mcp_chat.py        /mcp/chat: the wiki for a chat held in another Claude app
-  outside.py         Logging such a chat; outside_writes.py, its wiki writes
+  outside.py         Logging such a chat; outside_writes.py, its wiki writes;
+                     outside_data.py, its table and site tools
   session_store.py   Postgres transcript persistence
   main.py            HTTP surface
 static/index.html    Minimal chat UI, SSE, per-turn revert button
