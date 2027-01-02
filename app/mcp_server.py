@@ -340,8 +340,8 @@ async def _authenticate(request: Request, *, members: bool = False) -> Identity:
     # identity here exactly as before.
     #
     # None of that reasoning reaches /mcp/chat. It has no tool that starts a
-    # turn, a person is in the chat, and its writes can be reverted, so it
-    # gives a household member little they do not have in the web app.
+    # paid agent turn, a person is in the chat, and its writes can be reverted,
+    # so it gives a household member little they do not have in the web app.
     # auth.verify() has already held the caller to the web app's own allowlist,
     # and that is the whole gate there (docs/decisions/0034, last amendment).
     if members:

@@ -1234,7 +1234,8 @@ cannot hide one on a server it connects to. Authentication is
 `mcp_server`'s, except that **any household member may sign in**
 (`asgi_app(members=True)`): the web app's allowlist is the whole gate, and
 `MCP_OAUTH_EMAILS` is not asked. That is right only while nothing here starts
-a turn; a tool that did would need the list back. The bare path `/mcp/chat` is answered with a 307
+a paid agent turn; a tool that did would need the list back. (A wiki write
+takes a turn of ours around it, which runs no model and costs nothing.) The bare path `/mcp/chat` is answered with a 307
 to `/mcp/chat/`, or it would match `/mcp`'s mount and 404.
 
 It reads (`wiki_search`, `wiki_read`, `wiki_list`, `wiki_grep`,
@@ -1365,7 +1366,7 @@ rather than being mapped onto `MCP_IDENTITY_EMAIL`. That reopens ADR 0012's
 backlog/ledger collision through a new surface, accepted rather than fixed. See
 the amendment in `docs/decisions/0014`. That list guards `/mcp` only, because
 what it guards is a paid turn nobody is watching: `/mcp/chat` admits any
-household member (below).
+household member (above).
 
 **And this app can call other MCP servers, which is the opposite direction and
 easy to confuse.** `/mcp` is this app *as a server*; `app/mcp_catalog.py` is

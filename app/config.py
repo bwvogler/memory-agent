@@ -195,7 +195,8 @@ class Config:
     # same reasoning MCP_CLIENT_IDS already rests on: browsing and driving an
     # unattended, non-interactive turn are different grants. Empty by default,
     # so an untouched deployment refuses every real identity here. It guards
-    # /mcp only: /mcp/chat starts no turn and admits any household member.
+    # /mcp only: /mcp/chat starts no paid turn and admits any household
+    # member.
     mcp_oauth_emails: list[str] = field(
         default_factory=lambda: _csv("MCP_OAUTH_EMAILS")
     )

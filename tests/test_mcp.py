@@ -395,9 +395,12 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
     # about routing and startup. Header enforcement is covered on its own below.
     _config(monkeypatch, mcp_server, dev_bypass_auth=True)
 
-    async def tools_at(client: httpx.AsyncClient, path: str) -> set[str]:
-        headers = {"Accept": "application/json, text/event-stream"}
-        opened = await client.post(
+    accept = {"Accept": "application/json, text/event-stream"}
+
+    async def opened_at(
+        client: httpx.AsyncClient, path: str, headers: dict[str, str]
+    ) -> httpx.Response:
+        return await client.post(
             path,
             headers=headers,
             json={
@@ -411,6 +414,10 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
                 },
             },
         )
+
+    async def tools_at(client: httpx.AsyncClient, path: str) -> set[str]:
+        headers = dict(accept)
+        opened = await opened_at(client, path, headers)
         assert opened.status_code == 200, opened.text
         session = opened.headers.get("mcp-session-id")
         assert session, "no session id; the session manager did not start"
@@ -432,7 +439,26 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
                 return {t["name"] for t in payload["result"]["tools"]}
         pytest.fail(f"no data frame in the response: {listed.text[:300]}")
 
-    async def scenario() -> tuple[set[str], set[str], httpx.Response]:
+    async def member(token: str) -> auth.Identity:
+        return auth.Identity(email="person@example.com", subject="abc")
+
+    async def gates(client: httpx.AsyncClient) -> tuple[int, int]:
+        """A member who is on no MCP list, at each path as main.py mounts it."""
+        _config(
+            monkeypatch,
+            mcp_server,
+            dev_bypass_auth=False,
+            mcp_identity_email="",
+            mcp_oauth_emails=[],
+        )
+        monkeypatch.setattr(mcp_server.auth, "verify", member)
+        headers = {**accept, "Cf-Access-Jwt-Assertion": "tok"}
+        return (
+            (await opened_at(client, "/mcp/", headers)).status_code,
+            (await opened_at(client, "/mcp/chat/", headers)).status_code,
+        )
+
+    async def scenario() -> tuple[set[str], set[str], httpx.Response, tuple[int, int]]:
         transport = httpx.ASGITransport(app=app)
         async with (
             mcp_server.session_manager(),
@@ -443,15 +469,20 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
                 await tools_at(client, "/mcp/"),
                 await tools_at(client, "/mcp/chat/"),
                 await client.post("/mcp/chat", json={}),
+                await gates(client),
             )
 
-    machine, chat, bare = asyncio.run(scenario())
+    machine, chat, bare, (at_turns, at_chat) = asyncio.run(scenario())
 
     assert machine == TURNS
     assert chat == CHAT
     # The address a person pastes has no slash. 307 keeps the method and body.
     assert bare.status_code == 307
     assert bare.headers["location"].endswith("/mcp/chat/")
+    # Each path has its own gate, not only its own tools: swapped, the paid
+    # tools would be open to every member and this would still route.
+    assert at_turns == 403
+    assert at_chat == 200
 
 
 # --- the cookie is deliberately not accepted here ---------------------------

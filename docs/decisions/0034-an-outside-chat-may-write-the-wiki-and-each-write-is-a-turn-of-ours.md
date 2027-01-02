@@ -407,7 +407,7 @@ asked why membership was not enough.
 
 It is enough. ADR 0014 made that list because every tool on `/mcp` starts a
 turn that is paid for and that nobody is watching, which is a larger grant
-than opening the web app. No tool here starts a turn, a person is in the
+than opening the web app. No tool here starts a paid one, a person is in the
 chat, and a write has a savepoint and a Revert button. A member can already
 read, edit and chat in the web app, so the second list protected nothing and
 failed after the sign-in, where a Claude app says only that it could not
@@ -417,13 +417,15 @@ connect.
 and nothing more; the household module already fills that from a household's
 members. `/mcp` is unchanged. The cookie is still refused on both.
 
-**What this rests on: no tool here starts a turn.** One that did would need
-the list back. A service token is treated as before, which is to say it may
+**What this rests on: no tool here starts a paid agent turn.** One that did
+would need the list back. The turn a wiki write takes is not one: it holds
+the instance and a savepoint, and runs no model. A service token is treated as before, which is to say it may
 read the wiki and is refused the chats and every write.
 
 Considered and left: setting `MCP_OAUTH_EMAILS` from a household's members in
 Terraform. It would have given everyone the paid tools in order to give them
 the free ones.
 
-Tested with a stubbed `auth.verify`, on both mounted paths. A real sign-in at
-this path is still to be seen (#148).
+Tested with a stubbed `auth.verify`, through both paths as `app/main.py`
+mounts them: the review found the first tests passed with the two gates
+swapped there. A real sign-in at this path is still to be seen (#148).
