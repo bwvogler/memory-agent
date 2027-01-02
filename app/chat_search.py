@@ -186,7 +186,7 @@ def split_passage(text: str, limit: int = MAX_PASSAGE_CHARS) -> list[str]:
 _UNSTORABLE_CHARS = re.compile("[\x00\ud800-\udfff]")
 
 
-def _storable(text: str) -> str:
+def storable(text: str) -> str:
     return _UNSTORABLE_CHARS.sub("", text)
 
 
@@ -286,7 +286,7 @@ def build_passages(events: list[dict]) -> tuple[list[Passage], int | None]:
     def emit(first: dict, role: str, text: str, at: int | None = None) -> None:
         actor = first.get("actor") if role == ROLE_PERSON else None
         seq = first["seq"] if at is None else at
-        for piece in split_passage(_storable(text)):
+        for piece in split_passage(storable(text)):
             part = parts.get(seq, 0)
             parts[seq] = part + 1
             passages.append(
@@ -398,7 +398,7 @@ async def _store_passages(
     tried alone and the one it will not take is skipped and logged. Without
     this, one such message held its chat's mark for good: every later pass
     built the same rows and failed the same way, and nothing said in that
-    chat afterwards was ever searchable. `_storable` removes the two causes
+    chat afterwards was ever searchable. `storable` removes the two causes
     known today; this is for the one nobody has met yet.
     """
     try:
@@ -484,6 +484,8 @@ class Hit:
     part: int = 0
     # Rolled back by a revert of an earlier turn - see `note_undone`.
     undone: bool = False
+    # The app the chat happened in, when that was not this one (app/outside.py).
+    source: str | None = None
 
 
 class BadDateError(ValueError):
@@ -543,6 +545,7 @@ async def search(
             has_all=bool(r["has_all"]),
             part=int(r["part"]),
             undone=bool(r["undone"]),
+            source=r["source"],
         )
         for r in rows
     ]
@@ -610,9 +613,49 @@ _HERE_CHAT = " (this chat, earlier)"
 _HERE_REFLECTION = " (the chat this reflection reports to)"
 
 
-def _speaker(role: str, actor: str | None) -> str:
+# Another Claude app's name, by `conversations.source`. Here and not only in
+# app/outside.py, which imports this module.
+# `claude` is what the plugin says (plugin/hooks/hooks.json): one plugin is
+# installed into every Claude app a person uses, and a hook is not told which
+# of them it is running in.
+SOURCE_NAMES = {
+    "claude.ai": "claude.ai",
+    "claude-code": "Claude Code",
+    "claude": "Claude",
+}
+
+
+@dataclass(frozen=True)
+class Reader:
+    """Who a result is written for: what its tools are called, and whether a
+    link into this app's page is any use to it."""
+
+    search_tool: str = SEARCH_TOOL
+    read_tool: str = READ_TOOL
+    agent: str = "you (the agent)"
+    links: bool = True
+
+
+HERE = Reader()
+# A Claude app reading over /mcp (app/mcp_server.py). It is not the agent, and
+# a path like /?c=... opens nothing where it is shown.
+OUTSIDE = Reader(
+    search_tool="chats_search",
+    read_tool="chats_read",
+    agent="the memory agent",
+    links=False,
+)
+
+
+def _speaker(
+    role: str, actor: str | None, source: str | None = None, reader: Reader = HERE
+) -> str:
     if role == ROLE_AGENT:
-        return "you (the agent) replied"
+        # A reply given on claude.ai was not this agent's, and reading it as
+        # its own words would make it stand by something it never said.
+        if source:
+            return f"Claude replied, on {SOURCE_NAMES.get(source, source)}"
+        return f"{reader.agent} replied"
     return f"{auth.display_name_for(actor)} said" if actor else "someone said"
 
 
@@ -647,6 +690,7 @@ def render_results(
     before: datetime | None = None,
     here: Collection[str] = (),
     reflecting: bool = False,
+    reader: Reader = HERE,
 ) -> str:
     """The text `mcp__chats__search` returns. Pure.
 
@@ -666,7 +710,7 @@ def render_results(
     for i, hit in enumerate(hits, start=1):
         lines.append(
             f"{i}. {_title(hit.title)} · {_day(hit.said_at)} · "
-            f"{_speaker(hit.role, hit.actor)}"
+            f"{_speaker(hit.role, hit.actor, hit.source, reader)}"
         )
         mark = _HERE_REFLECTION if reflecting else _HERE_CHAT
         this = mark if hit.conversation_id in here else ""
@@ -676,7 +720,9 @@ def render_results(
         if snippet:
             lines.append(_quoted(f"...{snippet}..."))
         lines.append("")
-    follow_up = _FOLLOW_UP.format(read=READ_TOOL) + ("" if reflecting else _LINK_HINT)
+    follow_up = _FOLLOW_UP.format(read=reader.read_tool)
+    if reader.links and not reflecting:
+        follow_up += _LINK_HINT
     return "\n".join(lines).rstrip() + "\n" + follow_up
 
 
@@ -697,7 +743,11 @@ _READ_HEADER = (
 
 
 async def read(
-    conversation_id: str, seq: int, span: int = DEFAULT_SPAN, part: int = 0
+    conversation_id: str,
+    seq: int,
+    span: int = DEFAULT_SPAN,
+    part: int = 0,
+    reader: Reader = HERE,
 ) -> str:
     """The text `mcp__chats__read` returns: the passages around one."""
     if _state != "ready" or _store is None:
@@ -710,7 +760,7 @@ async def read(
     except Exception:
         log.exception("could not read chat %s", conversation_id)
         return _UNAVAILABLE
-    return render_passages(chat, rows, conversation_id, seq, max(part, 0))
+    return render_passages(chat, rows, conversation_id, seq, max(part, 0), reader)
 
 
 def render_passages(
@@ -719,6 +769,7 @@ def render_passages(
     conversation_id: str,
     seq: int,
     part: int = 0,
+    reader: Reader = HERE,
 ) -> str:
     """Pure half of `read`.
 
@@ -726,7 +777,7 @@ def render_passages(
     message is several rows sharing a seq, and marking them all said nothing.
     """
     if chat is None:
-        return _NO_SUCH_CHAT.format(search=SEARCH_TOOL)
+        return _NO_SUCH_CHAT.format(search=reader.search_tool)
     title = _title(chat.get("title") or "")
     if not rows:
         return _NOTHING_THERE.format(title=title[:1].upper() + title[1:], seq=seq)
@@ -744,7 +795,7 @@ def render_passages(
         mark = "  <- the passage you asked for" if asked else ""
         lines.append(
             f"[{_addr(row['seq'], row['part'])}] {_day(row['said_at'])} · "
-            f"{_speaker(row['role'], row['actor'])}:{mark}"
+            f"{_speaker(row['role'], row['actor'], chat.get('source'), reader)}:{mark}"
         )
         lines.extend(
             f"   [{note}]" for note in _notes(row.get("outcome"), row.get("undone"))
@@ -762,7 +813,9 @@ def render_passages(
         earlier = ""
     more = last["part"] < (last.get("last_part") or 0)
     later = _addr(last["seq"], last["part"] + 1) if more else _addr(last["seq"] + 1, 0)
-    lines.append(f"To read on, call `{READ_TOOL}` again. {earlier}Later: {later}.")
+    lines.append(
+        f"To read on, call `{reader.read_tool}` again. {earlier}Later: {later}."
+    )
     return "\n".join(lines)
 
 

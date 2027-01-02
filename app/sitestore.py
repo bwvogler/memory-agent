@@ -898,11 +898,13 @@ async def save_version(
     by: str = "",
     turn_id: str | None = None,
     note: str = "",
+    base: int | None = None,
 ) -> dict[str, Any]:
     """A new version: what was given, and the rest carried from the last.
 
-    `statements` must already be through `check`. Returns the version, less
-    its HTML.
+    `statements` must already be through `check`. `base` is the version
+    `html` was made from, when it was made from one: if it is no longer the
+    newest, this refuses. Returns the version, less its HTML.
     """
     if html is not None and len(html.encode()) > sitesql.MAX_HTML_BYTES:
         msg = f"A site's page is at most {sitesql.MAX_HTML_BYTES // 1000} kB."
@@ -910,14 +912,7 @@ async def save_version(
     site = await get(name)
     async with kb.ledger_conn() as conn:
         # One writer per site at a time, so two saves cannot take the same n.
-        await conn.execute(
-            "SELECT 1 FROM public.sites WHERE id = $1 FOR UPDATE", site["id"]
-        )
-        last = await conn.fetchrow(
-            "SELECT n, html, statements FROM public.site_versions "
-            "WHERE site_id = $1 ORDER BY n DESC LIMIT 1",
-            site["id"],
-        )
+        last = await _lock_newest(conn, name, site["id"], base)
         n = (last["n"] if last else 0) + 1
         # The pool hands jsonb back as a dict and takes one (kb._register_codecs).
         carried = last["statements"] if last else {}
@@ -1122,6 +1117,33 @@ def done_proposing(token: contextvars.Token[Any]) -> None:
 
 # --- proposals: what a person is asked to publish ----------------------------------
 
+_NEWEST = (
+    "SELECT n, html, statements FROM public.site_versions "
+    "WHERE site_id = $1 ORDER BY n DESC LIMIT 1"
+)
+
+
+async def _lock_newest(
+    conn: asyncpg.Connection, name: str, site_id: int, expected: int | None
+) -> asyncpg.Record | None:
+    """The newest version, with the site held until the transaction ends.
+
+    `expected` is the version the caller worked from. If another has been
+    saved since, this refuses: no turn keeps two chats apart here, and
+    without it the later save drops the earlier one's change unseen.
+    """
+    await conn.execute("SELECT 1 FROM public.sites WHERE id = $1 FOR UPDATE", site_id)
+    last = await conn.fetchrow(_NEWEST, site_id)
+    if expected is not None and (last is None or last["n"] != expected):
+        msg = (
+            f"`{name}` was changed while this was being done: version {expected} "
+            f"is no longer its newest draft. Nothing was saved. Read the site "
+            "again and redo it."
+        )
+        raise tablestore.ConflictError(msg)
+    return last
+
+
 _PROPOSAL = """
 SELECT p.*, s.name AS site, s.slug, s.title FROM public.site_proposals p
 JOIN public.sites s ON s.id = p.site_id WHERE p.publish_id = $1
@@ -1140,7 +1162,7 @@ async def propose(
     turn_id: str | None = None,
     conversation_id: str | None = None,
 ) -> dict[str, Any]:
-    """Record a request to publish version `n`. Publishes nothing.
+    """Record a request to publish version `n`, the newest. Publishes nothing.
 
     With no restructure the statements must work against the tables as they
     are. With one they cannot be tried until it has run, which happens only
@@ -1172,6 +1194,8 @@ async def propose(
     site = await get(name)
     publish_id = secrets.token_hex(16)
     async with kb.ledger_conn() as conn:
+        # A draft saved since would have lapsed this request, had it existed.
+        await _lock_newest(conn, name, site["id"], n)
         await conn.execute(
             "UPDATE public.site_proposals SET decision = 'superseded', "
             "decided_at = now() WHERE site_id = $1 AND decision IS NULL",

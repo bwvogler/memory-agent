@@ -65,6 +65,16 @@ whether a deployment with embeddings on got no dense half (`fallback`).
 the agent went on to `Read` in the same turn. A message with no candidates
 leaves no event, so the summary counts lookups that found something or
 failed, not messages. Nothing draws the event yet.
+
+A chat held in another Claude app gets the same note (`find_outside`,
+docs/decisions/0034): its plugin's prompt hook sends each message here to be
+logged, and the answer to a hook can carry text to the model. Three things
+differ. Paths are the ones that server's `wiki_read` takes, not absolute
+ones. The event is kept with the held message and logged with the turn
+(app/outside.py), so it is written when the hook is answered: nothing tells
+this app whether that model was then shown the answer. And nothing reports
+what that model read, so `summarise` counts those pages as offered and
+leaves them out of every figure about reading (`unwatched`).
 """
 
 from __future__ import annotations
@@ -86,7 +96,7 @@ from .config import config
 from .conversations import conversations
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Mapping
 
     from .search import Candidate
     from .turns import Turn
@@ -316,12 +326,24 @@ def _clean(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
 
-def render_note(pages: Iterable[Page], guides: Iterable[str]) -> str:
-    """The model-only text. Absolute paths, since no tool call precedes it."""
+# What finds the pages a note left out, by who is reading it.
+_OUR_TOOLS = "`mcp__wiki__search`, Glob and Grep"
+_OUTSIDE_TOOLS = "`wiki_search`, `wiki_list` and `wiki_grep`"
+
+
+def render_note(
+    pages: Iterable[Page], guides: Iterable[str], *, outside: bool = False
+) -> str:
+    """The model-only text. Absolute paths, since no tool call precedes it.
+
+    For a chat held in another Claude app (`outside`) the paths are relative
+    to the wiki's root, which is what that server's `wiki_read` takes, and
+    the closing line names its tools.
+    """
     pages, guides = list(pages), list(guides)
     if not pages and not guides:
         return ""
-    root = kb.workspace_root()
+    root = PurePosixPath() if outside else kb.workspace_root()
     lines: list[str] = []
     if pages:
         lines.append(
@@ -345,8 +367,8 @@ def render_note(pages: Iterable[Page], guides: Iterable[str]) -> str:
     lines.extend(f"- {_clean(str(root / guide), 400)}" for guide in guides)
     lines.append(
         "This is a ranking of a few pages, not a listing, and no page is "
-        "offered twice in a conversation: `mcp__wiki__search`, Glob and Grep "
-        "find what it left out."
+        f"offered twice in a conversation: "
+        f"{_OUTSIDE_TOOLS if outside else _OUR_TOOLS} find what it left out."
     )
     return "\n".join(lines)
 
@@ -368,15 +390,19 @@ def event_payload(
     *,
     ms: int,
     fallback: bool,
+    outside: bool = False,
 ) -> str:
     """The `related` event: what was offered, and what the rule passed over.
 
     `ms` is how long the lookup took. `fallback` is a lookup with embeddings
     on that got no dense half - the embedding call was slow or refused - so
     `mode` alone need not be read against how the deployment is configured.
+    `outside` marks a lookup for a chat held in another Claude app, whose
+    reads nobody here sees.
     """
     return interact.json_event(
         turn_id=turn_id,
+        **_where(outside),
         status=OK,
         ms=ms,
         fallback=fallback,
@@ -399,11 +425,24 @@ def event_payload(
     )
 
 
-def failure_payload(turn_id: str, status: str, ms: int) -> str:
+def _where(outside: bool) -> dict[str, bool]:  # noqa: FBT001 - one flag, one key
+    """The key an event for a chat held elsewhere carries, and no other does."""
+    return {"outside": True} if outside else {}
+
+
+def failure_payload(
+    turn_id: str, status: str, ms: int, *, outside: bool = False
+) -> str:
     """The `related` event for a lookup that gave up: no page, so it uses
     none up, and the same keys as any other so nothing reading one trips."""
     return interact.json_event(
-        turn_id=turn_id, status=status, ms=ms, pages=[], guides=[], passed_over=[]
+        turn_id=turn_id,
+        **_where(outside),
+        status=status,
+        ms=ms,
+        pages=[],
+        guides=[],
+        passed_over=[],
     )
 
 
@@ -421,19 +460,29 @@ def _ms_since(started: float) -> int:
     return round((time.monotonic() - started) * 1000)
 
 
-async def _find(
-    turn: Turn, conversation_id: str, text: str, open_path: str, started: float
+async def _lookup(
+    conversation_id: str,
+    turn_id: str,
+    text: str,
+    *,
+    held: Callable[[], Awaitable[Iterable[str]]],
+    open_path: str,
+    started: float,
+    outside: bool = False,
 ) -> Found | None:
+    """One lookup, for a turn of ours or for a chat held elsewhere.
+
+    `held` answers with the `related` events that are in no log yet: notes
+    sent and not yet recorded, whose pages a second message must not be
+    offered again. Asked after the search and before the log is read: one
+    that is recorded during that read leaves there for a log already
+    answered, and asked afterwards it would be in neither.
+    """
     candidates = await search.candidates(text[:QUERY_CHARS], never=NEVER_OFFERED)
     if not candidates:
         return None
-    # Notes this turn has sent and the agent has not read yet are in no
-    # event (`hold`), and a second message sent before the first is read
-    # would be offered the same pages. Taken before the log is read: one the
-    # agent reads during that await leaves here for a log already answered,
-    # and taken afterwards it would be in neither.
-    held = offered_before((EVENT, h.event) for h in turn.related_unread.values())
-    seen = held | offered_before(
+    unlogged = offered_before((EVENT, event) for event in await held())
+    seen = unlogged | offered_before(
         await conversations.events_of_kinds(
             conversation_id, _OFFER_KINDS, mentioning=""
         )
@@ -451,15 +500,35 @@ async def _find(
     if not (offer.pages or guides or offer.passed_over):
         return None
     return Found(
-        note=render_note(offer.pages, guides),
+        note=render_note(offer.pages, guides, outside=outside),
         event=event_payload(
-            turn.id,
+            turn_id,
             offer,
             guides,
             candidates[0].terms,
             ms=_ms_since(started),
             fallback=search.status().get("state") == "hybrid" and not offer.dense,
+            outside=outside,
         ),
+    )
+
+
+async def _bounded(
+    lookup: Awaitable[Found | None], turn_id: str, started: float, *, outside: bool
+) -> Found | None:
+    """Rule 4: a lookup that is slow or raises is an event and no note."""
+    try:
+        async with asyncio.timeout(TIMEOUT_SECONDS):
+            return await lookup
+    except TimeoutError:
+        log.warning("related pages timed out; the message goes without them")
+        status = TIMED_OUT
+    except Exception:
+        log.exception("could not look up related pages")
+        status = FAILED
+    return Found(
+        note="",
+        event=failure_payload(turn_id, status, _ms_since(started), outside=outside),
     )
 
 
@@ -486,16 +555,60 @@ async def find(
         return None
     open_path = str((viewer_context or {}).get("path") or "")
     started = time.monotonic()
-    try:
-        async with asyncio.timeout(TIMEOUT_SECONDS):
-            return await _find(turn, conversation_id, text, open_path, started)
-    except TimeoutError:
-        log.warning("related pages timed out; the message goes without them")
-        status = TIMED_OUT
-    except Exception:
-        log.exception("could not look up related pages")
-        status = FAILED
-    return Found(note="", event=failure_payload(turn.id, status, _ms_since(started)))
+
+    async def unread() -> list[str]:
+        # Notes this turn has sent and the agent has not read yet are in no
+        # event (`hold`), and a second message sent before the first is read
+        # would be offered the same pages.
+        return [h.event for h in turn.related_unread.values()]
+
+    return await _bounded(
+        _lookup(
+            conversation_id,
+            turn.id,
+            text,
+            held=unread,
+            open_path=open_path,
+            started=started,
+        ),
+        turn.id,
+        started,
+        outside=False,
+    )
+
+
+async def find_outside(
+    conversation_id: str,
+    turn_id: str,
+    text: str,
+    *,
+    held: Callable[[], Awaitable[Iterable[str]]],
+) -> Found | None:
+    """What to put in front of a message sent in another Claude app, or None.
+
+    `find`'s rules, for a chat whose turn is not one of ours: no `Turn`, no
+    page open in a pane, and paths as that server's `wiki_read` takes them.
+    `held` is the events of this chat's messages still waiting for their
+    reply, which are in no log until the reply is. The caller keeps `event`
+    with the message (`outside.keep_related`). Never raises.
+    """
+    if config.related_max_pages <= 0 or not worth_asking(text):
+        return None
+    started = time.monotonic()
+    return await _bounded(
+        _lookup(
+            conversation_id,
+            turn_id,
+            text,
+            held=held,
+            open_path="",
+            started=started,
+            outside=True,
+        ),
+        turn_id,
+        started,
+        outside=True,
+    )
 
 
 def record(turn: Turn, found: Found | None) -> None:
@@ -620,11 +733,15 @@ def summarise(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     Two limits on what it can say. A message with no candidates left no
     event, so `lookups` is not messages. And an event keeps the first
     `PASSED_OVER_KEPT` candidates it passed over, not all of them.
+
+    A lookup for a chat held in another Claude app is counted everywhere but
+    in reading: nothing reports what that model read, so its pages and guides
+    are `unwatched`, and a rate of use is `read` over `pages - unwatched`.
     """
     outcomes: Counter[str] = Counter()
     modes: Counter[str] = Counter()
     times: list[float] = []
-    fell_back = with_offer = guides = guides_read = 0
+    fell_back = with_offer = guides = guides_read = guides_unwatched = 0
     by_why: dict[str, dict[str, Any]] = {}
     passed: dict[str, dict[str, Any]] = {}
     stamps: list[Any] = []
@@ -646,20 +763,29 @@ def summarise(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         if event.get("mode"):
             modes[str(event["mode"])] += 1
         fell_back += bool(event.get("fallback"))
-        read = _reads(row.get("tools") or ())
+        watched = not event.get("outside")
+        read = _reads(row.get("tools") or ()) if watched else frozenset()
         pages = [p for p in event.get("pages") or [] if isinstance(p, dict)]
         offered_guides = [str(g) for g in event.get("guides") or [] if g]
         with_offer += bool(pages or offered_guides)
         guides += len(offered_guides)
         guides_read += sum(as_read(g) in read for g in offered_guides)
+        guides_unwatched += 0 if watched else len(offered_guides)
         for page in pages:
             held = by_why.setdefault(
                 str(page.get("why") or "unknown"),
-                {"pages": 0, "read": 0, "distances": [], "read_distances": []},
+                {
+                    "pages": 0,
+                    "read": 0,
+                    "unwatched": 0,
+                    "distances": [],
+                    "read_distances": [],
+                },
             )
             was_read = as_read(str(page.get("path") or "")) in read
             held["pages"] += 1
             held["read"] += was_read
+            held["unwatched"] += not watched
             distance = _distance(page)
             if distance is not None:
                 held["distances"].append(distance)
@@ -691,12 +817,15 @@ def summarise(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             "lookups": with_offer,
             "pages": sum(h["pages"] for h in by_why.values()),
             "read": sum(h["read"] for h in by_why.values()),
+            "unwatched": sum(h["unwatched"] for h in by_why.values()),
             "guides": guides,
             "guides_read": guides_read,
+            "guides_unwatched": guides_unwatched,
             "by_why": {
                 why: {
                     "pages": h["pages"],
                     "read": h["read"],
+                    "unwatched": h["unwatched"],
                     "distance": _spread(h["distances"]),
                     "read_distance": _spread(h["read_distances"]),
                 }

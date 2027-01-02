@@ -1,4 +1,11 @@
-"""The four capabilities, reachable by a machine instead of a browser.
+"""The wiki and its capabilities, reachable by a machine instead of a browser.
+
+`ingest`, `query`, `lint` and `reflect` each run a real agent turn, paid for
+by this household's API key, and they are the whole of `/mcp`. The tools a
+chat held in another Claude app uses (reads, writes, the chat log) are a
+second server at `/mcp/chat`, in app/mcp_chat.py, so that a model working
+there is never offered one of these four. It shares this module's
+authentication and nothing else (docs/decisions/0034).
 
 `ingest`, `query`, `lint` and `reflect` already existed here - three as skills
 under `bootstrap/skills/`, one as `run_reflection` - but only as things a chat
@@ -127,6 +134,20 @@ def _identity() -> Identity:
         msg = "no authenticated caller in context"
         raise RuntimeError(msg)
     return caller
+
+
+def caller() -> Identity:
+    """Who is calling, for the second server built on this one's auth."""
+    return _identity()
+
+
+def is_person(identity: Identity) -> bool:
+    """Whether a household member signed in, rather than a service token.
+
+    By the token's own subject and not the email: a service token is mapped
+    onto a real member's address (`auth.verify`), so the two can share one.
+    """
+    return identity.subject.lower() not in config.mcp_client_ids
 
 
 def _text(turn: Turn) -> str:
@@ -269,8 +290,12 @@ async def reflect() -> dict[str, Any]:
     }
 
 
-async def _authenticate(request: Request) -> Identity:
-    """Verify a machine caller. **Header only - never the cookie.**
+async def _authenticate(request: Request, *, members: bool = False) -> Identity:
+    """Verify a caller. **Header only - never the cookie.**
+
+    `members` is which of the two surfaces is asking. False is this one, where
+    a person must be on MCP_OAUTH_EMAILS as well as in the household. True is
+    `/mcp/chat`, where being in the household is enough (see below).
 
     `auth.current_identity` accepts either the `Cf-Access-Jwt-Assertion` header or
     the `CF_Authorization` cookie, which is right for the browser UI and wrong
@@ -313,6 +338,14 @@ async def _authenticate(request: Request) -> Identity:
     # by auth.verify() skips this check; anyone else needs their real email on
     # this list. Empty by default, so an untouched deployment refuses every real
     # identity here exactly as before.
+    #
+    # None of that reasoning reaches /mcp/chat. It has no tool that starts a
+    # paid agent turn, a person is in the chat, and its writes can be reverted,
+    # so it gives a household member little they do not have in the web app.
+    # auth.verify() has already held the caller to the web app's own allowlist,
+    # and that is the whole gate there (docs/decisions/0034, last amendment).
+    if members:
+        return identity
     if identity.email != config.mcp_identity_email.lower() and (
         identity.email not in config.mcp_oauth_emails
     ):
@@ -332,17 +365,22 @@ async def session_manager() -> AsyncIterator[None]:
     a 500 on the surface's happy path, from a component that imported and
     mounted perfectly. `app/main.py`'s lifespan enters it.
 
-    Enterable **once per process**: the underlying manager raises if run twice,
-    and `mcp` is a module-level singleton. One process, one lifespan, so that is
-    not a production constraint - but it does mean only one test can enter it.
+    Enterable **once per process** for each server: the underlying manager
+    raises if run twice, and each is a module-level singleton. One process,
+    one lifespan, so that is not a production constraint - but it does mean
+    only one test can enter it.
     """
     async with mcp.session_manager.run():
         yield
 
 
-def asgi_app():
-    """The MCP app, wrapped in the authentication its mount point will not run."""
-    inner = mcp.streamable_http_app()
+def asgi_app(server: FastMCP | None = None, *, members: bool = False):
+    """An MCP app, wrapped in the authentication its mount point will not run.
+
+    This module's own server by default; app/mcp_chat.py passes its own, so
+    both surfaces are behind the one check. `members` is `_authenticate`'s.
+    """
+    inner = (server or mcp).streamable_http_app()
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -351,7 +389,7 @@ def asgi_app():
         # Built from the raw scope rather than injected, because this runs
         # outside the router that would normally have produced a Request.
         try:
-            identity = await _authenticate(Request(scope, receive))
+            identity = await _authenticate(Request(scope, receive), members=members)
         except Exception as exc:  # noqa: BLE001 - any failure is a refusal
             status = getattr(exc, "status_code", 403)
             detail = getattr(exc, "detail", "not authorised")
@@ -384,7 +422,10 @@ async def _refuse(send: Send, status: int, detail: str) -> None:
 
 
 def enabled() -> bool:
-    """True when a machine caller could actually authenticate.
+    """True when somebody could actually authenticate at `/mcp`.
+
+    `/mcp/chat` is not counted: any household member may sign in there, so it
+    is on wherever the web app is.
 
     Mounting the surface is harmless either way - every request is verified -
     but reporting this in /healthz is the difference between "MCP is off" and

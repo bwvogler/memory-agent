@@ -390,6 +390,17 @@ def failed_savepoints_since(since: float) -> list[str]:
     return [name for name, at in reversed(_failed) if at >= since]
 
 
+def forget_failed_savepoint(name: str) -> None:
+    """Drop a failure from that list, for a caller whose turn then wrote nothing.
+
+    A deployed turn runs without its savepoint, so a revert has to name it.
+    A write from a chat held elsewhere is refused instead
+    (app/outside_writes.py), and listing it would ask someone to confirm
+    undoing a turn that changed nothing. `/healthz` still counts the failure.
+    """
+    _failed[:] = [(n, at) for n, at in _failed if n != name]
+
+
 async def check_savepoint_head() -> dict[str, Any]:
     """At startup: does kb.git's HEAD name a commit git can actually read?
 
@@ -531,10 +542,18 @@ async def diff_since_savepoint(name: str) -> str:
     Call this BEFORE undoing: afterwards the working tree matches the
     savepoint and the diff is empty. It exists so a revert can record what was
     actually rolled back rather than just that something was.
+
+    Everything is staged first, for the reason `undo_to_savepoint` stages it:
+    git does not list a file it was never told about, so the pages the newest
+    turn created were deleted by the reset and missing from this summary of
+    it. If the staging fails the diff is what it was before.
     """
     target = await _savepoint_sha(name)
     if not target:
         return ""
+    rc, _, err = await _run(*_git_args(), "add", "-A")
+    if rc != 0:
+        log.warning("could not stage the workspace before a diff: %s", err)
     rc, out, _ = await _run(*_git_args(), "diff", "--stat", target)
     return out.strip() if rc == 0 else ""
 
@@ -557,11 +576,29 @@ async def file_at_savepoint(name: str, path: Path) -> str | None:
 
 
 async def undo_to_savepoint(name: str) -> bool:
-    """Roll the knowledge base back to a named savepoint via git reset."""
+    """Roll the knowledge base back to a named savepoint via git reset.
+
+    Everything is staged first, and that is what makes the reset take a page
+    created since the savepoint: `reset --hard` removes a file the index
+    knows and the target does not, and leaves one git has never been told
+    about. Without it, reverting the newest turn put back every page it
+    changed and kept every page it made - measured on the real stack, where
+    the page a reverted turn wrote was still in the tree. A turn further back
+    did not show it, because a later savepoint had staged its pages. If the
+    staging fails the reset still runs, and does what it did before.
+    """
     target = await _savepoint_sha(name)
     if not target:
         log.warning("savepoint %s not found in git history", name)
         return False
+    rc, _, err = await _run(*_git_args(), "add", "-A")
+    if rc != 0:
+        log.warning(
+            "could not stage the workspace before reverting to %s, so pages "
+            "created since then will be left in place: %s",
+            name,
+            err,
+        )
     rc2, _, err = await _run(
         *_git_args(), "reset", "--hard", target, timeout=RESET_TIMEOUT_SECONDS
     )

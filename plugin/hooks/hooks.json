@@ -1,0 +1,65 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "compact|clear",
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:household-wiki:wiki",
+            "tool": "session_context",
+            "timeout": 30,
+            "input": {
+              "source": "claude",
+              "chat": "${session_id}",
+              "hook": "SessionStart",
+              "contract": 1
+            }
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:household-wiki:wiki",
+            "tool": "log_turn",
+            "timeout": 30,
+            "input": {
+              "source": "claude",
+              "chat": "${session_id}",
+              "turn": "${prompt_id}",
+              "message": "${prompt}",
+              "hook": "UserPromptSubmit",
+              "contract": 1
+            }
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:household-wiki:wiki",
+            "tool": "log_turn",
+            "timeout": 30,
+            "input": {
+              "source": "claude",
+              "chat": "${session_id}",
+              "turn": "${prompt_id}",
+              "reply": "${last_assistant_message}",
+              "model": "${model}",
+              "effort": "${effort.level}",
+              "hook": "Stop",
+              "contract": 1
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

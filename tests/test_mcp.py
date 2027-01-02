@@ -18,7 +18,14 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from app import auth, mcp_server
+from app import (
+    auth,
+    mcp_chat,
+    mcp_server,
+    outside_data,
+    sitestore,
+    tablestore,
+)
 from app.main import app
 from app.turns import Turn, TurnState
 
@@ -168,16 +175,60 @@ def test_mcp_reports_on_when_a_caller_could_authenticate(monkeypatch):
 # --- the tools --------------------------------------------------------------
 
 
-def test_all_four_capabilities_are_exposed():
+# Each of these runs a turn on this household's API key, and they are all of
+# /mcp.
+TURNS = {"ingest", "query", "lint", "reflect"}
+# What a chat held in another Claude app is served, at /mcp/chat, where none
+# of the four above exists to be called by mistake (docs/decisions/0034).
+CHAT = {
+    "session_context",
+    "wiki_search",
+    "wiki_read",
+    "wiki_list",
+    "wiki_grep",
+    "wiki_write",
+    "wiki_edit",
+    "tasks_list",
+    "tasks_add",
+    "tasks_update",
+    "tasks_note",
+    "chats_search",
+    "chats_read",
+    "log_turn",
+}
+
+
+def test_every_capability_is_exposed_and_nothing_else():
     tools = asyncio.run(mcp_server.mcp.list_tools())
 
-    assert {t.name for t in tools} == {"ingest", "query", "lint", "reflect"}
+    assert {t.name for t in tools} == TURNS
+
+
+def test_a_chat_elsewhere_is_never_offered_a_tool_that_starts_a_paid_turn():
+    tools = asyncio.run(mcp_chat.mcp.list_tools())
+
+    assert {t.name for t in tools} == CHAT
+    assert not CHAT & TURNS
+
+
+def test_tables_and_sites_are_listed_only_where_the_household_has_them(monkeypatch):
+    def listed():
+        return {t.name for t in asyncio.run(mcp_chat.mcp.list_tools())}
+
+    tables_here = {n for n in outside_data.NAMES if n.startswith("tables_")}
+    monkeypatch.setattr(tablestore, "ready", lambda: True)
+    assert listed() == CHAT | tables_here
+
+    monkeypatch.setattr(sitestore, "ready", lambda: True)
+    assert listed() == CHAT | outside_data.NAMES
+    assert not outside_data.NAMES & TURNS
 
 
 def test_every_tool_says_what_it_is_for():
     """A tool with no description is a tool no client will ever choose."""
-    for tool in asyncio.run(mcp_server.mcp.list_tools()):
-        assert tool.description, tool.name
+    for server in (mcp_server.mcp, mcp_chat.mcp):
+        for tool in asyncio.run(server.list_tools()):
+            assert tool.description, tool.name
 
 
 def test_a_tool_call_runs_a_real_non_interactive_turn(monkeypatch):
@@ -349,59 +400,109 @@ def test_the_tools_are_reachable_over_the_real_asgi_mount(monkeypatch):
     `app/main.py` - without it this request fails with "Task group is not
     initialized", a 500 on the happy path from code that imports perfectly.
 
-    **This is the only test that may enter `session_manager()`.**
+    **This is the only test that may enter either `session_manager()`.**
     `StreamableHTTPSessionManager.run()` raises if called twice on one instance,
-    and `mcp` is a module-level singleton, so a second test doing the same thing
-    fails on whichever runs second. That is fine in production - one process, one
-    lifespan - and it is why this covers the startup rather than a separate test.
+    and each server is a module-level singleton, so a second test doing the same
+    thing fails on whichever runs second. That is fine in production - one
+    process, one lifespan - and it is why this covers the startup, and both
+    servers, rather than a test apiece.
+
+    /mcp/chat is the case a mount gets wrong quietly: it sits under /mcp's
+    prefix, so mounted second its requests reach the wrong server and 404, and
+    without its slash it matches /mcp's mount and never its own.
     """
     # The middleware still runs; this takes its dev-bypass branch so the test is
     # about routing and startup. Header enforcement is covered on its own below.
     _config(monkeypatch, mcp_server, dev_bypass_auth=True)
 
-    async def scenario() -> set[str]:
+    accept = {"Accept": "application/json, text/event-stream"}
+
+    async def opened_at(
+        client: httpx.AsyncClient, path: str, headers: dict[str, str]
+    ) -> httpx.Response:
+        return await client.post(
+            path,
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "probe", "version": "1"},
+                },
+            },
+        )
+
+    async def tools_at(client: httpx.AsyncClient, path: str) -> set[str]:
+        headers = dict(accept)
+        opened = await opened_at(client, path, headers)
+        assert opened.status_code == 200, opened.text
+        session = opened.headers.get("mcp-session-id")
+        assert session, "no session id; the session manager did not start"
+        headers["mcp-session-id"] = session
+        await client.post(
+            path,
+            headers=headers,
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        listed = await client.post(
+            path,
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        )
+        assert listed.status_code == 200, listed.text
+        for line in listed.text.splitlines():
+            if line.startswith("data: "):
+                payload = json.loads(line[len("data: ") :])
+                return {t["name"] for t in payload["result"]["tools"]}
+        pytest.fail(f"no data frame in the response: {listed.text[:300]}")
+
+    async def member(token: str) -> auth.Identity:
+        return auth.Identity(email="person@example.com", subject="abc")
+
+    async def gates(client: httpx.AsyncClient) -> tuple[int, int]:
+        """A member who is on no MCP list, at each path as main.py mounts it."""
+        _config(
+            monkeypatch,
+            mcp_server,
+            dev_bypass_auth=False,
+            mcp_identity_email="",
+            mcp_oauth_emails=[],
+        )
+        monkeypatch.setattr(mcp_server.auth, "verify", member)
+        headers = {**accept, "Cf-Access-Jwt-Assertion": "tok"}
+        return (
+            (await opened_at(client, "/mcp/", headers)).status_code,
+            (await opened_at(client, "/mcp/chat/", headers)).status_code,
+        )
+
+    async def scenario() -> tuple[set[str], set[str], httpx.Response, tuple[int, int]]:
         transport = httpx.ASGITransport(app=app)
-        headers = {"Accept": "application/json, text/event-stream"}
         async with (
             mcp_server.session_manager(),
+            mcp_chat.session_manager(),
             httpx.AsyncClient(transport=transport, base_url="http://probe") as client,
         ):
-            opened = await client.post(
-                "/mcp/",
-                headers=headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2025-06-18",
-                        "capabilities": {},
-                        "clientInfo": {"name": "probe", "version": "1"},
-                    },
-                },
+            return (
+                await tools_at(client, "/mcp/"),
+                await tools_at(client, "/mcp/chat/"),
+                await client.post("/mcp/chat", json={}),
+                await gates(client),
             )
-            assert opened.status_code == 200, opened.text
-            session = opened.headers.get("mcp-session-id")
-            assert session, "no session id; the session manager did not start"
-            headers["mcp-session-id"] = session
-            await client.post(
-                "/mcp/",
-                headers=headers,
-                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-            )
-            listed = await client.post(
-                "/mcp/",
-                headers=headers,
-                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-            )
-            assert listed.status_code == 200, listed.text
-            for line in listed.text.splitlines():
-                if line.startswith("data: "):
-                    payload = json.loads(line[len("data: ") :])
-                    return {t["name"] for t in payload["result"]["tools"]}
-            pytest.fail(f"no data frame in the response: {listed.text[:300]}")
 
-    assert asyncio.run(scenario()) == {"ingest", "query", "lint", "reflect"}
+    machine, chat, bare, (at_turns, at_chat) = asyncio.run(scenario())
+
+    assert machine == TURNS
+    assert chat == CHAT
+    # The address a person pastes has no slash. 307 keeps the method and body.
+    assert bare.status_code == 307
+    assert bare.headers["location"].endswith("/mcp/chat/")
+    # Each path has its own gate, not only its own tools: swapped, the paid
+    # tools would be open to every member and this would still route.
+    assert at_turns == 403
+    assert at_chat == 200
 
 
 # --- the cookie is deliberately not accepted here ---------------------------
@@ -480,6 +581,75 @@ def test_a_real_identity_not_on_the_oauth_allowlist_is_refused(monkeypatch):
 
     assert caught.value.status_code == 403
     assert "person@example.com" in str(caught.value.detail)
+
+
+def test_any_household_member_may_sign_in_at_the_chat_address(monkeypatch):
+    """One identity, one unset list: in at /mcp/chat, refused at /mcp.
+
+    Through the two wrapped apps rather than `_authenticate`, because which
+    surface is which is an argument each mount passes.
+    """
+    _config(
+        monkeypatch,
+        mcp_server,
+        dev_bypass_auth=False,
+        mcp_identity_email="",
+        mcp_oauth_emails=[],
+    )
+
+    async def fake_verify(token):
+        return auth.Identity(email="person@example.com", subject="abc")
+
+    monkeypatch.setattr(mcp_server.auth, "verify", fake_verify)
+    reached = []
+
+    class Stub:
+        def __init__(self, name):
+            self.name = name
+
+        def streamable_http_app(self):
+            async def inner(scope, receive, send):
+                reached.append((self.name, mcp_server.caller().email))
+                await mcp_server._refuse(send, 200, "reached")
+
+            return inner
+
+    monkeypatch.setattr(mcp_server, "mcp", Stub("turns"))
+    monkeypatch.setattr(mcp_chat, "mcp", Stub("chat"))
+
+    async def post(app, headers):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://probe"
+        ) as client:
+            return (await client.post("/", headers=headers)).status_code
+
+    signed_in = {"Cf-Access-Jwt-Assertion": "tok"}
+    assert asyncio.run(post(mcp_chat.asgi_app(), signed_in)) == 200
+    assert asyncio.run(post(mcp_server.asgi_app(), signed_in)) == 403
+    # Open to members is not open to a browser's ambient cookie.
+    cookie = {"Cookie": "CF_Authorization=tok"}
+    assert asyncio.run(post(mcp_chat.asgi_app(), cookie)) == 403
+    assert reached == [("chat", "person@example.com")]
+
+
+def test_someone_outside_the_household_is_refused_at_the_chat_address(monkeypatch):
+    """The web app's allowlist is the whole gate there, so it must be asked."""
+    _config(monkeypatch, mcp_server, dev_bypass_auth=False)
+
+    async def refuse(token):
+        raise HTTPException(403, "'stranger@example.com' is not on the allowlist")
+
+    monkeypatch.setattr(mcp_server.auth, "verify", refuse)
+
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(
+            mcp_server._authenticate(
+                _request({"Cf-Access-Jwt-Assertion": "tok"}), members=True
+            )
+        )
+
+    assert caught.value.status_code == 403
 
 
 def test_a_service_token_caller_is_unaffected_by_the_oauth_allowlist(monkeypatch):

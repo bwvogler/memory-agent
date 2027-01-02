@@ -1,0 +1,9 @@
+{
+  "name": "household-wiki",
+  "version": "0.0.0",
+  "description": "Your household's wiki in Claude: read it, write to it, file tasks, and have the chat logged beside the ones held in the household's own app.",
+  "author": {
+    "name": "memory-agent"
+  },
+  "license": "MIT"
+}

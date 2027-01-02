@@ -447,6 +447,65 @@ async def main():
             await sitestore.unpublish("library")
             out["after_unpublish"] = (await run(public, slug, ann, "items"))["error"]
 
+            # --- the same, from a chat in another Claude app --------------------
+            # Through the /mcp/chat server's own tools, as the person signed in.
+            from app import mcp_chat, mcp_server
+            from app.auth import Identity
+            mcp_server._caller.set(Identity(email="ann@example.com", subject="a-person"))
+
+            async def chat(tool, **args):
+                return (await mcp_chat.mcp.call_tool(tool, args))[0][0].text
+
+            out["outside_listed"] = sorted(
+                t.name for t in await mcp_chat.mcp.list_tools()
+                if t.name.startswith(("tables_", "sites_")))
+            out["outside_change"] = await chat(
+                "tables_run", summary="A table for plants",
+                sql="CREATE TABLE plants (id bigint GENERATED ALWAYS AS IDENTITY "
+                    "PRIMARY KEY, name text, taken_by text); "
+                    "INSERT INTO plants (name) VALUES ('fern')")
+            out["outside_actor"] = await owner.fetchval(
+                "SELECT actor FROM public.table_changes ORDER BY id DESC LIMIT 1")
+            out["outside_rows"] = await chat(
+                "tables_query", sql="SELECT name FROM plants")
+            out["outside_wiki"] = await chat(
+                "tables_query", sql="SELECT body FROM tigerfs.memory")
+            await chat("sites_create", name="plants", title="Plants")
+            await chat("sites_set_statements", name="plants", statements=[
+                {"name": "all", "kind": "read", "sql": "SELECT id, name FROM plants"},
+                {"name": "take", "kind": "write", "params": {"id": "bigint"},
+                 "sql": "UPDATE plants SET taken_by = :visitor "
+                        "WHERE id = :id AND taken_by IS NULL"}])
+            await chat("sites_write", name="plants", html="<h1>Plants</h1>")
+            await chat("sites_edit", name="plants",
+                       edits=[{"old": "Plants", "new": "Spare plants"}])
+            # Two chats edit the same draft at once: one is saved, and the
+            # other is told, rather than both being told and one being lost.
+            edited = await asyncio.gather(
+                chat("sites_edit", name="plants",
+                     edits=[{"old": "<h1>", "new": "<h1>Our "}]),
+                chat("sites_edit", name="plants",
+                     edits=[{"old": "</h1>", "new": "</h1><p>Free</p>"}]))
+            out["outside_edits_at_once"] = sorted(
+                "saved" if "Saved as draft" in said
+                else "refused" if "no longer its newest draft" in said
+                else said for said in edited)
+            newest = (await sitestore.version("plants"))["n"]
+            out["outside_stale_request"] = await refused(
+                sitestore.propose("plants", newest - 1))
+            out["outside_asked"] = await chat(
+                "sites_propose_publish", name="plants", audience="link")
+            drafted = await sitestore.get("plants")
+            out["outside_state"] = [drafted["state"], drafted["published_version"]]
+            out["outside_before"] = (
+                await run(public, drafted["slug"], ann, "all"))["error"]
+            waiting = await sitestore.pending("plants")
+            await sitestore.approve(waiting, by="laura")
+            out["outside_after"] = (
+                await run(public, drafted["slug"], ann, "all")).get("ok")
+            await sitestore.unpublish("plants")
+            await chat("tables_run", sql="DROP TABLE plants", summary="Tidy up")
+
             # --- held to its plan's tables, whatever its text does -------------
             # The checks on a statement's text have been got round four
             # times. So these statements are written straight into the
@@ -875,3 +934,21 @@ def test_every_table_is_guarded_and_one_already_right_is_left_alone(site):
         "things": [True, 4, True],
     }
     assert site["guard_left_to_fix"] == []
+
+
+def test_a_chat_in_another_claude_app_drafts_and_cannot_publish(site):
+    """The whole path through /mcp/chat's tools, against a real database: a
+    table, a site on it and a request, and nothing public until a person in
+    the household's app says so."""
+    assert len(site["outside_listed"]) == 12
+    assert "Tables view" in site["outside_change"]
+    assert site["outside_actor"] == "ann@example.com"
+    assert "fern" in site["outside_rows"]
+    assert "fern" not in site["outside_wiki"]
+    assert "permission denied" in site["outside_wiki"]
+    assert "NOTHING IS PUBLISHED" in site["outside_asked"]
+    assert site["outside_edits_at_once"] == ["refused", "saved"]
+    assert site["outside_stale_request"].startswith("ConflictError")
+    assert site["outside_state"] == ["draft", None]
+    assert site["outside_before"] == site["after_unpublish"]
+    assert site["outside_after"] is True
