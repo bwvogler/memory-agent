@@ -468,6 +468,84 @@ def test_a_reply_that_never_comes_does_not_keep_the_write_out_of_the_app(
     assert (done["wrote"], done["no_reply"]) == (True, True)
 
 
+async def _looked() -> None:
+    """Let the loop that looks for an overdue reply run until it stops."""
+    looking = outside_writes._settling
+    assert looking is not None, "nothing started the look for an overdue reply"
+    await asyncio.wait_for(asyncio.shield(looking), timeout=20)
+
+
+def test_the_clock_ending_a_turn_starts_the_look_for_its_reply(world, monkeypatch):
+    """Nothing calls `settle_written` but its loop, so the loop has to be
+    started by the thing that leaves a turn waiting."""
+    monkeypatch.setattr(outside_writes, "SETTLE_STEP_SECONDS", 0.01)
+    monkeypatch.setattr(outside_writes, "REPLY_WINDOW_SECONDS", 0)
+
+    async def scenario(store, state):
+        conversation, _ = _ids()
+        await _log(message="add it")
+        await outside_writes.write(ANA, "wiki/a.md", "a")
+        state["clock"].now += 10_000
+        await outside_writes.end_if_idle()
+        await _looked()
+        return await _events(store, conversation)
+
+    events = world(scenario)
+
+    assert [k for k, _ in events] == [
+        "user_message",
+        "tool_use",
+        "tool_result",
+        "turn_done",
+    ]
+
+
+def test_a_restart_starts_the_look_for_a_reply_the_last_process_waited_on(
+    world, monkeypatch
+):
+    """Its tool lines went with that process. That it wrote did not."""
+    monkeypatch.setattr(outside_writes, "SETTLE_STEP_SECONDS", 0.01)
+    monkeypatch.setattr(outside_writes, "REPLY_WINDOW_SECONDS", 0)
+
+    async def scenario(store, _state):
+        conversation, turn_id = _ids()
+        await _log(message="add it")
+        await store.create_conversation_turn(turn_id, conversation, ANA, "outside")
+        await outside_writes.close_orphaned()
+        await _looked()
+        return await _events(store, conversation)
+
+    events = world(scenario)
+
+    assert [k for k, _ in events] == ["user_message", "turn_done"]
+    assert dict(events)["turn_done"]["wrote"] is True
+
+
+def test_an_overdue_message_does_not_end_the_writing_it_is_still_doing(
+    world, monkeypatch
+):
+    """A long turn whose message is past the window while its first stretch
+    is still open. Written off now, the instance would be let go under a
+    model that is still writing, and its next page would have no turn."""
+
+    async def scenario(store, state):
+        conversation, _ = _ids()
+        await _log(message="add two pages")
+        await outside_writes.write(ANA, "wiki/a.md", "a")
+        turn = state["registry"].running()
+        monkeypatch.setattr(outside_writes, "REPLY_WINDOW_SECONDS", 0)
+        waiting = await outside_writes.settle_written()
+        logged = await _events(store, conversation)
+        await outside_writes.write(ANA, "wiki/b.md", "b")
+        return waiting, logged, turn, state
+
+    waiting, logged, turn, state = world(scenario)
+
+    assert (waiting, logged) == (False, [])
+    assert state["registry"].running() is turn
+    assert len(state["savepoints"]) == 1
+
+
 def test_a_turn_that_only_talked_is_not_written_off_early(world, monkeypatch):
     """What was said can wait a day for its reply. Only a write cannot."""
 
@@ -510,7 +588,7 @@ def test_more_writing_after_the_clock_ended_it_is_a_turn_of_its_own(world):
     said = [data["text"] for kind, data in events if kind == "user_message"]
     # This chat is logged, so the stand-in must not say that it is not.
     assert "not logged" not in said[1]
-    assert "in the turn above" in said[1]
+    assert "during a turn in this chat" in said[1]
 
 
 def test_writing_off_a_turn_does_not_end_writes_still_going_on_in_it(

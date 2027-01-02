@@ -365,7 +365,12 @@ chat that is. It has its own words now. And the reply did not end that
 second stretch, so the instance stayed held until the clock ran out again;
 it does now, and the stretch is logged behind the turn it follows so the
 chat reads in order. Only a reply does this: a turn written off as
-unanswered ends nothing that is still writing.
+unanswered ends nothing that is still writing. When the clock ends the
+later stretch before the reply comes, it is logged at once, which puts it
+ahead of a turn still waiting for its reply: the second page is shown above
+the first. Its words therefore name no position. Holding it back until its
+turn is logged would keep it in memory, where a restart loses it, and a
+write nobody is shown is the worse of the two.
 
 **A refused write is not listed by Revert.** Rule 1 refuses a write with no
 savepoint, but the failure stayed in the list a revert reads to name turns
@@ -387,5 +392,7 @@ alters nothing existing; `conversations` gains two nullable columns. An
 image from before them cannot tell a logged chat from one held here, so
 after a rollback such a chat is listed as an ordinary one.
 
-Each change has a test that fails without it. Nothing here was run against
-a real mount or a real session.
+Each change has a test that fails without it, and so do the two places
+that start the look for an overdue reply and the filter that keeps it off a
+turn still writing: the second review found the suite passed with all three
+removed. Nothing here was run against a real mount or a real session.

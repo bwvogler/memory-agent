@@ -86,10 +86,14 @@ UNLOGGED_MESSAGE = (
     "These pages were written from {app}. That chat is not logged here, so "
     "what was asked is not known."
 )
+# Names no position in the chat. A reply ends such a stretch and it is
+# logged behind its turn; the clock can end it first, and then it is logged
+# at once, ahead of a turn still waiting for its reply. Holding it back until
+# that turn is logged would keep it in memory, where a restart loses it.
 CONTINUED_MESSAGE = (
-    "More pages were written from {app} in the turn above, after it had gone "
-    "quiet for a while. They are shown separately so that they can be undone "
-    "by themselves."
+    "More pages were written from {app} during a turn in this chat, after it "
+    "had gone quiet for a while. They are shown separately so that they can "
+    "be undone by themselves."
 )
 CUT_OFF_MESSAGE = (
     "Pages were written from {app} and the server restarted before the turn "
