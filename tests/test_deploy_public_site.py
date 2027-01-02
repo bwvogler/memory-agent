@@ -20,8 +20,15 @@ SCRIPT = REPO / "deploy" / "bin" / "deploy_public_site.sh"
 SHA = "a" * 40
 OTHER = "b" * 40
 
+GOOGLE = {"GOOGLE_CLIENT_ID": "an-id", "GOOGLE_CLIENT_SECRET": "s3cret"}
+
 FLYCTL = """#!/bin/sh
 echo "flyctl $*" >> "$CALLS"
+if [ "$1" = secrets ]; then
+  [ -e "$FAIL_STAGE" ] && exit 1
+  cat >> "$STAGED"
+  exit 0
+fi
 [ -e "$FAIL_DEPLOY" ] && exit 1
 touch "$DEPLOYED"
 exit 0
@@ -79,6 +86,8 @@ class Stage:
             "CALLS": str(self.calls),
             "DEPLOYED": str(tmp_path / "deployed"),
             "FAIL_DEPLOY": str(tmp_path / "fail-deploy"),
+            "FAIL_STAGE": str(tmp_path / "fail-stage"),
+            "STAGED": str(tmp_path / "staged"),
             "BEFORE": str(self.before),
             "AFTER": str(self.after),
             "HEADS": str(self.heads),
@@ -91,7 +100,7 @@ class Stage:
             "VERIFY_INTERVAL": "0",
             "VERIFY_TRIES": "2",
         }
-        for unset in ("FLY_REGION", "CONFIG_REPO", "TOKEN_HINT"):
+        for unset in ("FLY_REGION", "CONFIG_REPO", "TOKEN_HINT", *GOOGLE):
             self.env.pop(unset, None)
         self.before.write_text(json.dumps(_healthy(commit=OTHER)))
         self.after.write_text(json.dumps(_healthy()))
@@ -203,3 +212,39 @@ def test_an_app_that_never_answers_is_a_failure(stage):
     result = stage.run()
     assert result.returncode == 1
     assert "never answered ok" in result.stdout
+
+
+def test_the_google_client_is_staged_through_stdin_before_the_deploy(stage):
+    result = stage.run(**GOOGLE)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (stage.dir / "staged").read_text() == (
+        "GOOGLE_CLIENT_ID=an-id\nGOOGLE_CLIENT_SECRET=s3cret\n"
+    )
+    staged, again, deploy = stage.called("flyctl")
+    assert staged == again == "flyctl secrets import --stage -a sites-app"
+    assert deploy.startswith("flyctl deploy")
+    # Never an argument, and never echoed.
+    assert "s3cret" not in stage.calls.read_text()
+    assert "s3cret" not in result.stdout + result.stderr
+
+
+def test_a_client_that_is_not_set_here_stages_nothing(stage):
+    # An operator may have set it on Fly by hand, and a deploy must not
+    # replace that with an empty value.
+    assert stage.run(GOOGLE_CLIENT_ID="", GOOGLE_CLIENT_SECRET="").returncode == 0
+    assert stage.called("flyctl secrets") == []
+
+
+def test_a_client_that_cannot_be_staged_stops_the_deploy(stage):
+    (stage.dir / "fail-stage").touch()
+    result = stage.run(**GOOGLE)
+    assert result.returncode == 1
+    assert stage.called("flyctl deploy") == []
+    assert "s3cret" not in result.stdout + result.stderr
+
+
+def test_the_template_hands_the_script_the_client():
+    template = REPO / "deploy" / "operator-template" / ".github" / "workflows"
+    workflow = (template / "deploy.yml").read_text()
+    for name in GOOGLE:
+        assert f"{name}: ${{{{ secrets.{name} }}}}" in workflow

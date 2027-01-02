@@ -179,8 +179,18 @@ there answer "not found".
 1. Add to `operator.json`:
 
    ```json
-   "public_site": { "fly_app": "memory-agent-sites-yourname" }
+   "public_site": {
+     "fly_app": "memory-agent-sites-yourname",
+     "service_name": "Example pages",
+     "contact_email": "pages@example.org"
+   }
    ```
+
+   `service_name` and `contact_email` are what the app's home page (`/`) and
+   its privacy policy (`/privacy`) say. The name has to be the app name on
+   your Google consent screen, word for word. The address is public, and
+   visitors are told to write there to have what is kept about them deleted,
+   so use one you read. Without it the app runs but nobody can sign in.
 
    `fly_app` must be free across all of Fly. Visitors reach it at
    `sites.<zone>`; set `hostname` for another name, and `fly_region` if it
@@ -201,11 +211,19 @@ there answer "not found".
    set up the consent screen for
    **External** users with the scopes `openid`, `email` and `profile`, and
    **publish** it (left in Testing, only the test users you list can sign
-   in). Then create an OAuth client of type **Web application** whose
+   in). Its home page is `https://<hostname>` and its privacy policy
+   `https://<hostname>/privacy`. To have the consent screen show the app's
+   name and not only its domain, verify the branding there; Google asks
+   that the root domain (`<zone>`, not the subdomain) be verified in Search
+   Console by an owner of the project. Then create an OAuth client of type **Web application** whose
    authorized redirect URI is the `google_redirect` the apply printed:
    `https://<hostname>/auth/callback`.
 
-4. Give the app the client, from your own machine:
+4. Save the client as two secrets of this repository (Settings, Secrets and
+   variables, Actions), named `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+   A browser is enough. The next deploy of the public app copies them to
+   Fly. To replace one, change it here and do step 5 again. Or set them on
+   Fly yourself and leave them out here:
 
    ```bash
    fly secrets set --stage GOOGLE_CLIENT_ID=<id> GOOGLE_CLIENT_SECRET=<secret> -a <fly_app>
@@ -237,6 +255,25 @@ A household Terraform does not make can use the same scripts by hand
 (`app/deploy/bin/table_roles.sh`; its header lists what it reads). List its
 wiki's origin under `public_site.preview_origins` so a preview may be shown
 there.
+
+**Read `https://<hostname>/privacy` before you publish anything**: you are the
+one making those statements. They describe what the code stores, and they
+promise that you delete someone's record when they ask. There is no button
+for that yet. For each household whose page they opened, in this order:
+
+1. Look up and note their id, in the household's wiki database as its owner:
+   `SELECT id, email, name FROM public.site_visitors WHERE email = lower('...');`
+2. Ask the household, or its agent, to delete what they put on its pages.
+   Those rows hold `v<id>`, and sometimes their name or address.
+3. Put the address in a copy of `app/scripts/forget-site-visitor.sql` and run
+   it with `psql`, as the owner. It deletes their record, takes their address
+   off every list of invited people, and clears the household's history of
+   table changes, which otherwise keeps the rows step 2 deleted. That also
+   means no earlier table change can be undone.
+
+The log of what they opened stays, tied to nobody, and goes after 180 days.
+Chats with the agent and pages it wrote are not searched, and the policy says
+so.
 
 Taking a household down does not yet remove its connection string from the
 public app. Afterwards:

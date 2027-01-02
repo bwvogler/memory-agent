@@ -7,9 +7,9 @@
 # module stages on it (deploy/bin/table_roles.sh).
 #
 # Two settings are left for a person, because Google has no API for making
-# an ordinary sign-in client: GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, set
-# once with `fly secrets set`. deploy/operator-template/README.md has the
-# steps.
+# an ordinary sign-in client: GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, saved
+# as secrets of the operator's repository and staged by the app's next deploy.
+# deploy/operator-template/README.md has the steps.
 
 locals {
   hostname = coalesce(var.site.hostname, "sites.${var.operator.zone}")
@@ -27,6 +27,9 @@ locals {
     # The wikis allowed to show a preview in a frame. A published site is
     # framed by nobody.
     length(local.origins) == 0 ? {} : { PREVIEW_ANCESTORS = join(" ", local.origins) },
+    # What / and /privacy say the service is called and who to write to.
+    var.site.service_name == null ? {} : { SERVICE_NAME = var.site.service_name },
+    var.site.contact_email == null ? {} : { CONTACT_EMAIL = var.site.contact_email },
   )
 }
 

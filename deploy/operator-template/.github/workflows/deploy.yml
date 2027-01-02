@@ -206,4 +206,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TOKEN_HINT: the repository secret FLY_API_TOKEN_PUBLIC_SITE
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN_PUBLIC_SITE }}
+          # The Google sign-in client. Each is staged on Fly if it is set.
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
         run: deploy/bin/deploy_public_site.sh

@@ -44,6 +44,7 @@ VERIFY_INTERVAL="${VERIFY_INTERVAL:-15}"
 
 # Optional secrets the app reads, kept beside the deploy token so a key is
 # entered once, in GitHub, and never typed into a shell.
+# shellcheck disable=SC2034 # read by stage_secrets, in deploy_lib.sh
 OPTIONAL_SECRETS=(TYPESAFE_API_KEY)
 
 # What every deploy shares: the checks that this run is still the one that
@@ -75,35 +76,6 @@ wait_idle() {
     fi
     echo "A turn is running; checking again in ${IDLE_INTERVAL}s."
     sleep "$IDLE_INTERVAL"
-  done
-}
-
-# Staged, not set: `--stage` saves the value without touching the machine, and
-# the `flyctl deploy` below is what applies it - so this costs no second
-# restart. Through stdin rather than as an argument.
-#
-# A secret that is not configured is skipped, which is the shipped state:
-# unset means app/decide.py never makes a request (docs/decisions/0022). One
-# that IS configured and cannot be staged fails rather than deploying without
-# it - a deploy that quietly dropped the key would look exactly like the
-# feature being off. Removing it where it is configured does NOT remove a key
-# already on Fly - that takes `fly secrets unset`.
-#
-# It reaches Fly only when something deploys: rotating a key does nothing
-# until the next deploy.
-stage_secrets() {
-  local name value
-  for name in "${OPTIONAL_SECRETS[@]}"; do
-    value="${!name:-}"
-    if [ -z "$value" ]; then
-      echo "$name is not configured for $FLY_APP; nothing to stage."
-      continue
-    fi
-    if ! printf '%s=%s\n' "$name" "$value" | flyctl secrets import --stage -a "$FLY_APP"; then
-      error "Could not stage $name on Fly. If the deploy token may not set secrets, either set it by hand (fly secrets set $name=... -a $FLY_APP) and remove it here, or replace the deploy token with one that can."
-      exit 1
-    fi
-    echo "Staged $name; the deploy below applies it."
   done
 }
 

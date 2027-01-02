@@ -84,7 +84,15 @@ UNIQUE = ("name", "fly_app", "url", "bead_prefix", "environment")
 # for the reason INFRA_KEYS are, and held to the public_site module's
 # variables.tf by a test.
 SITE = "public_site"
-SITE_KEYS = ("fly_app", "hostname", "proxied", "fly_region", "preview_origins")
+SITE_KEYS = (
+    "fly_app",
+    "hostname",
+    "proxied",
+    "fly_region",
+    "preview_origins",
+    "service_name",
+    "contact_email",
+)
 # The name it is asked for by, and its deploy token is stored under
 # (FLY_API_TOKEN_PUBLIC_SITE), so no household may have it.
 SITE_NAME = "public-site"
@@ -92,7 +100,9 @@ FLY_APP = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # A household's handle on that app: the same rule as publicsite/config.py's
 # HANDLE and RESERVED, which a test holds these to.
 HANDLE = re.compile(r"[a-z][a-z0-9-]{1,29}")
-RESERVED_HANDLES = frozenset({"auth", "static", "preview", "healthz", "api", "favicon"})
+RESERVED_HANDLES = frozenset(
+    {"auth", "static", "preview", "healthz", "api", "favicon", "privacy"}
+)
 
 # The entry address (deploy/terraform/modules/entry): one hostname that sends
 # each person who signs in there to their own household. Named by an `entry`

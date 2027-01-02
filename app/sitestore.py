@@ -538,15 +538,6 @@ async def ensure() -> None:
     """Create the tables and the functions. Idempotent; raises on failure."""
     async with kb.ledger_conn() as conn:
         await conn.execute(_SCHEMA, timeout=kb.KB_COMMAND_TIMEOUT_SECONDS)
-        # A page open and a refused call each leave a row, and nothing else
-        # removes one. The write cap reads a day of them and the site's
-        # page a summary, so half a year is more than either needs.
-        await conn.execute(
-            "DELETE FROM public.site_events "
-            "WHERE at < now() - make_interval(days => $1)",
-            EVENTS_KEPT_DAYS,
-            timeout=kb.KB_COMMAND_TIMEOUT_SECONDS,
-        )
         await conn.execute(_API, timeout=kb.KB_COMMAND_TIMEOUT_SECONDS)
         # `run` has to belong to household_site. The right to create in the
         # schema is lent for the length of this transaction and taken back.
@@ -555,6 +546,29 @@ async def ensure() -> None:
         await conn.execute(_RUN, timeout=kb.KB_COMMAND_TIMEOUT_SECONDS)
         await conn.execute("RESET ROLE")
         await conn.execute("REVOKE CREATE ON SCHEMA site_api FROM household_site")
+
+
+async def expire_events() -> None:
+    """Delete the visitor log past EVENTS_KEPT_DAYS. Never raises.
+
+    A page open and a refused call each leave a row, and nothing else removes
+    one. The write cap reads a day of them and the site's page a summary, so
+    half a year is more than either needs. Run whether or not sites are on:
+    the public app's privacy policy says the log goes, and a household that
+    switched its sites off has the least reason to keep it.
+    """
+    try:
+        async with kb.ledger_conn() as conn:
+            if await conn.fetchval("SELECT to_regclass('public.site_events') IS NULL"):
+                return
+            await conn.execute(
+                "DELETE FROM public.site_events "
+                "WHERE at < now() - make_interval(days => $1)",
+                EVENTS_KEPT_DAYS,
+                timeout=kb.KB_COMMAND_TIMEOUT_SECONDS,
+            )
+    except Exception:  # an app that cannot tidy up still answers
+        log.exception("could not expire the visitor log")
 
 
 async def start() -> bool:

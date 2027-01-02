@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import re
 import time
 from typing import Any
 
@@ -21,9 +22,10 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
+from app import sitestore
 from app.config import SITE_HANDLE_PATTERN
+from publicsite import about, db, google, limits, main, pages, session
 from publicsite import config as site_config
-from publicsite import db, google, limits, main, pages, session
 
 ORIGIN = "https://sites.example"
 SECRET = "s" * 40
@@ -75,6 +77,8 @@ def fake(monkeypatch):
         google_client_id=CLIENT_ID,
         google_client_secret="shh",  # noqa: S106 - a test value
         session_secret=SECRET,
+        service_name="Example pages",
+        contact_email="owner@example.org",
         preview_ancestors=("https://wiki.example",),
     )
     for module in (main, db, google):
@@ -386,6 +390,161 @@ def test_a_malformed_preview_token_is_not_sent_to_the_database(client, fake):
     assert fake.calls == []
 
 
+# --- what the service says about itself --------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/", "/privacy"])
+def test_the_pages_about_the_service_need_nobody_and_nothing(
+    client, fake, monkeypatch, path
+):
+    # Google opens both addresses, and neither may depend on a sign-in, a
+    # database, or a configuration that is complete.
+    monkeypatch.setattr(main, "config", site_config.Config(databases={}))
+
+    response = client.get(path)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert client.head(path).status_code == 200
+    assert fake.calls == []
+
+
+def test_the_home_page_says_what_it_is_and_names_no_household(client, fake):
+    text = client.get("/").text
+
+    assert "<h1>Example pages</h1>" in text
+    assert "keeps your name, email address and Google account ID" in text
+    assert 'href="/privacy"' in text
+    assert "ourhouse" not in text
+    assert "Lending library" not in text
+
+
+def test_the_policy_covers_what_it_has_to(client, fake):
+    text = client.get("/privacy").text
+
+    for heading in (
+        "What is collected",
+        "Why",
+        "Who can see it",
+        "How it is protected",
+        "Cookies",
+        "How long it is kept",
+        "How to have it deleted",
+    ):
+        assert f"<h2>{heading}</h2>" in text
+    assert "Example pages" in text
+    assert 'href="mailto:owner@example.org"' in text
+    assert "ourhouse" not in text
+    # What outlives a deletion is said, each found missing by a review.
+    flat = " ".join(text.split())
+    assert "history of changes to its records holds what you added" in flat
+    assert "saved chats with its assistant" in flat
+    assert "a number that stands for you" in flat
+
+
+def test_the_policys_days_are_the_codes(client, fake, monkeypatch):
+    assert about.EVENTS_KEPT_DAYS == sitestore.EVENTS_KEPT_DAYS
+    monkeypatch.setattr(
+        main, "config", dataclasses.replace(main.config, session_days=9)
+    )
+    text = " ".join(client.get("/privacy").text.split())
+
+    assert f"more than {sitestore.EVENTS_KEPT_DAYS} days old" in text
+    assert "for up to 9 days or until you sign out" in text
+    assert f"for up to {main.SIGNIN_SECONDS // 60} minutes" in text
+
+
+def test_the_policy_names_every_cookie_the_app_sets(client, goog):
+    sent = _begin(client, "/ourhouse/library")
+    begun = {c.name for c in client.cookies.jar}
+    goog.id_token = goog.token(nonce=sent["nonce"])
+    client.get("/auth/callback", params={"code": "c0de", "state": sent["state"]})
+    names = begun | {c.name for c in client.cookies.jar}
+
+    assert len(names) == 2
+    text = client.get("/privacy").text
+    for name in names:
+        assert f"<code>{name}</code>" in text
+
+
+def test_what_is_stored_about_a_visitor_has_not_outgrown_the_policy():
+    # A column added to either table is something the policy has to say.
+    # Change publicsite/about.py first, then this.
+    def columns(table: str) -> set[str]:
+        block = sitestore._SCHEMA.split(f"CREATE TABLE IF NOT EXISTS {table} (")[1]
+        names = re.findall(r"^    ([a-z_]+) ", block.split("\n);")[0], re.MULTILINE)
+        added = re.findall(
+            rf"ALTER TABLE {re.escape(table)}\s+ADD COLUMN IF NOT EXISTS (\w+)",
+            sitestore._SCHEMA,
+        )
+        return set(names) | set(added)
+
+    assert columns("public.site_visitors") == {
+        "id",
+        "google_sub",
+        "email",
+        "name",
+        "first_seen",
+        "last_seen",
+    }
+    assert columns("public.site_events") == {
+        "id",
+        "site_id",
+        "visitor_id",
+        "kind",
+        "statement",
+        "changed",
+        "at",
+    }
+    assert google.SCOPE == "openid email profile"
+
+
+def test_every_page_about_signing_in_links_to_the_policy(client, fake):
+    link = 'href="/privacy"'
+    assert link in client.get("/ourhouse/library").text
+    assert link in client.get("/auth/callback").text
+    assert link in client.post("/auth/logout", headers={"Origin": ORIGIN}).text
+
+    fake.answers["page"] = {"ok": False, "error": "not_allowed"}
+    _sign_in(client)
+    refused = client.get("/ourhouse/library")
+    assert refused.status_code == 403
+    assert link in refused.text
+
+
+def test_a_service_name_or_contact_cannot_write_markup(client, fake, monkeypatch):
+    monkeypatch.setattr(
+        main,
+        "config",
+        dataclasses.replace(
+            main.config,
+            service_name="<img src=x>",
+            contact_email='"onclick=alert(1)@x.example',
+        ),
+    )
+    for path in ("/", "/privacy"):
+        text = client.get(path).text
+        assert "<img" not in text
+        assert "&lt;img src=x&gt;" in text
+        assert '"onclick' not in text
+
+
+def test_a_policy_with_no_contact_still_says_who_to_ask(client, fake, monkeypatch):
+    monkeypatch.setattr(
+        main, "config", dataclasses.replace(main.config, contact_email="")
+    )
+    text = client.get("/privacy").text
+    assert "mailto:" not in text
+    assert "Ask the household that shared the page with you." in text
+
+
+def test_robots_may_fetch_the_two_pages_and_nothing_else(client, fake):
+    lines = client.get("/robots.txt").text.splitlines()
+    assert "Allow: /$" in lines
+    assert "Allow: /privacy$" in lines
+    assert "Disallow: /" in lines
+
+
 # --- headers, everywhere ----------------------------------------------------
 
 
@@ -393,6 +552,7 @@ def test_a_malformed_preview_token_is_not_sent_to_the_database(client, fake):
     "path",
     [
         "/",
+        "/privacy",
         "/healthz",
         "/robots.txt",
         "/ourhouse/library",
@@ -726,6 +886,7 @@ def test_the_registry_drops_what_could_shadow_a_route_or_is_not_a_handle(monkeyp
                 "ourhouse": "postgresql://a",
                 "auth": "postgresql://b",
                 "preview": "postgresql://c",
+                "privacy": "postgresql://e",
                 "Bad Handle": "postgresql://d",
                 "empty": "",
             }
@@ -754,6 +915,7 @@ def test_each_household_can_be_its_own_secret(monkeypatch):
     "name",
     [
         "SITE_DATABASE_AUTH",  # would shadow a route
+        "SITE_DATABASE_PRIVACY",
         "SITE_DATABASE_the_smiths",  # not the spelling a handle produces
         "SITE_DATABASE_A",  # too short to be a handle
         "SITE_DATABASE_",
@@ -785,6 +947,7 @@ def test_a_handle_given_both_ways_is_a_problem_unless_they_agree(monkeypatch):
         google_client_id="id",
         google_client_secret="secret",  # noqa: S106 - a test value
         session_secret="x" * 40,
+        contact_email="owner@example.org",
         given_twice=tuple(site_config._given_twice()),
     ).problems()
     assert len(problems) == 1
@@ -798,8 +961,21 @@ def test_an_incomplete_configuration_is_named_not_guessed_at():
         google_client_id="",
         google_client_secret="",
         session_secret="short",  # noqa: S106 - a test value
+        contact_email="",
     ).problems()
-    assert len(problems) == 4
+    assert len(problems) == 5
+
+
+@pytest.mark.parametrize("given", ["", "Ann", "https://example.org/me", "a@b"])
+def test_nobody_signs_in_to_a_service_that_does_not_say_who_runs_it(
+    client, fake, monkeypatch, given
+):
+    monkeypatch.setattr(
+        main, "config", dataclasses.replace(main.config, contact_email=given)
+    )
+    assert any("CONTACT_EMAIL" in p for p in main.config.problems())
+    assert client.get("/healthz").json()["configured"] is False
+    assert client.get("/auth/login").status_code == 503
 
 
 def test_only_the_six_functions_can_be_asked_for():

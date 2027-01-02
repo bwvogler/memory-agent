@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # What the deploy scripts share (deploy_household.sh, deploy_public_site.sh).
 # Sourced, never run. The caller has run `set -euo pipefail` and set FLY_APP,
-# APP_COMMIT, HEAD_REF and HEAD_REMOTE.
+# APP_COMMIT, HEAD_REF and HEAD_REMOTE, and OPTIONAL_SECRETS if it stages any.
 
 error() { echo "::error::$*"; }
 
@@ -36,4 +36,33 @@ check_token() {
     error "No deploy token for $FLY_APP${TOKEN_HINT:+ ($TOKEN_HINT)}. Create one with: fly tokens create deploy -a $FLY_APP"
     exit 1
   fi
+}
+
+# Staged, not set: `--stage` saves the value without touching the machine, and
+# the `flyctl deploy` below is what applies it - so this costs no second
+# restart. Through stdin rather than as an argument.
+#
+# A secret that is not configured is skipped: a household without a
+# TYPESAFE_API_KEY is the shipped state (docs/decisions/0022), and the Google
+# client may have been set on Fly by hand. One that IS configured and cannot be staged fails rather than deploying without
+# it - a deploy that quietly dropped the key would look exactly like the
+# feature being off. Removing it where it is configured does NOT remove a key
+# already on Fly - that takes `fly secrets unset`.
+#
+# It reaches Fly only when something deploys: rotating a key does nothing
+# until the next deploy.
+stage_secrets() {
+  local name value
+  for name in "${OPTIONAL_SECRETS[@]}"; do
+    value="${!name:-}"
+    if [ -z "$value" ]; then
+      echo "$name is not configured for $FLY_APP; nothing to stage."
+      continue
+    fi
+    if ! printf '%s=%s\n' "$name" "$value" | flyctl secrets import --stage -a "$FLY_APP"; then
+      error "Could not stage $name on Fly. If the deploy token may not set secrets, either set it by hand (fly secrets set $name=... -a $FLY_APP) and remove it here, or replace the deploy token with one that can."
+      exit 1
+    fi
+    echo "Staged $name; the deploy below applies it."
+  done
 }

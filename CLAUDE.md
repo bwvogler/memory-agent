@@ -2224,7 +2224,10 @@ public app through `deploy/terraform/modules/public_site`: no Access
 application, no volume (`VOLUME_GB=0`), and a `SESSION_SECRET` staged only
 when the app holds none (`APP_SECRETS_ONCE`), since a new one signs every
 visitor out. What a person still does is make the Google sign-in client,
-which Google has no API for, and set its id and secret on Fly.
+which Google has no API for, and save its id and secret as
+`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in the operator's repository;
+`deploy_public_site.sh` stages them on Fly as the household's script does
+`TYPESAFE_API_KEY` (`stage_secrets` in `deploy_lib.sh`).
 
 Four things to keep there. The role scripts share `deploy/bin/roles_lib.sh`,
 and its rule is per secret: a role whose connection string an app already
@@ -2242,8 +2245,9 @@ households the same handle (`check_handles`, `load_site`; `SITE_KEYS` is
 held to the module's `variables.tf` by a test, as `INFRA_KEYS` is). An
 operator's workflows only plan the public app once they pass
 `--operator operator.json`, so an existing copy of the template is
-unaffected until it is copied again. None of this has run against Fly, Neon,
-Cloudflare or Google, and removing a household does not yet take its
+unaffected until it is copied again. One operator's apply has made the app,
+its DNS record and one household's roles; nobody has signed in with Google
+yet. Removing a household does not yet take its
 credential off the public app (#129). See the last amendments in
 `docs/decisions/0032` and `0023`.
 
@@ -2674,8 +2678,31 @@ the steps; it fails until a person has set the Google client, saying so.
 Nothing an operator chooses is in `publicsite/fly.toml`.
 `tests/test_publicsite.py` is the fast tier (database and Google stubbed);
 `tests/test_publicsite_image.py` builds the real image in the container
-tier and takes a visitor's click through to a row. No real Google sign-in has run, and the app has never been
-deployed.
+tier and takes a visitor's click through to a row. It is deployed; no real
+Google sign-in has run.
+
+**`/` and `/privacy` there are claims about the code** (`publicsite/about.py`),
+because Google's consent screen links to both. They need no sign-in, no
+database and no complete configuration, name no household and list no page.
+What a visitor leaves behind is two tables (`site_visitors`, `site_events`),
+whatever a statement saves, two cookies and the host's access log, and the
+policy says each: **a change to what is stored is a change to that page in
+the same commit**. Tests hold it to the 180 days, the cookies' names and
+lifetimes, the scopes, and the two tables' columns, so a column added to
+either fails until the page is looked at. Three statements no test can hold
+are the operator's promise: not sold or used for advertising, deleted on
+request, and who hosts it. Deleting is `scripts/forget-site-visitor.sql`, run
+last and by hand: a row deleted from a table is kept whole in `table_changes`
+and in the undo copies, so the file clears that household's undo history as
+well. Chats and wiki pages that repeat what a visitor wrote are not reached,
+and the policy says so. The log's 180 days are `sitestore.expire_events`, at
+every start and with sites off too.
+`SERVICE_NAME` (default "Household pages"; Google wants the consent screen's
+own name) and `CONTACT_EMAIL` are settings, from `public_site.service_name`
+and `contact_email` in `operator.json`. Without a contact address the app
+counts as not configured and lets nobody sign in. `privacy` is a reserved
+handle in all three places that list them. See the amendment in
+`docs/decisions/0032`.
 
 **The agent designs a site and cannot publish one.** `app/sites.py` is
 eight tools: `list`, `read`, `check`, `create`, `write` (the whole
@@ -3114,8 +3141,8 @@ Unset (the default) means no site tool and no Sites group; `/healthz`
 reports `sites`. The public app's own variables are in `publicsite/config.py`
 and are not read here: `SITE_DATABASE_<HANDLE>` per household (or
 `SITE_DATABASES`, one JSON object), `PUBLIC_URL`, `SESSION_SECRET`,
-`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `PREVIEW_ANCESTORS`, the wiki
-origins allowed to frame a preview. Provisioning stages all of them but the
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `SERVICE_NAME`, `CONTACT_EMAIL`,
+and `PREVIEW_ANCESTORS`, the wiki origins allowed to frame a preview. Provisioning stages all of them but the
 two Google ones (below, under the Terraform paragraphs).
 
 `TYPESAFE_API_KEY` enables `app/decide.py`; unset (the default) means no
