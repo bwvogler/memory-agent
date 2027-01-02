@@ -546,6 +546,69 @@ def test_an_overdue_message_does_not_end_the_writing_it_is_still_doing(
     assert len(state["savepoints"]) == 1
 
 
+def _looks(monkeypatch, answers: list[Any]) -> list[Any]:
+    """Stand in for `settle_written` with one answer per look, in order. An
+    exception among them is raised. Returns the list the looks are taken from."""
+    left = list(answers)
+
+    async def look() -> bool:
+        answer = left.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(outside_writes, "settle_written", look)
+    monkeypatch.setattr(outside_writes, "SETTLE_STEP_SECONDS", 0.01)
+    monkeypatch.setattr(outside_writes, "_settling", None)
+    return left
+
+
+def test_the_look_for_a_reply_comes_round_until_nothing_is_waiting(monkeypatch):
+    """Deployed, the first look finds the message inside its hour. The turn
+    is logged only because the loop looks again, and again after a look that
+    failed: a store that was away for one look is back for the next."""
+    left = _looks(monkeypatch, [True, OSError("the store was away"), True, False, True])
+
+    asyncio.run(asyncio.wait_for(outside_writes._settle_later(), timeout=20))
+
+    # Four looks, stopping at the first that found nothing waiting.
+    assert left == [True]
+
+
+def test_a_second_unanswered_write_is_looked_for_after_the_first_look_ended(
+    monkeypatch,
+):
+    left = _looks(monkeypatch, [False, False])
+
+    async def twice():
+        outside_writes._start_settling()
+        first = outside_writes._settling
+        await _looked()
+        outside_writes._start_settling()
+        second = outside_writes._settling
+        await _looked()
+        return first, second
+
+    first, second = asyncio.run(twice())
+
+    assert first is not second
+    assert left == []
+
+
+def test_one_look_at_a_time(monkeypatch):
+    _looks(monkeypatch, [False])
+
+    async def twice():
+        outside_writes._start_settling()
+        first = outside_writes._settling
+        outside_writes._start_settling()
+        same = outside_writes._settling is first
+        await _looked()
+        return same
+
+    assert asyncio.run(twice())
+
+
 def test_a_turn_that_only_talked_is_not_written_off_early(world, monkeypatch):
     """What was said can wait a day for its reply. Only a write cannot."""
 
