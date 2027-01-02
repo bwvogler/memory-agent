@@ -34,7 +34,7 @@ from .tablesql import TableError
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from claude_agent_sdk import McpSdkServerConfig
+    from claude_agent_sdk import McpSdkServerConfig, SdkMcpTool
     from claude_agent_sdk.types import SyncHookJSONOutput
 
     from .turns import Turn
@@ -72,6 +72,15 @@ _SHOWN = (
     "chat, with each statement's SQL and the tables it touches. NOTHING IS "
     "PUBLISHED: a person decides on the card. Do not say it is live. End "
     "your turn with one line saying the card is waiting."
+)
+_SHOWN_OUTSIDE = (
+    "A request to publish version {version} of `{name}` is now waiting in the "
+    "household's app, on the site's page (/sites/{name}), with each "
+    "statement's SQL and the tables it touches. NOTHING IS PUBLISHED: a person "
+    "decides there. Do not say it is live. Tell them where to look."
+)
+_PREVIEW_OUTSIDE = (
+    "The person sees it in the household's app, on the site's page (/sites/{name})."
 )
 
 _LIST_DESCRIPTION = (
@@ -118,7 +127,7 @@ _STATEMENTS_DESCRIPTION = (
     "propose_publish as `restructure_sql`."
 )
 _PROPOSE_DESCRIPTION = (
-    "Ask a person to publish a site's newest draft. Shows a card with every "
+    "Ask a person to publish a site's newest draft. Shows them every "
     "statement and returns at once; it publishes nothing. `audience` is "
     "`link` (anyone who has the address and signs in with Google) or `emails` "
     "(only the addresses in `emails`). If the published statements need a "
@@ -154,8 +163,11 @@ def enabled() -> bool:
     return sitestore.ready()
 
 
-def refusal(turn: Turn | None, name: str) -> str | None:
-    """Why this turn may not call this tool, or None if it may."""
+def refusal(turn: Turn | None, name: str, *, outside: bool = False) -> str | None:
+    """Why this turn may not call this tool, or None if it may.
+
+    `outside`: a person in another Claude app is asking, so someone is there.
+    """
     if name in READ_TOOLS:
         return None
     if turn is not None and turn.reflection:
@@ -170,7 +182,7 @@ def refusal(turn: Turn | None, name: str) -> str | None:
         )
     if not sitestore.ready():
         return "Refused: public sites are not set up in this deployment."
-    if name == PROPOSE_TOOL:
+    if name == PROPOSE_TOOL and not outside:
         conv = turn is not None and turn.conversation_id
         if turn is None or not turn.interactive or not conv:
             return _NO_HUMAN
@@ -334,16 +346,23 @@ def proposed_event(asked: Mapping[str, Any], found: list[dict[str, str]]) -> str
     )
 
 
-def server_for(turn: Turn | None) -> McpSdkServerConfig:
-    """The `sites` server for one turn, which it closes over for the author."""
-    actor = ""
+def tools_for(
+    turn: Turn | None, *, actor: str = "", outside: bool = False
+) -> list[SdkMcpTool[Any]]:
+    """The eight tools, closed over whoever is asking.
+
+    `outside` is a chat held in another Claude app (app/outside_data.py),
+    with `actor` the person signed in there. It has no turn here and no card
+    can be drawn in it, so what differs is where the person is told to look:
+    a request to publish waits on the site's own page either way.
+    """
     if turn is not None:
         actor = turn.actor_email or turn.user_email
 
     async def _guarded(tool_name: str, work: Any) -> dict[str, Any]:
         try:
             # Checked again behind the hook, which fails open.
-            if reason := refusal(turn, f"mcp__{SERVER}__{tool_name}"):
+            if reason := refusal(turn, f"mcp__{SERVER}__{tool_name}", outside=outside):
                 raise _RefusedError(reason)  # noqa: TRY301 - one place to answer
             return _text(await work())
         except _RefusedError as exc:
@@ -435,8 +454,13 @@ def server_for(turn: Turn | None) -> McpSdkServerConfig:
             **changed,
         )
         return (
-            f"Saved as draft version {saved['n']} of `{name}`. The person sees "
-            "it in the preview beside the chat. It is not published."
+            f"Saved as draft version {saved['n']} of `{name}`. "
+            + (
+                _PREVIEW_OUTSIDE.format(name=name)
+                if outside
+                else "The person sees it in the preview beside the chat."
+            )
+            + " It is not published."
             + _found(await findings(name))
         )
 
@@ -567,7 +591,8 @@ def server_for(turn: Turn | None) -> McpSdkServerConfig:
             found = await findings(name)
             if turn is not None:
                 turn.append(PROPOSED_KIND, proposed_event(asked, found))
-            return _SHOWN.format(version=asked["version"], name=name) + _found(found)
+            shown = _SHOWN_OUTSIDE if outside else _SHOWN
+            return shown.format(version=asked["version"], name=name) + _found(found)
 
         return await _guarded("propose_publish", work)
 
@@ -587,19 +612,21 @@ def server_for(turn: Turn | None) -> McpSdkServerConfig:
 
         return await _guarded("check", work)
 
-    return create_sdk_mcp_server(
-        SERVER,
-        tools=[
-            list_tool,
-            read_tool,
-            create_tool,
-            write_tool,
-            edit_tool,
-            statements_tool,
-            propose_tool,
-            check_tool,
-        ],
-    )
+    return [
+        list_tool,
+        read_tool,
+        create_tool,
+        write_tool,
+        edit_tool,
+        statements_tool,
+        propose_tool,
+        check_tool,
+    ]
+
+
+def server_for(turn: Turn | None) -> McpSdkServerConfig:
+    """The `sites` server for one turn, which it closes over for the author."""
+    return create_sdk_mcp_server(SERVER, tools=tools_for(turn))
 
 
 # --- what the Sites view and the publish card are drawn from --------------------

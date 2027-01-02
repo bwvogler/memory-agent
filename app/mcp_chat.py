@@ -21,7 +21,9 @@ and there are none here to guard.
 `wiki_read`, `wiki_list`, `wiki_grep` stand where `Read`, `Glob` and `Grep`
 do, `wiki_write` and `wiki_edit` where `Write` and `Edit` do, and the task
 and chat tools keep the names and shapes of the in-process ones, so a skill
-written for the deployed agent reads nearly the same from outside.
+written for the deployed agent reads nearly the same from outside. Household
+tables and public sites are app/outside_data.py, listed only where the
+household has them.
 
 --- Who tells the model how to work here ---
 
@@ -69,7 +71,7 @@ from typing import TYPE_CHECKING, Any
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import Tool, ToolAnnotations
 
 from . import (
     agent,
@@ -78,6 +80,7 @@ from . import (
     kb,
     mcp_server,
     outside,
+    outside_data,
     outside_writes,
     search,
     tasks,
@@ -116,7 +119,8 @@ GREP_LINE_CHARS = 200
 IMAGE_SKILLS = "image-skills"
 
 INSTRUCTIONS = """\
-This is one household's wiki: its pages, its task list and its earlier chats.
+This is one household's wiki: its pages, its task list, its earlier chats
+and, if it keeps any, its tables and public sites.
 
 Before your first call to any other tool here, call `session_context` once,
 unless this conversation already holds the text it returns (it begins
@@ -152,8 +156,16 @@ _FILES = ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
 )
 
+
+class _ChatServer(FastMCP):
+    """FastMCP, leaving out the tools for what this household has not set up."""
+
+    async def list_tools(self) -> list[Tool]:
+        return [t for t in await super().list_tools() if outside_data.offered(t.name)]
+
+
 # See app/mcp_server.py for why the path and the transport setting are these.
-mcp = FastMCP(
+mcp = _ChatServer(
     "memory-agent-chat",
     instructions=INSTRUCTIONS,
     streamable_http_path="/",
@@ -207,13 +219,13 @@ Tasks
 - Work that outlives this chat is filed with `tasks_add`, in the same reply
   that finds it. Saying you will come back to it is not filing it.
   `tasks_list` with `ready` shows what can be worked on now.
-
+{data}
 Skills
 - The household wrote down procedures for the things it does often. The list
   is below. When one matches what you are about to do, read its `SKILL.md`
   with `wiki_read` first and follow it. A skill may name tools of the
-  household's own assistant (`mcp__tasks__add`, `Read`, `Write`): use the
-  tool of this server that does the same.
+  household's own assistant (`mcp__tasks__add`, `mcp__tables__run`, `Read`):
+  use the tool of this server that does the same.
 - Not available from here: plan and question cards, schedules, the
   household's calendar and mail, and the `ingest`, `lint` and `reflect`
   runs. Those happen in the household's app.
@@ -279,6 +291,7 @@ async def context_for(
     """
     how = _HOW.format(
         app=outside.source_name(source),
+        data=outside_data.guide(),
         logging=_LOGGED.format(chat=chat) if chat else _NOT_LOGGED,
     )
     if contract and contract < MIN_PLUGIN_CONTRACT:
@@ -676,6 +689,10 @@ async def tasks_note(task_id: str, text: str) -> str:
         return _WRITER_ONLY
     result = await tasks.note(identity.slug, {"id": task_id, "text": text})
     return result["content"][0]["text"]
+
+
+# Tables and public sites: app/outside_data.py. They take no turn of ours.
+outside_data.register(mcp)
 
 
 # --------------------------------------------------------------------------

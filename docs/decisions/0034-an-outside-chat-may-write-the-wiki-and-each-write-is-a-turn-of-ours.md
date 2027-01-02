@@ -429,3 +429,45 @@ the free ones.
 Tested with a stubbed `auth.verify`, through both paths as `app/main.py`
 mounts them: the review found the first tests passed with the two gates
 swapped there. A real sign-in at this path is still to be seen (#148).
+
+## Amendment: `/mcp/chat` serves household tables and public sites
+
+The first version left them out and did not say so. The owner asked for the
+same reach into the database as the household's own agent has, found out from
+a chat that answered "I don't have the table or site tools", and had been
+told nothing about it here either: "Not built" above does not list them.
+
+**They are the same tools, called, not copied.** `tables.tools_for` and
+`sites.tools_for` hand out the tools the deployed agent gets;
+`app/outside_data.py` calls the one of the same name as the person signed in.
+`mcp__tables__run` there is `tables_run` here. A test holds the two sets, and
+their arguments, equal, so a tool added there and forgotten here fails
+instead of going missing again.
+
+**They take no turn of ours, unlike a wiki write.** That turn exists because
+a savepoint is a wiki write's only undo. A table change is copied before it
+runs and undone alone (ADR 0032), a savepoint would not cover it, and a site
+draft replaces nothing. So neither holds the instance or is refused because
+someone else's turn is running, which is how a person's own edit in the
+Tables view already behaves.
+
+**What bounds a model that is not ours is what bounds ours**: the database
+role the SQL runs as, and that only a person's click publishes. A request to
+publish made from here waits on the site's page in the household's app, where
+the review was already drawn for a request made without a chat. No tool here
+approves, publishes or unpublishes. Changes need a person signed in as
+themselves; a service token may read, as it may read the wiki.
+
+**A tool is listed only where the household has the feature**, asked at the
+time a client lists them. That is a tool appearing later, which the rule
+against renaming or removing allows. One called while it is off says so,
+since a client may hold an older list.
+
+Left out: a change made from a logged chat is not drawn in that chat, where
+the deployed agent's is a card with an Undo. It is in the Tables view's
+history under the person's name, with its Undo (#153).
+
+Run against a real Postgres through this server's own tools, with the roles
+as shipped: a table made, a site drafted on it, a request waiting, the site
+unreachable until approved and served after. Not run: any of it from a real
+Claude app, and production has sites off.
