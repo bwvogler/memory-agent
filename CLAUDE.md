@@ -1231,7 +1231,10 @@ prefix, with its own session manager entered in the lifespan beside the
 first. `/mcp` holds `ingest`, `query`, `lint` and `reflect` and nothing
 else: a chat model that can see a tool will sometimes call it, and a plugin
 cannot hide one on a server it connects to. Authentication is
-`mcp_server`'s, unchanged. The bare path `/mcp/chat` is answered with a 307
+`mcp_server`'s, except that **any household member may sign in**
+(`asgi_app(members=True)`): the web app's allowlist is the whole gate, and
+`MCP_OAUTH_EMAILS` is not asked. That is right only while nothing here starts
+a turn; a tool that did would need the list back. The bare path `/mcp/chat` is answered with a 307
 to `/mcp/chat/`, or it would match `/mcp`'s mount and 404.
 
 It reads (`wiki_search`, `wiki_read`, `wiki_list`, `wiki_grep`,
@@ -1360,7 +1363,9 @@ assumed. `MCP_OAUTH_EMAILS` is a second, dedicated allowlist checked in
 `MCP_CLIENT_IDS` already is — and a caller on it keeps their own real identity
 rather than being mapped onto `MCP_IDENTITY_EMAIL`. That reopens ADR 0012's
 backlog/ledger collision through a new surface, accepted rather than fixed. See
-the amendment in `docs/decisions/0014`.
+the amendment in `docs/decisions/0014`. That list guards `/mcp` only, because
+what it guards is a paid turn nobody is watching: `/mcp/chat` admits any
+household member (below).
 
 **And this app can call other MCP servers, which is the opposite direction and
 easy to confuse.** `/mcp` is this app *as a server*; `app/mcp_catalog.py` is
@@ -3068,7 +3073,8 @@ should differ from the app's own: a role granted by
 on the mount. Unset
 mounts with `KB_DATABASE_URL`, as before, and logs a warning.
 
-`MCP_OAUTH_EMAILS` enables the same surface for a second, non-collapsing path:
+`MCP_OAUTH_EMAILS` enables `/mcp` (not `/mcp/chat`, which needs nothing set
+and admits any household member) for a second, non-collapsing path:
 real per-person OAuth login via Cloudflare Access's Managed OAuth, gated
 independently of `MCP_CLIENT_IDS`/`MCP_IDENTITY_EMAIL` — this path needs
 neither. A caller on this list keeps their own real email rather than being

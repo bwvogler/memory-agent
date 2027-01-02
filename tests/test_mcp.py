@@ -532,6 +532,75 @@ def test_a_real_identity_not_on_the_oauth_allowlist_is_refused(monkeypatch):
     assert "person@example.com" in str(caught.value.detail)
 
 
+def test_any_household_member_may_sign_in_at_the_chat_address(monkeypatch):
+    """One identity, one unset list: in at /mcp/chat, refused at /mcp.
+
+    Through the two wrapped apps rather than `_authenticate`, because which
+    surface is which is an argument each mount passes.
+    """
+    _config(
+        monkeypatch,
+        mcp_server,
+        dev_bypass_auth=False,
+        mcp_identity_email="",
+        mcp_oauth_emails=[],
+    )
+
+    async def fake_verify(token):
+        return auth.Identity(email="person@example.com", subject="abc")
+
+    monkeypatch.setattr(mcp_server.auth, "verify", fake_verify)
+    reached = []
+
+    class Stub:
+        def __init__(self, name):
+            self.name = name
+
+        def streamable_http_app(self):
+            async def inner(scope, receive, send):
+                reached.append((self.name, mcp_server.caller().email))
+                await mcp_server._refuse(send, 200, "reached")
+
+            return inner
+
+    monkeypatch.setattr(mcp_server, "mcp", Stub("turns"))
+    monkeypatch.setattr(mcp_chat, "mcp", Stub("chat"))
+
+    async def post(app, headers):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://probe"
+        ) as client:
+            return (await client.post("/", headers=headers)).status_code
+
+    signed_in = {"Cf-Access-Jwt-Assertion": "tok"}
+    assert asyncio.run(post(mcp_chat.asgi_app(), signed_in)) == 200
+    assert asyncio.run(post(mcp_server.asgi_app(), signed_in)) == 403
+    # Open to members is not open to a browser's ambient cookie.
+    cookie = {"Cookie": "CF_Authorization=tok"}
+    assert asyncio.run(post(mcp_chat.asgi_app(), cookie)) == 403
+    assert reached == [("chat", "person@example.com")]
+
+
+def test_someone_outside_the_household_is_refused_at_the_chat_address(monkeypatch):
+    """The web app's allowlist is the whole gate there, so it must be asked."""
+    _config(monkeypatch, mcp_server, dev_bypass_auth=False)
+
+    async def refuse(token):
+        raise HTTPException(403, "'stranger@example.com' is not on the allowlist")
+
+    monkeypatch.setattr(mcp_server.auth, "verify", refuse)
+
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(
+            mcp_server._authenticate(
+                _request({"Cf-Access-Jwt-Assertion": "tok"}), members=True
+            )
+        )
+
+    assert caught.value.status_code == 403
+
+
 def test_a_service_token_caller_is_unaffected_by_the_oauth_allowlist(monkeypatch):
     """The pre-existing collapsed identity needs no entry on the new list."""
     _config(

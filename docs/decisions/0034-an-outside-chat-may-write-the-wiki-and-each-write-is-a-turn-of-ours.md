@@ -396,3 +396,34 @@ Each change has a test that fails without it, and so do the two places
 that start the look for an overdue reply and the filter that keeps it off a
 turn still writing: the second review found the suite passed with all three
 removed. Nothing here was run against a real mount or a real session.
+
+## Amendment: any household member may sign in at `/mcp/chat`
+
+This record kept `/mcp`'s gate for the new path: a person had to be on
+`MCP_OAUTH_EMAILS` as well as in the household. Nobody decided that for this
+surface; it came with the code. The owner met it on the first deploy, looking
+for the setting in the deployment repository, where nothing sets it, and
+asked why membership was not enough.
+
+It is enough. ADR 0014 made that list because every tool on `/mcp` starts a
+turn that is paid for and that nobody is watching, which is a larger grant
+than opening the web app. No tool here starts a turn, a person is in the
+chat, and a write has a savepoint and a Revert button. A member can already
+read, edit and chat in the web app, so the second list protected nothing and
+failed after the sign-in, where a Claude app says only that it could not
+connect.
+
+**So `/mcp/chat` asks what the web app asks**, `auth.verify()`'s allowlist,
+and nothing more; the household module already fills that from a household's
+members. `/mcp` is unchanged. The cookie is still refused on both.
+
+**What this rests on: no tool here starts a turn.** One that did would need
+the list back. A service token is treated as before, which is to say it may
+read the wiki and is refused the chats and every write.
+
+Considered and left: setting `MCP_OAUTH_EMAILS` from a household's members in
+Terraform. It would have given everyone the paid tools in order to give them
+the free ones.
+
+Tested with a stubbed `auth.verify`, on both mounted paths. A real sign-in at
+this path is still to be seen (#148).
