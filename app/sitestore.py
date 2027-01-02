@@ -442,7 +442,22 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
       AND at > now() - interval '1 minute'
 $fn$;
 
-REVOKE ALL ON ALL FUNCTIONS IN SCHEMA site_api FROM PUBLIC;
+-- Each function this role owns, and not ALL FUNCTIONS IN SCHEMA: `run` is
+-- household_site's, so from the second start on, an owner that is not a
+-- superuser is refused the whole statement. `_RUN` revokes its own.
+DO $do$
+DECLARE
+    fn regprocedure;
+BEGIN
+    FOR fn IN
+        SELECT p.oid FROM pg_catalog.pg_proc p
+        WHERE p.pronamespace = 'site_api'::regnamespace
+          AND p.proowner = current_user::regrole
+    LOOP
+        EXECUTE 'REVOKE ALL ON FUNCTION ' || fn || ' FROM PUBLIC';
+    END LOOP;
+END
+$do$;
 GRANT EXECUTE ON FUNCTION site_api.version() TO site_public;
 GRANT EXECUTE ON FUNCTION site_api.resolve(text) TO site_public;
 GRANT EXECUTE ON FUNCTION site_api.visitor_upsert(text, text, text) TO site_public;
